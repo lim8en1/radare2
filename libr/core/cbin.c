@@ -1506,6 +1506,9 @@ R_API bool r_core_pdb_info(RCore *core, const char *file, PJ *pj, int mode) {
 	}
 	pdb.print_types (&pdb, pj, fmt_mode);
 	pdb.print_gvars (&pdb, baddr, pj, fmt_mode);
+	if (pdb.print_procs) {
+		pdb.print_procs (&pdb, baddr, pj, fmt_mode);
+	}
 	// Save compound types into SDB
 	r_parse_pdb_types (core->anal, &pdb);
 	char *decls = r_bin_get_types (core->bin);

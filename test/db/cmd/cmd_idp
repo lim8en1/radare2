@@ -8,7 +8,9 @@ EOF
 EXPECT=<<EOF
 0x00401000 4096 section..text
 0x00401000 1 pdb.void___cdecl_SomeCoolFunction_void_
+0x00401000 0 SomeCoolFunction
 0x00401010 1 pdb._main
+0x00401010 0 main
 EOF
 RUN
 
@@ -22,6 +24,7 @@ EOF
 EXPECT=<<EOF
 32
 0x00401000  2  .text  void __cdecl SomeCoolFunction(void)
+0x00401000  13  SomeCoolFunction
 32
 EOF
 RUN
@@ -163,6 +166,26 @@ EXPECT=<<EOF
       "symtype": 2,
       "section_name": ".text",
       "gdata_name": "_main"
+    }
+  ],
+  "procs": [
+    {
+      "address": 4096,
+      "size": 24,
+      "thunk": false,
+      "name": "function"
+    },
+    {
+      "address": 4120,
+      "size": 62,
+      "thunk": false,
+      "name": "main"
+    },
+    {
+      "address": 4182,
+      "size": 18,
+      "thunk": false,
+      "name": "mainCRTStartup"
     }
   ]
 }
