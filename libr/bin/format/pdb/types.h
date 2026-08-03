@@ -685,6 +685,7 @@ typedef enum EStream_{
 	ePDB_STREAM_XDATA,
 	ePDB_STREAM_PDATA,
 	ePDB_STREAM_TOKEN_RID_MAP,
+	ePDB_STREAM_MODSYM, // per-module private symbol stream (S_GPROC32/S_LPROC32/S_THUNK32)
 	ePDB_STREAM_MAX
 } EStream;
 
@@ -1302,6 +1303,23 @@ typedef struct {
 	SCString name;
 }) SGlobal;
 // end GDATA structures
+
+// module private symbol stream structures (S_GPROC32/S_LPROC32/S_THUNK32)
+typedef struct {
+	ut16 leaf_type;
+	ut32 offset; // segment-relative offset of the procedure/thunk
+	ut16 segment;
+	ut32 len; // byte length of the procedure, from the CV record itself
+	bool is_thunk;
+	SCString name;
+} SProc32;
+
+typedef struct {
+	RList *procs_list;
+	ut32 sym_size; // SDBIExHeader.symSize: symbol records end here, line-number data follows
+	char *mod_name;
+} SModSymStream;
+// end module symbol structures
 
 // PE stream structures
 // TODO: Support 64bit addressing!

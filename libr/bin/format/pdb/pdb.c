@@ -9,6 +9,7 @@
 #include "dbi.h"
 #include "fpo.h"
 #include "gdata.inc.c"
+#include "modsym.inc.c"
 #include "omap.h"
 
 #define PDB2_SIGNATURE "Microsoft C/C++ program database 2.00\r\n\032JG\0\0"
@@ -355,9 +356,9 @@ static void free_info_stream(STpiStream *ss, void *stream) {
 }
 
 
-static void add_index(RList *list, RBinPdb *pdb, int index, int stream_size, EStream stream_type, free_func ff, parse_stream_ parse_func) {
+static SStreamParseFunc *add_index(RList *list, RBinPdb *pdb, int index, int stream_size, EStream stream_type, free_func ff, parse_stream_ parse_func) {
 	if (index == -1) {
-		return;
+		return NULL;
 	}
 	SStreamParseFunc *stream_parse_func = R_NEW0 (SStreamParseFunc);
 	stream_parse_func->pdb = pdb;
@@ -369,12 +370,13 @@ static void add_index(RList *list, RBinPdb *pdb, int index, int stream_size, ESt
 		stream_parse_func->stream = calloc (1, stream_size);
 		if (!stream_parse_func->stream) {
 			R_FREE (stream_parse_func);
-			return;
+			return NULL;
 		}
 	} else {
 		stream_parse_func->stream = NULL;
 	}
 	r_list_append (list, stream_parse_func);
+	return stream_parse_func;
 }
 
 
@@ -391,6 +393,24 @@ static void fill_list_for_stream_parsing(RList *l, RBinPdb *pdb, SDbiStream *dbi
 	add_index (l, pdb, dbis->dbg_header.sn_xdata, 0, ePDB_STREAM_XDATA, 0, 0);
 	add_index (l, pdb, dbis->dbg_header.sn_pdata, 0, ePDB_STREAM_PDATA, 0, 0);
 	add_index (l, pdb, dbis->dbg_header.sn_token_rid_map, 0, ePDB_STREAM_TOKEN_RID_MAP, 0, 0);
+
+	// per-module private symbol streams: this is where static/local (non-exported)
+	// function records (S_GPROC32/S_LPROC32/S_THUNK32) live. The public/global
+	// symbol stream registered above (ePDB_STREAM_GSYM) never contains them.
+	RListIter *it;
+	SDBIExHeader *ex_header;
+	r_list_foreach (dbis->dbiexhdrs, it, ex_header) {
+		if (ex_header->stream == -1) {
+			continue;
+		}
+		SStreamParseFunc *spf = add_index (l, pdb, ex_header->stream, sizeof (SModSymStream),
+			ePDB_STREAM_MODSYM, free_modsym_stream, parse_modsym_stream);
+		if (spf && spf->stream) {
+			SModSymStream *mod_stream = (SModSymStream *)spf->stream;
+			mod_stream->sym_size = ex_header->symSize;
+			mod_stream->mod_name = ex_header->modName.name? strdup (ex_header->modName.name): NULL;
+		}
+	}
 }
 
 
@@ -1388,6 +1408,95 @@ static void print_gvars(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
 }
 
 
+static void print_procs(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
+	SStreamParseFunc *omap = NULL, *sctns = NULL, *sctns_orig = NULL, *tmp;
+	SIMAGE_SECTION_HEADER *sctn_header = NULL;
+	SPEStream *pe_stream = NULL;
+	RList *modsyms = r_list_new ();
+	SProc32 *proc;
+	RListIter *it;
+	char *name;
+
+	r_list_foreach (pdb->pdb_streams2, it, tmp) {
+		switch (tmp->type) {
+		case ePDB_STREAM_SECT__HDR_ORIG:
+			sctns_orig = tmp;
+			break;
+		case ePDB_STREAM_SECT_HDR:
+			sctns = tmp;
+			break;
+		case ePDB_STREAM_OMAP_FROM_SRC:
+			omap = tmp;
+			break;
+		case ePDB_STREAM_MODSYM:
+			if (tmp->stream) {
+				r_list_append (modsyms, tmp->stream);
+			}
+			break;
+		default:
+			break;
+		}
+	}
+	if ((omap != 0) && (sctns_orig != 0)) {
+		pe_stream = (SPEStream *)sctns_orig->stream;
+	} else if (sctns) {
+		pe_stream = (SPEStream *)sctns->stream;
+	}
+	if (!pe_stream) {
+		r_list_free (modsyms);
+		return;
+	}
+
+	if (format == 'j') {
+		pj_ka (pj, "procs");
+	}
+	RListIter *mit;
+	SModSymStream *mod_stream;
+	r_list_foreach (modsyms, mit, mod_stream) {
+		r_list_foreach (mod_stream->procs_list, it, proc) {
+			sctn_header = r_list_get_n (pe_stream->sections_hdrs, (proc->segment - 1));
+			if (!sctn_header) {
+				R_LOG_DEBUG ("Skipping %s, segment %d does not exist", proc->name.name, (proc->segment - 1));
+				continue;
+			}
+			char *filtered_name;
+			ut64 addr = img_base + omap_remap ((omap)? (omap->stream): 0, proc->offset + sctn_header->virtual_address);
+			name = r_bin_demangle_msvc (proc->name.name);
+			name = (name)? name: strdup (proc->name.name);
+			switch (format) {
+			case 2:
+			case 'j': // JSON
+				pj_o (pj);
+				pj_kN (pj, "address", addr);
+				pj_kN (pj, "size", proc->len);
+				pj_kb (pj, "thunk", proc->is_thunk);
+				pj_ks (pj, "name", name);
+				pj_end (pj);
+				break;
+			case 1:
+			case '*':
+			case 'r': // r2 script
+				filtered_name = r_name_filter_dup (r_str_trim_head_ro (name));
+				pdb->cb_printf ("af+ 0x%" PFMT64x " %s\n", addr, filtered_name);
+				if (proc->len > 0) {
+					pdb->cb_printf ("afb+ 0x%" PFMT64x " 0x%" PFMT64x " %u\n", addr, addr, proc->len);
+				}
+				free (filtered_name);
+				break;
+			default:
+				pdb->cb_printf ("0x%08" PFMT64x "  %d  %s\n", addr, proc->len, name);
+				break;
+			}
+			free (name);
+		}
+	}
+	if (format == 'j') {
+		pj_end (pj);
+	}
+	r_list_free (modsyms);
+}
+
+
 R_API bool r_bin_pdb_parser_with_buf(RBinPdb *pdb, R_OWNED RBuffer *buf) {
 	char *signature = NULL;
 
@@ -1425,6 +1534,7 @@ R_API bool r_bin_pdb_parser_with_buf(RBinPdb *pdb, R_OWNED RBuffer *buf) {
 		pdb->finish_pdb_parse = finish_pdb_parse;
 		pdb->print_types = print_types;
 		pdb->print_gvars = print_gvars;
+		pdb->print_procs = print_procs;
 		return true;
 	}
 

@@ -170,6 +170,7 @@ typedef struct r_pdb_t {
 	RList *pdb_streams2;
 	RBuffer *buf; // mmap of file
 	void (*print_gvars)(struct r_pdb_t *pdb, ut64 img_base, PJ *pj, int format);
+	void (*print_procs)(struct r_pdb_t *pdb, ut64 img_base, PJ *pj, int format);
 } RBinPdb;
 
 // TODO: use better api names
