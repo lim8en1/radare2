@@ -15124,6 +15124,63 @@ static int cmpfn_bw(const void *a, const void *b) {
 	return 0;
 }
 
+// Reattribute PE .pdata UNW_FLAG_CHAININFO chunks (compiler-split cold/tail
+// code that structurally belongs to another function, per the PE unwind
+// directory) to their real parent function, instead of leaving them
+// unowned or as their own bogus standalone function. See
+// research/python_to_r2_port/README.md item #1 in the llm-research
+// project for the motivating case (srvnet.sys's RfsTable64Cleanup cold
+// chunk resolving call-site xrefs to an unrelated flag).
+static void anal_pe_chained_chunks(RCore *core, bool anal_calls) {
+	if (!r_config_get_b (core->config, "anal.pe.chunks")) {
+		return;
+	}
+	RBinFile *bf = r_bin_cur (core->bin);
+	if (!bf) {
+		return;
+	}
+	RList *chunks = r_bin_file_get_chained_chunks (bf);
+	if (!chunks) {
+		return;
+	}
+	RBinChainedChunk *c;
+	RListIter *iter;
+	r_list_foreach (chunks, iter, c) {
+		RAnalFunction *parent = r_anal_get_function_at (core->anal, c->parent);
+		if (!parent) {
+			r_core_af (core, c->parent, NULL, anal_calls);
+			parent = r_anal_get_function_at (core->anal, c->parent);
+			if (!parent) {
+				continue; // couldn't analyze the parent, leave the chunk alone
+			}
+		}
+		RAnalFunction *child = r_anal_get_function_at (core->anal, c->begin);
+		if (!child) {
+			r_core_af (core, c->begin, NULL, false); // disassemble the chunk into a throwaway fcn
+			child = r_anal_get_function_at (core->anal, c->begin);
+			if (!child) {
+				continue; // nothing there to attribute (e.g. unreachable/padding)
+			}
+		}
+		if (child == parent) {
+			continue;
+		}
+		RAnalBlock *bb;
+		RListIter *iter2;
+		r_list_foreach (child->bbs, iter2, bb) {
+			r_anal_function_add_block (parent, bb);
+		}
+		if (r_str_startswith (child->name, "fcn.")) {
+			r_flag_unset_name (core->flags, child->name);
+		}
+		// child's blocks already have a ref held by parent (added above),
+		// so deleting child here just drops child's own ref -- the blocks
+		// survive, now owned solely by parent.
+		r_anal_function_delete (core->anal, child);
+	}
+	r_list_free (chunks);
+}
+
 static bool cmd_aa(RCore *core, bool aaa) {
 	const RList *list;
 	RListIter *iter;
@@ -15244,6 +15301,7 @@ static bool cmd_aa(RCore *core, bool aaa) {
 			}
 		}
 	}
+	anal_pe_chained_chunks (core, anal_calls);
 	r_cons_break_pop (core->cons);
 	return true;
 }

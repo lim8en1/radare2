@@ -2053,6 +2053,18 @@ R_API void r_bin_trycatch_free(RBinTrycatch *tc) {
 	free (tc);
 }
 
+R_API RBinChainedChunk *r_bin_chained_chunk_new(ut64 begin, ut64 end, ut64 parent) {
+	RBinChainedChunk *c = R_NEW0 (RBinChainedChunk);
+	c->begin = begin;
+	c->end = end;
+	c->parent = parent;
+	return c;
+}
+
+R_API void r_bin_chained_chunk_free(RBinChainedChunk *c) {
+	free (c);
+}
+
 R_API const char *r_bin_field_kindstr(RBinField *f) {
 	R_RETURN_VAL_IF_FAIL (f, NULL);
 	switch (f->kind) {
