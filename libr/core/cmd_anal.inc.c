@@ -15181,6 +15181,34 @@ static void anal_pe_chained_chunks(RCore *core, bool anal_calls) {
 	r_list_free (chunks);
 }
 
+// Define a function at every PE Guard CF Function Table (GFIDS) address r2
+// doesn't already know about -- the /guard:cf compiler's own ground-truth
+// list of valid indirect-call targets. See
+// research/python_to_r2_port/README.md item #2 in the llm-research
+// project (srvnet.sys: 81 of 366 GFIDS entries invisible to r2's own
+// analysis, all real function prologues).
+static void anal_pe_gfids_functions(RCore *core, bool anal_calls) {
+	if (!r_config_get_b (core->config, "anal.pe.gfids")) {
+		return;
+	}
+	RBinFile *bf = r_bin_cur (core->bin);
+	if (!bf) {
+		return;
+	}
+	RList *gfids = r_bin_file_get_gfids (bf);
+	if (!gfids) {
+		return;
+	}
+	RBinAddr *a;
+	RListIter *iter;
+	r_list_foreach (gfids, iter, a) {
+		if (!r_anal_get_function_at (core->anal, a->vaddr)) {
+			r_core_af (core, a->vaddr, NULL, anal_calls);
+		}
+	}
+	r_list_free (gfids);
+}
+
 static bool cmd_aa(RCore *core, bool aaa) {
 	const RList *list;
 	RListIter *iter;
@@ -15302,6 +15330,7 @@ static bool cmd_aa(RCore *core, bool aaa) {
 		}
 	}
 	anal_pe_chained_chunks (core, anal_calls);
+	anal_pe_gfids_functions (core, anal_calls);
 	r_cons_break_pop (core->cons);
 	return true;
 }

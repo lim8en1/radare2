@@ -213,6 +213,100 @@ static RList* entries(RBinFile *bf) {
 	return ret;
 }
 
+// Reads the PE Load Config directory's Guard CF Function Table (GFIDS) --
+// the /guard:cf compiler's own ground-truth list of every address it
+// considers a valid indirect-call target -- so aa can define a function at
+// any entry r2's own analysis doesn't already know about. See
+// research/python_to_r2_port/README.md item #2 in the llm-research project
+// for the motivating case (srvnet.sys: 81 of 366 GFIDS entries invisible to
+// r2's own analysis).
+//
+// IMAGE_LOAD_CONFIG_DIRECTORY32/64 have no struct in this codebase (and
+// have grown many fields across Windows SDK versions) -- rather than
+// transcribing the whole thing, read just the 3 needed fields at their
+// fixed byte offsets, cross-checked against pefile's own authoritative
+// field tables and verified byte-for-byte against a real binary:
+// PE32: GuardCFFunctionTable @ 0x50 (4 bytes), GuardCFFunctionCount @ 0x54
+// (4 bytes), GuardFlags @ 0x58 (4 bytes), directory Size must be >= 0x5c.
+// PE64: same fields @ 0x80/0x88/0x90, 8/8/4 bytes (GuardCFFunctionTable and
+// GuardCFFunctionCount are pointer-sized fields in the 64-bit struct even
+// though the count isn't itself an address), directory Size must be >= 0x94.
+static RList *guard_cf_functions(RBinFile *bf) {
+	RIO *io = bf->rbin->iob.io;
+	ut64 baseAddr = bf->bo->baddr;
+
+	struct PE_(r_bin_pe_obj_t) * bin = bf->bo->bin_obj;
+	PE_(image_data_directory) *lcdir = &bin->optional_header->DataDirectory[PE_IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
+	if (!lcdir->Size) {
+		return NULL;
+	}
+	ut64 lcAddr = baseAddr + lcdir->VirtualAddress;
+
+	ut8 buf4[4], buf8[8];
+	if (!r_io_read_at (io, lcAddr, buf4, 4)) {
+		return NULL;
+	}
+	ut32 dirSize = r_read_le32 (buf4);
+
+#ifdef R_BIN_PE64
+	const ut32 minSize = 0x94, tblOff = 0x80, cntOff = 0x88, flagsOff = 0x90;
+#else
+	const ut32 minSize = 0x5c, tblOff = 0x50, cntOff = 0x54, flagsOff = 0x58;
+#endif
+	if (dirSize < minSize) {
+		return NULL;
+	}
+
+	ut64 tableVA, count;
+#ifdef R_BIN_PE64
+	if (!r_io_read_at (io, lcAddr + tblOff, buf8, 8)) {
+		return NULL;
+	}
+	tableVA = r_read_le64 (buf8);
+	if (!r_io_read_at (io, lcAddr + cntOff, buf8, 8)) {
+		return NULL;
+	}
+	count = r_read_le64 (buf8);
+#else
+	if (!r_io_read_at (io, lcAddr + tblOff, buf4, 4)) {
+		return NULL;
+	}
+	tableVA = r_read_le32 (buf4);
+	if (!r_io_read_at (io, lcAddr + cntOff, buf4, 4)) {
+		return NULL;
+	}
+	count = r_read_le32 (buf4);
+#endif
+	if (!r_io_read_at (io, lcAddr + flagsOff, buf4, 4)) {
+		return NULL;
+	}
+	ut32 guardFlags = r_read_le32 (buf4);
+	ut32 stride = (guardFlags >> 28) & 0xF;
+	ut32 entrySize = 4 + stride;
+
+	if (!tableVA || !count || count > 0x100000) {
+		return NULL;
+	}
+
+	RList *addrs = r_list_newf (free);
+	if (!addrs) {
+		return NULL;
+	}
+	ut64 i;
+	for (i = 0; i < count; i++) {
+		if (!r_io_read_at (io, tableVA + i * entrySize, buf4, 4)) {
+			break;
+		}
+		RBinAddr *a = R_NEW0 (RBinAddr);
+		if (!a) {
+			break;
+		}
+		a->vaddr = baseAddr + r_read_le32 (buf4);
+		r_list_append (addrs, a);
+	}
+	return addrs;
+}
+
 static bool sections_vec(RBinFile *bf) {
 	ut64 ba = baddr (bf);
 	int i = 0;

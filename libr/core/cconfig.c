@@ -4104,6 +4104,7 @@ R_API int r_core_config_init(RCore *core) {
 	SETB ("anal.imports", "true", "run af@@@i in aa for better noreturn propagation");
 	SETB ("anal.calls", "false", "make basic af analysis walk into calls");
 	SETB ("anal.pe.chunks", "true", "attribute PE .pdata UNW_FLAG_CHAININFO chunks to their parent function during aa");
+	SETB ("anal.pe.gfids", "true", "define functions at PE Guard CF Function Table (GFIDS) targets r2 doesn't already know during aa");
 	SETB ("anal.autoname", "false", "speculatively set a name for the functions, may result in some false positives");
 	SETB ("anal.hasnext", "false", "continue analysis after each function");
 	SETICB ("anal.nonull", 0, &cb_anal_nonull, "do not analyze regions of N null bytes");

@@ -1470,6 +1470,14 @@ R_API RList *r_bin_file_get_chained_chunks(RBinFile *bf) {
 	return NULL;
 }
 
+R_API RList *r_bin_file_get_gfids(RBinFile *bf) {
+	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->plugin, NULL);
+	if (bf->bo->plugin->guard_cf_functions) {
+		return bf->bo->plugin->guard_cf_functions (bf);
+	}
+	return NULL;
+}
+
 R_API RVecRBinSymbol *r_bin_file_get_symbols_vec(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf, NULL);
 	return bf->bo? &bf->bo->symbols_vec: NULL;
