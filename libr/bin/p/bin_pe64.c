@@ -606,6 +606,7 @@ RBinPlugin r_bin_plugin_pe64 = {
 	.baddr = &baddr,
 	.binsym = &binsym,
 	.entries = &entries,
+	.guard_cf_functions = &guard_cf_functions,
 	.sections_vec = &sections_vec,
 	.symbols_vec = &symbols_vec,
 	.imports_vec = &imports_vec,

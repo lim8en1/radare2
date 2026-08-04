@@ -727,6 +727,7 @@ typedef struct r_bin_plugin_t {
 	RList/*<RBinReloc>*/* (*relocs)(RBinFile *bf);
 	RList/*<RBinTrycatch>*/* (*trycatch)(RBinFile *bf);
 	RList/*<RBinChainedChunk>*/* (*chained_chunks)(RBinFile *bf);
+	RList/*<RBinAddr>*/* (*guard_cf_functions)(RBinFile *bf);
 	RList/*<RBinClass>*/* (*classes)(RBinFile *bf);
 	RList/*<RBinMem>*/* (*mem)(RBinFile *bf);
 	RList/*<RBinReloc>*/* (*patch_relocs)(RBinFile *bf);
@@ -976,6 +977,7 @@ R_API char* r_bin_get_types(RBin *bin);
 R_API RVecRBinString *r_bin_get_strings(RBin *bin);
 R_API RList *r_bin_file_get_trycatch(RBinFile *bf);
 R_API RList *r_bin_file_get_chained_chunks(RBinFile *bf);
+R_API RList *r_bin_file_get_gfids(RBinFile *bf);
 R_API RVecRBinSymbol *r_bin_get_symbols_vec(RBin *bin);
 // O(1) lookup by address (vaddr first, then paddr). Builds a lazy index on the
 // current RBinObject on first call; returns NULL if no symbol matches.

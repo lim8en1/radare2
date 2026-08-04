@@ -455,6 +455,7 @@ RBinPlugin r_bin_plugin_pe = {
 	.baddr = &baddr,
 	.binsym = &binsym,
 	.entries = &entries,
+	.guard_cf_functions = &guard_cf_functions,
 	.sections_vec = &sections_vec,
 	.signature = &signature,
 	.symbols_vec = &symbols_vec,
