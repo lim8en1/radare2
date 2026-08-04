@@ -498,6 +498,99 @@ static RList *trycatch(RBinFile *bf) {
 	return tclist;
 }
 
+// Walks the same .pdata/UNW_FLAG_CHAININFO chain trycatch() above follows,
+// but records every chunk's resolved root-ancestor parent address instead
+// of discarding it once no EHANDLER is found -- see
+// research/python_to_r2_port/README.md item #1 in the llm-research project
+// for why: MSVC splits a function's cold path into its own .pdata entry,
+// chained back to the real function via UNW_FLAG_CHAININFO, and r2 never
+// attributed that address range to the real function.
+static RList *chained_chunks(RBinFile *bf) {
+	RIO *io = bf->rbin->iob.io;
+	ut64 baseAddr = bf->bo->baddr;
+	ut64 offset;
+
+	struct PE_(r_bin_pe_obj_t) * bin = bf->bo->bin_obj;
+	PE_(image_data_directory) *expdir = &bin->optional_header->DataDirectory[PE_IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+	if (!expdir->Size) {
+		return NULL;
+	}
+
+	RList *chunks = r_list_newf ((RListFree)r_bin_chained_chunk_free);
+	if (!chunks) {
+		return NULL;
+	}
+
+	for (offset = expdir->VirtualAddress; offset < (ut64)expdir->VirtualAddress + expdir->Size; offset += sizeof (PE64_RUNTIME_FUNCTION)) {
+		PE64_RUNTIME_FUNCTION rfcn;
+		bool suc = read_runtime_function_at (io, offset + baseAddr, &rfcn);
+		if (!rfcn.BeginAddress) {
+			break;
+		}
+		ut32 savedBeginOff = rfcn.BeginAddress;
+		ut32 savedEndOff = rfcn.EndAddress;
+		while (suc && rfcn.UnwindData & 1) {
+			// XXX this ugly (int) cast is needed for MSVC for not to crash
+			int delta = (rfcn.UnwindData & (int)~1);
+			ut64 at = baseAddr + delta;
+			suc = read_runtime_function_at (io, at, &rfcn);
+		}
+		rfcn.BeginAddress = savedBeginOff;
+		rfcn.EndAddress = savedEndOff;
+		if (!suc) {
+			continue;
+		}
+		PE64_UNWIND_INFO info;
+		suc = read_unwind_info_at (io, rfcn.UnwindData + baseAddr, &info);
+		// Unlike trycatch() above, accept UNWIND_INFO version 2 as well as 1:
+		// BeginAddress/EndAddress/UnwindData/Flags -- everything this function
+		// reads -- are unchanged between the two; version 2 (CET-era MSVC
+		// toolsets) is common in real binaries and chain-walking doesn't
+		// touch the scope-record layout that actually differs.
+		if (!suc || (info.Version != 1 && info.Version != 2) || !(info.Flags & PE64_UNW_FLAG_CHAININFO)) {
+			continue;
+		}
+
+		ut32 sizeOfCodeEntries = info.CountOfCodes % 2 ? info.CountOfCodes + 1 : info.CountOfCodes;
+		sizeOfCodeEntries *= sizeof (PE64_UNWIND_CODE);
+		ut64 exceptionDataOff = baseAddr + rfcn.UnwindData + offsetof (PE64_UNWIND_INFO, UnwindCode) + sizeOfCodeEntries;
+
+		ut64 parentBegin = 0;
+		do {
+			if (!read_runtime_function_at (io, exceptionDataOff, &rfcn)) {
+				suc = false;
+				break;
+			}
+			suc = read_unwind_info_at (io, rfcn.UnwindData + baseAddr, &info);
+			if (!suc || (info.Version != 1 && info.Version != 2)) {
+				break;
+			}
+			while (suc && (rfcn.UnwindData & 1)) {
+				// XXX this ugly (int) cast is needed for MSVC for not to crash
+				suc = read_runtime_function_at (io, baseAddr + ((int)rfcn.UnwindData & (int)~1), &rfcn);
+			}
+			if (!suc || (info.Version != 1 && info.Version != 2)) {
+				break;
+			}
+			parentBegin = rfcn.BeginAddress;
+			sizeOfCodeEntries = info.CountOfCodes % 2 ? info.CountOfCodes + 1 : info.CountOfCodes;
+			sizeOfCodeEntries *= sizeof (PE64_UNWIND_CODE);
+			exceptionDataOff = baseAddr + rfcn.UnwindData + offsetof (PE64_UNWIND_INFO, UnwindCode) + sizeOfCodeEntries;
+		} while (info.Flags & PE64_UNW_FLAG_CHAININFO);
+
+		if (!suc || !parentBegin) {
+			continue;
+		}
+		RBinChainedChunk *c = r_bin_chained_chunk_new (
+			savedBeginOff + baseAddr,
+			savedEndOff + baseAddr,
+			parentBegin + baseAddr
+		);
+		r_list_append (chunks, c);
+	}
+	return chunks;
+}
+
 RBinPlugin r_bin_plugin_pe64 = {
 	.meta = {
 		.name = "pe64",
@@ -524,6 +617,7 @@ RBinPlugin r_bin_plugin_pe64 = {
 	.relocs = &relocs,
 	.get_vaddr = &get_vaddr,
 	.trycatch = &trycatch,
+	.chained_chunks = &chained_chunks,
 	.write = &r_bin_write_pe64,
 	.hashes = &compute_hashes,
 	.load_resources = &load_resources
