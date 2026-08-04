@@ -15209,6 +15209,61 @@ static void anal_pe_gfids_functions(RCore *core, bool anal_calls) {
 	r_list_free (gfids);
 }
 
+// Promote flag-only xref sources to full functions: an address with a
+// real name (flag/symbol) and real disassembled code that r2's own
+// linear/call-following analysis referenced but never promoted to an
+// RAnalFunction. See research/python_to_r2_port/README.md item #3 in the
+// llm-research project (srvnet.sys's __memset_spec_ermsb: real flag, real
+// code, referenced from elsewhere, but no aflj entry until forced).
+//
+// r_anal_xrefs_get(anal, to) returns xrefs pointing TO `to` with the
+// field meaning reversed from RAnalRef's usual forward-ref sense: ->addr
+// holds the caller/source address and ->at holds `to` -- confirmed
+// against axtj's own use of this same API (cmd_anal.inc.c, the 'j' case
+// of the "axt" command family), which reads ref->addr as the caller when
+// looking up its enclosing function. Passing UT64_MAX collects every
+// xref in the database in one pass instead of looping per known function.
+//
+// Must run after aac's linear CALL-instruction sweep, not inside cmd_aa()
+// -- confirmed empirically: under plain `aa`, every recorded xref source
+// is already covered by a known function (aac never ran, so no xref ever
+// gets recorded from inside an orphaned/unowned code region in the first
+// place); aac (which only runs as part of `aaa`, cmd_aaa()'s own
+// sequence after cmd_aa() returns) is what discovers a CALL instruction
+// physically sitting inside e.g. __memset_spec_ermsb's still-unowned byte
+// range and records an xref with that address as the source -- that's
+// the actual xref this pass needs to see. Called from the end of
+// cmd_aaa(), not cmd_aa().
+static void anal_recover_flag_only_callers(RCore *core) {
+	if (!r_config_get_b (core->config, "anal.recovercallers")) {
+		return;
+	}
+	const bool anal_calls = r_config_get_b (core->config, "anal.calls");
+	RVecAnalRef *all = r_anal_xrefs_get (core->anal, UT64_MAX);
+	if (!all) {
+		return;
+	}
+	HtUP *seen = ht_up_new0 ();
+	RAnalRef *ref;
+	R_VEC_FOREACH (all, ref) {
+		ut64 caller = ref->addr; // reversed-query convention, see above
+		if (r_anal_get_fcn_in (core->anal, caller, 0)) {
+			continue; // already attributed to a function
+		}
+		if (ht_up_find (seen, caller, NULL)) {
+			continue;
+		}
+		ht_up_insert (seen, caller, NULL);
+		RFlagItem *fi = r_flag_get_at (core->flags, caller, true);
+		if (!fi || !fi->addr || r_anal_get_function_at (core->anal, fi->addr)) {
+			continue;
+		}
+		r_core_af (core, fi->addr, NULL, anal_calls);
+	}
+	ht_up_free (seen);
+	RVecAnalRef_free (all);
+}
+
 static bool cmd_aa(RCore *core, bool aaa) {
 	const RList *list;
 	RListIter *iter;
@@ -15630,6 +15685,7 @@ jacuzzi:
 	// XXX this shouldnt be called. flags muts be created wheen the function is registered
 	flag_every_function (core);
 	r_core_anal_propagate_noreturn (core, UT64_MAX);
+	anal_recover_flag_only_callers (core);
 	r_cons_break_pop (core->cons);
 	R_FREE (dh_orig);
 }
