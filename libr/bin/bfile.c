@@ -1470,6 +1470,14 @@ R_API RList *r_bin_file_get_chained_chunks(RBinFile *bf) {
 	return NULL;
 }
 
+R_API RList *r_bin_file_get_eh_funclets(RBinFile *bf) {
+	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->plugin, NULL);
+	if (bf->bo->plugin->eh_funclets) {
+		return bf->bo->plugin->eh_funclets (bf);
+	}
+	return NULL;
+}
+
 R_API RList *r_bin_file_get_gfids(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->plugin, NULL);
 	if (bf->bo->plugin->guard_cf_functions) {

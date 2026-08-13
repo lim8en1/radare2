@@ -704,6 +704,25 @@ typedef struct r_bin_chained_chunk_t {
 R_API RBinChainedChunk *r_bin_chained_chunk_new(ut64 begin, ut64 end, ut64 parent);
 R_API void r_bin_chained_chunk_free(RBinChainedChunk *c);
 
+// An exception-handling funclet (a PE x64 __except filter or __finally body)
+// and the function whose unwind data names it. A funclet has no callers -- it
+// is entered by unwinding, not by a call -- so left alone it looks like an
+// entry point with in-degree 0 rather than a fragment of `parent`.
+//
+// One record per (addr, parent) pair, because the relation is genuinely 1:N:
+// the linker folds identical __finally bodies (COMDAT/ICF), so one funclet can
+// be named by many functions' scope tables. Measured on ntdsai.dll: 77 of 1708
+// funclets have more than one parent, one has 30. Which owner to pick is a
+// policy the anal pass applies; the bin layer reports what the file says.
+typedef struct r_bin_eh_funclet_t {
+	ut64 addr;   // funclet's own start address
+	ut64 end;    // end of the funclet's own .pdata range, or 0 if it has none
+	ut64 parent; // start address of a function whose scope table names it
+} RBinEhFunclet;
+
+R_API RBinEhFunclet *r_bin_eh_funclet_new(ut64 addr, ut64 end, ut64 parent);
+R_API void r_bin_eh_funclet_free(RBinEhFunclet *f);
+
 typedef struct r_bin_plugin_t {
 	RPluginMeta meta;
 	void (*init)(RBin *bin);
@@ -727,6 +746,7 @@ typedef struct r_bin_plugin_t {
 	RList/*<RBinReloc>*/* (*relocs)(RBinFile *bf);
 	RList/*<RBinTrycatch>*/* (*trycatch)(RBinFile *bf);
 	RList/*<RBinChainedChunk>*/* (*chained_chunks)(RBinFile *bf);
+	RList/*<RBinEhFunclet>*/* (*eh_funclets)(RBinFile *bf);
 	RList/*<RBinAddr>*/* (*guard_cf_functions)(RBinFile *bf);
 	RList/*<RBinClass>*/* (*classes)(RBinFile *bf);
 	RList/*<RBinMem>*/* (*mem)(RBinFile *bf);
@@ -977,6 +997,7 @@ R_API char* r_bin_get_types(RBin *bin);
 R_API RVecRBinString *r_bin_get_strings(RBin *bin);
 R_API RList *r_bin_file_get_trycatch(RBinFile *bf);
 R_API RList *r_bin_file_get_chained_chunks(RBinFile *bf);
+R_API RList *r_bin_file_get_eh_funclets(RBinFile *bf);
 R_API RList *r_bin_file_get_gfids(RBinFile *bf);
 R_API RVecRBinSymbol *r_bin_get_symbols_vec(RBin *bin);
 // O(1) lookup by address (vaddr first, then paddr). Builds a lazy index on the

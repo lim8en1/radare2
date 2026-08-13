@@ -591,6 +591,279 @@ static RList *chained_chunks(RBinFile *bf) {
 	return chunks;
 }
 
+// x64 SEH funclet recovery. A __except filter or __finally body is emitted as
+// its own .pdata entry with its own unwind info, so r2 sees a function nothing
+// calls -- it is entered by unwinding -- and treats it as a root. The owning
+// function is recoverable: its scope table names the funclet. See
+// research/python_to_r2_port/README.md item #5 in the llm-research project,
+// where leaving these unattributed fabricated 1708 bogus entry points on
+// ntdsai.dll, 43% of that binary's in-degree-0 set.
+//
+// Deliberately NOT built on trycatch() above, which reads the same tables for a
+// different purpose and is wrong for this one in several ways -- see the notes
+// on each divergence below.
+#define SEH_MAX_HANDLERS 64
+#define SEH_MAX_SCOPE_COUNT 4096
+// Fraction of a handler routine's entries that must yield a valid scope table
+// before that layout is believed for it. See calibration below.
+#define SEH_MIN_COVERAGE_NUM 1
+#define SEH_MIN_COVERAGE_DEN 2
+
+typedef struct {
+	ut32 handler;   // personality routine RVA
+	ut32 entries;   // .pdata entries using it
+	ut32 hits[2];   // entries yielding a valid table, per candidate layout
+	int layout;     // chosen gs offset, or -1 for "no scope table"
+} SehHandlerStat;
+
+// Byte offsets past the handler RVA at which a scope table might start. 0 is
+// the __C_specific_handler layout; 4 covers a handler prefixing the table with
+// GS data. Which one applies is decided from the file, not from the routine's
+// name -- names are unavailable on a stripped binary, and measurement beats the
+// documented layout anyway (__GSHandlerCheck_SEH is documented as prefixing GS
+// data and, measured across this corpus, does not).
+static const ut32 seh_gs_offsets[2] = { 0, 4 };
+
+// Reads one .pdata entry, resolving the UnwindData redirect. Returns 1 on a
+// usable EH entry, 0 to skip it, -1 at the end of the table.
+static int read_eh_entry(RIO *io, ut64 baseAddr, ut64 entryOff, ut32 *begin, ut32 *end, ut64 *tailOff, ut32 *handler) {
+	PE64_RUNTIME_FUNCTION rfcn;
+	if (!read_runtime_function_at (io, entryOff, &rfcn)) {
+		return -1;
+	}
+	if (!rfcn.BeginAddress) {
+		return -1;
+	}
+	ut32 savedBegin = rfcn.BeginAddress;
+	ut32 savedEnd = rfcn.EndAddress;
+	bool suc = true;
+	while (suc && (rfcn.UnwindData & 1)) {
+		// XXX this ugly (int) cast is needed for MSVC for not to crash
+		suc = read_runtime_function_at (io, baseAddr + ((int)rfcn.UnwindData & (int)~1), &rfcn);
+	}
+	PE64_UNWIND_INFO info;
+	if (!suc || !read_unwind_info_at (io, rfcn.UnwindData + baseAddr, &info)) {
+		return 0;
+	}
+	// Accept version 2 as well as 1, for the same reason chained_chunks does:
+	// CET-era MSVC emits it widely and nothing read here differs between them.
+	// trycatch()'s v1-only gate finds nothing on real binaries.
+	if (info.Version != 1 && info.Version != 2) {
+		return 0;
+	}
+	// Chained entries are chained_chunks' territory: their parent comes from
+	// the chain, not from a scope table.
+	if (info.Flags & PE64_UNW_FLAG_CHAININFO) {
+		return 0;
+	}
+	// UHANDLER too, not just EHANDLER -- a function with only __finally sets
+	// UHANDLER, and those are exactly the funclets we are after. trycatch()
+	// tests EHANDLER alone and drops them.
+	if (!(info.Flags & (PE64_UNW_FLAG_EHANDLER | PE64_UNW_FLAG_UHANDLER))) {
+		return 0;
+	}
+	ut32 sizeOfCodeEntries = info.CountOfCodes % 2 ? info.CountOfCodes + 1 : info.CountOfCodes;
+	sizeOfCodeEntries *= sizeof (PE64_UNWIND_CODE);
+	ut64 t = baseAddr + rfcn.UnwindData + offsetof (PE64_UNWIND_INFO, UnwindCode) + sizeOfCodeEntries;
+	ut32 h;
+	if (!read_u32_at (io, t, &h)) {
+		return 0;
+	}
+	*begin = savedBegin;
+	*end = savedEnd;
+	*tailOff = t;
+	*handler = h;
+	return 1;
+}
+
+// A funclet carries its own RUNTIME_FUNCTION, so its extent is recoverable --
+// and worth having: it lets the analysis attribute exactly the funclet's range
+// rather than trusting whatever r2 sized the function at that address to be.
+// .pdata is sorted by BeginAddress (the unwinder binary-searches it at runtime),
+// so this is a lookup, not a scan. Returns 0 when the address has no entry.
+static ut32 pdata_extent_of(RIO *io, ut64 baseAddr, ut64 dirVA, ut32 dirSize, ut32 rva) {
+	st64 lo = 0;
+	st64 hi = (st64)(dirSize / sizeof (PE64_RUNTIME_FUNCTION)) - 1;
+	while (lo <= hi) {
+		st64 mid = lo + (hi - lo) / 2;
+		PE64_RUNTIME_FUNCTION rfcn;
+		if (!read_runtime_function_at (io, baseAddr + dirVA + mid * sizeof (PE64_RUNTIME_FUNCTION), &rfcn)) {
+			return 0;
+		}
+		if (rfcn.BeginAddress == rva) {
+			return rfcn.EndAddress;
+		}
+		if (rfcn.BeginAddress < rva) {
+			lo = mid + 1;
+		} else {
+			hi = mid - 1;
+		}
+	}
+	return 0;
+}
+
+// Parses a candidate scope table, returning how many leading records validate.
+// When `out` is set, appends a funclet record per valid scope record.
+static ut32 read_scope_table(RIO *io, ut64 baseAddr, ut64 off, ut32 begin, ut32 end, RList *out, ut64 parentAddr, ut64 dirVA, ut32 dirSize) {
+	ut32 count;
+	if (!read_u32_at (io, off, &count)) {
+		return 0;
+	}
+	// trycatch() applies no bound here at all; a misparsed count is otherwise
+	// billions of reads.
+	if (!count || count >= SEH_MAX_SCOPE_COUNT) {
+		return 0;
+	}
+	ut32 valid = 0;
+	ut32 i;
+	ut64 rec = off + sizeof (ut32);
+	// Advancing in the for-header, unlike trycatch(), whose increment sits
+	// after its continue paths and so re-reads one record until the count runs
+	// out.
+	for (i = 0; i < count; i++, rec += sizeof (PE64_SCOPE_RECORD)) {
+		PE64_SCOPE_RECORD scope;
+		if (!read_scope_record_at (io, rec, &scope)) {
+			break;
+		}
+		// The guarded range must lie inside the parent -- this is what makes a
+		// wrong layout fail fast. Note it validates Begin/End only: the funclet
+		// body itself is routinely emitted outside the parent, in a cold
+		// section, so requiring containment there would reject real records.
+		if (!(scope.BeginAddress >= begin && scope.BeginAddress < end
+			&& scope.EndAddress > begin && scope.EndAddress <= end
+			&& scope.BeginAddress < scope.EndAddress)) {
+			break;
+		}
+		valid++;
+		// HandlerAddress is the __except filter or, when JumpTarget is 0, the
+		// __finally body -- both funclets. 0 is EXCEPTION_CONTINUE_SEARCH and 1
+		// is EXCEPTION_EXECUTE_HANDLER; neither is an address.
+		if (out && scope.HandlerAddress > 1) {
+			ut32 fend = pdata_extent_of (io, baseAddr, dirVA, dirSize, scope.HandlerAddress);
+			r_list_append (out, r_bin_eh_funclet_new (
+				scope.HandlerAddress + baseAddr,
+				fend ? fend + baseAddr : 0,
+				parentAddr));
+		}
+	}
+	return valid;
+}
+
+static RList *eh_funclets(RBinFile *bf) {
+	RIO *io = bf->rbin->iob.io;
+	ut64 baseAddr = bf->bo->baddr;
+	ut64 offset;
+	int i, j;
+
+	struct PE_(r_bin_pe_obj_t) * bin = bf->bo->bin_obj;
+	PE_(image_data_directory) *expdir = &bin->optional_header->DataDirectory[PE_IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+	if (!expdir->Size) {
+		return NULL;
+	}
+	ut64 lastOff = (ut64)expdir->VirtualAddress + expdir->Size;
+
+	SehHandlerStat stats[SEH_MAX_HANDLERS] = {{0}};
+	int nstats = 0;
+
+	// Pass 1 -- calibrate. For every personality routine, count how many of its
+	// entries yield a valid scope table under each candidate layout.
+	//
+	// This replaces trycatch()'s `c_handler` heuristic, which locks onto the
+	// first handler that produces a record and skips every entry using a
+	// different one. A binary mixing __C_specific_handler with
+	// __GSHandlerCheck_SEH silently loses one of them that way -- 640 of
+	// ntdsai.dll's 1447 scope tables.
+	for (offset = expdir->VirtualAddress; offset < lastOff; offset += sizeof (PE64_RUNTIME_FUNCTION)) {
+		ut32 begin, end, handler;
+		ut64 tailOff;
+		int st = read_eh_entry (io, baseAddr, offset + baseAddr, &begin, &end, &tailOff, &handler);
+		if (st < 0) {
+			break;
+		}
+		if (!st) {
+			continue;
+		}
+		SehHandlerStat *s = NULL;
+		for (i = 0; i < nstats; i++) {
+			if (stats[i].handler == handler) {
+				s = &stats[i];
+				break;
+			}
+		}
+		if (!s) {
+			if (nstats >= SEH_MAX_HANDLERS) {
+				continue;
+			}
+			s = &stats[nstats++];
+			s->handler = handler;
+		}
+		s->entries++;
+		for (j = 0; j < 2; j++) {
+			if (read_scope_table (io, baseAddr, tailOff + 4 + seh_gs_offsets[j], begin, end, NULL, 0, 0, 0)) {
+				s->hits[j]++;
+			}
+		}
+	}
+
+	// Decide each handler's layout on *coverage*, not on how many records it
+	// produced in total. A genuine scope-table handler has a table for
+	// essentially every entry using it (measured: 807/807 and 640/640 on
+	// ntdsai.dll). One that has no scope table -- __GSHandlerCheck stores a GS
+	// cookie offset, __CxxFrameHandler* a FuncInfo pointer -- still yields the
+	// occasional record by chance. Scoring on record count lets that noise win:
+	// __GSHandlerCheck on srvnet.sys produced records for 10 of 154 entries and
+	// would invent 10 funclets.
+	for (i = 0; i < nstats; i++) {
+		SehHandlerStat *s = &stats[i];
+		s->layout = -1;
+		ut32 best = 0;
+		for (j = 0; j < 2; j++) {
+			if (s->hits[j] > best) {
+				best = s->hits[j];
+				s->layout = j;
+			}
+		}
+		if (s->layout >= 0 && (ut64)best * SEH_MIN_COVERAGE_DEN < (ut64)s->entries * SEH_MIN_COVERAGE_NUM) {
+			s->layout = -1;
+		}
+		R_LOG_DEBUG ("pe64 seh: handler 0x%08x entries %u hits +4:%u +8:%u -> %s",
+			s->handler, s->entries, s->hits[0], s->hits[1],
+			s->layout < 0 ? "no scope table" : (s->layout ? "table at +8" : "table at +4"));
+	}
+
+	RList *funclets = r_list_newf ((RListFree)r_bin_eh_funclet_free);
+	if (!funclets) {
+		return NULL;
+	}
+
+	// Pass 2 -- emit, using each handler's calibrated layout.
+	for (offset = expdir->VirtualAddress; offset < lastOff; offset += sizeof (PE64_RUNTIME_FUNCTION)) {
+		ut32 begin, end, handler;
+		ut64 tailOff;
+		int st = read_eh_entry (io, baseAddr, offset + baseAddr, &begin, &end, &tailOff, &handler);
+		if (st < 0) {
+			break;
+		}
+		if (!st) {
+			continue;
+		}
+		int layout = -1;
+		for (i = 0; i < nstats; i++) {
+			if (stats[i].handler == handler) {
+				layout = stats[i].layout;
+				break;
+			}
+		}
+		if (layout < 0) {
+			continue;
+		}
+		read_scope_table (io, baseAddr, tailOff + 4 + seh_gs_offsets[layout],
+			begin, end, funclets, begin + baseAddr,
+			expdir->VirtualAddress, expdir->Size);
+	}
+	return funclets;
+}
+
 RBinPlugin r_bin_plugin_pe64 = {
 	.meta = {
 		.name = "pe64",
@@ -619,6 +892,7 @@ RBinPlugin r_bin_plugin_pe64 = {
 	.get_vaddr = &get_vaddr,
 	.trycatch = &trycatch,
 	.chained_chunks = &chained_chunks,
+	.eh_funclets = &eh_funclets,
 	.write = &r_bin_write_pe64,
 	.hashes = &compute_hashes,
 	.load_resources = &load_resources

@@ -15181,6 +15181,103 @@ static void anal_pe_chained_chunks(RCore *core, bool anal_calls) {
 	r_list_free (chunks);
 }
 
+// Attribute PE x64 SEH funclets -- __except filter and __finally bodies the
+// compiler emitted as separate .pdata entries -- to the function whose scope
+// table names them. A funclet has no callers, because it is entered by
+// unwinding rather than by a call, so left standalone it looks like a root of
+// the call graph. See research/python_to_r2_port/README.md item #5 in the
+// llm-research project: 1708 of ntdsai.dll's in-degree-0 functions are
+// funclets, 43% of its anchor set, and IDA folds every one of them into its
+// parent.
+//
+// Runs after anal_pe_chained_chunks so a funclet that is also a chained chunk
+// is already owned; add_block is idempotent, but the chunk pass has the better
+// parent for that case.
+static void anal_pe_seh_funclets(RCore *core, bool anal_calls) {
+	if (!r_config_get_b (core->config, "anal.pe.seh")) {
+		return;
+	}
+	RBinFile *bf = r_bin_cur (core->bin);
+	if (!bf) {
+		return;
+	}
+	RList *funclets = r_bin_file_get_eh_funclets (bf);
+	if (!funclets) {
+		return;
+	}
+	RBinEhFunclet *f;
+	RListIter *iter;
+	// The bin layer reports the relation as the file states it, and one funclet
+	// can be named by many parents (the linker folds identical __finally
+	// bodies: 77 of ntdsai.dll's funclets, one with 30 parents). A basic block
+	// may legitimately belong to several functions, but attributing a shared
+	// funclet to all of them would credit its outgoing calls to every one --
+	// inflating the call graph exactly the way this pass exists to prevent. So
+	// the first parent to claim a funclet keeps it, and .pdata order makes that
+	// deterministic.
+	SetU *claimed = set_u_new ();
+	if (!claimed) {
+		r_list_free (funclets);
+		return;
+	}
+	r_list_foreach (funclets, iter, f) {
+		if (set_u_contains (claimed, f->addr)) {
+			continue;
+		}
+		RAnalFunction *parent = r_anal_get_function_at (core->anal, f->parent);
+		if (!parent) {
+			// .pdata's BeginAddress is the start of the unwindable range,
+			// which can sit a few bytes before where r2 anchors the function
+			// (r2 starts at the symbol; the range also covers alignment or a
+			// CET/hotpatch prologue). Measured on ntdsai.dll: 17 of 1708
+			// funclets, deltas of 4 to 28 bytes. Take the function that
+			// contains the address rather than trying to create one there --
+			// r_core_af inside an existing function would fail anyway.
+			parent = r_anal_get_fcn_in (core->anal, f->parent, -1);
+		}
+		if (!parent) {
+			r_core_af (core, f->parent, NULL, anal_calls);
+			parent = r_anal_get_function_at (core->anal, f->parent);
+			if (!parent) {
+				continue; // couldn't analyze the parent, leave the funclet alone
+			}
+		}
+		RAnalFunction *child = r_anal_get_function_at (core->anal, f->addr);
+		if (!child) {
+			r_core_af (core, f->addr, NULL, false); // disassemble into a throwaway fcn
+			child = r_anal_get_function_at (core->anal, f->addr);
+			if (!child) {
+				continue;
+			}
+		}
+		if (child == parent) {
+			set_u_add (claimed, f->addr);
+			continue;
+		}
+		RAnalBlock *bb;
+		RListIter *iter2;
+		r_list_foreach (child->bbs, iter2, bb) {
+			r_anal_function_add_block (parent, bb);
+		}
+		// Unlike the chunk pass, do not simply drop the child's flag. MSVC
+		// names funclets in the PDB ($filt$0, $fin$0), so with idp loaded the
+		// name is real information; deleting the function while leaving the
+		// flag would strand it pointing into the middle of another function.
+		// Keep it as a label on the parent instead.
+		if (R_STR_ISNOTEMPTY (child->name)) {
+			if (r_str_startswith (child->name, "fcn.")) {
+				r_flag_unset_name (core->flags, child->name);
+			} else {
+				r_anal_function_set_label (parent, child->name, f->addr);
+			}
+		}
+		r_anal_function_delete (core->anal, child);
+		set_u_add (claimed, f->addr);
+	}
+	set_u_free (claimed);
+	r_list_free (funclets);
+}
+
 // Define a function at every PE Guard CF Function Table (GFIDS) address r2
 // doesn't already know about -- the /guard:cf compiler's own ground-truth
 // list of valid indirect-call targets. See
@@ -15385,6 +15482,7 @@ static bool cmd_aa(RCore *core, bool aaa) {
 		}
 	}
 	anal_pe_chained_chunks (core, anal_calls);
+	anal_pe_seh_funclets (core, anal_calls);
 	anal_pe_gfids_functions (core, anal_calls);
 	r_cons_break_pop (core->cons);
 	return true;
