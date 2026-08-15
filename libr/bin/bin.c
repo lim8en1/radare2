@@ -2065,6 +2065,18 @@ R_API void r_bin_chained_chunk_free(RBinChainedChunk *c) {
 	free (c);
 }
 
+R_API RBinEhFunclet *r_bin_eh_funclet_new(ut64 addr, ut64 end, ut64 parent) {
+	RBinEhFunclet *f = R_NEW0 (RBinEhFunclet);
+	f->addr = addr;
+	f->end = end;
+	f->parent = parent;
+	return f;
+}
+
+R_API void r_bin_eh_funclet_free(RBinEhFunclet *f) {
+	free (f);
+}
+
 R_API const char *r_bin_field_kindstr(RBinField *f) {
 	R_RETURN_VAL_IF_FAIL (f, NULL);
 	switch (f->kind) {

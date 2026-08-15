@@ -4105,6 +4105,7 @@ R_API int r_core_config_init(RCore *core) {
 	SETB ("anal.calls", "false", "make basic af analysis walk into calls");
 	SETB ("anal.pe.chunks", "true", "attribute PE .pdata UNW_FLAG_CHAININFO chunks to their parent function during aa");
 	SETB ("anal.pe.gfids", "true", "define functions at PE Guard CF Function Table (GFIDS) targets r2 doesn't already know during aa");
+	SETB ("anal.pe.seh", "true", "attribute PE x64 SEH funclets (__except filters, __finally bodies) to their parent function during aa");
 	SETB ("anal.recovercallers", "true", "define functions at flag-only xref-source addresses r2's own analysis referenced but never promoted during aa");
 	SETB ("anal.autoname", "false", "speculatively set a name for the functions, may result in some false positives");
 	SETB ("anal.hasnext", "false", "continue analysis after each function");
