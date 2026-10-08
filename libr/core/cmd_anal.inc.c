@@ -6332,7 +6332,9 @@ static int cmd_af(RCore *core, const char *input) {
 			}
 			RAnalFunction *fcn = r_anal_create_function (core->anal, name, addr, type, diff);
 			if (!fcn) {
-				R_LOG_ERROR ("Cannot add dupped function '%s' at 0x%08"PFMT64x, name, addr);
+				// WARN, like the __fcn_exists() reason it follows: idp hits this
+				// for every proc folded onto an already-named address
+				R_LOG_WARN ("Cannot add dupped function '%s' at 0x%08"PFMT64x, name, addr);
 			}
 			free (hname);
 		}
