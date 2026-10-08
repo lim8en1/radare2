@@ -774,6 +774,11 @@ R_API bool r_cons_enable_mouse(RCons *cons, const bool enable) {
 	}
 #else
 	if (cons->vtmode == 2) {
+		if (!enable && !cons->mouse) {
+			// nothing to undo. dietline calls this around every prompt read,
+			// so writing here floods stderr once per r2pipe command
+			return false;
+		}
 		// 1002 reports motion events while a button is pressed (click+drag)
 		const char *click = enable
 			? (cons->drag_enabled? "\x1b[?1000;1002;1006h": "\x1b[?1000;1006h")
