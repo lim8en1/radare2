@@ -15499,6 +15499,28 @@ static bool is_swift(RCore *core) {
 	return false;
 }
 
+// "anal.aaa.skip": comma/space separated tags of aaa stages to skip (for
+// profiling and for consumers that do not need them). Structural stages
+// (aa, aac, aar, aanr) are never skippable; the default (empty) is plain aaa.
+static bool aaa_skips(RCore *core, const char *tag) {
+	const char *list = r_config_get (core->config, "anal.aaa.skip");
+	if (R_STR_ISEMPTY (list)) {
+		return false;
+	}
+	const size_t n = strlen (tag);
+	const char *p = list;
+	while ((p = strstr (p, tag))) {
+		const bool start = p == list || p[-1] == ',' || p[-1] == ' ';
+		const bool end = p[n] == '\0' || p[n] == ',' || p[n] == ' ';
+		if (start && end) {
+			R_LOG_INFO ("Skipping aaa stage '%s' (anal.aaa.skip)", tag);
+			return true;
+		}
+		p += n;
+	}
+	return false;
+}
+
 static void cmd_aaa(RCore *core, const char *input) {
 	if (strchr (input, '?')) {
 		r_cons_cmd_help (core->cons, help_msg_aaa);
@@ -15553,7 +15575,7 @@ static void cmd_aaa(RCore *core, const char *input) {
 #if 1
 	// TODO: should not be run sometimes
 	// Run afvn in all fcns
-	if (r_config_get_b (core->config, "anal.vars")) {
+	if (r_config_get_b (core->config, "anal.vars") && !aaa_skips (core, "afva")) {
 		logline (core, 15, "Analyze all functions arguments/locals (afva@@F)");
 		// r_core_cmd0 (core, "afva@@f");
 		r_core_cmd0 (core, "afva@@F");
@@ -15632,10 +15654,14 @@ static void cmd_aaa(RCore *core, const char *input) {
 			cmd_anal_objc (core, input + 1, true);
 		}
 		r_core_task_yield (&core->tasks);
-		logline (core, 50, "Finding and parsing C++ vtables (avrr)");
-		r_core_call (core, "avrr");
-		logline (core, 65, "Analyzing methods (af @@ method.*)");
-		r_core_cmd0 (core, "af @@ method.*");
+		if (!aaa_skips (core, "avrr")) {
+			logline (core, 50, "Finding and parsing C++ vtables (avrr)");
+			r_core_call (core, "avrr");
+		}
+		if (!aaa_skips (core, "methods")) {
+			logline (core, 65, "Analyzing methods (af @@ method.*)");
+			r_core_cmd0 (core, "af @@ method.*");
+		}
 		r_core_task_yield (&core->tasks);
 		// r_config_set_b (core->config, "anal.calls", c);
 		r_core_task_yield (&core->tasks);
@@ -15659,7 +15685,7 @@ static void cmd_aaa(RCore *core, const char *input) {
 		if (r_arch_info (core->anal->arch, R_ARCH_INFO_ISVM) == R_ARCH_INFO_ISVM) {
 			run_aaef = false;
 		}
-		if (run_aaef) { // emulate all functions
+		if (run_aaef && !aaa_skips (core, "aaef")) { // emulate all functions
 			// if (!r_str_startswith (asm_arch, "hex"))  maybe?
 			// XXX moving this oustide the x86 guard breaks some tests, missing types
 			if (cfg_debug) {
@@ -15687,12 +15713,12 @@ static void cmd_aaa(RCore *core, const char *input) {
 		if (r_cons_is_breaked (core->cons)) {
 			goto jacuzzi;
 		}
-		if (r_config_get_b (core->config, "anal.autoname")) {
+		if (r_config_get_b (core->config, "anal.autoname") && !aaa_skips (core, "aan")) {
 			logline (core, 75, "Speculatively constructing a function name for fcn.* and sym.func.* functions (aan)");
 			free (r_anal_cmd (core->anal, "autoname all"));
 			r_core_task_yield (&core->tasks);
 		}
-		if (core->anal->opt.vars) {
+		if (core->anal->opt.vars && !aaa_skips (core, "afva")) {
 			logline (core, 80, "Recovering local variables (afva@@@F)");
 			RAnalFunction *fcni;
 			RListIter *iter;
@@ -15708,7 +15734,7 @@ static void cmd_aaa(RCore *core, const char *input) {
 			}
 			r_core_task_yield (&core->tasks);
 		}
-		if (!sdb_isempty (core->anal->sdb_zigns)) {
+		if (!sdb_isempty (core->anal->sdb_zigns) && !aaa_skips (core, "zigns")) {
 			logline (core, 85, "Check for zignature from zigns folder (z/)");
 			r_core_call (core, "z/");
 			r_core_task_yield (&core->tasks);
@@ -15716,7 +15742,7 @@ static void cmd_aaa(RCore *core, const char *input) {
 		if (cfg_debug) {
 			logline (core, 90, "Skipping type matching analysis in debugger mode (aaft)");
 			// nothing to do
-		} else {
+		} else if (!aaa_skips (core, "aaft")) {
 			logline (core, 90, "Type matching analysis for all functions (aaft)");
 			r_core_call (core, "aaft");
 		}
@@ -15734,7 +15760,7 @@ static void cmd_aaa(RCore *core, const char *input) {
 			dwarf_sdb = sdb_ns (core->anal->sdb, "dwarf", 0);
 		}
 		// apply dwarf function information
-		if (dwarf_sdb) {
+		if (dwarf_sdb && !aaa_skips (core, "dwarf")) {
 			logline (core, 95, "Integrate dwarf function information");
 			r_anal_dwarf_integrate_functions (core->anal, core->flags, dwarf_sdb);
 		}
@@ -15763,7 +15789,7 @@ static void cmd_aaa(RCore *core, const char *input) {
 		} else {
 			R_LOG_INFO ("Use -AA or aaaa to perform additional experimental analysis");
 		}
-		if (!r_str_startswith (asm_arch, "x86") && !r_str_startswith (asm_arch, "hex")) {
+		if (!r_str_startswith (asm_arch, "x86") && !r_str_startswith (asm_arch, "hex") && !aaa_skips (core, "aav")) {
 			logline (core, 99, "Finding xrefs in noncode sections (e anal.in=io.maps.x; aav)");
 			int isvm = r_arch_info (core->anal->arch, R_ARCH_INFO_ISVM) == R_ARCH_INFO_ISVM;
 			if (!isvm) {
