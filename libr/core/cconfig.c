@@ -4048,6 +4048,7 @@ R_API int r_core_config_init(RCore *core) {
 	}
 	SETI ("pdb.extract", 1, "avoid extract of the pdb file, just download");
 	SETI ("pdb.autoload", false, "automatically load the required pdb files for loaded DLLs");
+	SETB ("pdb.types", "true", "load PDB type information on idp (false: symbols only -- functions, globals, names)");
 
 	/* anal */
 	SETB ("anal.onchange", "false", "automatically reanalyze function if any byte has changed (EXPERIMENTAL)");

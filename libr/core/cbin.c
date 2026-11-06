@@ -1504,14 +1504,23 @@ R_API bool r_core_pdb_info(RCore *core, const char *file, PJ *pj, int mode) {
 	if (jsonmode) {
 		pj_o (pj);
 	}
-	pdb.print_types (&pdb, pj, fmt_mode);
+	// pdb.types=false: symbols only (functions, globals, names). Type import
+	// dominates idp on PDBs that ship full type info (combase.pdb: 217k TPI
+	// records, ~400s) and is not needed by consumers that only want names.
+	const bool want_types = r_config_get_b (core->config, "pdb.types");
+	if (want_types) {
+		pdb.print_types (&pdb, pj, fmt_mode);
+	}
 	pdb.print_gvars (&pdb, baddr, pj, fmt_mode);
 	if (pdb.print_procs) {
 		pdb.print_procs (&pdb, baddr, pj, fmt_mode);
 	}
 	// Save compound types into SDB
-	r_parse_pdb_types (core->anal, &pdb);
-	char *decls = r_bin_get_types (core->bin);
+	char *decls = NULL;
+	if (want_types) {
+		r_parse_pdb_types (core->anal, &pdb);
+		decls = r_bin_get_types (core->bin);
+	}
 	if (decls) {
 		char *errmsg = NULL;
 		if (!r_anal_import_c_decls (core->anal, decls, &errmsg) && errmsg) {
