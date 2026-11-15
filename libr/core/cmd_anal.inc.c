@@ -15688,13 +15688,15 @@ static void anal_recover_flag_only_callers(RCore *core) {
 	RAnalRef *ref;
 	R_VEC_FOREACH (all, ref) {
 		ut64 caller = ref->addr; // reversed-query convention, see above
-		if (r_anal_get_fcn_in (core->anal, caller, 0)) {
-			continue; // already attributed to a function
-		}
+		// dedupe first: most callers have many xrefs, and the function lookup
+		// below is the expensive part of this pass
 		if (ht_up_find (seen, caller, NULL)) {
 			continue;
 		}
 		ht_up_insert (seen, caller, NULL);
+		if (r_anal_get_fcn_in (core->anal, caller, 0)) {
+			continue; // already attributed to a function
+		}
 		RFlagItem *fi = closest_name_flag (core, caller);
 		if (!fi || !fi->addr || r_anal_get_function_at (core->anal, fi->addr)) {
 			continue;
