@@ -1727,6 +1727,32 @@ static int autocomplete(RLineCompletion *completion, RLineBuffer *buf, RLineProm
 	return true;
 }
 
+#if R2__UNIX__ && !defined(__wasi__)
+// Non-interactive input from a pipe (r2pipe, `cmds | r2 -`): read the whole
+// line at once. dietline reads one byte at a time with a signal mask and task
+// lock round trip per byte, which dominates long r2pipe commands (~0.5ms for a
+// 150 byte `afn <demangled name>`). No prompt is printed: nobody reads it.
+static int core_fgets_pipe(RCons *cons, char *buf, int len) {
+	if (!fgets (buf, len, cons->fdin)) {
+		return -1;
+	}
+	size_t n = strlen (buf);
+	if (n > 0 && buf[n - 1] != '\n' && !feof (cons->fdin)) {
+		int ch;
+		while ((ch = fgetc (cons->fdin)) != EOF && ch != '\n') {
+			// drop the rest of the oversized line
+		}
+		R_LOG_ERROR ("input is too large");
+		*buf = 0;
+		return 0;
+	}
+	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
+		buf[--n] = 0;
+	}
+	return (int)n;
+}
+#endif
+
 R_API int r_core_fgets(RCons *cons, char *buf, int len) {
 	R_RETURN_VAL_IF_FAIL (buf, -1);
 	RLine *rli = cons->line;
@@ -1735,6 +1761,11 @@ R_API int r_core_fgets(RCons *cons, char *buf, int len) {
 #endif
 	bool prompt = cons->context->is_interactive;
 	buf[0] = '\0';
+#if R2__UNIX__ && !defined(__wasi__)
+	if (!prompt && cons->fdin && !r_cons_isatty (fileno (cons->fdin))) {
+		return core_fgets_pipe (cons, buf, len);
+	}
+#endif
 	if (prompt) {
 		r_line_completion_set (&rli->completion, radare_argc, radare_argv);
 		rli->completion.run = autocomplete;
