@@ -15648,6 +15648,33 @@ static void anal_pe_gfids_functions(RCore *core, bool anal_calls) {
 // range and records an xref with that address as the source -- that's
 // the actual xref this pass needs to see. Called from the end of
 // cmd_aaa(), not cmd_aa().
+static bool is_trycatch_flag(RFlagItem *fi) {
+	return fi->space && !strcmp (fi->space->name, R_FLAGS_FS_TRYCATCH);
+}
+
+// Nearest flag at or before addr that names something. The try.N.<src>.from/to
+// flags mark exception regions inside code and are not names: promoting one
+// would cut a bogus function out of the middle of its owner, so look past them.
+static RFlagItem *closest_name_flag(RCore *core, ut64 addr) {
+	RFlagItem *fi = r_flag_get_at (core->flags, addr, true);
+	while (fi && is_trycatch_flag (fi)) {
+		const RVecFlagItemPtr *at = r_flag_get_vec (core->flags, fi->addr);
+		if (at) {
+			RFlagItem **it;
+			R_VEC_FOREACH (at, it) {
+				if (!is_trycatch_flag (*it)) {
+					return *it;
+				}
+			}
+		}
+		if (!fi->addr) {
+			return NULL;
+		}
+		fi = r_flag_get_at (core->flags, fi->addr - 1, true);
+	}
+	return fi;
+}
+
 static void anal_recover_flag_only_callers(RCore *core) {
 	if (!r_config_get_b (core->config, "anal.recovercallers")) {
 		return;
@@ -15668,7 +15695,7 @@ static void anal_recover_flag_only_callers(RCore *core) {
 			continue;
 		}
 		ht_up_insert (seen, caller, NULL);
-		RFlagItem *fi = r_flag_get_at (core->flags, caller, true);
+		RFlagItem *fi = closest_name_flag (core, caller);
 		if (!fi || !fi->addr || r_anal_get_function_at (core->anal, fi->addr)) {
 			continue;
 		}
