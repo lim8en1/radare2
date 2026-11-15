@@ -59,15 +59,16 @@ static inline bool isAnExport(RBinSymbol *s) {
 static int r_core_cmd_subst_i(RCore *core, RCmdContext *context, char *cmd, char* colon, bool *tmpseek);
 static int core_cmd_context(RCore *core, RCmdContext *parent, const char *cstr, bool log);
 static char *core_cmd_str_context(RCore *core, RCmdContext *parent, const char *cmd);
+static char *core_cmd_str_nohtml(RCore *core, RCmdContext *parent, const char *cmd);
 static RCons *core_cmd_cons(void *data);
-
-static int bb_cmpaddr(const void *_a, const void *_b) {
-	const RAnalBlock *a = _a;
-	const RAnalBlock *b = _b;
-	return a->addr > b->addr ? 1 : (a->addr < b->addr ? -1 : 0);
-}
+static bool core_fs_tree(RCore *core, RFSRoot *root, const char *path, int depth);
 
 static void cmd_debug_reg(RCore *core, const char *str);
+
+static void print_owned(RCore *core, R_OWNED char *s) {
+	r_cons_print (core->cons, r_str_get (s));
+	free (s);
+}
 
 R_API ut8 *r_core_readblock(RCore *core, ut64 size) {
 	if (size == 0) {
@@ -101,12 +102,15 @@ R_API ut8 *r_core_readblock(RCore *core, ut64 size) {
 #include "cmd_info.inc.c"
 #include "cmd_macro.inc.c"
 #include "cmd_magic.inc.c"
-#include "cmd_mount.inc.c"
+#include "r/mount.inc.c"
+#include "r/shell.inc.c"
 #include "cmd_seek.inc.c"
 #include "cmd_search.inc.c" // defines incDigitBuffer... used by cmd_print
 
 #include "cmd_print.inc.c"
+#include "r/block.inc.c"
 #include "r/echo.inc.c"
+#include "r/pdc.inc.c"
 #include "cmd_help.inc.c"
 
 #undef R_INCLUDE_BEGIN
@@ -208,8 +212,8 @@ static RCoreHelpMessage help_msg_dash = {
 	"-L", "", "same as Lo (or r2 -L)",
 	"-p", " project", "same as 'P [prjname]' to load a project",
 	"-P", " patchfile", "apply given patch file (see doc/rapatch2.md)",
-	"-v", "", "same as -V",
-	"-V", "", "show r2 version, same as ?V",
+	"-v", "[j]", "show r2 version, same as ?V",
+	"-V", "[j]", "show library versions, same as r2 -V",
 	"--", "", "seek one block backward. Same as s-- (see `b` command)",
 	NULL
 };
@@ -264,9 +268,9 @@ static RCoreHelpMessage help_msg_equal = {
 	"\nremote commands:", "", "",
 	"=", "[*j]", "list all open connections",
 	"=<", "[fd] cmd", "send output of local command to remote fd", // XXX may not be a special char
-	"=", "[fd] cmd", "exec cmd at remote 'fd' (last open is default one)",
+	"=", "[fd] cmd", "exec cmd at remote 'fd' (last open is default)",
 	"=!", " cmd", "run command via r_io_system",
-	"=+", " [proto://]host:port", "connect to remote host:port (*rap://, raps://, tcp://, udp://, http://)",
+	"=+", " [proto://]host:port", "connect to remote host:port (rap/tcp/udp/http)",
 	"=-", "[fd]", "remove all hosts or host 'fd'",
 	"==", "[fd]", "open remote session with host 'fd', 'q' to quit",
 	"=!=", "", "disable remote cmd mode",
@@ -326,23 +330,6 @@ static RCoreHelpMessage help_msg_equalg = {
 	NULL
 };
 
-static RCoreHelpMessage help_msg_b = {
-	"Usage:",  "b[f] [arg]", "change working block size",
-	"b", " 32", "set block size to 33",
-	"b", "=32", "same as 'b 32'",
-	"b", " eip+4", "numeric argument can be an expression",
-	"b", "", "display current block size",
-	"b", "+3", "increase blocksize by 3",
-	"b", "-16", "decrease blocksize by 16",
-	"b*", "", "display current block size in r2 command",
-	"b64:", "AA=", "execute a base64-encoded r2 script",
-	"b64:'", "AA=", "execute a base64-encoded command without evaluating special chars",
-	"bf", " foo", "set block size to flag size",
-	"bj", "", "display block size information in JSON",
-	"bm", " 1M", "set max block size",
-	NULL
-};
-
 static RCoreHelpMessage help_msg_k = {
 	"Usage:", "k[s] [key[=value]]", "Sdb Query",
 	"k", " anal/**", "list namespaces under anal",
@@ -379,8 +366,10 @@ static RCoreHelpMessage help_msg_r = {
 	"rabin2", " [...]", "run rabin2's main",
 	"radare2", " [...]", "run radare2's main",
 	"radiff2", " [...]", "run radiff2's main",
+	"rapatch2", " [...]", "run rapatch2's main",
 	"rafind2", " [...]", "run rafind2's main",
 	"rafs2", " [...]", "run rafs2's main",
+	"ragg2", " [...]", "run ragg2's main",
 	"rahash2", " [...]", "run rahash2's main",
 	"rasm2", " [...]", "run rasm2's main",
 	"ravc2", " [...]", "run ravc2's main",
@@ -449,17 +438,6 @@ static RCoreHelpMessage help_msg_vertical_bar = {
 	"|E", "", "base64 encode the output of the command",
 	"|D", "", "decode the output of the command as base64",
 	"|T", "", "use scr.tts to speak out the stdout",
-	NULL
-};
-
-static RCoreHelpMessage help_msg_v = {
-	"Usage:", "v[*i]", "",
-	"v", "", "open visual panels",
-	"v", " test", "load saved layout with name test",
-	"ve", " [fg] [bg]", "define foreground and background for current panel",
-	"v.", " [file]", "load visual script (also known as slides)",
-	"v=", " test", "save current layout with name test",
-	"vi", " test", "open the file test in 'cfg.editor'",
 	NULL
 };
 
@@ -639,6 +617,12 @@ static bool print_aliases(void *user, const void *key, const void *val) {
 		r_cons_printf (cons, "$%s=%s%s\n", k, base64? "base64:": "", val_str);
 		free (val_str);
 	}
+	return true;
+}
+
+static bool print_alias_key(void *user, const void *key, const void *val) {
+	RCons *cons = user;
+	r_cons_printf (cons, "$%s\n", (const char *)key);
 	return true;
 }
 
@@ -888,21 +872,21 @@ static int cmd_alias(void *data, const char *input) {
 					char *n;
 					if (v) {
 						char *v_str = r_cmd_alias_val_strdup (v);
-						n = r_cons_editor (core->cons, NULL, v_str, NULL);
+						n = r_cons_editor (core->cons, NULL, v_str, 0, NULL);
 						free (v_str);
 					} else {
-						n = r_cons_editor (core->cons, NULL, NULL, NULL);
+						n = r_cons_editor (core->cons, NULL, NULL, 0, NULL);
 					}
 
 					if (n) {
 						int l = r_str_unescape (n);
-						r_cmd_alias_set_raw (core->rcmd, buf, (ut8 *)n, l);
+						r_cmd_alias_set_raw (core->rcmd, buf, (ut8 *)n, l, false);
 						free (n);
 					}
 				} else if (*def == '$') {
 					char *s = strdup (def + 1);
 					int l = r_str_unescape (s);
-					r_cmd_alias_set_raw (core->rcmd, buf, (ut8 *)s, l);
+					r_cmd_alias_set_raw (core->rcmd, buf, (ut8 *)s, l, false);
 					free (s);
 				} else if (!strncmp (def, "base64:", 7)) {
 					int b64_len = strlen (def + 7);
@@ -913,7 +897,7 @@ static int cmd_alias(void *data, const char *input) {
 						if (decoded) {
 							int decoded_sz = r_base64_decode (decoded, def+7, b64_len, true);
 							if (decoded_sz > 0) {
-								r_cmd_alias_set_raw (core->rcmd, buf, decoded, decoded_sz);
+								r_cmd_alias_set_raw (core->rcmd, buf, decoded, decoded_sz, false);
 							} else {
 								R_LOG_ERROR ("Invalid base64 string");
 							}
@@ -951,15 +935,7 @@ static int cmd_alias(void *data, const char *input) {
 		};
 		ht_pp_foreach (core->rcmd->aliases, print_aliases, &pa);
 	} else if (!*buf) {
-		char **keys = (char **)r_cmd_alias_keys (core->rcmd);
-		if (keys) {
-			int i;
-			const int count = core->rcmd->aliases->count;
-			for (i = 0; i < count; i++) {
-				r_cons_printf (core->cons, "$%s\n", keys[i]);
-			}
-			free (keys);
-		}
+		ht_pp_foreach (core->rcmd->aliases, print_alias_key, core->cons);
 	} else {
 		/* Execute or evaluate alias */
 		if (q) {
@@ -1061,33 +1037,30 @@ repeat:
 }
 
 static void cmd_tcp_server(RCore *core, const char *input) {
-	char *ptr = strchr (input, ' ');
-	if (!ptr) {
+	const char *cmd = strchr (input, ' ');
+	if (!cmd) {
 		r_core_rtr_cmds (core, input);
 		return;
 	}
-	/* .:port cmd */
-	/* .:host:port cmd */
-	const char *host, *port;
-	char *cmd = ptr + 1;
-	*ptr = 0;
-	char *eol = strchr (input, ':');
-	if (eol) {
-		*eol = 0;
-		host = input;
-		port = eol + 1;
-	} else {
-		host = "localhost";
-		port = input + ((input[0] == ':')? 1: 0);
+	// ".:port cmd" or ".:host:port cmd"
+	char *host = r_str_ndup (input, cmd - input);
+	char *port = strchr (host, ':');
+	if (port) {
+		*port++ = 0;
 	}
-	char *rbuf = r_core_rtr_cmds_query (core, host, port, cmd);
+	char *rbuf = r_core_rtr_cmds_query (core, port? host: "localhost", port? port: host, cmd + 1);
 	if (rbuf) {
 		r_cons_print (core->cons, rbuf);
 		free (rbuf);
 	}
+	free (host);
 }
 
 static void session_stop(RCore *core) {
+	if (!r_sandbox_check (R_SANDBOX_GRAIN_EXEC)) {
+		R_LOG_ERROR ("Stopping HTTP sessions is disabled in sandbox mode");
+		return;
+	}
 	if (core->http_up) {
 		r_core_rtr_http_stop (core);
 	} else {
@@ -1182,6 +1155,30 @@ static void session_list(RCore *core, int mode) {
 	free (tmpdir);
 }
 
+static RCmdResult cmd_http(RCmdContext *ctx) {
+	RCore *core = ctx->user;
+	const char *mode = ctx->handler_user;
+	const char *input = ctx->subcmd.a;
+	if (*input == '?') {
+		r_cons_cmd_help (ctx->cons, help_msg_equalh);
+	} else {
+		const char *path = *mode == 'H'? r_str_trim_head_ro (input): input;
+		r_core_rtr_http (core, getArg (*input, *mode), *mode, path);
+	}
+	return (RCmdResult) { 0 };
+}
+
+static bool r_core_cmd_http_init(RCmd *cmd) {
+	if (!r_cmd_register_args (cmd, "=h", cmd_http, "h", R_CMD_ARGS_VERBATIM)) {
+		return false;
+	}
+	if (!r_cmd_register_args (cmd, "=H", cmd_http, "H", R_CMD_ARGS_VERBATIM)) {
+		r_cmd_unregister (cmd, "=h");
+		return false;
+	}
+	return true;
+}
+
 static int cmd_rap(void *data, const char *input) {
 	RCore *core = (RCore *)data;
 	switch (*input) {
@@ -1266,21 +1263,6 @@ static int cmd_rap(void *data, const char *input) {
 			r_cons_cmd_help (core->cons, help_msg_equalg);
 		} else {
 			r_core_rtr_gdb (core, getArg (input[1], 'g'), input + 1);
-		}
-		break;
-	case 'h': // "=h"
-		if (input[1] == '?') {
-			r_cons_cmd_help (core->cons, help_msg_equalh);
-		} else {
-			r_core_rtr_http (core, getArg (input[1], 'h'), 'h', input + 1);
-		}
-		break;
-	case 'H': // "=H"
-		if (input[1] == '?') {
-			r_cons_cmd_help (core->cons, help_msg_equalh);
-		} else {
-			const char *arg = r_str_trim_head_ro (input + 1);
-			r_core_rtr_http (core, getArg (input[1], 'H'), 'H', arg);
 		}
 		break;
 	case '?': // "=?"
@@ -1708,43 +1690,25 @@ static int cmd_l(void *data, const char *input) { // "l"
 
 static int cmd_join(void *data, const char *input) { // "join"
 	RCore *core = (RCore *)data;
-	char *tmp = strdup (input);
-	const char *arg1 = strchr (tmp, ' ');
-	if (!arg1) {
-		goto beach;
+	const char *space = strchr (input, ' ');
+	if (*input == '?' || !space) { // "join?"
+		r_cons_cmd_help (core->cons, help_msg_j);
+		return R_CMD_RC_SUCCESS;
 	}
-	arg1 = r_str_trim_head_ro (arg1);
-	if (!*arg1) {
-		goto out;
-	}
-	char *end = strchr (arg1, ' ');
-	if (!end) {
-		goto out;
-	}
-	*end = '\0';
-	const char *arg2 = r_str_trim_head_ro (end + 1);
-	if (!*arg2) {
-		goto out;
-	}
-	switch (*input) {
-	case '?': // "join?"
-		goto beach;
-	default: // "join"
-		if (!r_fs_check (core->fs, arg1) && !r_fs_check (core->fs, arg2)) {
+	char *arg1 = r_str_trim_dup (space);
+	char *arg2 = strchr (arg1, ' ');
+	if (arg2) {
+		*arg2++ = 0;
+		r_str_trim_head (arg2);
+		if (*arg2 && !r_fs_check (core->fs, arg1) && !r_fs_check (core->fs, arg2)) {
 			char *res = r_syscmd_join (arg1, arg2);
 			if (res) {
 				r_cons_print (core->cons, res);
 				free (res);
 			}
 		}
-		break;
 	}
-out:
-	free (tmp);
-	return R_CMD_RC_SUCCESS;
-beach:
-	r_cons_cmd_help (core->cons, help_msg_j);
-	free (tmp);
+	free (arg1);
 	return R_CMD_RC_SUCCESS;
 }
 
@@ -1815,7 +1779,7 @@ static int cmd_j(void *data, const char *input) { // "j"
 			if (r_lang_use (core->lang, "qjs")) {
 				const char *arg = r_str_trim_head_ro (input + 1);
 				if (r_str_startswith (arg, "base64:")) {
-					char *script = (char *)r_base64_decode_dyn (arg + 7, -1, NULL);
+					char *script = (char *)r_base64_decode_dyn (arg + 7, -1, NULL, false);
 					if (script) {
 						r_lang_run (core->lang, script, -1);
 						free (script);
@@ -1874,12 +1838,14 @@ static int cmd_stdin(void *data, const char *input) {
 			r_cons_cmd_help (core->cons, help_msg_dash);
 			break;
 		case 'v': // "-v"
-		case 'V': // "-V"
 			if (input[1] == 'j') {
 				r_core_call (core, "?Vj");
 			} else {
 				r_core_call (core, "?V");
 			}
+			break;
+		case 'V': // "-V"
+			r_core_call (core, input[1] == 'j'? "r2 -jV": "r2 -V");
 			break;
 		case 'L': // "-L"
 			if (input[1]) {
@@ -2441,10 +2407,7 @@ bypass:
 		if (filter) {
 			*filter = 0;
 		}
-		bool tmp_html = core->cons->context->is_html;
-		core->cons->context->is_html = false;
-		ptr = str = r_core_cmd_str (core, inp);
-		core->cons->context->is_html = tmp_html;
+		ptr = str = core_cmd_str_nohtml (core, NULL, inp);
 
 		if (filter) {
 			*filter = '~';
@@ -2682,7 +2645,9 @@ static int cmd_kuery(void *data, const char *input) {
 			if (ns) {
 				*ns++ = 0;
 				Sdb *db = sdb_ns_path (core->sdb, ns, 0);
-				if (db) {
+				if (r_sandbox_enable (false) && !r_sandbox_check_writepath (fn)) {
+					R_LOG_ERROR ("Cannot write %s in sandbox mode", fn);
+				} else if (db) {
 					sdb_file (db, fn);
 					sdb_sync (db);
 				} else {
@@ -2725,174 +2690,72 @@ static int cmd_kuery(void *data, const char *input) {
 	return 0;
 }
 
-static int cmd_bsize(void *data, const char *input) {
-	ut64 n;
-	RFlagItem *flag;
-	RCore *core = (RCore *)data;
-	switch (input[0]) {
-	case '6': // "b6"
-		if (r_str_startswith (input, "64:")) {
-			const bool raw = input[3] == '\'';
-			const char *encoded = input + (raw? 4: 3);
-			int len = 0;
-			char *cmd = (char *)sdb_decode (encoded, &len);
-			if (cmd) {
-				cmd[len] = 0;
-				if (raw) {
-					r_core_call (core, cmd);
-				} else {
-					r_core_cmd_lines (core, cmd);
-				}
-				free (cmd);
-			} else {
-				R_LOG_ERROR ("Missing base64 string after b64:");
-			}
-		} else {
-			r_cons_cmd_help_match (core->cons, help_msg_b, "b64:", 0, false);
-		}
-		break;
-	case 'm': // "bm"
-		n = r_num_math (core->num, input + 1);
-		if (n > 1) {
-			core->blocksize_max = n;
-		} else {
-			r_cons_printf (core->cons, "0x%x\n", (ut32)core->blocksize_max);
-		}
-		break;
-	case '+': // "b+"
-		n = r_num_math (core->num, input + 1);
-		r_core_block_size (core, core->blocksize + n);
-		break;
-	case '-': // "b-"
-		n = r_num_math (core->num, input + 1);
-		r_core_block_size (core, core->blocksize - n);
-		break;
-	case 'f': // "bf"
-		if (input[1] == ' ') {
-			flag = r_flag_get (core->flags, input + 2);
-			if (flag) {
-				r_core_block_size (core, flag->size);
-			} else {
-				R_LOG_ERROR ("bf: cannot find flag named '%s'", input + 2);
-			}
-		} else {
-			r_cons_cmd_help_match (core->cons, help_msg_b, "bf", 0, true);
-		}
-		break;
-	case 'j': { // "bj"
-		PJ *pj = r_core_pj_new (core);
-		if (!pj) {
-			break;
-		}
-		pj_o (pj);
-		pj_ki (pj, "blocksize", core->blocksize);
-		pj_ki (pj, "blocksize_limit", core->blocksize_max);
-		pj_end (pj);
-		r_cons_println (core->cons, pj_string (pj));
-		pj_free (pj);
-		break;
-	}
-	case '*': // "b*"
-		r_cons_printf (core->cons, "b 0x%x\n", core->blocksize);
-		break;
-	case '\0': // "b"
-		r_cons_printf (core->cons, "0x%x\n", core->blocksize);
-		break;
-	case '=':
-	case ' ':
-		r_core_block_size (core, r_num_math (core->num, input + 1));
-		break;
-	case '?': // "b?"
-		r_cons_cmd_help (core->cons, help_msg_b);
-		break;
-	case 'g': // "bg"
-		if (input[1] == ' ') {
-			r_core_cmdf (core, "& %s", r_str_trim_head_ro (input + 1));
-		} else {
-			R_LOG_ERROR ("Usage: 'bg r2cmd' # Expected command to run in background, See '&?' for help");
-		}
-		break;
-	default:
-		r_core_return_invalid_command (core, "b", *input);
-		break;
-	}
-	return 0;
-}
-
-static int __runMain(RMainCallback cb, const char *arg) {
+static int __runMain(RCons *cons, RMainCallback cb, const char *arg) {
 	char *a = r_str_trim_dup (arg);
 	int argc = 0;
 	char **args = r_str_argv (a, &argc);
+	r_sys_setenv_asut64 ("R2CONS", (ut64)(size_t)cons);
 	int res = cb? cb (argc, (const char **)args): -1;
-	free (args);
+	r_str_argv_free (args);
 	free (a);
 	return res;
 }
-
-#define ISCMD(x) (!strcmp (input, x) || r_str_startswith (input, x " "))
 
 static bool cmd_r2cmd(RCore *core, const char *_input) {
 	char *input = r_str_newf ("r%s", _input);
 	int rc = 0;
 
-	if (ISCMD ("rax2")) {
-		rc = __runMain (core->r_main_rax2, input);
-	} else if (ISCMD ("r2pm")) {
-		rc = __runMain (core->r_main_r2pm , input);
-	} else if (ISCMD ("r2")) {
-		rc = __runMain (core->r_main_radare2, input);
-	} else if (ISCMD ("rapatch2")) {
-		r_sys_cmdf ("%s", input);
-		// rc = __runMain (r_main_rapatch2, input);
-	} else if (ISCMD ("radare2")) {
-		r_sys_cmdf ("%s", input);
-		// rc = __runMain (core->r_main_radare2, input);
-	} else if (ISCMD ("rasm2")) {
-#if __wasi__
-		// TODO: fix this (rcons)
-		rc = __runMain (core->r_main_rasm2, input);
-#else
-		r_sys_cmdf ("%s", input);
-#endif
-	} else if (ISCMD ("rabin2")) {
-		r_sys_cmdf ("%s", input);
-		// rc = __runMain (core->r_main_rabin2, input);
-	} else if (ISCMD ("ragg2")) {
-		r_sys_cmdf ("%s", input);
-		// rc = __runMain (core->r_main_ragg2, input);
-	} else if (ISCMD ("rafs2")) {
-		rc = __runMain (core->r_main_rafs2, input);
-	} else if (ISCMD ("ravc2")) {
-		rc = __runMain (core->r_main_ravc2, input);
-	} else if (ISCMD ("r2pm")) {
-		rc = __runMain (core->r_main_r2pm, input);
-	} else if (ISCMD ("radiff2")) {
-		rc = __runMain (core->r_main_radiff2, input);
-	} else if (ISCMD ("r2.")) {
+	if (r_str_startswith (input, "r2.")) {
 		r_core_cmdf (core, "'js console.log(r2.%s)", input + 3);
-	} else if (ISCMD ("r2mcp")) {
-		R_LOG_ERROR ("You need to install the plugin with r2pm -ci r2mcp");
-		r_core_return_value (core, 1);
-	} else if (ISCMD ("r2ai")) {
-		R_LOG_ERROR ("You need to install the plugin with r2pm -ci r2ai");
-		r_core_return_value (core, 1);
 	} else {
-		const char *r2cmds[] = {
-			"rax2", "r2pm", "rafs2", "rasm2", "rabin2", "rahash2", "rafind2", "rarun2", "ragg2", "radare2", "r2pm", "r2", NULL
+		const struct {
+			const char *name;
+			RMainCallback callback;
+			bool external;
+		} tools[] = {
+			{ "rax2", core->r_main_rax2, false },
+			{ "r2pm", core->r_main_r2pm, false },
+			{ "r2", core->r_main_radare2, false },
+			{ "radare2", NULL, true },
+			{ "rapatch2", core->r_main_rapatch2, false },
+			{ "rasm2", core->r_main_rasm2, false },
+			{ "rabin2", core->r_main_rabin2, false },
+			{ "rafind2", core->r_main_rafind2, false },
+			{ "rahash2", core->r_main_rahash2, false },
+			{ "ragg2", core->r_main_ragg2, false },
+			{ "rafs2", core->r_main_rafs2, false },
+			{ "ravc2", core->r_main_ravc2, false },
+			{ "radiff2", core->r_main_radiff2, false },
 		};
 		int i;
-		for (i = 0; r2cmds[i]; i++) {
-			if (r_str_startswith (input, r2cmds[i])) {
-				free (input);
-				return true;
+		for (i = 0; i < R_ARRAY_SIZE (tools); i++) {
+			if (r_str_startswith (input, tools[i].name)) {
+				const char *arguments = input + strlen (tools[i].name);
+				if (*arguments && *arguments != ' ') {
+					continue;
+				}
+				if (tools[i].external) {
+					r_sys_cmdf ("%s", input);
+				} else {
+					rc = __runMain (core->cons, tools[i].callback, input);
+				}
+				goto done;
 			}
 		}
-		if (_input[0] == 'a') {
-			r_cons_cmd_help_match (core->cons, help_msg_r, "ra", 0, false);
+
+		if (!R_STR_STARTSWITH_ANY (input, "r2mcp", "r2ai", "r2flutter", "r2hermes", "r2unity")) {
+			free (input);
+			r_core_return_value (core, 1);
+			return false;
 		}
-		free (input);
-		return false;
+		char *arguments = strchr (input, ' ');
+		if (arguments) {
+			*arguments = 0;
+		}
+		R_LOG_ERROR ("You need to install the plugin with r2pm -ci %s", input);
+		rc = 1;
 	}
+done:
 	free (input);
 	r_core_return_value (core, rc);
 	return true;
@@ -2963,23 +2826,13 @@ static int cmd_resize(void *data, const char *input) {
 	int ret;
 
 	if (cmd_r2cmd (core, input)) {
-		return true;
+		return core->num->value;
 	}
 
 	ut64 oldsize = (core->io->desc) ? r_io_fd_size (core->io, core->io->desc->fd): 0;
 	switch (*input) {
 	case 'b': // "rb" rebase
 		return cmd_rebase (core, input + 1);
-	case '2': // "r2" // XXX should be handled already in cmd_r2cmd()
-		if (r_str_startswith (input + 1, "ai")) {
-			R_LOG_ERROR ("Missing plugin. Run: r2pm -ci r2ai");
-			r_core_return_code (core, 1);
-			return true;
-		}
-		// TODO: use argv[0] instead of 'radare2'
-		// TODO: { char **argv = { "r2", NULL }; r_main_radare2 (1, argv); }
-		r_sys_cmdf ("radare%s", input);
-		return true;
 	case 'm': // "rm"
 		return cmd_rm (core, input);
 	case 'x':
@@ -3021,7 +2874,7 @@ static int cmd_resize(void *data, const char *input) {
 	case '-': // "r-"
 		delta = (st64)r_num_math (core->num, input);
 		if (delta < 0 && -(st64)delta > oldsize) {
-			R_LOG_WARN ("Cannot resize below zero %lld %lld", delta, oldsize);
+			R_LOG_WARN ("Cannot resize below zero %"PFMT64d" %"PFMT64d, delta, (st64)oldsize);
 			r_core_return_code (core, 1);
 			return true;
 		}
@@ -3076,6 +2929,14 @@ static int cmd_resize(void *data, const char *input) {
 		return true;
 	}
 
+	// shift in file offsets, the maps do not grow with the file
+	ut64 paddr = core->addr;
+	if (delta && core->io->va && core->io->desc) {
+		RIOMap *map = r_io_map_get_at (core->io, core->addr);
+		paddr = (map && map->fd == core->io->desc->fd)
+			? core->addr - r_io_map_begin (map) + map->delta
+			: UT64_MAX;
+	}
 	bool grow = (newsize > oldsize);
 	if (grow) {
 		ret = r_io_resize (core->io, newsize);
@@ -3085,8 +2946,11 @@ static int cmd_resize(void *data, const char *input) {
 			return true;
 		}
 	}
-	if (delta && core->addr < newsize) {
-		r_io_shift (core->io, core->addr, grow? newsize: oldsize, delta);
+	if (delta && paddr < newsize) {
+		const bool va = core->io->va;
+		core->io->va = false;
+		r_io_shift (core->io, paddr, grow? newsize: oldsize, delta);
+		core->io->va = va;
 	}
 	if (!grow) {
 		ret = r_io_resize (core->io, newsize);
@@ -3098,84 +2962,6 @@ static int cmd_resize(void *data, const char *input) {
 	}
 	if (newsize < (core->addr + core->blocksize) || oldsize < (core->addr + core->blocksize)) {
 		r_core_block_read (core);
-	}
-	return true;
-}
-
-static int cmd_panels(void *data, const char *input) {
-	RCore *core = (RCore*) data;
-	if (core->vmode) {
-		return false;
-	}
-	if (*input == '.') {
-		const char *f = r_str_trim_head_ro (input + 1);
-		if (*f) {
-			r_core_visual_slides (core, f);
-		}
-		return false;
-	}
-	if (*input == '?') {
-		r_cons_cmd_help (core->cons, help_msg_v);
-		return false;
-	}
-	if (!r_cons_is_interactive (core->cons)) {
-		R_LOG_ERROR ("Panel mode requires scr.interactive=true");
-		return false;
-	}
-	if (*input == ' ') {
-		if (core->panels) {
-			r_core_panels_load (core, input + 1);
-		}
-		r_config_set (core->config, "scr.layout", input + 1);
-		return true;
-	}
-	if (*input == 'e') {
-		if (input[1] == ' ') {
-#define getpanel(x,y) ((x) && (y) < 16)? (x)->panel[y]: NULL
-			RPanel *pan = getpanel (core->panels, core->panels->curnode);
-#undef getpanel
-			if (pan) {
-				char *r = r_cons_pal_parse (core->cons, r_str_trim_head_ro (input + 2), NULL);
-				if (r) {
-					free (pan->model->bgcolor);
-					pan->model->bgcolor = r_str_newf (Color_RESET"%s", r);
-					free (r);
-				} else {
-					R_LOG_ERROR ("Invalid color %sXXX"Color_RESET, r);
-				}
-			}
-		} else {
-			r_cons_cmd_help_match (core->cons, help_msg_v, "ve", 0, true);
-		}
-		return true;
-	}
-	if (*input == '=') {
-		if (input[1]) {
-			r_core_panels_save (core, input + 1);
-			r_config_set (core->config, "scr.layout", input + 1);
-		} else {
-			r_cons_cmd_help_match (core->cons, help_msg_v, "v=", 0, true);
-		}
-		return true;
-	}
-	if (*input == 'i') {
-		char *sp = strchr (input, ' ');
-		if (sp) {
-			char *r = r_core_editor (core, sp + 1, NULL, NULL);
-			if (r) {
-				free (r);
-			} else {
-				R_LOG_ERROR ("Cannot open file (%s)", sp + 1);
-			}
-		} else {
-			r_cons_cmd_help_match (core->cons, help_msg_v, "vi", 0, true);
-		}
-		return false;
-	}
-	if (*input) {
-		r_cons_cmd_help (core->cons, help_msg_v);
-	} else {
-		r_core_panels_root (core, core->panels_root);
 	}
 	return true;
 }
@@ -3440,53 +3226,53 @@ static int cmd_json(void *data, const char *input) {
 		r_cons_printf (core->cons, "Usage: {\"cmd\":\"...\",\"json\":false,\"trim\":true} # `cmd` is required\n");
 		return 0;
 	}
-	const RJson *j_cmd = NULL;
 	RJson *j = r_json_parsedup (input - 1);
-	if (j) {
-		j_cmd = r_json_get (j, "cmd");
-	}
+	const RJson *j_cmd = j && j->type == R_JSON_OBJECT? r_json_get (j, "cmd"): NULL;
 	PJ *pj = r_core_pj_new (core);
 	pj_o (pj);
-	if (j_cmd) {
+	if (j_cmd && j_cmd->type == R_JSON_STRING) {
 		const RJson *j_json = r_json_get (j, "json");
 		const RJson *j_trim = r_json_get (j, "trim");
-		bool is_json = false;
-		if (j_json && j_json->type == R_JSON_BOOLEAN) {
-			is_json = j_json->num.u_value == 1;
-		}
-		bool is_trim = false;
-		if (j_trim && j_trim->type == R_JSON_BOOLEAN) {
-			is_trim = j_trim->num.u_value == 1;
-		}
-		const char *r_cmd = j_cmd->str_value;
+		const bool is_json = j_json && j_json->type == R_JSON_BOOLEAN && j_json->num.u_value;
+		const bool is_trim = j_trim && j_trim->type == R_JSON_BOOLEAN && j_trim->num.u_value;
 		RList *stderr_list = r_list_newf (free);
-		// capture stderr
 		r_log_add_callback (stderr_cb, stderr_list);
-		char *res = r_core_cmd_str (core, r_cmd);
-		r_log_del_callback (stderr_cb);
+		char *res = r_core_cmd_str (core, j_cmd->str_value);
+		bool valid_json = false;
 		if (res) {
 			if (is_trim || is_json) {
 				r_str_trim (res);
 			}
-			if (is_json) {
+			if (is_json && *res) {
+				RJson *parsed = r_json_parsedup (res);
+				valid_json = parsed != NULL;
+				r_json_free (parsed);
+				if (!valid_json) {
+					r_core_return_code (core, R_CMD_RC_FAILURE);
+					R_LOG_ERROR ("Command output is not valid JSON");
+				}
+			}
+			if (is_json && !*res) {
+				pj_knull (pj, "res");
+			} else if (is_json && valid_json) {
 				pj_k (pj, "res");
 				pj_raw (pj, res);
 			} else {
 				pj_ks (pj, "res", res);
 			}
-			free (res);
-			pj_kb (pj, "error", false);
-		} else {
-			pj_kb (pj, "error", true);
+		} else if (!core->rc) {
+			r_core_return_code (core, R_CMD_RC_FAILURE);
 		}
+		r_log_del_callback (stderr_cb);
+		pj_kb (pj, "error", !res || core->rc != R_CMD_RC_SUCCESS);
+		free (res);
 		pj_kn (pj, "value", core->num->value);
-		pj_kn (pj, "code", core->rc);
 		if (!r_list_empty (stderr_list)) {
 			pj_ka (pj, "logs");
-			char *m;
+			char *message;
 			RListIter *iter;
-			r_list_foreach (stderr_list, iter, m) {
-				pj_raw (pj, m);
+			r_list_foreach (stderr_list, iter, message) {
+				pj_raw (pj, message);
 				if (iter->n) {
 					pj_raw (pj, ",");
 				}
@@ -3494,13 +3280,13 @@ static int cmd_json(void *data, const char *input) {
 			pj_end (pj);
 		}
 		r_list_free (stderr_list);
-		pj_kn (pj, "code", core->rc);
 	} else {
+		r_core_return_code (core, R_CMD_RC_FAILURE);
 		pj_ks (pj, "res", "");
 		pj_kb (pj, "error", true);
 		pj_kn (pj, "value", core->num->value);
-		pj_kn (pj, "code", core->rc);
 	}
+	pj_ki (pj, "code", core->rc);
 	pj_end (pj);
 	char *j_res = pj_drain (pj);
 	r_cons_printf (core->cons, "%s\n", j_res);
@@ -3706,7 +3492,11 @@ static void r_w32_cmd_pipe(RCore *core, char *radare_cmd, char *shell_cmd) {
 		r_sys_perror ("r_w32_cmd_pipe/systemdir");
 		goto err_r_w32_cmd_pipe;
 	}
-	_tcscat_s (systemdir, MAX_PATH, TEXT("\\cmd.exe"));
+	// _tcscat_s is missing in pre-vista msvcrt (reactos, xp)
+	if (ret + 9 > MAX_PATH) {
+		goto err_r_w32_cmd_pipe;
+	}
+	_tcscat (systemdir, TEXT("\\cmd.exe"));
 	// exec windows process
 	if (!CreateProcess (systemdir, _shell_cmd_, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
 		r_sys_perror ("r_w32_cmd_pipe/CreateProcess");
@@ -3781,19 +3571,27 @@ static int cmdpipe_internal(RCore *core, char *radare_cmd, char *shell_cmd) {
 	int child;
 #endif
 	int olen, ret = -1;
-	char *str, *out = NULL;
+	char *out = NULL;
 
-	if (*shell_cmd == '!') {
-		shell_cmd++;
+	if (*shell_cmd == '!' || cons->context->cmd_str_depth > 0) {
+		if (*shell_cmd == '!') {
+			shell_cmd++;
+		}
 		char *err = NULL;
 
 		r_cons_grep_parsecmd (cons, shell_cmd, "\"");
 		olen = 0;
 		out = NULL;
-		str = r_core_cmd_str (core, radare_cmd);
-		if (str) {
-			ret = r_sys_cmd_str_full (shell_cmd, str, -1, &out, &olen, &err)? 0: -1;
-			free (str);
+		RBuffer *input = r_core_cmd_tobuf (core, radare_cmd);
+		if (input) {
+			ut64 input_size = 0;
+			const char *input_data = (const char *)r_buf_data (input, &input_size);
+			if (input_size > ST32_MAX) {
+				R_LOG_ERROR ("Command output is too large to pipe");
+			} else if (input_data || !input_size) {
+				ret = r_sys_cmd_str_full (shell_cmd, input_data, (int)input_size, &out, &olen, &err)? 0: -1;
+			}
+			r_unref (input);
 			if (olen > 0) {
 				r_cons_write (cons, out, olen);
 			}
@@ -4612,7 +4410,7 @@ static bool tmpseek_reg(RCore *core, char *ptr) {
 		return false;
 	}
 	bool err = false;
-	ut64 v = r_debug_reg_get_err (core->dbg, arg, &err, 0);
+	ut64 v = r_debug_reg_get_err (core->dbg, arg, &err);
 	free (arg);
 	if (err) {
 		R_LOG_ERROR ("Invalid register name for @r");
@@ -4625,6 +4423,10 @@ static bool tmpseek_reg(RCore *core, char *ptr) {
 }
 
 static bool tmpseek_pid(RCore *core, char *ptr, int *old_pid, int *old_tid, bool *pid_changed) {
+	if (!r_sandbox_check (R_SANDBOX_GRAIN_EXEC)) {
+		R_LOG_ERROR ("Temporary pid selection is disabled in sandbox mode");
+		return false;
+	}
 	char *arg = getarg (ptr);
 	if (!arg) {
 		R_LOG_ERROR ("Invalid pid for @p");
@@ -4686,6 +4488,7 @@ static int r_core_cmd_subst_i(RCore *core, RCmdContext *context, char *cmd, char
 	char unterminated_quote;
 	char *arroba = NULL;
 	char *grep = NULL;
+	bool grep_noflush = false;
 	RIODesc *tmpdesc = NULL;
 	bool old_iova = r_config_get_b (core->config, "io.va");
 	bool pamode = (core->io? !core->io->va: false);
@@ -4843,7 +4646,7 @@ static int r_core_cmd_subst_i(RCore *core, RCmdContext *context, char *cmd, char
 				str = (char *)r_str_trim_head_ro (p + 1);
 				r_core_cmd_pipe (core, cmd, str);
 			} else if (quoted_grep) {
-				char *out = core_cmd_str_context (core, context, line);
+				char *out = core_cmd_str_nohtml (core, context, line);
 				if (out) {
 					r_cons_print (cons, out);
 					free (out);
@@ -4853,7 +4656,8 @@ static int r_core_cmd_subst_i(RCore *core, RCmdContext *context, char *cmd, char
 				r_cmd_call_context (core->rcmd, context, line, true);
 			}
 			if (quoted_grep) {
-				r_cons_filter (cons);
+				r_cons_grepbuf (cons);
+				cons->context->filter = false;
 				free (quoted_grep);
 				quoted_grep = NULL;
 			}
@@ -4939,6 +4743,7 @@ static int r_core_cmd_subst_i(RCore *core, RCmdContext *context, char *cmd, char
 			const char condition = *ptr;
 			*ptr = 0;
 			if (run) {
+				r_core_return_code (core, R_CMD_RC_SUCCESS);
 				ret = r_core_cmd_subst (core, context, cmd);
 				if (ret < 0) {
 					r_list_free (tmpenvs);
@@ -4953,6 +4758,7 @@ static int r_core_cmd_subst_i(RCore *core, RCmdContext *context, char *cmd, char
 			}
 		}
 		if (run) {
+			r_core_return_code (core, R_CMD_RC_SUCCESS);
 			ret = r_core_cmd_subst (core, context, cmd);
 		}
 		r_list_free (tmpenvs);
@@ -4977,7 +4783,7 @@ static int r_core_cmd_subst_i(RCore *core, RCmdContext *context, char *cmd, char
 					r_list_free (tmpenvs);
 					return ret;
 				} else if (ptr[1] == 'D') { // "|D"
-					char *s = core_cmd_str_context (core, context, cmd);
+					char *s = core_cmd_str_nohtml (core, context, cmd);
 					int len;
 					char *e = (char *)sdb_decode (s, &len);
 					r_cons_printf (cons, "%s\n", e);
@@ -4985,7 +4791,7 @@ static int r_core_cmd_subst_i(RCore *core, RCmdContext *context, char *cmd, char
 					free (s);
 					return 0;
 				} else if (ptr[1] == 'E') { // "|E"
-					char *s = core_cmd_str_context (core, context, cmd);
+					char *s = core_cmd_str_nohtml (core, context, cmd);
 					char *e = sdb_encode ((const ut8*)s, strlen (s));
 					r_cons_printf (cons, "%s\n", e);
 					free (e);
@@ -5117,6 +4923,7 @@ escape_pipe:
 		}
 		bool pipecolor = r_config_get_b (core->config, "scr.color.pipe");
 		bool use_editor = false;
+		char *editor_file = NULL;
 		int ocolor = r_config_get_i (core->config, "scr.color");
 		*ptr = '\0';
 		r_cons_set_interactive (cons, false);
@@ -5146,13 +4953,22 @@ repeat:;
 			}
 		}
 		R_LOG_DEBUG ("FD %d", fdn);
+		const char *pipe_file = str;
 		if (!strcmp (str, "-")) {
-			use_editor = true;
-			str = r_file_temp ("dumpedit");
-			r_config_set_i (core->config, "scr.color", COLOR_MODE_DISABLED);
+			if (!editor_file) {
+				int fd = r_file_mkstemp ("dumpedit", &editor_file);
+				if (fd == -1) {
+					R_LOG_ERROR ("Cannot create temporary file for cfg.editor");
+					goto next2;
+				}
+				close (fd);
+				use_editor = true;
+				r_config_set_i (core->config, "scr.color", COLOR_MODE_DISABLED);
+			}
+			pipe_file = editor_file;
 		}
 
-		char *nextgt = strchr (r_str_trim_head_ro (ptr + 1), '>');
+		char *nextgt = strchr (ptr + 1, '>');
 		if (nextgt && nextgt[0] != '>') {
 			char *back = ptr + 1;
 			while (nextgt > back) {
@@ -5185,12 +5001,8 @@ repeat:;
 				int alias_len;
 				ut8 *alias_data = r_buf_read_all (cmd_out, &alias_len);
 				const char *arg = r_str_trim_head_ro (str + 1);
-				if (appendResult) {
-					if (!r_cmd_alias_append_raw (core->rcmd, arg, alias_data, alias_len)) {
-						R_LOG_INFO ("Alias '$%s' is a command - will not attempt to append", arg);
-					}
-				} else {
-					r_cmd_alias_set_raw (core->rcmd, arg, alias_data, alias_len);
+				if (!r_cmd_alias_set_raw (core->rcmd, arg, alias_data, alias_len, appendResult)) {
+					R_LOG_INFO ("Cannot write to alias '$%s'", arg);
 				}
 				ret = 0;
 				r_unref (cmd_out);
@@ -5198,7 +5010,7 @@ repeat:;
 			}
 		} else if (fdn > 0) {
 			// pipe to file (or append)
-			pipefd = r_cons_pipe_open (cons, str, fdn, appendResult);
+			pipefd = r_cons_pipe_open (cons, pipe_file, fdn, appendResult);
 			if (pipefd == -1) {
 				// R_LOG_ERROR ("Cannot open pipe with fd %d", fdn);
 				// goto errorout;
@@ -5221,16 +5033,17 @@ repeat:;
 		}
 		if (use_editor) {
 			const char *editor = r_config_get (core->config, "cfg.editor");
+			r_cons_pipe_close_all (cons);
 			if (R_STR_ISNOTEMPTY (editor)) {
-				char *estr = r_str_escape_sh (str);
+				char *estr = r_str_escape_sh (editor_file);
 				r_sys_cmdf ("%s \"%s\"", editor, estr);
 				free (estr);
-				r_file_rm (str);
 			} else {
 				R_LOG_ERROR ("No value defined for cfg.editor");
 			}
+			r_file_rm (editor_file);
+			free (editor_file);
 			r_config_set_i (core->config, "scr.color", ocolor);
-			free (str);
 		}
 		if (scr_html != -1) {
 			r_config_set_b (core->config, "scr.html", scr_html);
@@ -5276,12 +5089,16 @@ next2:
 			unescape_raw_subcmd_delimiter (ptr + 1, backquote? '`': ')');
 		}
 		if (ptr[1] == '!') {
+			if (!r_sandbox_check (R_SANDBOX_GRAIN_EXEC)) {
+				R_LOG_ERROR ("The ! sub-command is disabled in sandbox mode");
+				goto fail;
+			}
 			str = r_core_cmd_str_pipe (core, ptr + 1);
 		} else {
 			// Color disabled when doing backticks ?e `pi 1`
 			const int ocolor = r_config_get_i (core->config, "scr.color");
 			r_config_set_i (core->config, "scr.color", 0);// alloc
-			str = core_cmd_str_context (core, context, ptr + 1); // free
+			str = core_cmd_str_nohtml (core, context, ptr + 1); // free
 			r_config_set_i (core->config, "scr.color", ocolor); // dblfree
 		}
 		if (!str) {
@@ -5353,6 +5170,10 @@ escape_backtick:
 	if (*cmd != '.' || cmd_subst_parse_dot_grep (cmd)) {
 		grep = r_cons_grep_strip (cmd, quotestr);
 	}
+	if (grep) {
+		grep_noflush = cons->context->noflush;
+		cons->context->noflush = true;
+	}
 
 	/* temporary seek commands */
 	if (*cmd != '"') {
@@ -5384,6 +5205,7 @@ escape_backtick:
 		ut8 *buf;
 
 		*ptr++ = '\0';
+		r_str_trim_tail (cmd);
 repeat_arroba:
 		arroba = (ptr[0] && ptr[1] && ptr[2])?  strchr (ptr + 2, '@'): NULL;
 		if (r_str_startswith (ptr, "@@@")) { // "@@@@"
@@ -5432,7 +5254,7 @@ repeat_arroba:
 						goto fuji;
 					}
 				} else {
-					R_LOG_ERROR ("Unknown envvar @%");
+					R_LOG_ERROR ("Unknown envvar @%%");
 				}
 				free (n);
 			}
@@ -5549,8 +5371,8 @@ repeat_arroba:
 				break;
 			case 'c': // "@c:"
 				{
-					char *s = core_cmd_str_context (core, context, ptr + 2);
-					if (*s) {
+					char *s = core_cmd_str_nohtml (core, context, ptr + 2);
+					if (R_STR_ISNOTEMPTY (s)) {
 						ut64 addr = r_num_math (core->num, s);
 						if (core->num->nc.errors == 0) {
 							r_core_seek (core, addr, true);
@@ -5615,14 +5437,19 @@ repeat_arroba:
 					buf = (ut8 *)s;
 					len = sz;
 				} else if (ptr[1] == 'c' && ptr[2] == ':') { // "@xc:command"
-					char *s = core_cmd_str_context (core, context, ptr + 3);
+					char *s = core_cmd_str_nohtml (core, context, ptr + 3);
+					if (!s) {
+						break;
+					}
 					buf = malloc (strlen (s) + 1);
 					if (!buf) {
+						free (s);
 						R_LOG_ERROR ("Cannot allocate");
 						break;
 					}
 					// TODO R2_600 Use the hex_from_file
 					len = r_hex_str2bin (s, buf);
+					free (s);
 				} else if (ptr[1] == ':') {
 					buf = malloc (strlen (ptr + 2) + 1);
 					if (!buf) {
@@ -5933,6 +5760,7 @@ beach:
 		free (old_grep);
 		r_cons_grep_expression (cons, grep);
 		free (grep);
+		cons->context->noflush = grep_noflush;
 	}
 	if (scr_html != -1) {
 		r_cons_flush (cons);
@@ -6003,32 +5831,28 @@ static bool copy_into_flagitem_list(RFlagItem *fi, void *u) {
 }
 
 static void foreach_pairs(RCore *core, const char *cmd, const char *each) {
+	RList *args = r_str_split_duplist (each, " ", false);
+	RListIter *iter;
 	const char *arg;
 	int pair = 0;
-	for (arg = each ; ; ) {
-		char *next = strchr (arg, ' ');
-		if (next) {
-			*next = 0;
+	r_list_foreach (args, iter, arg) {
+		if (!*arg) {
+			continue;
 		}
-		if (R_STR_ISNOTEMPTY (arg)) {
-			ut64 n = r_num_get (NULL, arg);
-			if (core->num->nc.errors != 0) {
-				R_LOG_ERROR ("Invalid number '%s'", arg);
-				break;
-			}
-			if (pair % 2) {
-				r_core_block_size (core, n);
-				r_core_cmd0 (core, cmd);
-			} else {
-				r_core_seek (core, n, true);
-			}
-			pair++;
-		}
-		if (!next) {
+		ut64 n = r_num_get (NULL, arg);
+		if (core->num->nc.errors != 0) {
+			R_LOG_ERROR ("Invalid number '%s'", arg);
 			break;
 		}
-		arg = next + 1;
+		if (pair % 2) {
+			r_core_block_size (core, n);
+			r_core_cmd0 (core, cmd);
+		} else {
+			r_core_seek (core, n, true);
+		}
+		pair++;
 	}
+	r_list_free (args);
 }
 
 static RList *foreach3list(RCore *core, char type, const char *glob) {
@@ -6161,7 +5985,7 @@ static RList *foreach3list(RCore *core, char type, const char *glob) {
 			RVecRBinSymbol *symbols = r_bin_get_symbols_vec (core->bin);
 			R_VEC_FOREACH (symbols, sym) {
 				ut64 addr = va? sym->vaddr: sym->paddr;
-				append_item (list, NULL, addr, sym->size);
+				append_item (list, NULL, addr, sym->attr.size);
 			}
 		}
 		break;
@@ -6213,9 +6037,10 @@ static RList *foreach3list(RCore *core, char type, const char *glob) {
 		{
 			RAnalFunction *fcn = r_anal_get_fcn_in (core->anal, core->addr, 0);
 			if (fcn) {
-				RListIter *iter;
+				RAnalBlock **iter;
 				RAnalBlock *bb;
-				r_list_foreach (fcn->bbs, iter, bb) {
+				R_VEC_FOREACH (&fcn->bbs, iter) {
+					bb = *iter;
 					append_item (list, NULL, bb->addr, bb->size);
 				}
 			}
@@ -6234,14 +6059,16 @@ static RList *foreach3list(RCore *core, char type, const char *glob) {
 		break;
 	case 'R': // "@@@R" relocs
 		{
-			RRBTree *rels = r_bin_get_relocs (core->bin);
+			RVecRBinReloc *rels = r_bin_get_relocs (core->bin);
 			if (rels) {
-				RRBNode *node = r_crbtree_first_node (rels);
-				while (node) {
-					RBinReloc *rel = (RBinReloc *)node->data;
-					ut64 addr = va? rel->vaddr: rel->paddr;
-					append_item (list, NULL, addr, UT64_MAX);
-					node = r_rbnode_next (node);
+				RBinReloc *rel;
+				R_VEC_FOREACH (rels, rel) {
+					ut64 at = rel->paddr;
+					if (va) {
+						at = rel->paddr == UT64_MAX? rel->vaddr
+							: r_bin_get_vaddr (core->bin, rel->paddr, rel->vaddr);
+					}
+					append_item (list, NULL, at, UT64_MAX);
 				}
 			}
 		}
@@ -6295,7 +6122,7 @@ R_API int r_core_cmd_foreach3(RCore *core, const char *cmd, char *each) { // "@@
 		break;
 	case 'c': // "@@@c"
 		if (glob) {
-			char *arg = r_core_cmd_str (core, glob);
+			char *arg = core_cmd_str_nohtml (core, NULL, glob);
 			if (arg) {
 				foreach_pairs (core, cmd, arg);
 				free (arg);
@@ -6378,144 +6205,58 @@ R_API int r_core_cmd_foreach3(RCore *core, const char *cmd, char *each) { // "@@
 	return 0;
 }
 
-static void cmd_foreach_word(RCore *core, const char *_cmd, const char *each) {
+static void cmd_foreach_word(RCore *core, const char *cmd, const char *each, bool seek) {
 	RCons *cons = r_core_get_cons (core);
-	char *cmd = strdup (_cmd);
-	char *nextLine = NULL;
-	/* foreach list of items */
-	while (each) {
-		// skip spaces
-		each = r_str_trim_head_ro (each);
-		// stahp on empty string
-		if (!*each) {
-			break;
+	RList *lines = r_str_split_duplist (each, "\n", true);
+	RListIter *iter, *iter2;
+	char *line, *word;
+	r_list_foreach (lines, iter, line) {
+		char *comment = strchr (line, '#');
+		if (comment) {
+			*comment = 0;
 		}
-		// find newline
-		char *nl = strchr (each, '\n');
-		if (nl) {
-			*nl = 0;
-			nextLine = nl + 1;
-		} else {
-			nextLine = NULL;
-		}
-		// chop comment in line
-		nl = strchr (each, '#');
-		if (nl) {
-			*nl = 0;
-		}
-		// space separated numbers
-		while (R_STR_ISNOTEMPTY (each)) {
-			each = r_str_trim_head_ro (each);
-			char *curword = NULL;
-			char *str = strchr (each, ' ');
-			if (str) {
-				*str = '\0';
-				curword = strdup (each);
-				*str = ' ';
-				each = str + 1;
-			} else {
-				if (!*each) {
-					break;
-				}
-				curword = strdup (each);
-				each = NULL;
+		RList *words = r_str_split_duplist (line, " ", true);
+		r_list_foreach (words, iter2, word) {
+			if (!*word) {
+				continue;
 			}
-			r_core_cmdf (core, "%s %s", cmd, curword);
-			R_FREE (curword);
-			if (!foreach_newline (core)) {
-				break;
-			}
-			r_cons_flush (cons);
-		}
-		each = nextLine;
-	}
-	free (cmd);
-}
-
-static void cmd_foreach_offset(RCore *core, const char *_cmd, const char *each) {
-	RCons *cons = r_core_get_cons (core);
-	char *cmd = strdup (_cmd);
-	char *nextLine = NULL;
-	ut64 addr;
-	/* foreach list of items */
-	while (R_STR_ISNOTEMPTY (each)) {
-		each = r_str_trim_head_ro (each);
-		// stahp if empty string
-		if (!*each) {
-			break;
-		}
-		// find newline
-		char *nl = strchr (each, '\n');
-		if (nl) {
-			*nl = 0;
-			nextLine = nl + 1;
-		} else {
-			nextLine = NULL;
-		}
-		// chop comment in line
-		nl = strchr (each, '#');
-		if (nl) {
-			*nl = 0;
-		}
-		// space separated numbers
-		while (R_STR_ISNOTEMPTY (each)) {
 			if (r_cons_is_breaked (cons)) {
 				break;
 			}
-			// find spaces
-			while (*each == ' ') {
-				each++;
-			}
-			char *str = strchr (each, ' ');
-			if (str) {
-				*str = '\0';
-				addr = r_num_math (core->num, each);
+			if (seek) {
+				ut64 addr = r_num_math (core->num, word);
 				if (core->num->nc.errors != 0) {
-					R_LOG_ERROR ("Invalid number '%s'", each);
+					R_LOG_ERROR ("Invalid number '%s'", word);
 					break;
 				}
-				*str = ' ';
-				each = str + 1;
+				r_core_seek (core, addr, true);
+				r_core_cmd (core, cmd, 0);
 			} else {
-				if (!*each) {
-					break;
-				}
-				addr = r_num_math (core->num, each);
-				if (core->num->nc.errors != 0) {
-					R_LOG_ERROR ("Invalid number '%s'", each);
-					break;
-				}
-				each = NULL;
+				r_core_cmdf (core, "%s %s", cmd, word);
 			}
-			r_core_seek (core, addr, true);
-			r_core_cmd (core, cmd, 0);
-			if (!foreach_newline (core)) {
-				r_cons_flush (cons);
+			const bool more = foreach_newline (core);
+			r_cons_flush (cons);
+			if (!more) {
 				break;
 			}
-			r_cons_flush (cons);
 		}
-		each = nextLine;
+		r_list_free (words);
 	}
-	free (cmd);
+	r_list_free (lines);
 }
 
 static void atat_i(RCore *core, const char *cmd) {
-	RListIter *iter;
+	RAnalBlock **iter;
 	RAnalBlock *bb;
 	int i;
 	RAnalFunction *fcn = r_anal_get_function_at (core->anal, core->addr);
 	RBitset *seen = r_bitset_new ();
 	if (fcn) {
-		r_list_sort (fcn->bbs, bb_cmp);
-		r_list_foreach (fcn->bbs, iter, bb) {
-			r_core_seek (core, bb->addr, true);
-			r_core_cmd (core, cmd, 0);
-			for (i = 0; i < bb->op_pos_size; i++) {
-				if (!bb->op_pos[i]) {
-					break;
-				}
-				ut64 addr = bb->addr + bb->op_pos[i];
+		r_anal_function_sort_blocks (fcn);
+		R_VEC_FOREACH (&fcn->bbs, iter) {
+			bb = *iter;
+			for (i = 0; i < bb->ninstr; i++) {
+				ut64 addr = r_anal_block_ninstr (bb, i);
 				if (!r_bitset_set (seen, addr)) {
 					continue;
 				}
@@ -6563,13 +6304,14 @@ R_API int r_core_cmd_foreach(RCore *core, const char *cmd, char *each) {
 		break;
 	case 'b': // "@@b" - function basic blocks
 		{
-			RListIter *iter;
+			RAnalBlock **iter;
 			RAnalBlock *bb;
 			RAnalFunction *fcn = r_anal_get_function_at (core->anal, core->addr);
 			int bs = core->blocksize;
 			if (fcn) {
-				r_list_sort (fcn->bbs, bb_cmp);
-				r_list_foreach (fcn->bbs, iter, bb) {
+				r_anal_function_sort_blocks (fcn);
+				R_VEC_FOREACH (&fcn->bbs, iter) {
+					bb = *iter;
 					r_core_block_size (core, bb->size);
 					r_core_seek (core, bb->addr, true);
 					r_core_cmd (core, cmd, 0);
@@ -6653,7 +6395,7 @@ R_API int r_core_cmd_foreach(RCore *core, const char *cmd, char *each) {
 				RStrBuf *sb = r_strbuf_new ("");
 				r_list_foreach (core->anal->fcns, iter, fcn) {
 					r_core_seek (core, fcn->addr, true);
-					char *buf = r_core_cmd_str (core, cmd);
+					char *buf = core_cmd_str_nohtml (core, NULL, cmd);
 					r_strbuf_appendf (sb, "%s", buf);
 					free (buf);
 					if (!foreach_newline (core)) {
@@ -6672,6 +6414,10 @@ R_API int r_core_cmd_foreach(RCore *core, const char *cmd, char *each) {
 		break;
 	case 't': // "@@t"
 		{
+			if (!r_sandbox_check (R_SANDBOX_GRAIN_EXEC)) {
+				R_LOG_ERROR ("Thread iteration is disabled in sandbox mode");
+				goto out_finish;
+			}
 			RDebugPid *p;
 			int pid = core->dbg->pid;
 			RDebugPlugin *plugin = R_UNWRAP3 (core->dbg, current, plugin);
@@ -6693,18 +6439,18 @@ R_API int r_core_cmd_foreach(RCore *core, const char *cmd, char *each) {
 		break;
 	case 'c': // "@@c:"
 		if (each[1] == ':') {
-			char *arg = r_core_cmd_str (core, each + 2);
+			char *arg = core_cmd_str_nohtml (core, NULL, each + 2);
 			if (arg) {
-				cmd_foreach_offset (core, cmd, arg);
+				cmd_foreach_word (core, cmd, arg, true);
 				free (arg);
 			}
 		}
 		break;
 	case '=': // "@@="
 		if (each[1] == '=') {
-			cmd_foreach_word (core, cmd, r_str_trim_head_ro (str + 2));
+			cmd_foreach_word (core, cmd, r_str_trim_head_ro (str + 2), false);
 		} else {
-			cmd_foreach_offset (core, cmd, r_str_trim_head_ro (str + 1));
+			cmd_foreach_word (core, cmd, r_str_trim_head_ro (str + 1), true);
 		}
 		break;
 	case 'd': // "@@d"
@@ -6858,13 +6604,10 @@ R_API int r_core_cmd_foreach(RCore *core, const char *cmd, char *each) {
 					if (r_cons_is_breaked (cons)) {
 						break;
 					}
-					char *buf = NULL;
-					const char *tmp = NULL;
 					r_core_seek (core, flag->addr, true);
 					r_cons_push (cons);
 					r_core_cmd (core, cmd, 0);
-					tmp = r_cons_get_buffer (cons, NULL);
-					buf = tmp? strdup (tmp): NULL;
+					char *buf = r_cons_drain (cons, NULL);
 					r_cons_pop (cons);
 					if (buf) {
 						r_cons_print (cons, buf);
@@ -6943,7 +6686,8 @@ static bool core_context_init(RCore *core, RCmdContext *parent, RCmdContext *con
 		.cmd = core->rcmd,
 		.cons = parent? parent->cons: core_cmd_cons (core),
 		.user = core,
-		.remaining_depth = available_depth - 1
+		.remaining_depth = available_depth - 1,
+		.blocksize = parent? parent->blocksize: r_core_block_size_get (core)
 	};
 	return true;
 }
@@ -6984,15 +6728,8 @@ static int core_cmd_context(RCore *core, RCmdContext *parent, const char *cstr, 
 		goto beach; // false
 	}
 	r_core_return_code (core, 0);
-	ret = handle_command_call (core, &context, cstr);
 	if (!strcmp (cstr, "!") || !strcmp (cstr, "!!")) {
 		log = false;
-	}
-	if (ret != -1) {
-		if (log) {
-			r_line_hist_add (cons->line, cstr);
-		}
-		goto beach;
 	}
 	if (R_STR_ISNOTEMPTY (core->cmdfilter)) {
 		const char invalid_chars[] = ";|>`@";
@@ -7007,6 +6744,13 @@ static int core_cmd_context(RCore *core, RCmdContext *parent, const char *cstr, 
 			ret = true;
 			goto beach;
 		}
+	}
+	ret = handle_command_call (core, &context, cstr);
+	if (ret != -1) {
+		if (log) {
+			r_line_hist_add (cons->line, cstr);
+		}
+		goto beach;
 	}
 	if (core->cmdremote) {
 		if (*cstr == 'q') {
@@ -7088,7 +6832,7 @@ R_API bool r_core_cmd_lines(RCore *core, const char *lines) {
 	}
 	bool ret = true;
 	size_t line_count = r_str_char_count (lines, '\n');
-	const bool istty = r_cons_is_tty ();
+	const bool istty = r_cons_isatty (1);
 	const bool show_progress_bar = core->print->enable_progressbar \
 		&& r_config_get_b (core->config, "scr.interactive") \
 		&& r_config_get_b (core->config, "scr.progressbar") && istty;
@@ -7174,11 +6918,10 @@ R_API char *r_core_cmd_file_str(RCore *core, const char *file, bool *ok) {
 	// Keep noflush set until pop.
 	core->cons->context->cmd_str_depth--;
 	r_cons_filter (core->cons);
-	const char *static_str = r_cons_get_buffer (core->cons, NULL);
-	char *retstr = strdup (r_str_get (static_str));
+	char *retstr = r_cons_drain (core->cons, NULL);
 	r_cons_pop (core->cons);
 	r_cons_echo (core->cons, NULL);
-	return retstr;
+	return retstr? retstr: strdup ("");
 }
 
 R_API bool r_core_cmd_command(RCore *core, const char *command) {
@@ -7277,41 +7020,41 @@ R_API char *r_core_cmd_str_pipe(RCore *core, const char *cmd) {
 	}
 	RCons *cons = r_core_get_cons (core);
 	char *tmp = NULL;
-	char *p = (*cmd != '"')? strchr (cmd, '|'): NULL;
-	if (!p && *cmd != '!' && *cmd != '.') {
+	const char *p = (*cmd != '"')? strchr (cmd, '|'): NULL;
+	if (r_sandbox_enable (false) || (!p && *cmd != '!' && *cmd != '.')) {
 		return r_core_cmd_str (core, cmd);
 	}
 	r_cons_reset (cons);
-	r_sandbox_disable (true);
-	if (r_file_mkstemp ("cmd", &tmp) != -1) {
-		int pipefd = r_cons_pipe_open (cons, tmp, 1, false);
-		if (pipefd == -1) {
-			r_file_rm (tmp);
-			r_sandbox_disable (false);
-			free (tmp);
-			return r_core_cmd_str (core, cmd);
-		}
-		char *_cmd = strdup (cmd);
-		r_core_cmd (core, _cmd, 0);
-		r_cons_flush (cons);
-		r_cons_pipe_close (cons, pipefd);
-		if (r_file_exists (tmp)) {
-			char *s = r_file_slurp (tmp, NULL);
-			r_file_rm (tmp);
-			r_sandbox_disable (false);
-			free (tmp);
-			free (_cmd);
-			return s? s: strdup ("");
-		}
-		R_LOG_ERROR ("slurp %s fails", tmp);
+	int fd = r_file_mkstemp ("cmd", &tmp);
+	if (fd == -1) {
+		return NULL;
+	}
+	close (fd);
+	int pipefd = r_cons_pipe_open (cons, tmp, 1, false);
+	if (pipefd == -1) {
 		r_file_rm (tmp);
 		free (tmp);
-		free (_cmd);
-		r_sandbox_disable (false);
 		return r_core_cmd_str (core, cmd);
 	}
-	r_sandbox_disable (0);
-	return NULL;
+	r_core_cmd (core, cmd, 0);
+	r_cons_flush (cons);
+	r_cons_pipe_close (cons, pipefd);
+	char *out = r_file_slurp (tmp, NULL);
+	if (!out) {
+		R_LOG_ERROR ("Cannot capture command output from %s", tmp);
+	}
+	// Clean up our temporary file even if the command enabled the sandbox.
+#if R2__WINDOWS__
+	wchar_t *wtmp = r_utf8_to_utf16 (tmp);
+	if (wtmp) {
+		_wremove (wtmp);
+	}
+	free (wtmp);
+#else
+	remove (tmp);
+#endif
+	free (tmp);
+	return out;
 }
 
 R_API char *r_core_cmd_strf_at(RCore *core, ut64 addr, const char *fmt, ...) {
@@ -7421,10 +7164,17 @@ static char *core_cmd_str_context(RCore *core, RCmdContext *parent, const char *
 	}
 	cons->context->cmd_str_depth--;
 	r_cons_filter (cons);
-	const char *buffer = r_cons_get_buffer (cons, NULL);
-	char *result = strdup (r_str_get (buffer));
+	char *result = r_cons_drain (cons, NULL);
 	r_cons_pop (cons);
 	r_cons_echo (cons, NULL);
+	return result? result: strdup ("");
+}
+
+static char *core_cmd_str_nohtml(RCore *core, RCmdContext *parent, const char *cmd) {
+	const bool html = r_config_get_b (core->config, "scr.html");
+	r_config_set_b (core->config, "scr.html", false);
+	char *result = core_cmd_str_context (core, parent, cmd);
+	r_config_set_b (core->config, "scr.html", html);
 	return result;
 }
 
@@ -7453,11 +7203,10 @@ R_API RBuffer *r_core_cmd_tobuf(RCore *core, const char *cmd) {
 	cons->context->cmd_str_depth--;
 	r_cons_filter (cons);
 	size_t bsz;
-	const char *buf = r_cons_get_buffer (cons, &bsz);
-	RBuffer *out = r_buf_new_with_bytes ((const ut8*)buf, bsz);
+	char *buf = r_cons_drain (cons, &bsz);
+	RBuffer *out = buf? r_buf_new_with_pointers ((const ut8*)buf, bsz, true): r_buf_new ();
 	r_cons_pop (cons);
 	r_cons_echo (cons, NULL);
-	// buf is freed by r_cons_pop with its context
 	return out;
 }
 
@@ -7489,6 +7238,10 @@ static RCons *core_cmd_cons(void *data) {
 	return r_core_get_cons (data);
 }
 
+static ut32 core_cmd_blocksize(void *data) {
+	return r_core_block_size_get (data);
+}
+
 R_API void r_core_cmd_init(RCore *core) {
 	struct {
 		const char *cmd;
@@ -7514,7 +7267,6 @@ R_API void r_core_cmd_init(RCore *core) {
 		{ ":", "alias for =!", cmd_iosys },
 		{ "0", "alias for s 0x", cmd_ox },
 		{ "a", "analysis", cmd_anal },
-		{ "b", "change block size", cmd_bsize },
 		{ "c", "compare memory", cmd_cmp },
 		{ "C", "code metadata", cmd_meta },
 		{ "d", "debugger operations", cmd_debug },
@@ -7527,7 +7279,6 @@ R_API void r_core_cmd_init(RCore *core) {
 		{ "j", "join the contents of the two files", cmd_j },
 		{ "h", "show the top n number of line in file", cmd_h },
 		{ "L", "manage dynamically loaded plugins", cmd_plugins },
-		{ "m", "mount filesystem", cmd_mount },
 		{ "o", "open or map file", cmd_open },
 		{ "p", "print current block", cmd_print },
 		{ "P", "project", cmd_project },
@@ -7540,7 +7291,6 @@ R_API void r_core_cmd_init(RCore *core) {
 		{ "u", "uname/undo", cmd_undo },
 		{ "<", "pipe into RCons.readChar", cmd_pipein },
 		{ "V", "enter visual mode", cmd_visual },
-		{ "v", "enter visual panels", cmd_panels },
 		{ "w", "write bytes", cmd_write },
 		{ "x", "alias for px", cmd_hexdump },
 		{ "y", "yank bytes", cmd_yank },
@@ -7552,12 +7302,28 @@ R_API void r_core_cmd_init(RCore *core) {
 		r_cmd_set_data (core->rcmd, core);
 		core->rcmd->cons = core->cons;
 		core->rcmd->get_cons = core_cmd_cons;
+		core->rcmd->get_blocksize = core_cmd_blocksize;
 		core->rcmd->macro.user = core;
 		core->rcmd->macro.num = core->num;
 		core->rcmd->macro.cmd = core_cmd0_wrapper;
 		core->rcmd->nullcallback = r_core_cmd_nullcallback;
+		if (!r_core_cmd_block_init (core->rcmd)) {
+			R_LOG_ERROR ("Cannot register block size command");
+		}
+		if (!r_core_cmd_shell_init (core->rcmd)) {
+			R_LOG_ERROR ("Cannot register shell commands");
+		}
+		if (!r_core_cmd_mount_init (core->rcmd)) {
+			R_LOG_ERROR ("Cannot register mount commands");
+		}
 		if (!r_core_cmd_echo_init (core->rcmd)) {
 			R_LOG_ERROR ("Cannot register echo commands");
+		}
+		if (!r_core_cmd_pdc_init (core->rcmd)) {
+			R_LOG_ERROR ("Cannot register the pdc router");
+		}
+		if (!r_core_cmd_http_init (core->rcmd)) {
+			R_LOG_ERROR ("Cannot register HTTP commands");
 		}
 		size_t i;
 		for (i = 0; i < R_ARRAY_SIZE (cmds); i++) {

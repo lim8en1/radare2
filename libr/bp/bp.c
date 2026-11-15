@@ -15,6 +15,7 @@ static void r_bp_item_free(RBreakpointItem *b) {
 		free (b->module_name);
 		free (b->data);
 		free (b->cond);
+		free (b->expr);
 		free (b);
 	}
 }
@@ -237,8 +238,9 @@ R_API RBreakpointItem* r_bp_add_sw(RBreakpoint *bp, ut64 addr, int size, int per
 	ut8 *bytes = calloc (1, size);
 	RBreakpointItem *item = NULL;
 	if (bytes) {
-		bp->iob.read_at (bp->iob.io, addr, bytes, size);
-		item = r_bp_add (bp, bytes, addr, size, R_BP_TYPE_SW, perm);
+		if (bp->iob.read_at (bp->iob.io, addr, bytes, size) == size) {
+			item = r_bp_add (bp, bytes, addr, size, R_BP_TYPE_SW, perm);
+		}
 		free (bytes);
 	}
 	return item;

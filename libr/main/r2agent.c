@@ -1,4 +1,4 @@
-/* radare2 - LGPL - Copyright 2013-2025 - pancake */
+/* radare2 - LGPL - Copyright 2013-2026 - pancake */
 
 #include "index.h"
 #include <r_main.h>
@@ -57,6 +57,8 @@ R_API int r_main_r2agent(int argc, const char **argv) {
 	const char *port = "8080";
 	const char *httpauthfile = NULL;
 	char *pfile = NULL;
+	char *pidfile = NULL;
+	int ret = 0;
 
 	RGetopt opt;
 	bool list_sessions = false;
@@ -104,7 +106,7 @@ R_API int r_main_r2agent(int argc, const char **argv) {
 
 	if (show_version) {
 		int mode = list_json? 'j': 0;
-		return r_main_version_print ("r2agent", mode);
+		return r_main_version_print (NULL, "r2agent", mode);
 	}
 
 	if (list_sessions) {
@@ -163,40 +165,22 @@ R_API int r_main_r2agent(int argc, const char **argv) {
 	s->local = listenlocal;
 	if (!r_socket_listen (s, port, NULL)) {
 		R_LOG_ERROR ("Cannot listen on %d", s->port);
-		r_socket_free (s);
-		return 1;
+		ret = 1;
+		goto cleanup;
 	}
 
 	R_LOG_INFO ("http://localhost:%d/", s->port);
 	/* Create a pid file in tmpdir/r2/<pid>.pid so r2 (=l) can discover this server */
-	char *pidfile = NULL;
 	{
-		char *tmpdir = r_file_tmpdir ();
-		char *tmpdir_r2 = r_str_newf ("%s/r2", tmpdir);
-		r_sys_mkdir (tmpdir_r2);
-		int pid = r_sys_getpid ();
-		char *fn = r_str_newf ("%s/%d.pid", tmpdir_r2, pid);
 		char *suri = r_str_newf ("r2web://127.0.0.1:%d/cmd", s->port);
-		if (r_file_dump (fn, (const ut8 *)suri, strlen (suri), false)) {
-			pidfile = fn; /* keep ownership to remove on exit */
-		} else {
-			free (fn);
-		}
+		pidfile = r_core_session_pidfile_write (suri); /* keep ownership to remove on exit */
 		free (suri);
-		free (tmpdir_r2);
-		free (tmpdir);
 	}
 
 	if (dosandbox && !r_sandbox_enable (true)) {
 		R_LOG_ERROR ("Cannot enable the sandbox");
-		free (pfile);
-		r_list_free (so.authtokens);
-		r_socket_free (s);
-		if (pidfile) {
-			r_file_rm (pidfile);
-			free (pidfile);
-		}
-		return 1;
+		ret = 1;
+		goto cleanup;
 	}
 
 	cons = r_cons_new ();
@@ -226,8 +210,15 @@ R_API int r_main_r2agent(int argc, const char **argv) {
 #endif
 				}
 			} else if (r_str_startswith (rs->path, "/file/open/")) {
+				const char *filename = r_str_trim_head_ro (rs->path + strlen ("/file/open/"));
+				if (*filename == '-') {
+					// r2 stops opening files after "--", so reject option-shaped names instead
+					r_socket_http_response (rs, 400, "", 0, NULL);
+					r_socket_http_close (rs);
+					r_socket_http_free (rs);
+					continue;
+				}
 				int session_port = 3000 + r_num_rand (1024);
-				char *filename = rs->path + strlen ("/file/open/");
 				char *escaped_filename = r_str_escape_sh (filename);
 				char *authargs = NULL;
 				if (so.httpauth) {
@@ -261,6 +252,7 @@ R_API int r_main_r2agent(int argc, const char **argv) {
 		R_FREE (res);
 	}
 
+cleanup:
 	r_cons_free (cons);
 	free (pfile);
 	r_list_free (so.authtokens);
@@ -270,5 +262,5 @@ R_API int r_main_r2agent(int argc, const char **argv) {
 		r_file_rm (pidfile);
 		free (pidfile);
 	}
-	return 0;
+	return ret;
 }

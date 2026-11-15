@@ -14,6 +14,11 @@ R_IPI int mips_assemble(const char *str, ut64 pc, ut8 *out);
 #define OPERAND(x) insn->detail->mips.operands[x]
 #define REGID(x)   OPERAND (x).reg
 #define IMM(x)     OPERAND (x).imm
+#if CS_API_MAJOR >= 6
+#define IS_SP(r)   ((r) == MIPS_REG_SP || (r) == MIPS_REG_SP_64)
+#else
+#define IS_SP(r)   ((r) == MIPS_REG_SP)
+#endif
 #define REG(x)     r_str_get (cs_reg_name (*handle, REGID (x)))
 #define MEMBASE(x) r_str_get (cs_reg_name (*handle, OPERAND (x).mem.base))
 #define MEMINDEX(x) OPERAND (x).mem.index
@@ -98,6 +103,8 @@ R_IPI int mips_assemble(const char *str, ut64 pc, ut8 *out);
 #define ES_B(x) "0xff,"x",&"
 #define ES_H(x) "0xffff,"x",&"
 #define ES_W(x) "0xffffffff,"x",&"
+// esil '<' is signed: biasing by the sign bit makes it order values unsigned
+#define ES_U(x) "0x8000000000000000,"x",^"
 
 // sign extend 32 -> 64
 #define ES_SIGN32_64(arg)	es_sign_n_64 (as, op, arg, 32)
@@ -122,7 +129,7 @@ R_IPI int mips_assemble(const char *str, ut64 pc, ut8 *out);
 #define MIPS_INS_BZ MIPS_INS_BZ_D
 #define MIPS_INS_MOV MIPS_INS_MOV_D
 #define MIPS_INS_FSUB MIPS_INS_FSUB_D
-#define MIPS_INS_NEGU MIPS_INS_NEG_D
+#define MIPS_INS_NEGU MIPS_INS_ALIAS_NEGU
 #define MIPS_INS_LDI MIPS_INS_LDI_D
 #define MIPS_INS_SUBV MIPS_INS_SUBV_D
 #define MIPS_INS_SUBVI MIPS_INS_SUBVI_D
@@ -152,11 +159,73 @@ static inline void es_sign_n_64(RArchSession *as, RAnalOp *op, const char *arg, 
 	}
 }
 
+// spelled out with >> so the fill does not depend on the ASR width rule
+static inline void es_dsra(RAnalOp *op, const char *cnt, const char *rt, const char *rd) {
+	r_strbuf_appendf (&op->esil,
+		"%s,%s,>>,63,%s,>>,?{,%s,64,-,0xffffffffffffffff,<<,}{,0,},|,%s,=",
+		cnt, rt, rt, cnt, rd);
+}
+
+// esil ROR takes its width from the config, so the rotate is spelled out here
+static inline void es_drotr(RAnalOp *op, const char *cnt, const char *rt, const char *rd) {
+	r_strbuf_appendf (&op->esil, "%s,%s,>>,%s,64,-,%s,<<,|,%s,=",
+		cnt, rt, cnt, rt, rd);
+}
+
+static void es_msa_bz(RAnalOp *op, const cs_insn *insn, const char *reg, const char *target) {
+	r_strbuf_appendf (&op->esil, ES_TRAP_DS ("0x%"PFMT64x), op->addr);
+	const char *suffix = strrchr (insn->mnemonic, '.');
+	if (suffix && suffix[1] == 'v') {
+		r_strbuf_appendf (&op->esil, "%sl,%sh,|,!", reg, reg);
+	} else {
+		int bits = 64;
+		if (suffix) {
+			switch (suffix[1]) {
+			case 'b': bits = 8; break;
+			case 'h': bits = 16; break;
+			case 'w': bits = 32; break;
+			}
+		}
+		ut64 mask = UT64_MAX >> (64 - bits);
+		int half, shift;
+		r_strbuf_append (&op->esil, "0");
+		for (half = 0; half < 2; half++) {
+			for (shift = 0; shift < 64; shift += bits) {
+				if (bits == 64) {
+					r_strbuf_appendf (&op->esil, ",%s%c,!,|", reg, half? 'h': 'l');
+				} else {
+					r_strbuf_appendf (&op->esil, ",0x%"PFMT64x",%d,%s%c,>>,&,!,|",
+						mask, shift, reg, half? 'h': 'l');
+				}
+			}
+		}
+	}
+	r_strbuf_appendf (&op->esil, ",?{," ES_J_D ("%s") ",}", target);
+}
+
+// the quotient goes to lo and the remainder to hi, sharing one narrowing shape
+static inline void es_div(RArchSession *as, RAnalOp *op, int id, const char *rs, const char *rt, bool mod) {
+	const bool sign = id == MIPS_INS_DIV || id == MIPS_INS_DDIV;
+	const char *aop = mod? (sign? "~%": "%"): (sign? "~/": "/");
+	const char *dst = mod? "hi": "lo";
+	if (id == MIPS_INS_DDIV || id == MIPS_INS_DDIVU) {
+		r_strbuf_appendf (&op->esil, "%s,%s,%s,%s,=,", rt, rs, aop, dst);
+		return;
+	}
+	if (sign) {
+		r_strbuf_appendf (&op->esil, ES_W ("32,%s,~,32,%s,~,%s") ",%s,=", rt, rs, aop, dst);
+	} else {
+		r_strbuf_appendf (&op->esil, ES_W (ES_W ("%s") "," ES_W ("%s") ",%s") ",%s,=",
+			rt, rs, aop, dst);
+	}
+	es_sign_n_64 (as, op, dst, 32);
+}
+
 static inline void es_add_ck(RAnalOp *op, const char *a1, const char *a2, const char *re, int bit) {
 	ut64 mask = 1ULL << (bit-1);
 	r_strbuf_appendf (&op->esil,
-		"%d,0x%" PFMT64x ",%s,%s,^,&,>>,%d,0x%" PFMT64x ",%s,%s,+,&,>>,|,1,==,$z,?{,0x%"PFMT64x",1,TRAP,}{,%s,%s,+,%s,=,}",
-		bit-2, mask, a1, a2, bit-1, mask, a1, a2, op->addr, a1, a2, re);
+		"0x%" PFMT64x ",%s,%s,%s,+,^,%s,%s,%s,+,^,&,&,?{,0x%" PFMT64x ",1,TRAP,}{,%s,%s,+,%s,=,}",
+		mask, a1, a1, a2, a2, a1, a2, op->addr, a1, a2, re);
 }
 
 #define PROTECT_ZERO() \
@@ -167,6 +236,12 @@ static inline void es_add_ck(RAnalOp *op, const char *a1, const char *a2, const 
 #define ESIL_LOAD(size) \
 	PROTECT_ZERO () {\
 		r_strbuf_appendf (&op->esil, "%s,["size"],%s,=",\
+			ARG(1), REG(0));\
+	}
+
+#define ESIL_LOAD_SIGNED(size, sbits) \
+	PROTECT_ZERO () {\
+		r_strbuf_appendf (&op->esil, sbits",%s,["size"],~,%s,=",\
 			ARG(1), REG(0));\
 	}
 
@@ -283,10 +358,18 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 				ARG (0), ARG (1));
 			break;
 		case MIPS_INS_SW:
-		case MIPS_INS_SWL:
-		case MIPS_INS_SWR:
 			r_strbuf_appendf (&op->esil, "%s,%s,=[4]",
 				ARG (0), ARG (1));
+			break;
+		case MIPS_INS_SWL:
+		case MIPS_INS_SWR:
+		case MIPS_INS_SDL:
+		case MIPS_INS_SDR:
+			{
+				const bool wide = insn->id == MIPS_INS_SDL || insn->id == MIPS_INS_SDR;
+				const bool left = insn->id == MIPS_INS_SWL || insn->id == MIPS_INS_SDL;
+				mips_esil_unaligned (&op->esil, as->config, ARG (1), ARG (0), wide? 8: 4, left, true);
+			}
 			break;
 		case MIPS_INS_SH:
 			r_strbuf_appendf (&op->esil, "%s,%s,=[2]",
@@ -307,35 +390,201 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 		case MIPS_INS_CMPI:
 			r_strbuf_appendf (&op->esil, "%s,%s,==", ARG (1), ARG (0));
 			break;
+		case MIPS_INS_DSLL:
+		case MIPS_INS_DSLL32:
+		case MIPS_INS_DSLLV:
+		case MIPS_INS_DSRL:
+		case MIPS_INS_DSRL32:
+		case MIPS_INS_DSRLV:
 		case MIPS_INS_DSRA:
+		case MIPS_INS_DSRA32:
+		case MIPS_INS_DSRAV:
+		case MIPS_INS_DROTR:
+		case MIPS_INS_DROTR32:
+		case MIPS_INS_DROTRV:
+			{
+				const int id = insn->id;
+				const bool var = id == MIPS_INS_DSLLV || id == MIPS_INS_DSRLV
+					|| id == MIPS_INS_DSRAV || id == MIPS_INS_DROTRV;
+				const bool wide = id == MIPS_INS_DSLL32 || id == MIPS_INS_DSRL32
+					|| id == MIPS_INS_DSRA32 || id == MIPS_INS_DROTR32;
+				const char *rt = ARG (1);
+				const char *rd = ARG (0);
+				char cnt[sizeof (str[0]) + 8];
+				if (var) {
+					snprintf (cnt, sizeof (cnt), "0x3f,%s,&", ARG (2));
+				} else {
+					snprintf (cnt, sizeof (cnt), "%d", (int)IMM (2) + (wide? 32: 0));
+				}
+				if (id == MIPS_INS_DSRA || id == MIPS_INS_DSRA32 || id == MIPS_INS_DSRAV) {
+					es_dsra (op, cnt, rt, rd);
+				} else if (id == MIPS_INS_DROTR || id == MIPS_INS_DROTR32 || id == MIPS_INS_DROTRV) {
+					es_drotr (op, cnt, rt, rd);
+				} else {
+					const bool left = id == MIPS_INS_DSLL || id == MIPS_INS_DSLL32
+						|| id == MIPS_INS_DSLLV;
+					r_strbuf_appendf (&op->esil, "%s,%s,%s,%s,=",
+						cnt, rt, left? "<<": ">>", rd);
+				}
+			}
+			break;
+		case MIPS_INS_DIV:
+		case MIPS_INS_DIVU:
+		case MIPS_INS_DDIV:
+		case MIPS_INS_DDIVU:
+			{
+				const int first = OPCOUNT () == 3? 1: 0;
+				const char *rs = ARG (first);
+				const char *rt = ARG (first + 1);
+				es_div (as, op, insn->id, rs, rt, false);
+				es_div (as, op, insn->id, rs, rt, true);
+			}
+			break;
+		case MIPS_INS_DMULT:
+		case MIPS_INS_DMULTU:
+			// L* is unsigned: hi needs each sign out
+			r_strbuf_appendf (&op->esil, "%s,%s,L*,lo,=", ARG (0), ARG (1));
+			if (insn->id == MIPS_INS_DMULT) {
+				r_strbuf_appendf (&op->esil, ",63,%s,>>,%s,*,SWAP,-,63,%s,>>,%s,*,SWAP,-",
+					ARG (0), ARG (1), ARG (1), ARG (0));
+			}
+			r_strbuf_append (&op->esil, ",hi,=");
+			break;
+		case MIPS_INS_MADD:
+		case MIPS_INS_MADDU:
+		case MIPS_INS_MSUB:
+		case MIPS_INS_MSUBU:
+			// the dsp form names its own accumulator, which r2 has no register for
+			if (OPCOUNT () != 2) {
+				break;
+			}
+			// hi must be built before lo is overwritten
+			{
+				const int id = insn->id;
+				const char *aop = (id == MIPS_INS_MSUB || id == MIPS_INS_MSUBU)? "-": "+";
+				const char *ext = (id == MIPS_INS_MADDU || id == MIPS_INS_MSUBU)
+					? "0xffffffff,%s,&,0xffffffff,%s,&,*": "32,%s,~,32,%s,~,*";
+				char prod[80];
+				snprintf (prod, sizeof (prod), ext, ARG (0), ARG (1));
+				r_strbuf_appendf (&op->esil,
+					"32,%s,32,hi,<<,0xffffffff,lo,&,+,%s,>>,hi,=", prod, aop);
+				ES_SIGN32_64 ("hi");
+				r_strbuf_appendf (&op->esil,
+					"0xffffffff,%s,0xffffffff,lo,&,%s,&,lo,=", prod, aop);
+				ES_SIGN32_64 ("lo");
+			}
+			break;
+		case MIPS_INS_SEB:
+		case MIPS_INS_SEH:
+			r_strbuf_appendf (&op->esil, "%d,%s,~,%s,=",
+				(insn->id == MIPS_INS_SEB)? 8: 16, ARG (1), ARG (0));
+			break;
+		case MIPS_INS_CLZ:
+		case MIPS_INS_DCLZ:
+			r_strbuf_appendf (&op->esil, "%d,%s,CLZ,%s,=",
+				(insn->id == MIPS_INS_CLZ)? 32: 64, ARG (1), ARG (0));
+			break;
+		case MIPS_INS_CLO:
+		case MIPS_INS_DCLO:
+			r_strbuf_appendf (&op->esil, "%d,0xffffffffffffffff,%s,^,CLZ,%s,=",
+				(insn->id == MIPS_INS_CLO)? 32: 64, ARG (1), ARG (0));
+			break;
+		case MIPS_INS_WSBH:
 			r_strbuf_appendf (&op->esil,
-				"%s,%s,>>,31,%s,>>,?{,32,%s,32,-,0xffffffff,<<,0xffffffff,&,<<,}{,0,},|,%s,=",
-				ARG (2), ARG (1), ARG (1), ARG (2), ARG (0));
+				"8,0xff00ff00,%s,&,>>,8,0x00ff00ff,%s,&,<<,|,%s,=",
+				ARG (1), ARG (1), ARG (0));
+			ES_SIGN32_64 (ARG (0));
+			break;
+		case MIPS_INS_DSBH:
+			r_strbuf_appendf (&op->esil,
+				"8,0xff00ff00ff00ff00,%s,&,>>,8,0x00ff00ff00ff00ff,%s,&,<<,|,%s,=",
+				ARG (1), ARG (1), ARG (0));
+			break;
+		case MIPS_INS_DSHD:
+			r_strbuf_appendf (&op->esil,
+				"16,0xffff0000ffff0000,%s,&,>>,16,0x0000ffff0000ffff,%s,&,<<,|,%s,=,"
+				"32,%s,>>,32,0xffffffff,%s,&,<<,|,%s,=",
+				ARG (1), ARG (1), ARG (0), ARG (0), ARG (0), ARG (0));
+			break;
+		case MIPS_INS_EXT:
+		case MIPS_INS_DEXT:
+		case MIPS_INS_DEXTM:
+		case MIPS_INS_DEXTU:
+			{
+				const int pos = IMM (2) + ((insn->id == MIPS_INS_DEXTU)? 32: 0);
+				const int size = IMM (3) + ((insn->id == MIPS_INS_DEXTM)? 32: 0);
+				r_strbuf_appendf (&op->esil, "0x%"PFMT64x",%d,%s,>>,&,%s,=",
+					r_num_bitmask (size), pos, ARG (1), ARG (0));
+				if (insn->id == MIPS_INS_EXT) {
+					ES_SIGN32_64 (ARG (0));
+				}
+			}
+			break;
+		case MIPS_INS_INS:
+		case MIPS_INS_DINS:
+		case MIPS_INS_DINSM:
+		case MIPS_INS_DINSU:
+			{
+				const int pos = IMM (2) + ((insn->id == MIPS_INS_DINSU)? 32: 0);
+				const int size = IMM (3) + ((insn->id == MIPS_INS_DINSM)? 32: 0);
+				const bool word = insn->id == MIPS_INS_INS;
+				const ut64 mask = r_num_bitmask (size) << pos;
+				const ut64 keep = word? (~mask & UT32_MAX): ~mask;
+				r_strbuf_appendf (&op->esil, "0x%"PFMT64x",%s,&,0x%"PFMT64x",%d,%s,<<,&,|,%s,=",
+					keep, ARG (0), mask, pos, ARG (1), ARG (0));
+				if (word) {
+					ES_SIGN32_64 (ARG (0));
+				}
+			}
+			break;
+		case MIPS_INS_ROTR:
+		case MIPS_INS_ROTRV:
+			// a 32-bit rotate, masked back to a word
+			r_strbuf_appendf (&op->esil,
+				"0x1f,%s,&," ES_W ("%s") ",>>,0x1f,%s,&,32,-," ES_W ("%s")
+				",<<,0xffffffff,&,|,%s,=",
+				ARG (2), ARG (1), ARG (2), ARG (1), ARG (0));
+			ES_SIGN32_64 (ARG (0));
 			break;
 		case MIPS_INS_SHRAV:
 		case MIPS_INS_SHRAV_R:
 		case MIPS_INS_SHRA:
 		case MIPS_INS_SHRA_R:
 		case MIPS_INS_SRA:
-			r_strbuf_appendf (&op->esil,
-				"0xffffffff,%s,%s,>>,&,31,%s,>>,?{,%s,32,-,0xffffffff,<<,0xffffffff,&,}{,0,},|,%s,=",
-				ARG (2), ARG (1), ARG (1), ARG (2), ARG (0));
+			PROTECT_ZERO () {
+				r_strbuf_appendf (&op->esil,
+					"0xffffffff,%s,%s,>>,&,31,%s,>>,?{,%s,32,-,0xffffffff,<<,0xffffffff,&,}{,0,},|,%s,=",
+					ARG (2), ARG (1), ARG (1), ARG (2), ARG (0));
+				ES_SIGN32_64 (ARG (0));
+			}
 			break;
 		case MIPS_INS_SRAV:
 			// like SRA but the shift amount is rs & 0x1f
-			r_strbuf_appendf (&op->esil,
-				"0xffffffff,%s,0x1f,&,%s,>>,&,31,%s,>>,?{,%s,0x1f,&,32,-,0xffffffff,<<,0xffffffff,&,}{,0,},|,%s,=",
-				ARG (2), ARG (1), ARG (1), ARG (2), ARG (0));
+			PROTECT_ZERO () {
+				r_strbuf_appendf (&op->esil,
+					"0xffffffff,%s,0x1f,&,%s,>>,&,31,%s,>>,?{,%s,0x1f,&,32,-,0xffffffff,<<,0xffffffff,&,}{,0,},|,%s,=",
+					ARG (2), ARG (1), ARG (1), ARG (2), ARG (0));
+				ES_SIGN32_64 (ARG (0));
+			}
 			break;
 		case MIPS_INS_SHRL:
 			// suffix 'S' forces conditional flag to be updated
 		case MIPS_INS_SRLV:
 		case MIPS_INS_SRL:
-			r_strbuf_appendf (&op->esil, "%s,%s,>>,%s,=", ARG (2), ARG (1), ARG (0));
+			// srl shifts the zero-extended low word, not the whole register
+			PROTECT_ZERO () {
+				r_strbuf_appendf (&op->esil, "0x1f,%s,&," ES_W ("%s") ",>>,%s,=",
+					ARG (2), ARG (1), ARG (0));
+				ES_SIGN32_64 (ARG (0));
+			}
 			break;
 		case MIPS_INS_SLLV:
 		case MIPS_INS_SLL:
-			r_strbuf_appendf (&op->esil, "%s,%s,<<,%s,=", ARG (2), ARG (1), ARG (0));
+			PROTECT_ZERO () {
+				r_strbuf_appendf (&op->esil, "0x1f,%s,&,%s,<<,%s,=",
+					ARG (2), ARG (1), ARG (0));
+				ES_SIGN32_64 (ARG (0));
+			}
 			break;
 		case MIPS_INS_BALC:
 			// BALC address
@@ -426,6 +675,14 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 					addr, ARG (0), ARG (1));
 				break;
 		case MIPS_INS_BZ:
+#if CS_API_MAJOR >= 6
+		case MIPS_INS_BZ_B:
+		case MIPS_INS_BZ_H:
+		case MIPS_INS_BZ_W:
+		case MIPS_INS_BZ_V:
+#endif
+				es_msa_bz (op, insn, ARG (0), ARG (1));
+				break;
 		case MIPS_INS_BEQZ:
 				r_strbuf_appendf (&op->esil, ES_TRAP_DS ("0x%"PFMT64x) "%s,!,?{," ES_J_D ("%s") ",}",
 					addr, ARG (0), ARG (1));
@@ -555,12 +812,16 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 				PROTECT_ZERO () {
 					r_strbuf_appendf (&op->esil, "%s,%s,-,%s,=",
 						ARG (2), ARG (1), ARG (0));
+					if (insn->id == MIPS_INS_SUB || insn->id == MIPS_INS_SUBU) {
+						ES_SIGN32_64 (ARG (0));
+					}
 				}
 				break;
 			case MIPS_INS_NEG:
 			case MIPS_INS_NEGU:
-				r_strbuf_appendf (&op->esil, "%s,0,-,%s,=,",
+				r_strbuf_appendf (&op->esil, "%s,0,-,%s,=",
 					ARG (1), ARG (0));
+				ES_SIGN32_64 (ARG (0));
 				break;
 
 			/** signed -- sets overflow flag */
@@ -597,6 +858,9 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 							r_strbuf_appendf (&op->esil, "%s,%s,+,%s,=",
 								arg2, arg1, arg0);
 						}
+						if (insn->id == MIPS_INS_ADDU || insn->id == MIPS_INS_ADDIU) {
+							ES_SIGN32_64 (arg0);
+						}
 					}
 				}
 				break;
@@ -606,26 +870,39 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 				break;
 			case MIPS_INS_LUI:
 				r_strbuf_appendf (&op->esil, "0x%" PFMT64x "0000,%s,=", (ut64)IMM(1), ARG(0));
+				ES_SIGN32_64 (ARG (0));
 				break;
 			case MIPS_INS_LB:
 				op->sign = true;
-				ESIL_LOAD ("1");
+				ESIL_LOAD_SIGNED ("1", "8");
 				break;
 			case MIPS_INS_LBU:
-				//one of these is wrong
 				ESIL_LOAD ("1");
 				break;
 			case MIPS_INS_LW:
+			case MIPS_INS_LL:
+				// on mips64 the word is sign-extended; lwu is the other form
+				if (as->config->bits == 64) {
+					ESIL_LOAD_SIGNED ("4", "32");
+				} else {
+					ESIL_LOAD ("4");
+				}
+				break;
 			case MIPS_INS_LWC1:
 			case MIPS_INS_LWC2:
-			case MIPS_INS_LWL:
-			case MIPS_INS_LWR:
 			case MIPS_INS_LWU:
-			case MIPS_INS_LL:
 				ESIL_LOAD ("4");
 				break;
-
+			case MIPS_INS_LWL:
+			case MIPS_INS_LWR:
 			case MIPS_INS_LDL:
+			case MIPS_INS_LDR:
+				PROTECT_ZERO () {
+					const bool wide = insn->id == MIPS_INS_LDL || insn->id == MIPS_INS_LDR;
+					const bool left = insn->id == MIPS_INS_LWL || insn->id == MIPS_INS_LDL;
+					mips_esil_unaligned (&op->esil, as->config, ARG (1), REG (0), wide? 8: 4, left, false);
+				}
+				break;
 			case MIPS_INS_LDC1:
 			case MIPS_INS_LDC2:
 			case MIPS_INS_LLD:
@@ -633,10 +910,13 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 				ESIL_LOAD ("8");
 				break;
 
-			case MIPS_INS_LWX:
 			case MIPS_INS_LH:
-			case MIPS_INS_LHU:
 			case MIPS_INS_LHX:
+				op->sign = true;
+				ESIL_LOAD_SIGNED ("2", "16");
+				break;
+			case MIPS_INS_LWX:
+			case MIPS_INS_LHU:
 				ESIL_LOAD ("2");
 				break;
 
@@ -690,20 +970,17 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 				break;
 			case MIPS_INS_SLT:
 			case MIPS_INS_SLTI:
-				if (OPCOUNT () < 3) {
-					r_strbuf_appendf (&op->esil, "%s,%s,<,t,=", ARG(1), ARG(0));
-				} else {
-					r_strbuf_appendf (&op->esil, "%s,%s,<,%s,=", ARG(2), ARG(1), ARG(0));
-				}
-				break;
 			case MIPS_INS_SLTU:
 			case MIPS_INS_SLTIU:
-				if (OPCOUNT () < 3) {
-					r_strbuf_appendf (&op->esil, ES_W("%s")","ES_W("%s")",<,t,=",
-						ARG (1), ARG (0));
-				} else {
-					r_strbuf_appendf (&op->esil, ES_W("%s")","ES_W("%s")",<,%s,=",
-						ARG (2), ARG (1), ARG (0));
+				{
+					const bool two = OPCOUNT () < 3;
+					const bool sign = insn->id == MIPS_INS_SLT || insn->id == MIPS_INS_SLTI;
+					const char *rt = two? ARG (1): ARG (2);
+					const char *rs = two? ARG (0): ARG (1);
+					const char *rd = two? "t": ARG (0);
+					r_strbuf_appendf (&op->esil, sign? "%s,%s,<,%s,=":
+						(as->config->bits == 64)? ES_U("%s")","ES_U("%s")",<,%s,=":
+						ES_W("%s")","ES_W("%s")",<,%s,=", rt, rs, rd);
 				}
 				break;
 			case MIPS_INS_MUL:
@@ -718,9 +995,12 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 				ES_SIGN32_64 ("hi");
 				break;
 			case MIPS_INS_MULTU:
-				r_strbuf_appendf (&op->esil, ES_W("%s,%s,*")",lo,=", ARG (0), ARG (1));
+				// the low words are the operands: masking the product is not enough
+				r_strbuf_appendf (&op->esil, ES_W(ES_W("%s")","ES_W("%s")",*")",lo,=",
+					ARG (0), ARG (1));
 				ES_SIGN32_64 ("lo");
-				r_strbuf_appendf (&op->esil, ES_W("32,%s,%s,*,>>")",hi,=", ARG (0), ARG (1));
+				r_strbuf_appendf (&op->esil, "32,"ES_W("%s")","ES_W("%s")",*,>>,hi,=",
+					ARG (0), ARG (1));
 				ES_SIGN32_64 ("hi");
 				break;
 			case MIPS_INS_MFLO:
@@ -741,18 +1021,6 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 				r_strbuf_appendf (&op->esil, "%s,hi,=", REG (0));
 				ES_SIGN32_64 ("hi");
 				break;
-#if 0
-	// could not test div
-	case MIPS_INS_DIV:
-	case MIPS_INS_DIVU:
-	case MIPS_INS_DDIV:
-	case MIPS_INS_DDIVU:
-		PROTECT_ZERO () {
-			// 32 bit needs sign extend
-			r_strbuf_appendf (&op->esil, "%s,%s,/,lo,=,%s,%s,%%,hi,=", REG(1), REG(0), REG(1), REG(0));
-		}
-		break;
-#endif
 		default:
 			return -1;
 		}
@@ -889,6 +1157,11 @@ static int get_capstone_mode(RArchSession *as) {
 			mode |= CS_MODE_MIPS2;
 		}
 	}
+#if CS_API_MAJOR >= 6
+	if (!(mode & (CS_MODE_MICRO | CS_MODE_MIPS32R6 | CS_MODE_MIPS3 | CS_MODE_MIPS2))) {
+		mode |= (as->config->bits == 64)? CS_MODE_MIPS64R2: CS_MODE_MIPS32R2;
+	}
+#endif
 	mode |= (as->config->bits == 64)? CS_MODE_MIPS64: CS_MODE_MIPS32;
 	return mode;
 }
@@ -901,6 +1174,7 @@ typedef struct plugin_data_t {
 	CapstonePluginData cpd;
 	RRegItem reg;
 	char *cpu;
+	int bits;
 	ut64 t9_pre;
 	ut64 t9_adj;
 	bool bigendian;
@@ -921,6 +1195,7 @@ static bool init(RArchSession *as) {
 	pd->t9_adj = UT64_MAX;
 	pd->bigendian = R_ARCH_CONFIG_IS_BIG_ENDIAN (as->config);
 	pd->cpu = as->config->cpu? strdup (as->config->cpu): NULL;
+	pd->bits = as->config->bits;
 	if (!r_arch_cs_init (as, &pd->cpd.cs_handle)) {
 		R_LOG_ERROR ("Cannot initialize capstone");
 		R_FREE (as->data);
@@ -960,6 +1235,9 @@ static bool plugin_changed(RArchSession *as) {
 		return true;
 	}
 	if (R_ARCH_CONFIG_IS_BIG_ENDIAN (as->config) != cpd->bigendian) {
+		return true;
+	}
+	if (as->config->bits != cpd->bits) {
 		return true;
 	}
 	return strcmp (r_str_get (cpd->cpu), r_str_get (as->config->cpu)) != 0;
@@ -1005,6 +1283,19 @@ static void t9_invalidate(PluginData *pd, RAnalOp *op, cs_insn *insn) {
 	}
 }
 
+// decode cannot see register values, so a mask held in a register is trusted
+static RAnalStackOp and_sp_stackop(cs_insn *insn) {
+	if (OPCOUNT () != 3 || REGID (0) != MIPS_REG_SP) {
+		return R_ANAL_STACK_NULL;
+	}
+	const bool sp1 = REGID (1) == MIPS_REG_SP;
+	const bool sp2 = REGID (2) == MIPS_REG_SP;
+	if (sp1 == sp2) {
+		return sp1? R_ANAL_STACK_NOP: R_ANAL_STACK_NULL;
+	}
+	return REGID (sp1? 2: 1) == MIPS_REG_ZERO? R_ANAL_STACK_NULL: R_ANAL_STACK_ALIGN;
+}
+
 // target is the first immediate operand; reg-first forms (bgezal, bltzal, ...) keep it in op1, not op0
 static void set_jump_target(RAnalOp *op, cs_insn *insn) {
 	int i;
@@ -1015,6 +1306,42 @@ static void set_jump_target(RAnalOp *op, cs_insn *insn) {
 		}
 	}
 }
+
+#if CS_API_MAJOR >= 6
+static unsigned int mips_resolve_alias_id(const cs_insn *insn) {
+	// alias mnemonics that are also real instructions, alias_id is 0 for the rest
+	switch (insn->alias_id) {
+	case MIPS_INS_ALIAS_B: return MIPS_INS_B;
+	case MIPS_INS_ALIAS_BAL: return MIPS_INS_BAL;
+	case MIPS_INS_ALIAS_BEQZ: return MIPS_INS_BEQZ;
+	case MIPS_INS_ALIAS_BEQZC: return MIPS_INS_BEQZC;
+	case MIPS_INS_ALIAS_BNEZ: return MIPS_INS_BNEZ;
+	case MIPS_INS_ALIAS_BNEZC: return MIPS_INS_BNEZC;
+	case MIPS_INS_ALIAS_JALRC: return MIPS_INS_JALRC;
+	case MIPS_INS_ALIAS_JR: return MIPS_INS_JR;
+	case MIPS_INS_ALIAS_JRC: return MIPS_INS_JRC;
+	case MIPS_INS_ALIAS_LI: return MIPS_INS_LI;
+	case MIPS_INS_ALIAS_MOVE: return MIPS_INS_MOVE;
+	case MIPS_INS_ALIAS_NEG: return MIPS_INS_NEG;
+	case MIPS_INS_ALIAS_NEGU: return MIPS_INS_NEGU;
+	case MIPS_INS_ALIAS_NOP: return MIPS_INS_NOP;
+	case MIPS_INS_ALIAS_NOT: return MIPS_INS_NOT;
+	case MIPS_INS_ALIAS_SW: return MIPS_INS_SW;
+	}
+	return insn->id;
+}
+
+static bool mips_alias_omits_zero(unsigned int alias_id) {
+	switch (alias_id) {
+	case MIPS_INS_ALIAS_BEQZL:
+	case MIPS_INS_ALIAS_BNEZL:
+	case MIPS_INS_ALIAS_DNEG:
+	case MIPS_INS_ALIAS_DNEGU:
+		return true;
+	}
+	return false;
+}
+#endif
 
 static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	ut64 addr = op->addr;
@@ -1040,7 +1367,6 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	if (!pd || handle == 0) {
 		return false;
 	}
-	int opsize = -1;
 
 // XXX no arch->cpu ?!?! CS_MODE_MICRO, N64
 	op->addr = addr;
@@ -1052,12 +1378,12 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	bool ok = r_arch_cs_disasm_iter (handle, buf, len, addr, &csi);
 	cs_insn *insn = &csi.insn;
 	if (!ok || insn->size < 1) {
+		op->size = mips_archinfo (as, R_ARCH_INFO_INVOP_SIZE);
+		op->type = R_ANAL_OP_TYPE_ILL;
 		if (mask & R_ARCH_OP_MASK_DISASM) {
 			op->mnemonic = strdup ("invalid");
-			op->type = R_ANAL_OP_TYPE_ILL;
-			opsize = 4;
 		}
-		goto beach;
+		return true;
 	}
 	if (mask & R_ARCH_OP_MASK_DISASM) {
 		op->mnemonic = r_str_newf ("%s%s%s",
@@ -1071,8 +1397,18 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 			insn->id = MIPS_INS_INVALID;
 		}
 	}
+#if CS_API_MAJOR >= 6
+	insn->id = mips_resolve_alias_id (insn);
+	// no real insn id for these aliases: keep beql/bnel/dsub/dsubu and restore the omitted $zero
+	if (mips_alias_omits_zero (insn->alias_id) && OPCOUNT () == 2) {
+		OPERAND (2) = OPERAND (1);
+		OPERAND (1).type = MIPS_OP_REG;
+		OPERAND (1).reg = MIPS_REG_ZERO;
+		insn->detail->mips.op_count = 3;
+	}
+#endif
 	op->id = insn->id;
-	opsize = op->size = insn->size;
+	op->size = insn->size;
 	op->refptr = 0;
 	switch (insn->id) {
 	case MIPS_INS_INVALID:
@@ -1140,6 +1476,8 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	case MIPS_INS_SWL:
 	case MIPS_INS_SWR:
 	case MIPS_INS_SWXC1:
+	case MIPS_INS_SDL:
+	case MIPS_INS_SDR:
 		op->type = R_ANAL_OP_TYPE_STORE;
 		break;
 	case MIPS_INS_NOP:
@@ -1216,9 +1554,19 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		SET_VAL (op, 2);
 		op->sign = (insn->id == MIPS_INS_ADDI || insn->id == MIPS_INS_ADD);
 		op->type = R_ANAL_OP_TYPE_ADD;
-		if (REGID(0) == MIPS_REG_SP) {
+		if (OPCOUNT () == 3 && IS_SP (REGID (0)) && IS_SP (REGID (1)) && OPERAND (2).type == MIPS_OP_IMM) {
 			op->stackop = R_ANAL_STACK_INC;
 			op->stackptr = -IMM(2);
+		}
+		break;
+	case MIPS_INS_ADDIUSP:
+		op->stackop = R_ANAL_STACK_INC;
+		op->stackptr = -IMM (0);
+		break;
+	case MIPS_INS_ADDIUS5:
+		if (IS_SP (REGID (0))) {
+			op->stackop = R_ANAL_STACK_INC;
+			op->stackptr = -IMM (1);
 		}
 		break;
 	case MIPS_INS_SUB:
@@ -1237,6 +1585,18 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		op->sign = insn->id == MIPS_INS_SUB;
 		op->type = R_ANAL_OP_TYPE_SUB;
 		break;
+	case MIPS_INS_ROTR:
+	case MIPS_INS_ROTRV:
+	case MIPS_INS_DROTR:
+	case MIPS_INS_DROTR32:
+	case MIPS_INS_DROTRV:
+		op->type = R_ANAL_OP_TYPE_ROR;
+		SET_VAL (op, 2);
+		break;
+	case MIPS_INS_MADD:
+	case MIPS_INS_MADDU:
+	case MIPS_INS_MSUB:
+	case MIPS_INS_MSUBU:
 	case MIPS_INS_MULV:
 	case MIPS_INS_MULT:
 	case MIPS_INS_MULSA:
@@ -1252,12 +1612,11 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		op->type = R_ANAL_OP_TYPE_XOR;
 		break;
 	case MIPS_INS_AND:
+		op->stackop = and_sp_stackop (insn);
+		/* fallthrough */
 	case MIPS_INS_ANDI:
 		SET_VAL (op,2);
 		op->type = R_ANAL_OP_TYPE_AND;
-		if (REGID(0) == MIPS_REG_SP) {
-			op->stackop = R_ANAL_STACK_ALIGN;
-		}
 		break;
 	case MIPS_INS_NOT:
 		op->type = R_ANAL_OP_TYPE_NOT;
@@ -1285,6 +1644,12 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	case MIPS_INS_J:
 	case MIPS_INS_B:
 	case MIPS_INS_BZ:
+#if CS_API_MAJOR >= 6
+	case MIPS_INS_BZ_B:
+	case MIPS_INS_BZ_H:
+	case MIPS_INS_BZ_W:
+	case MIPS_INS_BZ_V:
+#endif
 	case MIPS_INS_BEQ:
 	case MIPS_INS_BEQC:
 	case MIPS_INS_BEQZ:
@@ -1370,17 +1735,26 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	case MIPS_INS_SHRA_R:
 	case MIPS_INS_SRA:
 	case MIPS_INS_SRAV:
+	case MIPS_INS_DSRA:
+	case MIPS_INS_DSRA32:
+	case MIPS_INS_DSRAV:
 		op->type = R_ANAL_OP_TYPE_SAR;
 		SET_VAL (op,2);
 		break;
 	case MIPS_INS_SHRL:
 	case MIPS_INS_SRLV:
 	case MIPS_INS_SRL:
+	case MIPS_INS_DSRL:
+	case MIPS_INS_DSRL32:
+	case MIPS_INS_DSRLV:
 		op->type = R_ANAL_OP_TYPE_SHR;
 		SET_VAL (op,2);
 		break;
 	case MIPS_INS_SLLV:
 	case MIPS_INS_SLL:
+	case MIPS_INS_DSLL:
+	case MIPS_INS_DSLL32:
+	case MIPS_INS_DSLLV:
 		op->type = R_ANAL_OP_TYPE_SHL;
 		SET_VAL (op,2);
 		break;
@@ -1388,7 +1762,6 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	if (stateful) {
 		t9_invalidate (pd, op, insn);
 	}
-beach:
 	set_opdir (op);
 	if (insn && mask & R_ARCH_OP_MASK_OPEX) {
 		opex (&op->opex, handle, insn);
@@ -1401,7 +1774,7 @@ beach:
 	if (mask & R_ARCH_OP_MASK_VAL) {
 		op_fillval (as, op, &handle, insn);
 	}
-	return opsize;
+	return true;
 }
 
 static char *get_reg_profile(RArchSession * as) {
@@ -1507,20 +1880,19 @@ static char *get_reg_profile(RArchSession * as) {
 		"gpr	t	.64	280	0\n";
 		break;
 	}
-	return p? strdup (p): NULL;
-}
-
-static int archinfo(RArchSession *as, ut32 q) {
-	if (q == R_ARCH_INFO_WODST) {
-		return 1;
+	RStrBuf profile;
+	r_strbuf_init (&profile);
+	r_strbuf_set (&profile, p);
+	const bool be = R_ARCH_CONFIG_IS_BIG_ENDIAN (as->config);
+	int i;
+	for (i = 0; i < 32; i++) {
+		r_strbuf_appendf (&profile,
+			"vec128@fpu\tw%d\t.128\t%d\t0\n"
+			"fpu\tw%dl\t.64\t%d\t0\n"
+			"fpu\tw%dh\t.64\t%d\t0\n",
+			i, i * 16, i, i * 16 + (be? 8: 0), i, i * 16 + (be? 0: 8));
 	}
-	if (q == R_ARCH_INFO_CODE_ALIGN || q == R_ARCH_INFO_MINOP_SIZE) {
-		const char *cpu = as->config->cpu;
-		if (cpu && !strcmp (cpu, "micro")) {
-			return 2; // (anal->bits == 16) ? 2: 4;
-		}
-	}
-	return 4;
+	return r_strbuf_drain_nofree (&profile);
 }
 
 static char *mnemonics(RArchSession *as, int id, bool json) {
@@ -1539,7 +1911,12 @@ static bool encode(RArchSession *as, RAnalOp *op, RArchEncodeMask mask) {
 	ut8 buf[4] = {0};
 	int ret = mips_assemble (op->mnemonic, op->addr, buf);
 	if (ret < 1) {
-		return false;
+		if (!(mask & R_ARCH_ENCODE_MASK_SIZING)) {
+			return false;
+		}
+		// a label defined further down is not known yet while labels are
+		// sized, and every instruction takes 4 bytes
+		ret = 4;
 	}
 	if (R_ARCH_CONFIG_IS_BIG_ENDIAN (as->config)) {
 		ut8 tmp = buf[0];
@@ -1565,7 +1942,7 @@ const RArchPlugin r_arch_plugin_mips_cs = {
 	.arch = "mips",
 	.cpus = "mips32/64,mips1,mips2,mips3,mips4,mips5,mips32,mips32r2,mips64,mips64r2,micro,r6,v3,v2",
 	.regs = get_reg_profile,
-	.info = archinfo,
+	.info = mips_archinfo,
 	.preludes = preludes,
 	.bits = R_SYS_BITS_PACK3 (16, 32, 64),
 	.endian = R_SYS_ENDIAN_LITTLE | R_SYS_ENDIAN_BIG,

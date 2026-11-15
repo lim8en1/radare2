@@ -40,6 +40,7 @@ static int __cl_cat(RFSRoot *root, RFSFile *file, const char *path);
 static Routes routes[] = {
 	{ "/cfg", &__cfg, &__cfg_cat, &__cfg_write },
 	{ "/cl", &__cl, &__cl_cat, NULL },
+	{ "/cu", &__cl, &__cl_cat, NULL },
 	{ "/flags", &__flags, &__flags_cat, NULL},
 	{ "/version", NULL, &__version, NULL},
 	{ "/seek", NULL, &__seek_cat, &__seek_write },
@@ -91,7 +92,7 @@ static RList *fscmd(RFSRoot *root, const char *cmd, int type) {
 	R_RETURN_VAL_IF_FAIL (root, NULL);
 	char *res = root->cob.cmdStr (root->cob.core, cmd);
 	if (res) {
-		RList *list = r_list_newf (free);
+		RList *list = r_list_newf ((RListFree)r_fs_file_free);
 		if (!list) {
 			free (res);
 			return NULL;
@@ -114,40 +115,14 @@ static char *cl_normalize_vpath(const char *path) {
 	if (R_STR_ISEMPTY (path)) {
 		return NULL;
 	}
-	char *dup = strdup (path);
+	char *dup = r_str_newf ("/%s", path);
 	if (!dup) {
 		return NULL;
 	}
 	r_str_replace_char (dup, '\\', '/');
-	RStrBuf *sb = r_strbuf_new ("");
-	if (!sb) {
-		free (dup);
-		return NULL;
-	}
-	char *p = dup;
-	while (*p) {
-		while (*p == '/') {
-			p++;
-		}
-		char *seg = p;
-		while (*p && *p != '/') {
-			p++;
-		}
-		char ch = *p;
-		*p = 0;
-		if (*seg && strcmp (seg, ".") && strcmp (seg, "..")) {
-			if (r_strbuf_length (sb) > 0) {
-				r_strbuf_append (sb, "/");
-			}
-			r_strbuf_append (sb, seg);
-		}
-		if (!ch) {
-			break;
-		}
-		p++;
-	}
+	r_str_trim_path (dup);
+	char *res = strdup (dup + 1);
 	free (dup);
-	char *res = r_strbuf_drain (sb);
 	if (R_STR_ISEMPTY (res)) {
 		free (res);
 		return NULL;
@@ -155,9 +130,9 @@ static char *cl_normalize_vpath(const char *path) {
 	return res;
 }
 
-static RList *cl_load(RFSRoot *root) {
+static RList *cl_load(RFSRoot *root, bool units) {
 	R_RETURN_VAL_IF_FAIL (root, NULL);
-	char *res = root->cob.cmdStr (root->cob.core, "CLj");
+	char *res = root->cob.cmdStr (root->cob.core, units? "CLuj": "CLj");
 	if (!res) {
 		return NULL;
 	}
@@ -175,10 +150,10 @@ static RList *cl_load(RFSRoot *root) {
 	}
 	RJson *child;
 	for (child = json->children.first; child; child = child->next) {
-		if (child->type != R_JSON_OBJECT) {
+		if (child->type != (units? R_JSON_STRING: R_JSON_OBJECT)) {
 			continue;
 		}
-		const char *file = r_json_get_str (child, "file");
+		const char *file = units? child->str_value: r_json_get_str (child, "file");
 		char *vpath = cl_normalize_vpath (file);
 		if (!vpath) {
 			continue;
@@ -186,8 +161,10 @@ static RList *cl_load(RFSRoot *root) {
 		R2ClLine *line = R_NEW0 (R2ClLine);
 		line->file = strdup (file);
 		line->vpath = vpath;
-		line->addr = (ut64)r_json_get_num (child, "addr");
-		line->line = (int)r_json_get_num (child, "line");
+		if (!units) {
+			line->addr = (ut64)r_json_get_num (child, "addr");
+			line->line = (int)r_json_get_num (child, "line");
+		}
 		r_list_append (lines, line);
 	}
 	r_json_free (json);
@@ -196,13 +173,18 @@ static RList *cl_load(RFSRoot *root) {
 }
 
 static char *cl_path_vpath(const char *path) {
-	if (!strcmp (path, "/cl")) {
+	if (!strcmp (path, "/cl") || !strcmp (path, "/cu")) {
 		return strdup ("");
 	}
-	if (!strncmp (path, "/cl/", 4)) {
+	if (!strncmp (path, "/cl/", 4) || !strncmp (path, "/cu/", 4)) {
 		return cl_normalize_vpath (path + 4);
 	}
 	return NULL;
+}
+
+static bool route_matches(const char *path, const char *route) {
+	size_t length = strlen (route);
+	return !strncmp (path, route, length) && (!path[length] || path[length] == '/');
 }
 
 static RFSFile* fs_r2_open(RFSRoot *root, const char *path, bool create) {
@@ -210,9 +192,12 @@ static RFSFile* fs_r2_open(RFSRoot *root, const char *path, bool create) {
 	int i;
 	for (i = 0; routes[i].path; i++) {
 		const char *cwd = routes[i].path;
-		if (routes[i].cat && !strncmp (path, cwd, strlen (cwd))) {
+		if (routes[i].cat && route_matches (path, cwd)) {
 			RFSFile* file = r_fs_file_new (root, path);
-			routes[i].cat (root, file, path);
+			if (routes[i].cat (root, file, path) < 0) {
+				r_fs_file_free (file);
+				return NULL;
+			}
 			return file;
 		}
 	}
@@ -273,10 +258,9 @@ static int __flags_cat(RFSRoot *root, RFSFile *file, const char *path) {
 	} else {
 		last = path;
 	}
-	char *res = root->cob.cmdStrF (root->cob.core, "?v %s", last);
+	char *res = r_str_newf ("0x%"PFMT64x"\n", root->cob.numGet (root->cob.core, last));
 	file->ptr = NULL;
 	file->data = (ut8*)res;
-	file->p = root->p;
 	file->size = strlen (res);
 	return file->size;
 }
@@ -284,7 +268,8 @@ static int __flags_cat(RFSRoot *root, RFSFile *file, const char *path) {
 static int __bsize_write(RFSFile *file, ut64 addr, const ut8 *data, int len) {
 	R_RETURN_VAL_IF_FAIL (file, -1);
 	void *core = file->root->cob.core;
-	char *res = file->root->cob.cmdStrF (core, "b %s", data);
+	// raw calls keep the data from being parsed as commands
+	char *res = file->root->cob.cmdStrF (core, "'b %s", data);
 	free (res);
 	return len;
 }
@@ -302,7 +287,7 @@ static int __bsize_cat(RFSRoot *root, RFSFile *file, const char *path) {
 static int __seek_write(RFSFile *file, ut64 addr, const ut8 *data, int len) {
 	R_RETURN_VAL_IF_FAIL (file, -1);
 	void *core = file->root->cob.core;
-	char *res = file->root->cob.cmdStrF (core, "s %s", data);
+	char *res = file->root->cob.cmdStrF (core, "'s %s", data);
 	free (res);
 	return len;
 }
@@ -319,13 +304,14 @@ static int __seek_cat(RFSRoot *root, RFSFile *file, const char *path) {
 
 static int __cfg_write(RFSFile *file, ut64 addr, const ut8 *data, int len) {
 	R_RETURN_VAL_IF_FAIL (file, -1);
-	const char *a = file->name;
-	void *core = file->root->cob.core;
-	char *prefix = strdup (file->path + strlen ("/cfg/"));
-	char *res = file->root->cob.cmdStrF (core, "e %s.%s=%s", prefix, a, data);
-	free (prefix);
-	free (res);
-	return len;
+	RCoreBind *cob = &file->root->cob;
+	char *key = r_str_newf ("%s.%s", file->path + strlen ("/cfg/"), file->name);
+	char *value = r_str_ndup ((const char *)data, len);
+	r_str_trim (value);
+	const bool ok = cob->cfgSet (cob->core, key, value);
+	free (key);
+	free (value);
+	return ok? len: -1;
 }
 
 static int __cfg_cat(RFSRoot *root, RFSFile *file, const char *path) {
@@ -333,12 +319,16 @@ static int __cfg_cat(RFSRoot *root, RFSFile *file, const char *path) {
 	if (strlen (path) < 6) {
 		return -1;
 	}
-	char *a = strdup (path + 5);
-	r_str_replace_char (a, '/', '.');
-	char *res = root->cob.cmdStrF (root->cob.core, "e %s", a);
+	char *key = strdup (path + 5);
+	r_str_replace_char (key, '/', '.');
+	const char *value = root->cob.cfgGet (root->cob.core, key);
+	free (key);
+	if (!value) {
+		return -1;
+	}
+	char *res = r_str_newf ("%s\n", value);
 	file->ptr = NULL;
 	file->data = (ut8*)res;
-	file->p = root->p;
 	file->size = strlen (res);
 	return file->size;
 }
@@ -349,11 +339,13 @@ static RList *__flags(RFSRoot *root, const char *path) {
 	if (!strncmp (path, "/flags/", 7)) {
 		prefix = path + 7;
 	}
-	char *cmd = prefix
-		? r_str_newf ("fq@F:%s", prefix)
-		: strdup ("fsq");
-	RList *res = fscmd (root, cmd, prefix? 'f': 'd');
-	free (cmd);
+	if (!prefix) {
+		return fscmd (root, "fsq", 'd');
+	}
+	// same as "fq@F:prefix" without parsing the path as part of the command
+	root->cob.cmdf (root->cob.core, "'fs+%s", prefix);
+	RList *res = fscmd (root, "fq", 'f');
+	root->cob.cmd (root->cob.core, "fs-");
 	return res;
 }
 
@@ -364,12 +356,12 @@ static RList *__cfg(RFSRoot *root, const char *path) {
 		prefix = path + 5;
 	}
 	char *cmd = prefix
-		? r_str_newf ("es %s", prefix)
+		? r_str_newf ("'es %s", prefix)
 		: strdup ("es");
 	char *res = root->cob.cmdStr (root->cob.core, cmd);
 	free (cmd);
 	if (res) {
-		RList *list = r_list_new ();
+		RList *list = r_list_newf ((RListFree)r_fs_file_free);
 		if (!list) {
 			free (res);
 			return NULL;
@@ -395,7 +387,7 @@ static RList *__cl(RFSRoot *root, const char *path) {
 	if (!cwd) {
 		return NULL;
 	}
-	RList *lines = cl_load (root);
+	RList *lines = cl_load (root, r_str_startswith (path, "/cu"));
 	RList *list = r_list_newf ((RListFree)r_fs_file_free);
 	if (lines && list) {
 		const size_t cwd_len = strlen (cwd);
@@ -417,6 +409,10 @@ static RList *__cl(RFSRoot *root, const char *path) {
 			free (name);
 		}
 	}
+	if (*cwd && r_list_empty (list)) {
+		r_list_free (list);
+		list = NULL;
+	}
 	r_list_free (lines);
 	free (cwd);
 	return list;
@@ -429,7 +425,8 @@ static int __cl_cat(RFSRoot *root, RFSFile *file, const char *path) {
 		free (vpath);
 		return -1;
 	}
-	RList *lines = cl_load (root);
+	bool units = r_str_startswith (path, "/cu");
+	RList *lines = cl_load (root, units);
 	RStrBuf *sb = r_strbuf_new ("");
 	if (!lines || !sb) {
 		r_list_free (lines);
@@ -441,6 +438,10 @@ static int __cl_cat(RFSRoot *root, RFSFile *file, const char *path) {
 	R2ClLine *line;
 	r_list_foreach (lines, iter, line) {
 		if (strcmp (line->vpath, vpath)) {
+			continue;
+		}
+		if (units) {
+			r_strbuf_appendf (sb, "%s\n", line->file);
 			continue;
 		}
 		char *row = line->line > 0? r_file_slurp_line (line->file, line->line, 0): NULL;
@@ -465,7 +466,7 @@ static int __cl_cat(RFSRoot *root, RFSFile *file, const char *path) {
 
 static RList *__root(RFSRoot *root, const char *path) {
 	R_RETURN_VAL_IF_FAIL (root, NULL);
-	RList *list = r_list_newf (NULL);
+	RList *list = r_list_newf ((RListFree)r_fs_file_free);
 	if (!list) {
 		return NULL;
 	}
@@ -481,7 +482,7 @@ static RList *fs_r2_dir(RFSRoot *root, const char *path, int view /*ignored*/) {
 	R_RETURN_VAL_IF_FAIL (root, NULL);
 	size_t i;
 	for (i = 0; routes[i].path; i++) {
-		if (routes[i].dir && !strncmp (path, routes[i].path, strlen (routes[i].path))) {
+		if (routes[i].dir && route_matches (path, routes[i].path)) {
 			return routes[i].dir (root, path);
 		}
 	}

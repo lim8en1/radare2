@@ -3,7 +3,8 @@
 #define R_LOG_ORIGIN "java.class"
 
 #include <math.h>
-#include "class.h"
+#include <r_java/class.h>
+#include <r_java/descriptor.h>
 
 static inline RBinName *bn_new(const char *name) {
 	R_RETURN_VAL_IF_FAIL (name, NULL);
@@ -45,6 +46,7 @@ static void bsymbol_fini(RBinSymbol *sym) {
 		free (sym->libname);
 		free (sym->classname);
 		free (sym->rtype);
+		free (sym->attr.ns);
 	}
 }
 
@@ -54,6 +56,7 @@ static void bfield_fini(RBinField *field) {
 		bn_free (field->type);
 		free (field->comment);
 		free (field->format);
+		free (field->attr.ns);
 	}
 }
 
@@ -95,20 +98,18 @@ static void bimport_free(void *p) {
 
 // Maximum recursion depth when resolving constant pool references
 #define MAX_CPITEMS 16
+#define MAX_EV_DEPTH 64
+// Code and Record attributes nest attribute tables, valid class files use at most 2 levels
+#define MAX_ATTR_DEPTH 8
 
 static const ut16 R_BIN_JAVA_ELEMENT_VALUE_METAS_SZ = 14;
 static RBinJavaMetaInfo R_BIN_JAVA_NULL_TYPE_METAS = { 0 };
 static RBinJavaCPTypeObj R_BIN_JAVA_NULL_TYPE = { .metas = &R_BIN_JAVA_NULL_TYPE_METAS };
 static const ut8 R_BIN_JAVA_CP_METAS_SZ = R_BIN_JAVA_CP_PACKAGE + 1;
 
-static char *r_bin_java_unmangle_method(const char *flags, const char *name, const char *params, const char *r_value);
-static int r_bin_java_is_fm_type_private(RBinJavaField *fm_type);
-static int r_bin_java_is_fm_type_protected(RBinJavaField *fm_type);
 static RBinSymbol *r_bin_java_create_new_symbol_from_ref(RBinJavaObj *bin, RBinJavaCPTypeObj *obj, ut64 baddr);
-static void r_bin_java_enum_class_fields(RBinJavaObj *bin, ut16 class_idx, RVecRBinField *out);
-static void r_bin_java_enum_class_methods(RBinJavaObj *bin, ut16 class_idx, RVecRBinSymbol *out);
-static int r_bin_java_extract_reference_name(const char *input_str, char **ref_str, ut8 array_cnt);
-static RList *r_bin_java_extract_type_values(const char *arg_str);
+static void r_bin_java_enum_class_fields(RBinJavaObj *bin, RVecRBinField *out);
+static void r_bin_java_enum_class_methods(RBinJavaObj *bin, RVecRBinSymbol *out);
 static RBinJavaCPTypeObj *r_bin_java_find_cp_name_and_type_info(RBinJavaObj *bin, ut16 name_idx, ut16 descriptor_idx);
 static RBinJavaCPTypeObj *r_bin_java_find_cp_ref_info(RBinJavaObj *bin, ut16 name_and_type_idx);
 static RBinJavaCPTypeObj *r_bin_java_find_cp_ref_info_from_name_and_type(RBinJavaObj *bin, ut16 name_idx, ut16 descriptor_idx);
@@ -116,26 +117,26 @@ static ut64 r_bin_java_find_method_offset(RBinJavaObj *bin, const char *method_n
 static ut8 *r_bin_java_get_attr_buf(RBinJavaObj *bin, ut64 sz, const ut64 offset, const ut8 *buf, const ut64 len);
 static void r_bin_java_get_class_info_json(RBinJavaObj *bin, PJ *pj);
 static char *r_bin_java_get_desc_from_bin_cp_list(RBinJavaObj *bin, ut64 idx);
-static char *r_bin_java_get_desc_from_cp_item_list(RList *cp_list, ut64 idx);
+static char *r_bin_java_get_desc_from_cp_item_list(RBinJavaObj *bin, ut64 idx);
 static void r_bin_java_get_field_json_definition(RBinJavaObj *bin, RBinJavaField *fm_type, PJ *pj);
 static void r_bin_java_get_field_json_definitions(RBinJavaObj *bin, PJ *pj);
 static void r_bin_java_get_fm_type_definition_json(RBinJavaObj *bin, RBinJavaField *fm_type, PJ *pj, bool is_method);
 static void r_bin_java_get_import_json_definitions(RBinJavaObj *bin, PJ *pj);
 static char *r_bin_java_get_item_desc_from_bin_cp_list(RBinJavaObj *bin, RBinJavaCPTypeObj *obj);
-static char *r_bin_java_get_item_desc_from_cp_item_list(RList *cp_list, RBinJavaCPTypeObj *obj, int depth);
+static char *r_bin_java_get_item_desc_from_cp_item_list(RBinJavaObj *bin, RBinJavaCPTypeObj *obj, int depth);
 static char *r_bin_java_get_item_name_from_bin_cp_list(RBinJavaObj *bin, RBinJavaCPTypeObj *obj);
-static char *r_bin_java_get_item_name_from_cp_item_list(RList *cp_list, RBinJavaCPTypeObj *obj, int depth);
+static char *r_bin_java_get_item_name_from_cp_item_list(RBinJavaObj *bin, RBinJavaCPTypeObj *obj, int depth);
 static RBinJavaAttrInfo *r_bin_java_get_method_code_attribute(const RBinJavaField *method);
 static ut64 r_bin_java_get_method_code_offset(RBinJavaField *fm_type);
 static ut64 r_bin_java_get_method_code_size(RBinJavaField *fm_type);
 static void r_bin_java_get_method_json_definition(RBinJavaObj *bin, RBinJavaField *fm_type, PJ *pj);
 static void r_bin_java_get_method_json_definitions(RBinJavaObj *bin, PJ *pj);
 static char *r_bin_java_get_name_from_bin_cp_list(RBinJavaObj *bin, ut64 idx);
-static char *r_bin_java_get_name_from_cp_item_list(RList *cp_list, ut64 idx);
+static char *r_bin_java_get_name_from_cp_item_list(RBinJavaObj *bin, ut64 idx);
 static char *r_bin_java_get_utf8_from_bin_cp_list(RBinJavaObj *bin, ut64 idx);
-static char *r_bin_java_get_utf8_from_cp_item_list(RList *cp_list, ut64 idx);
+static char *r_bin_java_get_utf8_from_cp_item_list(RBinJavaObj *bin, ut64 idx);
 static ut32 r_bin_java_get_utf8_len_from_bin_cp_list(RBinJavaObj *bin, ut64 idx);
-static ut32 r_bin_java_get_utf8_len_from_cp_item_list(RList *cp_list, ut64 idx);
+static ut32 r_bin_java_get_utf8_len_from_cp_item_list(RBinJavaObj *bin, ut64 idx);
 static ut64 r_bin_java_parse_attrs(RBinJavaObj *bin, const ut64 offset, const ut8 *buf, const ut64 len);
 static ut64 r_bin_java_parse_cp_pool(RBinJavaObj *bin, const ut64 offset, const ut8 *buf, const ut64 len);
 static ut64 r_bin_java_parse_fields(RBinJavaObj *bin, const ut64 offset, const ut8 *buf, const ut64 len);
@@ -159,16 +160,15 @@ static char *r_bin_java_print_unknown_cp_stringify(RBinJavaCPTypeObj *obj);
 static char *r_bin_java_print_utf8_cp_stringify(RBinJavaCPTypeObj *obj);
 static char *r_bin_java_resolve(RBinJavaObj *BIN_OBJ, int idx, ut8 spacy);
 static void r_bin_java_set_imports(RBinJavaObj *bin);
-static char *r_bin_java_unmangle(const char *flags, const char *name, const char *descriptor);
+static char *r_bin_java_unmangle(ut32 flags, const char *name, const char *descriptor, RJavaMemberKind kind);
 
 R_API int r_bin_java_new_bin(RBinJavaObj *bin, ut64 loadaddr, Sdb *kv, const ut8 *buf, ut64 len);
-static int extract_type_value(const char *arg_str, char **output);
 static ut8 *r_bin_java_cp_get_4bytes(ut8 tag, ut32 *out_sz, const ut8 *buf, const ut64 len);
 static ut8 *r_bin_java_cp_get_8bytes(ut8 tag, ut32 *out_sz, const ut8 *buf, const ut64 len);
 static ut8 *r_bin_java_cp_get_utf8(ut8 tag, ut32 *out_sz, const ut8 *buf, const ut64 len);
 
 R_API RBinJavaCPTypeObj *r_bin_java_get_item_from_bin_cp_list(RBinJavaObj *bin, ut64 idx);
-static RBinJavaCPTypeObj *r_bin_java_get_item_from_cp_item_list(RList *cp_list, ut64 idx);
+static RBinJavaCPTypeObj *r_bin_java_get_item_from_cp_item_list(RBinJavaObj *bin, ut64 idx);
 // Internal CP allocation functions - used only via callback table
 static RBinJavaCPTypeObj *class_cp_new(RBinJavaObj *bin, ut8 *buffer, ut64 offset);
 static RBinJavaCPTypeObj *fieldref_cp_new(RBinJavaObj *bin, ut8 *buffer, ut64 offset);
@@ -237,9 +237,9 @@ static void r_bin_java_print_stack_map_frame_summary(RBinJavaStackMapFrame *obj)
 static void r_bin_java_print_verification_info_summary(RBinJavaVerificationObj *obj);
 static RBinJavaStackMapFrame *r_bin_java_build_stack_frame_from_local_variable_table(RBinJavaObj *bin, RBinJavaAttrInfo *attr);
 static RBinJavaStackMapFrame *r_bin_java_stack_map_frame_new(ut8 *buffer, ut64 sz, RBinJavaStackMapFrame *p_frame, ut64 buf_offset);
-static RBinJavaElementValue *r_bin_java_element_value_new(RBinJavaObj *bin, ut8 *buffer, ut64 sz, ut64 buf_offset);
+static RBinJavaElementValue *r_bin_java_element_value_new(RBinJavaObj *bin, ut8 *buffer, ut64 sz, ut64 buf_offset, int depth);
 static RBinJavaAnnotation *r_bin_java_annotation_new(RBinJavaObj *bin, ut8 *buffer, ut64 sz, ut64 buf_offset);
-static RBinJavaElementValuePair *r_bin_java_element_pair_new(RBinJavaObj *bin, ut8 *buffer, ut64 sz, ut64 buf_offset);
+static RBinJavaElementValuePair *r_bin_java_element_pair_new(RBinJavaObj *bin, ut8 *buffer, ut64 sz, ut64 buf_offset, int depth);
 static RBinJavaBootStrapMethod *r_bin_java_bootstrap_method_new(RBinJavaObj *bin, ut8 *buffer, ut64 sz, ut64 buf_offset);
 static RBinJavaAnnotationsArray *r_bin_java_annotation_array_new(RBinJavaObj *bin, ut8 *buffer, ut64 sz, ut64 buf_offset);
 static RBinJavaElementValueMetas *r_bin_java_get_ev_meta_from_tag(ut8 tag);
@@ -397,35 +397,19 @@ static RList *r_bin_java_find_cp_const_by_val_int(RBinJavaObj *bin_obj, const ut
 static RList *r_bin_java_find_cp_const_by_val_long(RBinJavaObj *bin_obj, const ut8 *bytes, ut32 len);
 static RList *r_bin_java_find_cp_const_by_val_utf8(RBinJavaObj *bin_obj, const ut8 *bytes, ut32 len);
 
-static bool char_must_be_escaped(ut8 c) {
-	switch (c) {
-	case 0x7f:
-	case 0x81:
-	case 0x8f:
-	case 0x90:
-	case 0x9d:
-	case 0xa0:
-	case 0xad:
-		return true;
-	default:
-		if (c < 0x20) {
-			return true;
+// keep printable utf-8 as is, escape control characters, invalid bytes and raw NULs
+static char *convert_string(const ut8 *bytes, ut32 len) {
+	RStrBuf *sb = r_strbuf_new (NULL);
+	const ut8 *end = bytes + len; // bytes[len] is always NUL
+	while (bytes < end) {
+		char *s = r_str_escape_utf8_keep_printable ((const char *)bytes, false, false);
+		r_strbuf_append (sb, s);
+		free (s);
+		bytes += strlen ((const char *)bytes);
+		if (bytes < end) {
+			r_strbuf_append (sb, "\\x00");
+			bytes++;
 		}
-		return false;
-	}
-}
-
-static char *convert_string(const char *bytes, ut32 len) {
-	RStrBuf *sb = r_strbuf_new ("");
-	ut32 idx = 0;
-	// 4x is the increase from byte to \xHH where HH represents hexed byte
-	while (idx < len) {
-		if (char_must_be_escaped (bytes[idx])) {
-			r_strbuf_appendf (sb, "\\x%02x", bytes[idx]);
-		} else {
-			r_strbuf_appendf (sb, "%c", bytes[idx]);
-		}
-		idx++;
 	}
 	return r_strbuf_drain (sb);
 }
@@ -505,6 +489,10 @@ static RBinJavaRefMetas R_BIN_JAVA_REF_METAS[] = {
 	{ "NewInvokeSpecial", R_BIN_JAVA_REF_NEWINVOKESPECIAL },
 	{ "InvokeInterface", R_BIN_JAVA_REF_INVOKEINTERFACE }
 };
+
+static const char *ref_kind_name(ut8 kind) {
+	return R_BIN_JAVA_REF_METAS[kind < R_ARRAY_SIZE (R_BIN_JAVA_REF_METAS)? kind: 0].name;
+}
 
 static RBinJavaElementValueMetas R_BIN_JAVA_ELEMENT_VALUE_METAS[] = {
 	{ "Byte", R_BIN_JAVA_EV_TAG_BYTE, NULL },
@@ -646,6 +634,7 @@ static void r_bin_java_reset_bin_info(RBinJavaObj *bin) {
 	r_list_free (bin->fields_list);
 	r_list_free (bin->attrs_list);
 	r_list_free (bin->cp_list);
+	RVecJavaCPObj_clear (&bin->cp_items);
 	r_list_free (bin->interfaces_list);
 	r_str_constpool_fini (&bin->constpool);
 	r_str_constpool_init (&bin->constpool);
@@ -659,84 +648,14 @@ static void r_bin_java_reset_bin_info(RBinJavaObj *bin) {
 	bin->interfaces_list = r_list_newf (r_bin_java_interface_free);
 }
 
-static char *r_bin_java_unmangle_method(const char *flags, const char *name, const char *params, const char *r_value) {
-	RList *the_list = params? r_bin_java_extract_type_values (params): r_list_new ();
-	RListIter *iter = NULL;
-	// second case removes leading space if no flags are given
-	char *str = NULL, *rval = NULL;
-	if (!extract_type_value (r_value, &rval)) {
-		r_list_free (the_list);
+static char *r_bin_java_unmangle(ut32 flags, const char *name, const char *descriptor, RJavaMemberKind kind) {
+	RJavaMember *member = r_java_member_parse (NULL, name, descriptor, kind, flags);
+	if (!member) {
 		return NULL;
 	}
-	if (!rval) {
-		rval = strdup ("UNKNOWN");
-	}
-	char *fval = strdup (r_str_get (flags));
-	RStrBuf *sb = r_strbuf_new ("");
-	r_list_foreach (the_list, iter, str) {
-		const char *comma = iter->p? ", ": "";
-		r_strbuf_appendf (sb, "%s%s", comma, str);
-	}
-	char *pval = r_strbuf_drain (sb);
-	char *prototype = r_str_newf ("%s%s%s %s (%s)", fval, *fval? " ": "", rval, name, pval);
-	free (fval);
-	free (rval);
-	free (pval);
-	r_list_free (the_list);
-	return prototype;
-}
-
-// TODO: we have demangle_java () already why this dupe
-static char *r_bin_java_unmangle(const char *flags, const char *name, const char *descriptor) {
-	ut32 l_paren_pos = -1, r_paren_pos = -1;
-	char *result = NULL;
-	ut32 desc_len = descriptor? strlen (descriptor): 0;
-	ut32 name_len = name? strlen (name): 0;
-	ut32 flags_len = flags? strlen (flags): 0;
-	ut32 i = 0;
-	if (desc_len == 0 || name == 0) {
-		return NULL;
-	}
-	for (i = 0; i < desc_len; i++) {
-		if (descriptor[i] == '(') {
-			l_paren_pos = i;
-		} else if (l_paren_pos != (ut32)-1 && descriptor[i] == ')') {
-			r_paren_pos = i;
-			break;
-		}
-	}
-	// handle field case;
-	if (l_paren_pos == (ut32)-1 && r_paren_pos == (ut32)-1) {
-		char *unmangle_field_desc = NULL;
-		ut32 len = extract_type_value (descriptor, &unmangle_field_desc);
-		if (len == 0) {
-			R_LOG_WARN ("attempting to unmangle invalid type descriptor");
-			free (unmangle_field_desc);
-			return result;
-		}
-		if (flags_len > 0) {
-			len += (flags_len + name_len + 5); // space and null
-			result = malloc (len);
-			snprintf (result, len, "%s %s %s", flags, unmangle_field_desc, name);
-		} else {
-			len += (name_len + 5); // space and null
-			result = malloc (len);
-			snprintf (result, len, "%s %s", unmangle_field_desc, name);
-		}
-		free (unmangle_field_desc);
-	} else if (l_paren_pos != (ut32)-1 &&
-		r_paren_pos != (ut32)-1 &&
-		l_paren_pos < r_paren_pos) {
-		// params_len account for l_paren + 1 and null
-		ut32 params_len = r_paren_pos - (l_paren_pos + 1) != 0? r_paren_pos - (l_paren_pos + 1) + 1: 0;
-		char *params = params_len? malloc (params_len): NULL;
-		const char *rvalue = descriptor + r_paren_pos + 1;
-		if (params) {
-			snprintf (params, params_len, "%s", descriptor + l_paren_pos + 1);
-		}
-		result = r_bin_java_unmangle_method (flags, name, params, rvalue);
-		free (params);
-	}
+	char *result = member->definition;
+	member->definition = NULL;
+	r_java_member_free (member);
 	return result;
 }
 
@@ -786,18 +705,19 @@ static void r_bin_java_get_class_info_json(RBinJavaObj *bin, PJ *pj) {
 	RBinClass *klass = r_list_get_n (classes, 0);
 	// pj dict already opened
 	if (klass) {
-		pj_ki (pj, "access_flags", klass->attr);
-		pj_kb (pj, "is_public", ((klass->attr & R_BIN_JAVA_CLASS_ACC_PUBLIC) != 0));
-		pj_kb (pj, "is_final", ((klass->attr & R_BIN_JAVA_CLASS_ACC_FINAL) != 0));
-		pj_kb (pj, "is_super", ((klass->attr & R_BIN_JAVA_CLASS_ACC_SUPER) != 0));
-		pj_kb (pj, "is_interface", ((klass->attr & R_BIN_JAVA_CLASS_ACC_INTERFACE) != 0));
-		pj_kb (pj, "is_abstract", ((klass->attr & R_BIN_JAVA_CLASS_ACC_ABSTRACT) != 0));
-		pj_kb (pj, "is_synthetic", ((klass->attr & R_BIN_JAVA_CLASS_ACC_SYNTHETIC) != 0));
-		pj_kb (pj, "is_annotation", ((klass->attr & R_BIN_JAVA_CLASS_ACC_ANNOTATION) != 0));
-		pj_kb (pj, "is_enum", ((klass->attr & R_BIN_JAVA_CLASS_ACC_ENUM) != 0));
-		pj_kb (pj, "is_module", ((klass->attr & R_BIN_JAVA_CLASS_ACC_MODULE) != 0));
-		pj_kb (pj, "is_record", ((klass->attr & R_BIN_JAVA_CLASS_ACC_RECORD) != 0));
-		pj_kb (pj, "is_hidden", ((klass->attr & R_BIN_JAVA_CLASS_ACC_HIDDEN) != 0));
+		const ut32 af = bin->cf2.access_flags;
+		pj_ki (pj, "access_flags", af);
+		pj_kb (pj, "is_public", ((af & R_BIN_JAVA_CLASS_ACC_PUBLIC) != 0));
+		pj_kb (pj, "is_final", ((af & R_BIN_JAVA_CLASS_ACC_FINAL) != 0));
+		pj_kb (pj, "is_super", ((af & R_BIN_JAVA_CLASS_ACC_SUPER) != 0));
+		pj_kb (pj, "is_interface", ((af & R_BIN_JAVA_CLASS_ACC_INTERFACE) != 0));
+		pj_kb (pj, "is_abstract", ((af & R_BIN_JAVA_CLASS_ACC_ABSTRACT) != 0));
+		pj_kb (pj, "is_synthetic", ((af & R_BIN_JAVA_CLASS_ACC_SYNTHETIC) != 0));
+		pj_kb (pj, "is_annotation", ((af & R_BIN_JAVA_CLASS_ACC_ANNOTATION) != 0));
+		pj_kb (pj, "is_enum", ((af & R_BIN_JAVA_CLASS_ACC_ENUM) != 0));
+		pj_kb (pj, "is_module", ((af & R_BIN_JAVA_CLASS_ACC_MODULE) != 0));
+		pj_kb (pj, "is_record", ((af & R_BIN_JAVA_CLASS_ACC_RECORD) != 0));
+		pj_kb (pj, "is_hidden", ((af & R_BIN_JAVA_CLASS_ACC_HIDDEN) != 0));
 		// Check if sealed by looking for PermittedSubclasses attribute
 		bool is_sealed = false;
 		RBinJavaAttrInfo *attr;
@@ -831,7 +751,7 @@ static void r_bin_java_get_class_info_json(RBinJavaObj *bin, PJ *pj) {
 				continue;
 			}
 			// enumerate all interface classes and append them to the interfaces
-			if ((klassv->attr & R_BIN_ATTR_INTERFACE) != 0) {
+			if ((klassv->attr.flags & R_BIN_ATTR_INTERFACE) != 0) {
 				pj_s (pj, bn_tostring (klassv->name));
 			}
 		}
@@ -925,7 +845,8 @@ static void r_bin_java_get_fm_type_definition_json(RBinJavaObj *bin, RBinJavaFie
 	pj_ks (pj, "fq_name", fq_name);
 	free (fq_name);
 
-	char *prototype = r_bin_java_unmangle (fm_type->flags_str, fm_type->name, fm_type->descriptor);
+	const RJavaMemberKind kind = is_method? R_JAVA_MEMBER_METHOD: R_JAVA_MEMBER_FIELD;
+	char *prototype = r_bin_java_unmangle (fm_type->flags, fm_type->name, fm_type->descriptor, kind);
 	pj_ks (pj, "prototype", prototype);
 	free (prototype);
 
@@ -939,167 +860,6 @@ static void r_bin_java_get_method_json_definition(RBinJavaObj *bin, RBinJavaFiel
 
 static void r_bin_java_get_field_json_definition(RBinJavaObj *bin, RBinJavaField *fm_type, PJ *pj) {
 	r_bin_java_get_fm_type_definition_json (bin, fm_type, pj, false);
-}
-
-static int r_bin_java_extract_reference_name(const char *input_str, char **ref_str, ut8 array_cnt) {
-	if (!input_str || *input_str != 'L') {
-		return -1;
-	}
-	const char *end = strchr (input_str + 1, ';');
-	if (!end) {
-		return -1;
-	}
-	int len = end - input_str - 1;
-	free (*ref_str);
-	char *name = r_str_ndup (input_str + 1, len);
-	r_str_replace_ch (name, '/', '.', true);
-	if (array_cnt > 0) {
-		char *brackets = r_str_repeat ("[]", array_cnt);
-		*ref_str = r_str_newf ("%s%s", name, brackets);
-		free (name);
-		free (brackets);
-	} else {
-		*ref_str = name;
-	}
-	return len + 2;
-}
-
-R_API char *get_type_value_str(const char *arg_str, ut8 array_cnt) {
-	if (array_cnt == 0) {
-		return strdup (arg_str);
-	}
-	char *brackets = r_str_repeat ("[]", array_cnt);
-	char *str = r_str_newf ("%s%s", arg_str, brackets);
-	free (brackets);
-	return str;
-}
-
-static int extract_type_value(const char *arg_str, char **output) {
-	if (!arg_str || !output) {
-		return 0;
-	}
-	R_FREE (*output);
-	ut8 array_cnt = 0;
-	int consumed = 0;
-	while (*arg_str) {
-		char *str = NULL;
-		int len = 1;
-		// handle the end of an object
-		switch (*arg_str) {
-		case 'V':
-			str = get_type_value_str ("void", array_cnt);
-			break;
-		case 'J':
-			str = get_type_value_str ("long", array_cnt);
-			array_cnt = 0;
-			break;
-		case 'I':
-			str = get_type_value_str ("int", array_cnt);
-			array_cnt = 0;
-			break;
-		case 'D':
-			str = get_type_value_str ("double", array_cnt);
-			array_cnt = 0;
-			break;
-		case 'F':
-			str = get_type_value_str ("float", array_cnt);
-			array_cnt = 0;
-			break;
-		case 'B':
-			str = get_type_value_str ("byte", array_cnt);
-			array_cnt = 0;
-			break;
-		case 'C':
-			str = get_type_value_str ("char", array_cnt);
-			array_cnt = 0;
-			break;
-		case 'Z':
-			str = get_type_value_str ("boolean", array_cnt);
-			array_cnt = 0;
-			break;
-		case 'S':
-			str = get_type_value_str ("short", array_cnt);
-			array_cnt = 0;
-			break;
-		case '[':
-			array_cnt++;
-			break;
-		case 'L':
-			len = r_bin_java_extract_reference_name (arg_str, &str, array_cnt);
-			array_cnt = 0;
-			break;
-		case '(':
-			str = strdup ("(");
-			break;
-		case ')':
-			str = strdup (")");
-			break;
-		default:
-			return 0;
-		}
-		if (len < 1) {
-			free (str);
-			break;
-		}
-		consumed += len;
-		arg_str += len;
-		if (str) {
-			*output = str;
-			return consumed;
-		}
-	}
-	return consumed;
-}
-
-static RList *r_bin_java_extract_type_values(const char *arg_str) {
-	RList *list_args = r_list_new ();
-	if (!list_args) {
-		return NULL;
-	}
-	char *str = NULL;
-	const char *str_cur_pos = NULL;
-	ut32 len = 0;
-	if (!arg_str) {
-		return list_args;
-	}
-	str_cur_pos = arg_str;
-	list_args->free = free;
-	while (str_cur_pos && *str_cur_pos) {
-		// handle the end of an object
-		len = extract_type_value (str_cur_pos, &str);
-		if (len < 1) {
-			r_list_free (list_args);
-			return NULL;
-		}
-		str_cur_pos += len;
-		r_list_append (list_args, str);
-		str = NULL;
-	}
-	return list_args;
-}
-
-static int r_bin_java_is_fm_type_private(RBinJavaField *fm_type) {
-	if (fm_type) {
-		if (fm_type->type == R_BIN_JAVA_FIELD_TYPE_METHOD) {
-			return fm_type->flags & R_BIN_JAVA_METHOD_ACC_PRIVATE;
-		}
-		if (fm_type->type == R_BIN_JAVA_FIELD_TYPE_FIELD) {
-			return fm_type->flags & R_BIN_JAVA_FIELD_ACC_PRIVATE;
-		}
-	}
-	return 0;
-}
-
-static int r_bin_java_is_fm_type_protected(RBinJavaField *fm_type) {
-	if (fm_type) {
-		if (fm_type->type == R_BIN_JAVA_FIELD_TYPE_METHOD) {
-			return fm_type->flags & R_BIN_JAVA_METHOD_ACC_PROTECTED;
-		}
-		if (fm_type->type == R_BIN_JAVA_FIELD_TYPE_FIELD) {
-			return fm_type->flags & R_BIN_JAVA_FIELD_ACC_PROTECTED;
-		}
-	}
-	return 0;
 }
 
 R_API char *r_bin_java_get_this_class_name(RBinJavaObj *bin) {
@@ -1514,9 +1274,10 @@ static RBinJavaCPTypeObj *r_bin_java_clone_cp_item(RBinJavaCPTypeObj *obj) {
 	clone_obj->metas->type_info = (void *)&R_BIN_JAVA_CP_METAS[clone_obj->tag];
 	clone_obj->name = strdup (obj->name? obj->name: "unk");
 	if (obj->tag == R_BIN_JAVA_CP_UTF8) {
+		clone_obj->info.cp_utf8.escaped = NULL;
 		clone_obj->info.cp_utf8.bytes = r_mem_dup (
 			obj->info.cp_utf8.bytes,
-			clone_obj->info.cp_utf8.length);
+			clone_obj->info.cp_utf8.length + 1);
 	}
 	return clone_obj;
 }
@@ -1601,12 +1362,12 @@ rvalue: new char* for caller to free.
  */
 static char *r_bin_java_get_utf8_from_bin_cp_list(RBinJavaObj *bin, ut64 idx) {
 	R_RETURN_VAL_IF_FAIL (bin, NULL);
-	return r_bin_java_get_utf8_from_cp_item_list (bin->cp_list, idx);
+	return r_bin_java_get_utf8_from_cp_item_list (bin, idx);
 }
 
 static ut32 r_bin_java_get_utf8_len_from_bin_cp_list(RBinJavaObj *bin, ut64 idx) {
 	R_RETURN_VAL_IF_FAIL (bin, 0);
-	return r_bin_java_get_utf8_len_from_cp_item_list (bin->cp_list, idx);
+	return r_bin_java_get_utf8_len_from_cp_item_list (bin, idx);
 }
 
 static char *r_bin_java_get_name_from_bin_cp_list(RBinJavaObj *bin, ut64 idx) {
@@ -1617,7 +1378,7 @@ static char *r_bin_java_get_name_from_bin_cp_list(RBinJavaObj *bin, ut64 idx) {
 	the list will be walked and then the IDX will be checked.
 	rvalue: new char* for caller to free.
 	 */
-	return r_bin_java_get_name_from_cp_item_list (bin->cp_list, idx);
+	return r_bin_java_get_name_from_cp_item_list (bin, idx);
 }
 
 static char *r_bin_java_get_desc_from_bin_cp_list(RBinJavaObj *bin, ut64 idx) {
@@ -1628,7 +1389,7 @@ static char *r_bin_java_get_desc_from_bin_cp_list(RBinJavaObj *bin, ut64 idx) {
 	the list will be walked and then the IDX will be checked.
 	rvalue: new char* for caller to free.
 	 */
-	return r_bin_java_get_desc_from_cp_item_list (bin->cp_list, idx);
+	return r_bin_java_get_desc_from_cp_item_list (bin, idx);
 }
 
 R_API RBinJavaCPTypeObj *r_bin_java_get_item_from_bin_cp_list(RBinJavaObj *bin, ut64 idx) {
@@ -1642,7 +1403,7 @@ R_API RBinJavaCPTypeObj *r_bin_java_get_item_from_bin_cp_list(RBinJavaObj *bin, 
 	if (idx > bin->cp_count || idx == 0) {
 		return r_bin_java_get_java_null_cp ();
 	}
-	return r_bin_java_get_item_from_cp_item_list (bin->cp_list, idx);
+	return r_bin_java_get_item_from_cp_item_list (bin, idx);
 }
 
 static char *r_bin_java_get_item_name_from_bin_cp_list(RBinJavaObj *bin, RBinJavaCPTypeObj *obj) {
@@ -1656,7 +1417,7 @@ static char *r_bin_java_get_item_name_from_bin_cp_list(RBinJavaObj *bin, RBinJav
 	 */
 	if (bin && obj) {
 		res = r_bin_java_get_item_name_from_cp_item_list (
-			bin->cp_list, obj, MAX_CPITEMS);
+			bin, obj, MAX_CPITEMS);
 	}
 	return res;
 }
@@ -1669,75 +1430,63 @@ static char *r_bin_java_get_item_desc_from_bin_cp_list(RBinJavaObj *bin, RBinJav
 	@param obj object to look up the name for
 	@rvalue char*(user frees) or NULL
 	 */
-	return bin? r_bin_java_get_item_desc_from_cp_item_list (bin->cp_list, obj, MAX_CPITEMS): NULL;
+	return bin? r_bin_java_get_item_desc_from_cp_item_list (bin, obj, MAX_CPITEMS): NULL;
 }
 
-static char *r_bin_java_get_utf8_from_cp_item_list(RList *cp_list, ut64 idx) {
-	/*
-	Search through the Constant Pool list for the given CP Index.
-	If the idx not found by directly going to the list index,
-	the list will be walked and then the IDX will be checked.
-	rvalue: new char* for caller to free.
-	 */
-	char *value = NULL;
-	RListIter *iter;
-	if (!cp_list) {
+// escape each Utf8 constant once, lookups share the interned result
+static const char *r_bin_java_get_utf8_cached(RBinJavaObj *bin, ut64 idx) {
+	RBinJavaCPTypeObj *item = r_bin_java_get_item_from_cp_item_list (bin, idx);
+	if (!item || item->tag != R_BIN_JAVA_CP_UTF8 || item->metas->ord != idx) {
 		return NULL;
 	}
-	RBinJavaCPTypeObj *item = (RBinJavaCPTypeObj *)r_list_get_n (cp_list, idx);
-	if (item && item->tag == R_BIN_JAVA_CP_UTF8 && item->metas->ord == idx) {
-		value = convert_string ((const char *)item->info.cp_utf8.bytes, item->info.cp_utf8.length);
+	RBinJavaCPTypeUtf8 *utf8 = &item->info.cp_utf8;
+	if (!utf8->escaped) {
+		char *s = convert_string (utf8->bytes, utf8->length);
+		utf8->escaped = s? r_str_constpool_get (&bin->constpool, s): NULL;
+		free (s);
 	}
-	if (!value) {
-		r_list_foreach (cp_list, iter, item) {
-			if (item && (item->tag == R_BIN_JAVA_CP_UTF8) && item->metas->ord == idx) {
-				value = convert_string ((const char *)item->info.cp_utf8.bytes, item->info.cp_utf8.length);
-				break;
-			}
-		}
-	}
-	return value;
+	return utf8->escaped;
 }
 
-static ut32 r_bin_java_get_utf8_len_from_cp_item_list(RList *cp_list, ut64 idx) {
+static char *r_bin_java_get_utf8_from_cp_item_list(RBinJavaObj *bin, ut64 idx) {
 	/*
 	Search through the Constant Pool list for the given CP Index.
-	If the idx not found by directly going to the list index,
-	the list will be walked and then the IDX will be checked.
+	rvalue: new char* for caller to free.
+	 */
+	const char *value = r_bin_java_get_utf8_cached (bin, idx);
+	return value? strdup (value): NULL;
+}
+
+static ut32 r_bin_java_get_utf8_len_from_cp_item_list(RBinJavaObj *bin, ut64 idx) {
+	/*
+	Search through the Constant Pool list for the given CP Index.
 	rvalue: new ut32 .
 	 */
 	ut32 value = -1;
-	RListIter *iter;
-	if (!cp_list) {
-		return 0;
-	}
-	RBinJavaCPTypeObj *item = (RBinJavaCPTypeObj *)r_list_get_n (cp_list, idx);
+	RBinJavaCPTypeObj *item = r_bin_java_get_item_from_cp_item_list (bin, idx);
 	if (item && (item->tag == R_BIN_JAVA_CP_UTF8) && item->metas->ord == idx) {
 		value = item->info.cp_utf8.length;
-	}
-	if (value == -1) {
-		r_list_foreach (cp_list, iter, item) {
-			if (item && (item->tag == R_BIN_JAVA_CP_UTF8) && item->metas->ord == idx) {
-				value = item->info.cp_utf8.length;
-				break;
-			}
-		}
 	}
 	return value;
 }
 
-static RBinJavaCPTypeObj *r_bin_java_get_item_from_cp_item_list(RList *cp_list, ut64 idx) {
+static RBinJavaCPTypeObj *r_bin_java_get_item_from_cp_item_list(RBinJavaObj *bin, ut64 idx) {
 	/*
 	Search through the Constant Pool list for the given CP Index.
 	rvalue: RBinJavaObj *
 	 */
-	if (cp_list == NULL) {
-		return NULL;
-	}
-	return (RBinJavaCPTypeObj *)r_list_get_n (cp_list, idx);
+	RBinJavaCPTypeObj **slot = (bin && idx < RVecJavaCPObj_length (&bin->cp_items))
+		? RVecJavaCPObj_at (&bin->cp_items, idx): NULL;
+	return slot? *slot: NULL;
 }
 
-static char *r_bin_java_get_item_name_from_cp_item_list(RList *cp_list, RBinJavaCPTypeObj *obj, int depth) {
+// cp_list position is the constant pool index, cp_items resolves it in constant time
+static void cp_append(RBinJavaObj *bin, RBinJavaCPTypeObj *obj) {
+	r_list_append (bin->cp_list, obj);
+	RVecJavaCPObj_push_back (&bin->cp_items, &obj);
+}
+
+static char *r_bin_java_get_item_name_from_cp_item_list(RBinJavaObj *bin, RBinJavaCPTypeObj *obj, int depth) {
 	/*
 	Given a constant pool object Class, FieldRef, MethodRef, or InterfaceMethodRef
 	return the actual descriptor string.
@@ -1745,24 +1494,24 @@ static char *r_bin_java_get_item_name_from_cp_item_list(RList *cp_list, RBinJava
 	@param obj object to look up the name for
 	@rvalue ut8*(user frees) or NULL
 	 */
-	if (!obj || !cp_list || depth < 0) {
+	if (!obj || !bin || depth < 0) {
 		return NULL;
 	}
 	switch (obj->tag) {
 	case R_BIN_JAVA_CP_NAMEANDTYPE:
 		return r_bin_java_get_utf8_from_cp_item_list (
-			cp_list, obj->info.cp_name_and_type.name_idx);
+			bin, obj->info.cp_name_and_type.name_idx);
 	case R_BIN_JAVA_CP_CLASS:
 		return r_bin_java_get_utf8_from_cp_item_list (
-			cp_list, obj->info.cp_class.name_idx);
+			bin, obj->info.cp_class.name_idx);
 	// XXX - Probably not good form, but they are the same memory structure
 	case R_BIN_JAVA_CP_FIELDREF:
 	case R_BIN_JAVA_CP_INTERFACEMETHOD_REF:
 	case R_BIN_JAVA_CP_METHODREF:
 		obj = r_bin_java_get_item_from_cp_item_list (
-			cp_list, obj->info.cp_method.name_and_type_idx);
+			bin, obj->info.cp_method.name_and_type_idx);
 		return r_bin_java_get_item_name_from_cp_item_list (
-			cp_list, obj, depth - 1);
+			bin, obj, depth - 1);
 	default:
 		return NULL;
 	case 0:
@@ -1772,7 +1521,7 @@ static char *r_bin_java_get_item_name_from_cp_item_list(RList *cp_list, RBinJava
 	return NULL;
 }
 
-static char *r_bin_java_get_name_from_cp_item_list(RList *cp_list, ut64 idx) {
+static char *r_bin_java_get_name_from_cp_item_list(RBinJavaObj *bin, ut64 idx) {
 	/*
 	Given a constant pool object Class, FieldRef, MethodRef, or InterfaceMethodRef
 	return the actual descriptor string.
@@ -1781,52 +1530,49 @@ static char *r_bin_java_get_name_from_cp_item_list(RList *cp_list, ut64 idx) {
 	@rvalue ut8*(user frees) or NULL
 	 */
 	RBinJavaCPTypeObj *obj = r_bin_java_get_item_from_cp_item_list (
-		cp_list, idx);
-	if (obj && cp_list) {
+		bin, idx);
+	if (obj) {
 		return r_bin_java_get_item_name_from_cp_item_list (
-			cp_list, obj, MAX_CPITEMS);
+			bin, obj, MAX_CPITEMS);
 	}
 	return NULL;
 }
 
-static char *r_bin_java_get_item_desc_from_cp_item_list(RList *cp_list, RBinJavaCPTypeObj *obj, int depth) {
+static char *r_bin_java_get_item_desc_from_cp_item_list(RBinJavaObj *bin, RBinJavaCPTypeObj *obj, int depth) {
 	/*
 	Given a constant pool object FieldRef, MethodRef, or InterfaceMethodRef
 	return the actual descriptor string.
 	@rvalue ut8*(user frees) or NULL
 	 */
-	if (!obj || !cp_list || depth < 0) {
+	if (!obj || !bin || depth < 0) {
 		return NULL;
 	}
 	switch (obj->tag) {
 	case R_BIN_JAVA_CP_NAMEANDTYPE:
-		return r_bin_java_get_utf8_from_cp_item_list (cp_list,
+		return r_bin_java_get_utf8_from_cp_item_list (bin,
 			obj->info.cp_name_and_type.descriptor_idx);
 	// XXX - Probably not good form, but they are the same memory structure
 	case R_BIN_JAVA_CP_FIELDREF:
 	case R_BIN_JAVA_CP_INTERFACEMETHOD_REF:
 	case R_BIN_JAVA_CP_METHODREF:
-		obj = r_bin_java_get_item_from_cp_item_list (cp_list,
+		obj = r_bin_java_get_item_from_cp_item_list (bin,
 			obj->info.cp_method.name_and_type_idx);
 		return r_bin_java_get_item_desc_from_cp_item_list (
-			cp_list, obj, depth - 1);
+			bin, obj, depth - 1);
 	default:
 		return NULL;
 	}
 	return NULL;
 }
 
-static char *r_bin_java_get_desc_from_cp_item_list(RList *cp_list, ut64 idx) {
+static char *r_bin_java_get_desc_from_cp_item_list(RBinJavaObj *bin, ut64 idx) {
 	/*
 	Given a constant pool object FieldRef, MethodRef, or InterfaceMethodRef
 	return the actual descriptor string.
 	@rvalue ut8*(user frees) or NULL
 	 */
-	RBinJavaCPTypeObj *obj = r_bin_java_get_item_from_cp_item_list (cp_list, idx);
-	if (!cp_list) {
-		return NULL;
-	}
-	return r_bin_java_get_item_desc_from_cp_item_list (cp_list, obj, MAX_CPITEMS);
+	RBinJavaCPTypeObj *obj = r_bin_java_get_item_from_cp_item_list (bin, idx);
+	return r_bin_java_get_item_desc_from_cp_item_list (bin, obj, MAX_CPITEMS);
 }
 
 /**
@@ -1868,17 +1614,17 @@ static RBinJavaAttrInfo *r_bin_java_get_attr_from_field(RBinJavaField *field, R_
 	return attr;
 }
 
+// copy only the attribute, copying the rest of the file per attribute is quadratic
 static ut8 *r_bin_java_get_attr_buf(RBinJavaObj *bin, ut64 sz, const ut64 offset, const ut8 *buf, const ut64 len) {
-	if (offset >= len) {
+	if (offset >= len || sz > len - offset) {
 		return NULL;
 	}
-	const ut64 pending = len - offset;
-	ut8 *attr_buf = (ut8 *)calloc (1, pending + 1);
+	ut8 *attr_buf = (ut8 *)calloc (1, sz + 1);
 	if (!attr_buf) {
 		R_LOG_ERROR ("Unable to allocate 0x%04" PFMT64x "for an attribute", sz);
 		return NULL;
 	}
-	memcpy (attr_buf, buf + offset, pending);
+	memcpy (attr_buf, buf + offset, sz);
 	return attr_buf;
 }
 
@@ -1895,10 +1641,10 @@ static RBinJavaAttrInfo *r_bin_java_default_attr_new(RBinJavaObj *bin, ut8 *buff
 	attr->name_idx = R_BIN_JAVA_USHORT (buffer, 0);
 	attr->length = R_BIN_JAVA_UINT (buffer, 2);
 	attr->size = R_BIN_JAVA_UINT (buffer, 2) + 6;
-	attr->name = r_bin_java_get_utf8_from_bin_cp_list (bin, attr->name_idx);
+	attr->name = r_bin_java_get_utf8_cached (bin, attr->name_idx);
 	if (!attr->name) {
 		// Something bad has happened
-		attr->name = strdup ("NULL");
+		attr->name = "NULL";
 		R_LOG_ERROR ("r_bin_java_default_attr_new: Unable to find the name for %d index", attr->name_idx);
 	}
 	const RBinJavaAttrTypeInfo *type_info = r_bin_java_get_attr_type_by_name (attr->name);
@@ -1931,23 +1677,12 @@ static RBinJavaAttrInfo *r_bin_java_read_next_attr(RBinJavaObj *bin, const ut64 
 		R_LOG_ERROR ("Unable to parse class Attribute len (0x%x) + offset (0x%" PFMT64x ") exceeds length of buffer (0x%" PFMT64x ")", sz, offset, buf_len);
 		return NULL;
 	}
-	// when reading the attr bytes, need to also
-	// include the initial 6 bytes, which
-	// are not included in the attribute length
-	// ,
-	// sz, buf_offset, buf_offset+sz);
+	// the attribute bytes include the 6 header bytes, which are not part of its length
 	ut8 *buffer = r_bin_java_get_attr_buf (bin, sz, offset, buf, buf_len);
-	RBinJavaAttrInfo *attr = NULL;
-	// printf ("%d %d %d\n", sz, buf_len, offset);
-	if (offset < buf_len) {
-		attr = r_bin_java_read_next_attr_from_buffer (bin, buffer, buf_len - offset, offset);
-		free (buffer);
-		if (attr) {
-			attr->size = sz;
-		}
-	} else {
-		free (buffer);
-		R_LOG_ERROR ("Prevented OOB reading attr");
+	RBinJavaAttrInfo *attr = r_bin_java_read_next_attr_from_buffer (bin, buffer, sz, offset);
+	free (buffer);
+	if (attr) {
+		attr->size = sz;
 	}
 	return attr;
 }
@@ -1963,9 +1698,9 @@ static RBinJavaAttrInfo *r_bin_java_read_next_attr_from_buffer(RBinJavaObj *bin,
 	ut64 offset = 2;
 	ut32 nsz = R_BIN_JAVA_UINT (buffer, offset);
 
-	char *name = r_bin_java_get_utf8_from_bin_cp_list (bin, name_idx);
+	const char *name = r_bin_java_get_utf8_cached (bin, name_idx);
 	if (!name) {
-		name = strdup ("unknown");
+		name = "unknown";
 	}
 	R_LOG_DEBUG ("r_bin_java_read_next_attr: name_idx = %d is %s", name_idx, name);
 	const RBinJavaAttrTypeInfo *type_info = r_bin_java_get_attr_type_by_name (name);
@@ -1973,16 +1708,21 @@ static RBinJavaAttrInfo *r_bin_java_read_next_attr_from_buffer(RBinJavaObj *bin,
 		R_LOG_DEBUG ("Typeinfo: %s, was %s", type_info->name, name);
 		// printf ("SZ %d %d %d\n", nsz, sz, buf_offset);
 		if (nsz > sz - 6) {
-			free (name);
 			return NULL;
 		}
-		if ((attr = type_info->new_obj (bin, buffer, nsz + 6, buf_offset))) {
+		if (bin->attr_depth >= MAX_ATTR_DEPTH) {
+			R_LOG_WARN ("Attribute %s nested too deep", name);
+			return NULL;
+		}
+		bin->attr_depth++;
+		attr = type_info->new_obj (bin, buffer, nsz + 6, buf_offset);
+		bin->attr_depth--;
+		if (attr) {
 			attr->metas->ord = (bin->attr_idx++);
 		}
 	} else {
 		R_LOG_ERROR ("r_bin_java_read_next_attr_from_buffer: Cannot find type_info for %s", name);
 	}
-	free (name);
 	return attr;
 }
 
@@ -2021,24 +1761,25 @@ static ut64 r_bin_java_parse_cp_pool(RBinJavaObj *bin, const ut64 offset, const 
 	}
 	const ut8 *cp_buf = buf + offset;
 	r_list_free (bin->cp_list);
+	RVecJavaCPObj_clear (&bin->cp_items);
 	bin->cp_list = r_list_newf (r_bin_java_constant_pool);
 	bin->cp_offset = offset;
 	memcpy ((char *)&bin->cp_count, cp_buf, 2);
 	bin->cp_count = R_BIN_JAVA_USHORT (cp_buf, 0) - 1;
 	adv += 2;
 	R_LOG_DEBUG ("ConstantPoolCount %d", bin->cp_count);
-	r_list_append (bin->cp_list, r_bin_java_get_java_null_cp ());
+	cp_append (bin, r_bin_java_get_java_null_cp ());
 	for (ord = 1, bin->cp_idx = 0; bin->cp_idx < bin->cp_count && adv < len; ord++, bin->cp_idx++) {
 		obj = r_bin_java_read_next_constant_pool_item (bin, offset + adv, buf, len);
 		if (obj) {
 			obj->metas->ord = ord;
 			obj->idx = ord;
-			r_list_append (bin->cp_list, obj);
+			cp_append (bin, obj);
 			if (obj->tag == R_BIN_JAVA_CP_LONG || obj->tag == R_BIN_JAVA_CP_DOUBLE) {
 				// i++;
 				ord++;
 				bin->cp_idx++;
-				r_list_append (bin->cp_list, &R_BIN_JAVA_NULL_TYPE);
+				cp_append (bin, &R_BIN_JAVA_NULL_TYPE);
 			}
 			adv += ((RBinJavaCPTypeMetas *)obj->metas->type_info)->allocs->calc_size (obj);
 			if (offset + adv > len) {
@@ -2395,101 +2136,34 @@ static ut16 r_bin_java_get_method_max_locals(RBinJavaField *fm_type) {
 	return 0;
 }
 
-static bool r_bin_java_descriptor_type_slots(const char **sp, ut16 *slots) {
-	const char *p = *sp;
-	while (*p == '[') {
-		p++;
-	}
-	switch (*p) {
-	case 'B':
-	case 'C':
-	case 'F':
-	case 'I':
-	case 'S':
-	case 'Z':
-		*slots = 1;
-		*sp = p + 1;
-		return true;
-	case 'D':
-	case 'J':
-		*slots = 2;
-		*sp = p + 1;
-		return true;
-	case 'L':
-		p = strchr (p, ';');
-		if (!p) {
-			return false;
-		}
-		*slots = 1;
-		*sp = p + 1;
-		return true;
-	}
-	return false;
+static RJavaMember *r_bin_java_fm_member(RBinJavaField *fm_type) {
+	const RJavaMemberKind kind = fm_type->type == R_BIN_JAVA_FIELD_TYPE_METHOD
+		? R_JAVA_MEMBER_METHOD: R_JAVA_MEMBER_FIELD;
+	return r_java_member_parse (fm_type->class_name, fm_type->name,
+		fm_type->descriptor, kind, fm_type->flags);
 }
 
-static bool r_bin_java_method_descriptor_counts(const char *descriptor, bool instance, ut16 *args, ut16 *rets) {
-	if (!descriptor || *descriptor != '(') {
-		return false;
+static void r_bin_java_sym_method_info(RBinSymbol *sym, RJavaMember *member) {
+	const bool instance = !(member->attr.flags & R_BIN_ATTR_STATIC);
+	if (!instance || member->argument_slots < UT16_MAX) {
+		sym->cc_arg_count = member->argument_slots + (instance? 1: 0);
 	}
-	ut32 argc = instance? 1: 0;
-	const char *p = descriptor + 1;
-	while (*p && *p != ')') {
-		ut16 slots = 0;
-		if (!r_bin_java_descriptor_type_slots (&p, &slots)) {
-			return false;
-		}
-		argc += slots;
-		if (argc > UT16_MAX) {
-			return false;
-		}
-	}
-	if (*p != ')') {
-		return false;
-	}
-	p++;
-	ut16 retc = 0;
-	if (*p == 'V') {
-		p++;
-	} else if (!r_bin_java_descriptor_type_slots (&p, &retc)) {
-		return false;
-	}
-	if (*p) {
-		return false;
-	}
-	*args = argc;
-	*rets = retc;
-	return true;
-}
-
-static inline ut64 fieldattr_j2r(ut32 ja) {
-	RBinAttribute attr = 0;
-	if (ja & R_BIN_JAVA_FIELD_ACC_PUBLIC) {
-		attr |= R_BIN_ATTR_PUBLIC;
-	} else if (ja & R_BIN_JAVA_FIELD_ACC_PRIVATE) {
-		attr |= R_BIN_ATTR_PRIVATE;
-	} else if (ja & R_BIN_JAVA_FIELD_ACC_PROTECTED) {
-		attr |= R_BIN_ATTR_PROTECTED;
-	}
-	if (ja & R_BIN_JAVA_FIELD_ACC_ENUM) {
-		attr |= R_BIN_ATTR_ENUM;
-	}
-	if (ja & R_BIN_JAVA_FIELD_ACC_VOLATILE) {
-		attr |= R_BIN_ATTR_VOLATILE;
-	}
-	if (ja & R_BIN_JAVA_FIELD_ACC_FINAL) {
-		attr |= R_BIN_ATTR_FINAL;
-	}
-	if (ja & R_BIN_JAVA_FIELD_ACC_STATIC) {
-		attr |= R_BIN_ATTR_STATIC;
-	}
-	return attr;
+	sym->ret_count = member->return_slots;
+	sym->rtype = strdup (member->type->name);
 }
 
 static void r_bin_java_fill_rbinfield_from_field(RBinField *field, RBinJavaField *fm_type, ut64 baddr) {
 	field->name = R_NEW0 (RBinName);
 	field->name->name = strdup (fm_type->name);
 	field->paddr = fm_type->file_offset + baddr;
-	field->attr = fieldattr_j2r (fm_type->flags);
+	field->attr.kind = R_BIN_FIELD_KIND_FIELD;
+	field->attr.lang = R_BIN_LANG_JAVA;
+	RJavaMember *member = r_bin_java_fm_member (fm_type);
+	if (member) {
+		field->attr.flags = member->attr.flags;
+		field->type = bn_new (member->type->name);
+		r_java_member_free (member);
+	}
 }
 
 static RBinSymbol *r_bin_java_create_new_symbol_from_field(RBinJavaField *fm_type, ut64 baddr) {
@@ -2498,19 +2172,20 @@ static RBinSymbol *r_bin_java_create_new_symbol_from_field(RBinJavaField *fm_typ
 	}
 	RBinSymbol *sym = R_NEW0 (RBinSymbol);
 	sym->name = bn_new (fm_type->name);
+	RJavaMember *member = r_bin_java_fm_member (fm_type);
+	if (member) {
+		sym->attr.flags = member->attr.flags;
+		sym->attr.lang = R_BIN_LANG_JAVA;
+	}
 	// strncpy (sym->type, fm_type->descriptor, R_BIN_SIZEOF_STRINGS);
 	if (fm_type->type == R_BIN_JAVA_FIELD_TYPE_METHOD) {
 		sym->type = R_BIN_TYPE_FUNC_STR;
 		sym->paddr = r_bin_java_get_method_code_offset (fm_type);
 		sym->vaddr = r_bin_java_get_method_code_offset (fm_type) + baddr;
-		sym->size = r_bin_java_get_method_code_size (fm_type);
+		sym->attr.size = r_bin_java_get_method_code_size (fm_type);
 		ut16 max_locals = r_bin_java_get_method_max_locals (fm_type);
-		ut16 cc_args = 0;
-		ut16 rets = 0;
-		bool instance = !(fieldattr_j2r (fm_type->flags) & R_BIN_ATTR_STATIC);
-		if (r_bin_java_method_descriptor_counts (fm_type->descriptor, instance, &cc_args, &rets)) {
-			sym->cc_arg_count = cc_args;
-			sym->ret_count = rets;
+		if (member) {
+			r_bin_java_sym_method_info (sym, member);
 		}
 		if (max_locals > 0 || sym->cc_arg_count > 0 || sym->ret_count > 0) {
 			sym->arg_first = 0;
@@ -2521,23 +2196,14 @@ static RBinSymbol *r_bin_java_create_new_symbol_from_field(RBinJavaField *fm_typ
 		sym->type = "FIELD";
 		sym->paddr = fm_type->file_offset; // r_bin_java_get_method_code_offset (fm_type);
 		sym->vaddr = fm_type->file_offset + baddr;
-		sym->size = fm_type->size;
+		sym->attr.size = fm_type->size;
 	}
-	if (r_bin_java_is_fm_type_protected (fm_type)) {
-		sym->bind = R_BIN_BIND_LOCAL_STR;
-	} else if (r_bin_java_is_fm_type_private (fm_type)) {
-		sym->bind = R_BIN_BIND_LOCAL_STR;
-	} else if (r_bin_java_is_fm_type_protected (fm_type)) {
-		sym->bind = R_BIN_BIND_GLOBAL_STR;
-	}
+	sym->bind = member && (member->attr.flags & R_BIN_ATTR_PUBLIC)
+		? R_BIN_BIND_GLOBAL_STR: R_BIN_BIND_LOCAL_STR;
 	sym->forwarder = "NONE";
-	if (fm_type->class_name) {
-		sym->classname = strdup (fm_type->class_name);
-	} else {
-		sym->classname = strdup ("UNKNOWN"); // dupped names?
-	}
+	sym->classname = strdup (r_str_get_fail (fm_type->class_name, "UNKNOWN"));
 	sym->ordinal = fm_type->metas->ord;
-	sym->attr = fieldattr_j2r (fm_type->flags);
+	r_java_member_free (member);
 	return sym;
 }
 
@@ -2546,6 +2212,7 @@ static RBinSymbol *r_bin_java_create_new_symbol_from_fm_type_meta(RBinJavaField 
 		return NULL;
 	}
 	RBinSymbol *sym = R_NEW0 (RBinSymbol);
+	RJavaMember *member = r_bin_java_fm_member (fm_type);
 	char *s = r_str_newf ("meta_%s", fm_type->name);
 	sym->name = bn_new (s);
 	free (s);
@@ -2554,24 +2221,19 @@ static RBinSymbol *r_bin_java_create_new_symbol_from_fm_type_meta(RBinJavaField 
 	} else {
 		sym->type = "FIELD_META";
 	}
-	if (r_bin_java_is_fm_type_protected (fm_type)) {
-		sym->bind = R_BIN_BIND_LOCAL_STR;
-	} else if (r_bin_java_is_fm_type_private (fm_type)) {
-		sym->bind = R_BIN_BIND_LOCAL_STR;
-	} else if (r_bin_java_is_fm_type_protected (fm_type)) {
-		sym->bind = R_BIN_BIND_GLOBAL_STR;
-	}
+	sym->bind = member && (member->attr.flags & R_BIN_ATTR_PUBLIC)
+		? R_BIN_BIND_GLOBAL_STR: R_BIN_BIND_LOCAL_STR;
 	sym->forwarder = "NONE";
-	if (fm_type->class_name) {
-		sym->classname = strdup (fm_type->class_name);
-	} else {
-		sym->classname = strdup ("UNKNOWN");
-	}
+	sym->classname = strdup (r_str_get_fail (fm_type->class_name, "UNKNOWN"));
 	sym->paddr = fm_type->file_offset; // r_bin_java_get_method_code_offset (fm_type);
 	sym->vaddr = fm_type->file_offset + baddr;
 	sym->ordinal = fm_type->metas->ord;
-	sym->size = fm_type->size;
-	sym->attr = fieldattr_j2r (fm_type->flags);
+	sym->attr.size = fm_type->size;
+	if (member) {
+		sym->attr.flags = member->attr.flags;
+		sym->attr.lang = R_BIN_LANG_JAVA;
+	}
+	r_java_member_free (member);
 	return sym;
 }
 
@@ -2606,7 +2268,7 @@ static RBinSymbol *r_bin_java_create_new_symbol_from_ref(RBinJavaObj *bin, RBinJ
 	sym->paddr = obj->file_offset + baddr;
 	sym->vaddr = obj->file_offset + baddr;
 	sym->ordinal = obj->metas->ord;
-	sym->size = 0;
+	sym->attr.size = 0;
 	return sym;
 }
 
@@ -2687,33 +2349,36 @@ R_API bool r_bin_java_load_sections(RBinJavaObj *bin, RVecRBinSection *sections)
 	return true;
 }
 
-static void r_bin_java_enum_class_methods(RBinJavaObj *bin, ut16 class_idx, RVecRBinSymbol *out) {
+static void r_bin_java_enum_class_methods(RBinJavaObj *bin, RVecRBinSymbol *out) {
+	char *class_name = r_bin_java_get_this_class_name (bin);
 	RListIter *iter;
 	RBinJavaField *field;
 	r_list_foreach (bin->methods_list, iter, field) {
-		if (field->field_ref_cp_obj && 0) {
-			if ((field && field->field_ref_cp_obj->metas->ord == class_idx)) {
-				RBinSymbol *sym = r_bin_java_create_new_symbol_from_ref (
-					bin, field->field_ref_cp_obj, bin->loadaddr);
-				if (sym) {
-					java_push_sym (out, sym);
-				}
-			}
-		} else {
-			RBinSymbol *sym = RVecRBinSymbol_emplace_back (out);
-			sym->name = bn_new (field->name);
-			sym->lang = R_BIN_LANG_JAVA;
-			sym->paddr = r_bin_java_get_method_code_offset (field);
-			sym->vaddr = sym->paddr;
+		RJavaMember *member = r_java_member_parse (class_name, field->name,
+			field->descriptor, R_JAVA_MEMBER_METHOD, field->flags);
+		if (!member) {
+			continue;
 		}
+		RBinSymbol *sym = RVecRBinSymbol_emplace_back (out);
+		sym->name = bn_new (field->name);
+		sym->classname = strdup (class_name);
+		sym->type = R_BIN_TYPE_FUNC_STR;
+		sym->attr.flags = member->attr.flags;
+		sym->attr.lang = R_BIN_LANG_JAVA;
+		sym->attr.size = r_bin_java_get_method_code_size (field);
+		sym->paddr = r_bin_java_get_method_code_offset (field);
+		sym->vaddr = sym->paddr;
+		r_bin_java_sym_method_info (sym, member);
+		r_java_member_free (member);
 	}
+	free (class_name);
 }
 
-static void r_bin_java_enum_class_fields(RBinJavaObj *bin, ut16 class_idx, RVecRBinField *out) {
+static void r_bin_java_enum_class_fields(RBinJavaObj *bin, RVecRBinField *out) {
 	RListIter *iter;
 	RBinJavaField *fm_type;
 	r_list_foreach (bin->fields_list, iter, fm_type) {
-		if (fm_type && fm_type->field_ref_cp_obj && fm_type->field_ref_cp_obj->metas->ord == class_idx) {
+		if (fm_type) {
 			RBinField *slot = RVecRBinField_emplace_back (out);
 			r_bin_java_fill_rbinfield_from_field (slot, fm_type, bin->loadaddr);
 		}
@@ -2776,6 +2441,8 @@ static void bclass_free(void *p) {
 		bclass_fields_fini (&k->fields);
 		bn_free (k->name);
 		r_list_free (k->super);
+		free (k->visibility_str);
+		free (k->attr.ns);
 		free (k);
 	}
 }
@@ -2790,18 +2457,19 @@ R_API RList *r_bin_java_get_classes(RBinJavaObj *bin) {
 	RBinClass *k = R_NEW0 (RBinClass);
 	RVecRBinSymbol_init (&k->methods);
 	RVecRBinField_init (&k->fields);
-	k->attr = bin->cf2.access_flags;
 	k->origin = R_BIN_CLASS_ORIGIN_BIN;
-#if 0
-	if (bin->cf2.flags_str) {
-		k->visibility_str = strdup (bin->cf2.flags_str);
-	}
-#endif
-	if (!names_only) {
-		r_bin_java_enum_class_methods (bin, bin->cf2.this_class, &k->methods);
-		r_bin_java_enum_class_fields (bin, bin->cf2.this_class, &k->fields);
-	}
 	char *kname = r_bin_java_get_this_class_name (bin);
+	RJavaMember *class_member = r_java_member_parse (NULL, kname, NULL,
+		R_JAVA_MEMBER_CLASS, bin->cf2.access_flags);
+	if (class_member) {
+		k->attr.flags = class_member->attr.flags;
+		k->visibility_str = strdup (class_member->visibility);
+		r_java_member_free (class_member);
+	}
+	if (!names_only) {
+		r_bin_java_enum_class_methods (bin, &k->methods);
+		r_bin_java_enum_class_fields (bin, &k->fields);
+	}
 	k->name = bn_new (kname);
 	free (kname);
 	char *n = r_bin_java_get_name_from_bin_cp_list (bin, bin->cf2.super_class);
@@ -2811,17 +2479,14 @@ R_API RList *r_bin_java_get_classes(RBinJavaObj *bin) {
 	}
 	free (n);
 	k->index = (idx++);
-	k->lang = R_BIN_LANG_JAVA;
+	k->attr.lang = R_BIN_LANG_JAVA;
 	r_list_append (classes, k);
 	r_list_foreach (bin->cp_list, iter, cp_obj) {
 		if (cp_obj && cp_obj->tag == R_BIN_JAVA_CP_CLASS && (this_class_cp_obj != cp_obj && is_class_interface (bin, cp_obj))) {
 			RBinClass *k = R_NEW0 (RBinClass);
+			// interface members live in the interface's own class file
 			RVecRBinSymbol_init (&k->methods);
 			RVecRBinField_init (&k->fields);
-			if (!names_only) {
-				r_bin_java_enum_class_methods (bin, cp_obj->info.cp_class.name_idx, &k->methods);
-				r_bin_java_enum_class_fields (bin, cp_obj->info.cp_class.name_idx, &k->fields);
-			}
 			k->index = idx;
 			k->origin = R_BIN_CLASS_ORIGIN_BIN;
 			char *name = r_bin_java_get_item_name_from_bin_cp_list (bin, cp_obj);
@@ -2830,6 +2495,9 @@ R_API RList *r_bin_java_get_classes(RBinJavaObj *bin) {
 				name = r_str_newf ("Unnamed$%04x", (ut32) (((size_t)k) & 0xffff));
 			}
 			k->name = bn_new (name);
+			k->attr.flags = R_BIN_ATTR_INTERFACE;
+			k->attr.lang = R_BIN_LANG_JAVA;
+			k->visibility_str = strdup ("package");
 			free (name);
 			r_list_append (classes, k);
 			idx++;
@@ -3004,6 +2672,7 @@ R_API void *r_bin_java_free(RBinJavaObj *bin) {
 	// sdb_free (bin->kv);
 	// free up the constant pool list
 	r_list_free (bin->cp_list);
+	RVecJavaCPObj_fini (&bin->cp_items);
 	// free up the fields list
 	r_list_free (bin->fields_list);
 	// free up methods list
@@ -3070,7 +2739,6 @@ static void r_bin_java_fmtype_free(void /*RBinJavaField*/ *f) {
 static void r_bin_java_unknown_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
-		free (attr->name);
 		free (attr->metas);
 		free (attr);
 	}
@@ -3088,7 +2756,6 @@ static void r_bin_java_local_variable_table_attr_entry_free(void /*RBinJavaLocal
 static void r_bin_java_local_variable_table_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
-		free (attr->name);
 		free (attr->metas);
 		r_list_free (attr->info.local_variable_table_attr.local_variable_table);
 		free (attr);
@@ -3107,7 +2774,6 @@ static void r_bin_java_local_variable_type_table_attr_entry_free(void /*RBinJava
 static void r_bin_java_local_variable_type_table_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
-		free (attr->name);
 		free (attr->metas);
 		r_list_free (attr->info.local_variable_type_table_attr.local_variable_table);
 		free (attr);
@@ -3117,7 +2783,6 @@ static void r_bin_java_local_variable_type_table_attr_free(void /*RBinJavaAttrIn
 static void r_bin_java_deprecated_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
-		free (attr->name);
 		free (attr->metas);
 		free (attr);
 	}
@@ -3126,7 +2791,6 @@ static void r_bin_java_deprecated_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 static void r_bin_java_enclosing_methods_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
-		free (attr->name);
 		free (attr->metas);
 		free (attr->info.enclosing_method_attr.class_name);
 		free (attr->info.enclosing_method_attr.method_name);
@@ -3138,7 +2802,6 @@ static void r_bin_java_enclosing_methods_attr_free(void /*RBinJavaAttrInfo*/ *a)
 static void r_bin_java_synthetic_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
-		free (attr->name);
 		free (attr->metas);
 		free (attr);
 	}
@@ -3147,7 +2810,6 @@ static void r_bin_java_synthetic_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 static void r_bin_java_constant_value_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
-		free (attr->name);
 		free (attr->metas);
 		free (attr);
 	}
@@ -3156,7 +2818,6 @@ static void r_bin_java_constant_value_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 static void r_bin_java_line_number_table_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
-		free (attr->name);
 		free (attr->metas);
 		r_list_free (attr->info.line_number_table_attr.line_number_table);
 		free (attr);
@@ -3173,7 +2834,6 @@ static void r_bin_java_code_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 		r_list_free (attr->info.code_attr.attributes);
 		free (attr->info.code_attr.code);
 		r_list_free (attr->info.code_attr.exception_table);
-		free (attr->name);
 		free (attr->metas);
 		free (attr);
 	}
@@ -3182,7 +2842,6 @@ static void r_bin_java_code_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 static void r_bin_java_exceptions_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
-		free (attr->name);
 		free (attr->metas);
 		free (attr->info.exceptions_attr.exception_idx_table);
 		free (attr);
@@ -3201,7 +2860,6 @@ static void r_bin_java_inner_classes_attr_entry_free(void /*RBinJavaClassesAttri
 static void r_bin_java_inner_classes_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
-		free (attr->name);
 		free (attr->metas);
 		r_list_free (attr->info.inner_classes_attr.classes);
 		free (attr);
@@ -3211,7 +2869,6 @@ static void r_bin_java_inner_classes_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 static void r_bin_java_signature_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
-		free (attr->name);
 		free (attr->metas);
 		free (attr->info.signature_attr.signature);
 		free (attr);
@@ -3221,7 +2878,6 @@ static void r_bin_java_signature_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 static void r_bin_java_source_debug_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
-		free (attr->name);
 		free (attr->metas);
 		free (attr->info.debug_extensions.debug_extension);
 		free (attr);
@@ -3231,7 +2887,6 @@ static void r_bin_java_source_debug_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 static void r_bin_java_source_code_file_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
-		free (attr->name);
 		free (attr->metas);
 		free (attr);
 	}
@@ -3240,7 +2895,6 @@ static void r_bin_java_source_code_file_attr_free(void /*RBinJavaAttrInfo*/ *a) 
 static void r_bin_java_stack_map_table_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
-		free (attr->name);
 		free (attr->metas);
 		r_list_free (attr->info.stack_map_table_attr.stack_map_frame_entries);
 		free (attr);
@@ -3360,7 +3014,6 @@ static RBinJavaAttrInfo *r_bin_java_code_attr_new(RBinJavaObj *bin, ut8 *buffer,
 			attr->info.code_attr.code_length);
 		return attr;
 	}
-	bin->current_code_attr = attr;
 	{
 		int len = attr->info.code_attr.code_length;
 		memset (attr->info.code_attr.code, 0, len);
@@ -3405,6 +3058,9 @@ static RBinJavaAttrInfo *r_bin_java_code_attr_new(RBinJavaObj *bin, ut8 *buffer,
 	// // eprintf ("	code Attributes_count: %d\n", attr->info.code_attr.attributes_count);
 	// XXX - attr->info.code_attr.attributes is not freed because one of the code attributes is improperly parsed.
 	attr->info.code_attr.attributes = r_list_newf (r_bin_java_attribute_free);
+	// nested StackMapTable attributes read implicit_frame from it, never expose a freed one
+	RBinJavaAttrInfo *prev_code_attr = bin->current_code_attr;
+	bin->current_code_attr = attr;
 	for (k = 0; k < attr->info.code_attr.attributes_count; k++) {
 		int size = (offset < sz)? sz - offset: 0;
 		if (size > sz || size <= 0) {
@@ -3431,6 +3087,7 @@ static RBinJavaAttrInfo *r_bin_java_code_attr_new(RBinJavaObj *bin, ut8 *buffer,
 		// break;
 		// }
 	}
+	bin->current_code_attr = prev_code_attr;
 	if (attr->info.code_attr.implicit_frame == NULL) {
 		// build a default implicit_frame
 		attr->info.code_attr.implicit_frame = r_bin_java_default_stack_frame ();
@@ -4030,7 +3687,6 @@ static void r_bin_java_nest_host_attr_free(void *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
 		free (attr->info.nest_host_attr.host_class_name);
-		free (attr->name);
 		free (attr->metas);
 		free (attr);
 	}
@@ -4087,7 +3743,6 @@ static void r_bin_java_nest_members_attr_free(void *a) {
 	if (attr) {
 		free (attr->info.nest_members_attr.classes);
 		r_list_free (attr->info.nest_members_attr.class_names);
-		free (attr->name);
 		free (attr->metas);
 		free (attr);
 	}
@@ -4152,7 +3807,6 @@ static void r_bin_java_permitted_subclasses_attr_free(void *a) {
 	if (attr) {
 		free (attr->info.permitted_subclasses_attr.classes);
 		r_list_free (attr->info.permitted_subclasses_attr.class_names);
-		free (attr->name);
 		free (attr->metas);
 		free (attr);
 	}
@@ -4241,7 +3895,6 @@ static void r_bin_java_record_attr_free(void *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr) {
 		r_list_free (attr->info.record_attr.components);
-		free (attr->name);
 		free (attr->metas);
 		free (attr);
 	}
@@ -4643,15 +4296,14 @@ static RBinJavaStackMapFrame *r_bin_java_stack_map_frame_new(ut8 *buffer, ut64 s
 }
 
 static ut16 r_bin_java_find_cp_class_ref_from_name_idx(RBinJavaObj *bin, ut16 name_idx) {
-	ut16 pos, len = (ut16)r_list_length (bin->cp_list);
-	RBinJavaCPTypeObj *item;
-	for (pos = 0; pos < len; pos++) {
-		item = (RBinJavaCPTypeObj *)r_list_get_n (bin->cp_list, pos);
+	RBinJavaCPTypeObj **it;
+	R_VEC_FOREACH (&bin->cp_items, it) {
+		RBinJavaCPTypeObj *item = *it;
 		if (item && item->tag == R_BIN_JAVA_CP_CLASS && item->info.cp_class.name_idx == name_idx) {
-			break;
+			return (ut16)(it - R_VEC_START_ITER (&bin->cp_items));
 		}
 	}
-	return (pos != len)? pos: 0;
+	return 0;
 }
 
 static RBinJavaStackMapFrame *r_bin_java_default_stack_frame(void) {
@@ -5728,17 +5380,16 @@ static void r_bin_java_print_methodhandle_cp_summary(RBinJavaCPTypeObj *obj) {
 	ut8 ref_kind = obj->info.cp_method_handle.reference_kind;
 	eprintf ("MethodHandle ConstantPool Type (%d) ", obj->metas->ord);
 	eprintf ("	Offset: 0x%08" PFMT64x "", obj->file_offset);
-	eprintf ("	Reference Kind = (0x%02x) %s\n", ref_kind, R_BIN_JAVA_REF_METAS[ref_kind].name);
+	eprintf ("	Reference Kind = (0x%02x) %s\n", ref_kind, ref_kind_name (ref_kind));
 	eprintf ("	Reference Index = %d\n", obj->info.cp_method_handle.reference_index);
 }
 
 static char *r_bin_java_print_methodhandle_cp_stringify(RBinJavaCPTypeObj *obj) {
-	ut8 ref_kind = obj->info.cp_method_handle.reference_kind;
 	return r_str_newf ("%d.0x%04" PFMT64x ".%s.%s.%d",
 		obj->metas->ord,
 		obj->file_offset + obj->loadaddr,
 		((RBinJavaCPTypeMetas *)obj->metas->type_info)->name,
-		R_BIN_JAVA_REF_METAS[ref_kind].name,
+		ref_kind_name (obj->info.cp_method_handle.reference_kind),
 		obj->info.cp_method_handle.reference_index);
 }
 
@@ -6043,7 +5694,7 @@ static void r_bin_java_print_utf8_cp_summary(RBinJavaCPTypeObj *obj) {
 		eprintf ("Attempting to print an invalid RBinJavaCPTypeObj*  Utf8.\n");
 		return;
 	}
-	char *str = convert_string ((const char *)obj->info.cp_utf8.bytes, obj->info.cp_utf8.length);
+	char *str = convert_string (obj->info.cp_utf8.bytes, obj->info.cp_utf8.length);
 	eprintf ("UTF8 ConstantPool Type (%d) ", obj->metas->ord);
 	eprintf ("	Offset: 0x%08" PFMT64x "", obj->file_offset);
 	eprintf ("	length = %d\n", obj->info.cp_utf8.length);
@@ -6082,7 +5733,7 @@ static char *r_bin_java_print_unknown_cp_stringify(RBinJavaCPTypeObj *obj) {
 	return r_str_newf ("%d.0x%04" PFMT64x ".%s", obj->metas->ord, obj->file_offset + obj->loadaddr, ((RBinJavaCPTypeMetas *)obj->metas->type_info)->name);
 }
 
-static RBinJavaElementValuePair *r_bin_java_element_pair_new(RBinJavaObj *bin, ut8 *buffer, ut64 sz, ut64 buf_offset) {
+static RBinJavaElementValuePair *r_bin_java_element_pair_new(RBinJavaObj *bin, ut8 *buffer, ut64 sz, ut64 buf_offset, int depth) {
 	if (!buffer || sz < 8) {
 		return NULL;
 	}
@@ -6099,7 +5750,7 @@ static RBinJavaElementValuePair *r_bin_java_element_pair_new(RBinJavaObj *bin, u
 		free (evp);
 		return NULL;
 	}
-	evp->value = r_bin_java_element_value_new (bin, buffer + offset, sz - offset, buf_offset + offset);
+	evp->value = r_bin_java_element_value_new (bin, buffer + offset, sz - offset, buf_offset + offset, depth);
 	if (evp->value) {
 		offset += evp->value->size;
 		if (offset >= sz) {
@@ -6296,7 +5947,7 @@ static RBinJavaAttrInfo *r_bin_java_annotation_default_attr_new(RBinJavaObj *bin
 	offset += 6;
 	if (attr && sz >= offset) {
 		attr->type = R_BIN_JAVA_ATTR_TYPE_ANNOTATION_DEFAULT_ATTR;
-		attr->info.annotation_default_attr.default_value = r_bin_java_element_value_new (bin, buffer + offset, sz - offset, buf_offset + offset);
+		attr->info.annotation_default_attr.default_value = r_bin_java_element_value_new (bin, buffer + offset, sz - offset, buf_offset + offset, 0);
 		if (attr->info.annotation_default_attr.default_value) {
 			offset += attr->info.annotation_default_attr.default_value->size;
 		}
@@ -6364,7 +6015,6 @@ static void r_bin_java_annotation_default_attr_free(void /*RBinJavaAttrInfo*/ *a
 		break;
 	}
 	if (attr) {
-		free (attr->name);
 		free (attr->metas);
 		free (attr);
 	}
@@ -6387,11 +6037,12 @@ static RBinJavaAnnotation *r_bin_java_annotation_new(RBinJavaObj *bin, ut8 *buff
 		if (offset > sz) {
 			break;
 		}
-		evps = r_bin_java_element_pair_new (bin, buffer + offset, sz - offset, buf_offset + offset);
-		if (evps) {
-			offset += evps->size;
-			r_list_append (annotation->element_value_pairs, (void *)evps);
+		evps = r_bin_java_element_pair_new (bin, buffer + offset, sz - offset, buf_offset + offset, 0);
+		if (!evps) {
+			break;
 		}
+		offset += evps->size;
+		r_list_append (annotation->element_value_pairs, (void *)evps);
 	}
 	annotation->size = offset;
 	return annotation;
@@ -6522,10 +6173,14 @@ static ut64 r_bin_java_element_value_calc_size(RBinJavaElementValue *element_val
 	return sz;
 }
 
-static RBinJavaElementValue *r_bin_java_element_value_new(RBinJavaObj *bin, ut8 *buffer, ut64 sz, ut64 buf_offset) {
+static RBinJavaElementValue *r_bin_java_element_value_new(RBinJavaObj *bin, ut8 *buffer, ut64 sz, ut64 buf_offset, int depth) {
 	ut32 i = 0;
 	ut64 offset = 0;
 	if (sz < 8) {
+		return NULL;
+	}
+	if (depth > MAX_EV_DEPTH) {
+		R_LOG_WARN ("Annotation element values nested too deep");
 		return NULL;
 	}
 	RBinJavaElementValue *element_value = R_NEW0 (RBinJavaElementValue);
@@ -6593,13 +6248,14 @@ static RBinJavaElementValue *r_bin_java_element_value_new(RBinJavaObj *bin, ut8 
 			if (offset >= sz) {
 				break;
 			}
-			RBinJavaElementValue *ev_element = r_bin_java_element_value_new (bin, buffer + offset, sz - offset, buf_offset + offset);
-			if (ev_element) {
-				element_value->size += ev_element->size;
-				offset += ev_element->size;
-				// read array_value.num_values, and append to array_value.values
-				r_list_append (element_value->value.array_value.values, (void *)ev_element);
+			RBinJavaElementValue *ev_element = r_bin_java_element_value_new (bin, buffer + offset, sz - offset, buf_offset + offset, depth + 1);
+			if (!ev_element) {
+				break;
 			}
+			element_value->size += ev_element->size;
+			offset += ev_element->size;
+			// read array_value.num_values, and append to array_value.values
+			r_list_append (element_value->value.array_value.values, (void *)ev_element);
 		}
 		break;
 	case R_BIN_JAVA_EV_TAG_ANNOTATION:
@@ -6620,14 +6276,12 @@ static RBinJavaElementValue *r_bin_java_element_value_new(RBinJavaObj *bin, ut8 
 			if (offset > sz) {
 				break;
 			}
-			evps = r_bin_java_element_pair_new (bin, buffer + offset, sz - offset, buf_offset + offset);
-			if (evps) {
-				element_value->size += evps->size;
-				offset += evps->size;
+			evps = r_bin_java_element_pair_new (bin, buffer + offset, sz - offset, buf_offset + offset, depth + 1);
+			if (!evps) {
+				break;
 			}
-			if (evps == NULL) {
-				// TODO: eprintf error when reading element pair
-			}
+			element_value->size += evps->size;
+			offset += evps->size;
 			r_list_append (element_value->value.annotation_value.element_value_pairs, (void *)evps);
 		}
 		break;
@@ -6756,12 +6410,11 @@ static RBinJavaBootStrapMethod *r_bin_java_bootstrap_method_new(RBinJavaObj *bin
 			break;
 		}
 		bsm_arg = r_bin_java_bootstrap_method_argument_new (bin, buffer + offset, sz - offset, buf_offset + offset);
-		if (bsm_arg) {
-			offset += bsm_arg->size;
-			r_list_append (bsm->bootstrap_arguments, (void *)bsm_arg);
-		} else {
-			// TODO eprintf Failed to read the %d boot strap method.
+		if (!bsm_arg) {
+			break;
 		}
+		offset += bsm_arg->size;
+		r_list_append (bsm->bootstrap_arguments, (void *)bsm_arg);
 	}
 	bsm->size = offset;
 	return bsm;
@@ -6792,7 +6445,6 @@ static void r_bin_java_print_bootstrap_methods_attr_summary(RBinJavaAttrInfo *at
 static void r_bin_java_bootstrap_methods_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	RBinJavaAttrInfo *attr = a;
 	if (attr && attr->type == R_BIN_JAVA_ATTR_TYPE_BOOTSTRAP_METHODS_ATTR) {
-		free (attr->name);
 		free (attr->metas);
 		r_list_free (attr->info.bootstrap_methods_attr.bootstrap_methods);
 		free (attr);
@@ -6869,12 +6521,12 @@ static RBinJavaAttrInfo *r_bin_java_bootstrap_methods_attr_new(RBinJavaObj *bin,
 				break;
 			}
 			bsm = r_bin_java_bootstrap_method_new (bin, buffer + offset, sz - offset, buf_offset + offset);
-			if (bsm) {
-				offset += bsm->size;
-				r_list_append (attr->info.bootstrap_methods_attr.bootstrap_methods, (void *)bsm);
-			} else {
-				// TODO eprintf Failed to read the %d boot strap method.
+			if (!bsm) {
+				// offset did not advance, retrying would fail the same way
+				break;
 			}
+			offset += bsm->size;
+			r_list_append (attr->info.bootstrap_methods_attr.bootstrap_methods, (void *)bsm);
 		}
 		attr->size = offset;
 	}
@@ -6941,10 +6593,11 @@ static RBinJavaAnnotationsArray *r_bin_java_annotation_array_new(RBinJavaObj *bi
 			break;
 		}
 		annotation = r_bin_java_annotation_new (bin, buffer + offset, sz - offset, buf_offset + offset);
-		if (annotation) {
-			offset += annotation->size;
-			r_list_append (annotation_array->annotations, (void *)annotation);
+		if (!annotation) {
+			break;
 		}
+		offset += annotation->size;
+		r_list_append (annotation_array->annotations, (void *)annotation);
 	}
 	annotation_array->size = offset;
 	return annotation_array;
@@ -7025,7 +6678,6 @@ static void r_bin_java_rtv_annotations_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	if (attr && attr->type == R_BIN_JAVA_ATTR_TYPE_RUNTIME_VISIBLE_ANNOTATION_ATTR) {
 		r_list_free (attr->info.annotation_array.annotations);
 		free (attr->metas);
-		free (attr->name);
 		free (attr);
 	}
 }
@@ -7035,7 +6687,6 @@ static void r_bin_java_rti_annotations_attr_free(void /*RBinJavaAttrInfo*/ *a) {
 	if (attr && attr->type == R_BIN_JAVA_ATTR_TYPE_RUNTIME_INVISIBLE_ANNOTATION_ATTR) {
 		r_list_free (attr->info.annotation_array.annotations);
 		free (attr->metas);
-		free (attr->name);
 		free (attr);
 	}
 }
@@ -7100,10 +6751,11 @@ static RBinJavaAttrInfo *r_bin_java_rtip_annotations_attr_new(RBinJavaObj *bin, 
 				buffer + offset,
 				sz - offset,
 				buf_offset + offset);
-			if (annotation_array) {
-				offset += annotation_array->size;
-				r_list_append (attr->info.rtip_annotations_attr.parameter_annotations, (void *)annotation_array);
+			if (!annotation_array) {
+				break;
 			}
+			offset += annotation_array->size;
+			r_list_append (attr->info.rtip_annotations_attr.parameter_annotations, (void *)annotation_array);
 		}
 		attr->size = offset;
 	}
@@ -7167,7 +6819,6 @@ static void r_bin_java_rtvp_annotations_attr_free(void /*RBinJavaAttrInfo*/ *a) 
 		if (attr->type == R_BIN_JAVA_ATTR_TYPE_RUNTIME_VISIBLE_PARAMETER_ANNOTATION_ATTR) {
 			r_list_free (attr->info.rtvp_annotations_attr.parameter_annotations);
 		}
-		free (attr->name);
 		free (attr->metas);
 		free (attr);
 	}
@@ -7178,7 +6829,6 @@ static void r_bin_java_rtip_annotations_attr_free(void /*RBinJavaAttrInfo*/ *a) 
 	if (attr) { // && attr->type == R_BIN_JAVA_ATTR_TYPE_RUNTIME_INVISIBLE_PARAMETER_ANNOTATION_ATTR) {
 		r_list_free (attr->info.rtip_annotations_attr.parameter_annotations);
 		free (attr->metas);
-		free (attr->name);
 		free (attr);
 	}
 }
@@ -7335,7 +6985,7 @@ static char *r_bin_java_resolve(RBinJavaObj *BIN_OBJ, int idx, ut8 spacy) {
 		}
 
 	} else if (!strcmp (cp_name, "Utf8")) {
-		char *tmp_str = convert_string ((const char *)item->info.cp_utf8.bytes, item->info.cp_utf8.length);
+		char *tmp_str = convert_string (item->info.cp_utf8.bytes, item->info.cp_utf8.length);
 		ut32 tmp_str_len = tmp_str? strlen (tmp_str) + 4: 0;
 		if (tmp_str) {
 			str = malloc (tmp_str_len + 4);
@@ -7576,29 +7226,32 @@ R_API RList *r_bin_java_get_bin_obj_list_thru_obj(RBinJavaObj *bin_obj) {
 
 R_API RList *r_bin_java_extract_all_bin_type_values(RBinJavaObj *bin_obj) {
 	RListIter *fm_type_iter;
-	RList *all_types = r_list_new ();
+	RList *all_types = r_list_newf (free);
 	RBinJavaField *fm_type;
 	// get all field types
 	r_list_foreach (bin_obj->fields_list, fm_type_iter, fm_type) {
-		char *desc = NULL;
-		if (!extract_type_value (fm_type->descriptor, &desc)) {
+		RJavaMember *member = r_bin_java_fm_member (fm_type);
+		if (!member) {
+			r_list_free (all_types);
 			return NULL;
 		}
-		// eprintf ("Adding field type: %s\n", desc);
-		r_list_append (all_types, desc);
+		r_list_append (all_types, strdup (member->type->name));
+		r_java_member_free (member);
 	}
 	// get all method types
 	r_list_foreach (bin_obj->methods_list, fm_type_iter, fm_type) {
-		RList *the_list = r_bin_java_extract_type_values (fm_type->descriptor);
-		RListIter *desc_iter;
-		char *str;
-		r_list_foreach (the_list, desc_iter, str) {
-			if (str && *str != '(' && *str != ')') {
-				r_list_append (all_types, strdup (str));
-				// eprintf ("Adding method type: %s\n", str);
-			}
+		RJavaMember *member = r_bin_java_fm_member (fm_type);
+		if (!member) {
+			r_list_free (all_types);
+			return NULL;
 		}
-		r_list_free (the_list);
+		RListIter *arg_iter;
+		RJavaType *argument;
+		r_list_foreach (member->arguments, arg_iter, argument) {
+			r_list_append (all_types, strdup (argument->name));
+		}
+		r_list_append (all_types, strdup (member->type->name));
+		r_java_member_free (member);
 	}
 	return all_types;
 }
@@ -7614,7 +7267,9 @@ R_API RList *r_bin_java_get_method_definitions(RBinJavaObj *bin) {
 		return the_list;
 	}
 	r_list_foreach (bin->methods_list, iter, fm_type) {
-		r_list_append (the_list, r_bin_java_unmangle (fm_type->flags_str, fm_type->name, fm_type->descriptor));
+		char *definition = r_bin_java_unmangle (fm_type->flags, fm_type->name,
+			fm_type->descriptor, R_JAVA_MEMBER_METHOD);
+		r_list_append (the_list, definition);
 	}
 	return the_list;
 }
@@ -7630,7 +7285,9 @@ R_API RList *r_bin_java_get_field_definitions(RBinJavaObj *bin) {
 		return the_list;
 	}
 	r_list_foreach (bin->fields_list, iter, fm_type) {
-		r_list_append (the_list, r_bin_java_unmangle (fm_type->flags_str, fm_type->name, fm_type->descriptor));
+		char *definition = r_bin_java_unmangle (fm_type->flags, fm_type->name,
+			fm_type->descriptor, R_JAVA_MEMBER_FIELD);
+		r_list_append (the_list, definition);
 	}
 	return the_list;
 }
@@ -8064,7 +7721,7 @@ R_API RBinJavaCPTypeObj *r_bin_java_get_item_from_cp(RBinJavaObj *bin, int i) {
 	if (i < 1 || i > bin->cf.cp_count) {
 		return &R_BIN_JAVA_NULL_TYPE;
 	}
-	RBinJavaCPTypeObj *obj = (RBinJavaCPTypeObj *)r_list_get_n (bin->cp_list, i);
+	RBinJavaCPTypeObj *obj = r_bin_java_get_item_from_cp_item_list (bin, i);
 	return obj? obj: &R_BIN_JAVA_NULL_TYPE;
 }
 

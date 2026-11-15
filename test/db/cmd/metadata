@@ -1,3 +1,4 @@
+# merged: CCf-*
 NAME=CC-*
 FILE=bins/mach0/FileDP
 CMDS=<<EOF
@@ -6,12 +7,24 @@ CC~?
 CC-*
 CC~?
 C*~?
+?e --
+af
+CCf-*~?
+CC hello
+CC world @ $$+32
+CCf~?
+CCf-*
+CCf~?
 EOF
 EXPECT=<<EOF
 39
 13
 0
 26
+--
+0
+2
+0
 EOF
 RUN
 
@@ -80,21 +93,233 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=CCf-*
-FILE=bins/mach0/FileDP
+NAME=Cr px with asm.meta=false
+FILE=-
+ARGS=-a x86 -b32
 CMDS=<<EOF
-af
-CCf-*~?
-CC hello
-CC world @ $$+32
-CCf~?
-CCf-*
-CCf~?
+wx 90909090c3c3
+e asm.meta=false
+Cr 2 px 2 @ 2
+pd 5
 EOF
 EXPECT=<<EOF
-0
-2
-0
+            0x00000000      90             nop
+            0x00000001      90             nop
+; (Cr 2 px 2)
+- offset -   2 3  4 5  6 7  8 9  A B  C D  E F 1011  23456789ABCDEF01
+0x00000002  9090                                     ..            0x00000002      9090           .word 0x9090
+            0x00000004      c3             ret
+            0x00000005      c3             ret
+EOF
+RUN
+
+NAME=Cr deleting itself
+FILE=-
+ARGS=-a x86 -b32
+CMDS=<<EOF
+wx 90909090c3c3
+Cr 2 C-* @ 2
+pd 4
+e asm.meta=false
+Cr 2 C-* @ 2
+pd 4
+EOF
+EXPECT=<<EOF
+            0x00000000      90             nop
+            0x00000001      90             nop
+            0x00000002 ; (Cr 2 C-*)
+
+            0x00000004      c3             ret
+            0x00000000      90             nop
+            0x00000001      90             nop
+; (Cr 2 C-*)
+            0x00000002      9090           .word 0x9090
+            0x00000004      c3             ret
+EOF
+RUN
+
+NAME=Cr deleting the function being disassembled
+FILE=-
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e5c3
+af
+Cr 1 af-* @ 1
+pd 4
+afl
+EOF
+EXPECT=<<EOF
+/ 5: fcn.00000000 ();
+|           0x00000000      55             push rbp
+|           0x00000001 ; (Cr 1 af-*)
+
+            0x00000002      89e5           mov ebp, esp
+            0x00000004      c3             ret
+EOF
+RUN
+
+NAME=Cr is not run under sandbox without exec
+FILE=-
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 90909090c3c3
+e cfg.sandbox.grain=none
+e cfg.sandbox=true
+Cr 2 ?e hi @ 2
+pd 3
+EOF
+EXPECT=<<EOF
+            0x00000000      90             nop
+            0x00000001      90             nop
+            0x00000002 ; (Cr 2 ?e hi)
+
+EOF
+RUN
+
+NAME=Cr restores seek and block size across repeated callbacks
+FILE=-
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 90909090c3c3
+Cr 1 s 0x40 @ 1
+Cr 1 b 32 @ 2
+Cr 1 b 4096 @ 3
+pd 6;s;b;?v $b;p8 6
+e asm.meta=false
+pd 6;s;b;?v $b;p8 6
+EOF
+EXPECT=<<EOF
+            0x00000000      90             nop
+            0x00000001 ; (Cr 1 s 0x40)
+
+            0x00000002 ; (Cr 1 b 32)
+
+            0x00000003 ; (Cr 1 b 4096)
+
+            0x00000004      c3             ret
+            0x00000005      c3             ret
+0x0
+0x100
+0x100
+90909090c3c3
+            0x00000000      90             nop
+; (Cr 1 s 0x40)
+            0x00000001      90             .hex 90
+; (Cr 1 b 32)
+            0x00000002      90             .hex 90
+; (Cr 1 b 4096)
+            0x00000003      90             .hex 90
+            0x00000004      c3             ret
+            0x00000005      c3             ret
+0x0
+0x100
+0x100
+90909090c3c3
+EOF
+RUN
+
+NAME=Cr refreshes borrowed configuration strings
+FILE=-
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 90909090c3c3
+Cr 1 e asm.cmt.token=CHANGED @ 2
+Cr 1 ?e alive @ 3
+pd 5
+e asm.meta=false
+pd 5
+EOF
+EXPECT=<<EOF
+            0x00000000      90             nop
+            0x00000001      90             nop
+            0x00000002 ; (Cr 1 e asm.cmt.token=CHANGED)
+
+            0x00000003 CHANGED (Cr 1 ?e alive)
+alive
+            0x00000004      c3             ret
+            0x00000000      90             nop
+            0x00000001      90             nop
+CHANGED (Cr 1 e asm.cmt.token=CHANGED)
+            0x00000002      90             .hex 90
+CHANGED (Cr 1 ?e alive)
+alive            0x00000003      90             .hex 90
+            0x00000004      c3             ret
+EOF
+RUN
+
+NAME=Cr deleting the cached symbol name
+FILE=-
+ARGS=-a x86 -b 64 -e asm.symbol=true
+CMDS=<<EOF
+wx 554889e5c3
+af
+Cr 1 af-* @ 1
+pd 4
+EOF
+EXPECT=<<EOF
+/ 5: fcn.00000000 ();
+|  fcn.00000000 + 0              0x00000000      55             push rbp
+|  fcn.00000000 + 1              0x00000001 ; (Cr 1 af-*)
+
+    + 0              0x00000002      89e5           mov ebp, esp
+    + 0              0x00000004      c3             ret
+EOF
+RUN
+
+NAME=Cr deleting the function stops pdf
+FILE=-
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e5c3
+af
+Cr 1 af-* @ 1
+pdf
+afl
+p8 5
+af
+e asm.meta=false
+Cr 1 af-* @ 1
+pdf
+afl
+p8 5
+EOF
+EXPECT=<<EOF
+/ 5: fcn.00000000 ();
+|           0x00000000      55             push rbp
+|           0x00000001 ; (Cr 1 af-*)
+
+554889e5c3
+/ 5: fcn.00000000 ();
+|           0x00000000      55             push rbp
+; (Cr 1 af-*)
+            0x00000001      48             .hex 48
+554889e5c3
+EOF
+RUN
+
+NAME=Cr short reads with padding disabled
+FILE=malloc://6
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+b 32
+wx 90909090c3c3
+e io.ff=false
+Cr 1 p8 8 @ 0
+Cr 1 p8 8 @ 4
+pd 6;s;b;p8 8
+EOF
+EXPECT=<<EOF
+            0x00000000 ; (Cr 1 p8 8)
+90909090c3c3ffff
+            0x00000001      90             nop
+            0x00000002      90             nop
+            0x00000003      90             nop
+            0x00000004 ; (Cr 1 p8 8)
+c3c3ffffffffffff
+            0x00000005      c3             ret
+0x0
+0x20
+90909090c3c3ffff
 EOF
 RUN
 
@@ -130,6 +355,45 @@ C*~[1]
 EOF
 EXPECT=<<EOF
 12
+EOF
+RUN
+
+NAME=Cs rejects extra argument
+FILE=malloc://1024
+CMDS=<<EOF
+w hello world
+Cs 5 0x6
+Csa 5 0x6
+Cs
+Cs 5 @ 6
+Cs
+EOF
+EXPECT=<<EOF
+0x00000006 ascii[5] "world"
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Unexpected argument '0x6'. Usage: Cs [size] @addr
+ERROR: Unexpected argument '0x6'. Usage: Cs [size] @addr
+EOF
+RUN
+
+NAME=Cs rejected argument keeps existing string
+FILE=malloc://1024
+CMDS=<<EOF
+w hello world
+Cs 5 @ 6
+Cs 3 0x6 @ 6
+Cs 4 junk @ 6
+Cs
+Cs.. @ 6
+EOF
+EXPECT=<<EOF
+0x00000006 ascii[5] "world"
+ascii[5] "world"
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Unexpected argument '0x6'. Usage: Cs [size] @addr
+ERROR: Unexpected argument 'junk'. Usage: Cs [size] @addr
 EOF
 RUN
 
@@ -179,14 +443,13 @@ Cd 3
 pd 2
 EOF
 EXPECT=<<EOF
-            0x00000000       3930 39                                  909 ; +0 
+            0x00000000  3930 39                                  909 ; +0 
             0x00000003      3039           xor byte [ecx], bh
 EOF
 RUN
 
 NAME=Cd : data + align
 FILE=malloc://1024
-BROKEN=1
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=32
@@ -196,9 +459,7 @@ s 1
 pd 2
 EOF
 EXPECT=<<EOF
-            0x00000001 hex length=3 delta=1
-0x00000001  30 39                                    09
-
+            0x00000001  3039                                     09 ; +1  (2)
             0x00000003      3039           xor byte [ecx], bh
 EOF
 RUN
@@ -316,8 +577,8 @@ Cd 4[3]
 pd 3
 EOF
 EXPECT=<<EOF
-            0x0000db98      .dword 0x00085038 ; obj.main_arena
-            0x0000db9c      .dword 0x000844ac ; obj.check_action
+            0x0000db98      .dword 0x00085038 ; obj.main_arena ; global.main_arena
+            0x0000db9c      .dword 0x000844ac ; obj.check_action ; global.check_action
             0x0000dba0      .dword 0x000663c4 ; str.free__:_invalid_pointer
 EOF
 RUN
@@ -331,8 +592,8 @@ ahi 1
 pd 3
 EOF
 EXPECT=<<EOF
-            0x0000db98      .int32 00111000010100000000100000000000b ; obj.main_arena
-            0x0000db9c      .dword 0x000844ac ; obj.check_action
+            0x0000db98      .int32 00000000000010000101000000111000b ; obj.main_arena ; global.main_arena
+            0x0000db9c      .dword 0x000844ac ; obj.check_action ; global.check_action
             0x0000dba0      .dword 0x000663c4 ; str.free__:_invalid_pointer
 EOF
 RUN
@@ -346,8 +607,8 @@ ahi 8
 pd 3
 EOF
 EXPECT=<<EOF
-            0x0000db98      .int32 2050070o ; obj.main_arena
-            0x0000db9c      .dword 0x000844ac ; obj.check_action
+            0x0000db98      .int32 2050070o ; obj.main_arena ; global.main_arena
+            0x0000db9c      .dword 0x000844ac ; obj.check_action ; global.check_action
             0x0000dba0      .dword 0x000663c4 ; str.free__:_invalid_pointer
 EOF
 RUN
@@ -361,12 +622,13 @@ ahi 10
 pd 3
 EOF
 EXPECT=<<EOF
-            0x0000db98      .int32 544824 ; obj.main_arena
-            0x0000db9c      .dword 0x000844ac ; obj.check_action
+            0x0000db98      .int32 544824 ; obj.main_arena ; global.main_arena
+            0x0000db9c      .dword 0x000844ac ; obj.check_action ; global.check_action
             0x0000dba0      .dword 0x000663c4 ; str.free__:_invalid_pointer
 EOF
 RUN
 
+# merged: C.
 NAME=arm1.bin dword pointers with Cd and ahi 16
 FILE=bins/elf/arm1.bin
 CMDS=<<EOF
@@ -374,11 +636,20 @@ s 0xdb98
 Cd 4[3]
 ahi 16
 pd 3
+?e --
+s 0x0007a23c
+C.
+s 0x00083fc4 
+C.
 EOF
 EXPECT=<<EOF
-            0x0000db98      .dword 0x00085038 ; obj.main_arena
-            0x0000db9c      .dword 0x000844ac ; obj.check_action
+            0x0000db98      .dword 0x00085038 ; obj.main_arena ; global.main_arena
+            0x0000db9c      .dword 0x000844ac ; obj.check_action ; global.check_action
             0x0000dba0      .dword 0x000663c4 ; str.free__:_invalid_pointer
+--
+0x0007a23c ascii[13] "match_symbol"
+0x00083fc4 data Cd 4
+0x00083fc4 CCu "[14] -rw- section size 4 named .init_array"
 EOF
 RUN
 
@@ -513,36 +784,14 @@ Ch 2 @ 0x00000200
 EOF
 RUN
 
+# merged: Csg, Csa, Cs. and Cs..
 NAME=Cs ascii/latin1
 FILE=bins/pe/testapp-msvc64.exe
 CMDS=<<EOF
 Csa @ 0x1400160a0
 Cs~gate
 Cs~ANSI
-EOF
-EXPECT=<<EOF
-0x1400160a0 latin1[18] "latin1 gate: \xce\xbb\xab\xce"
-0x1400160b8 ascii[50] "  -- in ConEmu, run `chcp 28591` to see the gate."
-0x140016000 ascii[19] "\tANSI\\esc: \e[33m\r\n"
-EOF
-RUN
-
-NAME=Csj ascii/latin1
-FILE=bins/pe/testapp-msvc64.exe
-ARGS=-z
-CMDS=<<EOF
-Csa @ 0x1400160a0
-Csg @ 0x1400160b8
-Csj
-EOF
-EXPECT=<<EOF
-[{"offset":5368799392,"type":"Cs","name":"bGF0aW4xIGdhdGU6IM67q84=","enc":"latin1","ascii":false},{"offset":5368799416,"type":"Cs","name":"ICAtLSBpbiBDb25FbXUsIHJ1biBgY2hjcCAyODU5MWAgdG8gc2VlIHRoZSBnYXRlLg==","enc":"latin1","ascii":true}]
-EOF
-RUN
-
-NAME=Csg, Csa, Cs. and Cs..
-FILE=bins/pe/testapp-msvc64.exe
-CMDS=<<EOF
+?e --
 e str.escbslash=true
 s 0x140016018
 Csa
@@ -563,6 +812,10 @@ Cs..
 Cs.. @ 0x14001601c  # should print nothing
 EOF
 EXPECT=<<EOF
+0x1400160a0 latin1[18] "latin1 gate: \xce\xbb\xab\xce"
+0x1400160b8 ascii[50] "  -- in ConEmu, run `chcp 28591` to see the gate."
+0x140016000 ascii[19] "\tANSI\\esc: \e[33m\r\n"
+--
 '@0x140016018'Csa 2
 "\t"
 ascii[2] "\t"
@@ -575,6 +828,19 @@ latin1[19] "\twide\\esc: \x1b[0m\xa1\r\n"
             0x140016018     .string "\twide\\esc: \x1b[0m\xa1\r\n" ; len=19
 ascii[4] "\t"
 ascii[4] "\twid"
+EOF
+RUN
+
+NAME=Csj ascii/latin1
+FILE=bins/pe/testapp-msvc64.exe
+ARGS=-z
+CMDS=<<EOF
+Csa @ 0x1400160a0
+Csg @ 0x1400160b8
+Csj
+EOF
+EXPECT=<<EOF
+[{"offset":5368799392,"type":"Cs","name":"bGF0aW4xIGdhdGU6IM67q84=","enc":"latin1","ascii":false},{"offset":5368799416,"type":"Cs","name":"ICAtLSBpbiBDb25FbXUsIHJ1biBgY2hjcCAyODU5MWAgdG8gc2VlIHRoZSBnYXRlLg==","enc":"latin1","ascii":true}]
 EOF
 RUN
 
@@ -788,21 +1054,6 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=C.
-FILE=bins/elf/arm1.bin
-CMDS=<<EOF
-s 0x0007a23c
-C.
-s 0x00083fc4 
-C.
-EOF
-EXPECT=<<EOF
-0x0007a23c ascii[13] "match_symbol"
-0x00083fc4 data Cd 4
-0x00083fc4 CCu "[14] -rw- section size 4 named .init_array"
-EOF
-RUN
-
 NAME=Cd4
 FILE=-
 CMDS=<<EOF
@@ -840,5 +1091,91 @@ EXPECT=<<EOF
         !   0x100003a9c      f85f02a9       stp x24, x23, [sp, 0x20]
         `-> 0x100003aa0      f65703a9       stp x22, x21, [sp, 0x30]
             0x100003aa4      f44f04a9       stp x20, x19, [sp, 0x40]
+EOF
+RUN
+
+NAME=Cd with a binary immbase shows all 64 bits of a qword
+FILE=malloc://64
+CMDS=<<EOF
+wx 0102030405060708
+Cd 8
+ahi 1
+pd 1
+EOF
+EXPECT=<<EOF
+            0x00000000      .int64 0000100000000111000001100000010100000100000000110000001000000001b
+EOF
+RUN
+
+NAME=Cd larger than a qword with a binary immbase falls back to hex
+FILE=malloc://64
+CMDS=<<EOF
+wx 0102030405060708
+Cd 31
+ahi 1
+pd 1
+EOF
+EXPECT=<<EOF
+            0x00000000  0102 0304 0506 0708 0000 0000 0000 0000  ................ ; +0 
+EOF
+RUN
+
+NAME=Cd 3 and Cd 31 show hex with the htons and smi immbases
+FILE=malloc://64
+CMDS=<<EOF
+wx 0102030405060708
+Cd 3
+ahi 3
+pd 1
+Cd-
+Cd 31
+ahi 31
+pd 1
+EOF
+EXPECT=<<EOF
+            0x00000000  0102 03                                  ... ; +0 
+            0x00000000  0102 0304 0506 0708 0000 0000 0000 0000  ................ ; +0 
+EOF
+RUN
+
+NAME=Cd with a binary immbase follows the endianness like hex does
+FILE=malloc://16
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 03000000
+Cd 4
+ahi 1
+pd 1
+e cfg.bigendian=true
+pd 1
+EOF
+EXPECT=<<EOF
+            0x00000000      .int32 00000000000000000000000000000011b
+            0x00000000      .int32 00000011000000000000000000000000b
+EOF
+RUN
+
+NAME=Cd takes ahi b and ahi 2 as binary like instructions do, and ahi 1 still shows binary
+FILE=malloc://16
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 03000000
+Cd 4
+ahi b
+pd 1
+pdj 1~{[0].opcode}
+ahi 2
+pd 1
+ahi 1
+pd 1
+ahi s
+pd 1
+EOF
+EXPECT=<<EOF
+            0x00000000      .int32 00000000000000000000000000000011b
+.int32 00000000000000000000000000000011b
+            0x00000000      .int32 00000000000000000000000000000011b
+            0x00000000      .int32 00000000000000000000000000000011b
+            0x00000000      .int32 00000000000000000000000000000011b
 EOF
 RUN

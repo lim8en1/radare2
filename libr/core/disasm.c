@@ -91,6 +91,10 @@ typedef struct r_disasm_state_t {
 	bool show_flgoff;
 	bool hasMidflag;
 	bool hasMidbb;
+	ut64 mid_at;
+	int mid_oplen;
+	int midflag_skip;
+	int midbb_skip;
 	int atabs;
 	bool atabsonce;
 	int atabsoff;
@@ -108,6 +112,8 @@ typedef struct r_disasm_state_t {
 	bool show_lines_ret;
 	bool show_lines_call;
 	bool show_lines_fcn;
+	RList *trycatches;
+	bool in_try;
 	bool linesright;
 	int tracespace;
 	int cyclespace;
@@ -276,6 +282,9 @@ typedef struct r_disasm_state_t {
 	bool pal_batch_save; // saved pal_batch to restore on ds_free
 
 	RFlagItem *lastflag;
+	RFlagItem *colorflag;
+	char *flagcolor;
+	ut64 flagcolor_from, flagcolor_next;
 	RAnalHint *hint;
 	RPrint *print;
 
@@ -311,6 +320,8 @@ typedef struct r_disasm_state_t {
 	RAnalFunction *_bbget_fcn;
 	RAnalBlock *_bbget_bb;
 	const ut8 *buf;
+	ut8 *saved_block;
+	ut32 saved_blocksize;
 	int len;
 	int maxrefs;
 	int foldxrefs;
@@ -751,17 +762,28 @@ static RStrEnc encstrtype(const char *es) {
 	return R_STRING_ENC_GUESS;
 }
 
-static RDisasmState *ds_init(RCore *core, bool for_json) {
-	RDisasmState *ds = R_NEW0 (RDisasmState);
-	ds->ssa = sdb_new0 ();
-	ds->core = core;
-	ds->addrbytes = core->io->addrbytes;
+static void ds_refresh_refs(RDisasmState *ds) {
+	RCore *core = ds->core;
 	ds->strip = r_config_get (core->config, "asm.strip");
 	ds->cmtoken = r_config_get (core->config, "asm.cmt.token");
 	ds->font_addr = r_config_get (core->config, "scr.font.addr");
 	ds->font_asm = r_config_get (core->config, "scr.font.asm");
 	ds->font_cmt = r_config_get (core->config, "scr.font.cmt");
 	ds->font_flag = r_config_get (core->config, "scr.font.flag");
+	ds->show_cmtoff = r_config_get (core->config, "asm.cmt.off");
+	if (!ds->show_cmtoff) {
+		ds->show_cmtoff = "nodup";
+	}
+	ds->flagspace_ports = r_flag_space_get (core->flags, "ports");
+}
+
+static RDisasmState *ds_init(RCore *core, bool for_json) {
+	RDisasmState *ds = R_NEW0 (RDisasmState);
+	ds->mid_oplen = -1;
+	ds->ssa = sdb_new0 ();
+	ds->core = core;
+	ds->addrbytes = core->io->addrbytes;
+	ds_refresh_refs (ds);
 	ds->pal_hint = core->cons->context->pal.jmp;
 	ds->pal_comment = core->cons->context->pal.comment;
 	#define P(x) (core->cons && core->cons->context->pal.x)? core->cons->context->pal.x
@@ -967,10 +989,6 @@ static RDisasmState *ds_init(RCore *core, bool for_json) {
 	ds->show_anos = r_config_get_b (core->config, "asm.anos");
 	ds->show_cmtrefs = r_config_get_i (core->config, "asm.cmt.refs");
 	ds->cmtfold = r_config_get_i (core->config, "asm.cmt.fold");
-	ds->show_cmtoff = r_config_get (core->config, "asm.cmt.off");
-	if (!ds->show_cmtoff) {
-		ds->show_cmtoff = "nodup";
-	}
 	ds->show_functions = r_config_get_b (core->config, "asm.functions");
 	ds->nbytes = r_config_get_i (core->config, "asm.nbytes");
 	ds->show_asciidot = !strcmp (core->print->strconv_mode, "asciidot");
@@ -978,7 +996,6 @@ static RDisasmState *ds_init(RCore *core, bool for_json) {
 	core->print->bytespace = r_config_get_i (core->config, "asm.bytes.space");
 	ds->cursor = 0;
 	ds->nb = 0;
-	ds->flagspace_ports = r_flag_space_get (core->flags, "ports");
 	ds->lbytes = r_config_get_i (core->config, "asm.lbytes");
 	ds->show_cmt_right_default = r_config_get_b (core->config, "asm.cmt.right");
 	ds->show_cmt_right = ds->show_cmt_right_default;
@@ -1120,6 +1137,7 @@ static void ds_free(RDisasmState *ds) {
 	r_anal_hint_free (ds->hint);
 	ds_reflines_fini (ds);
 	ds_print_esil_anal_fini (ds);
+	r_list_free (ds->trycatches);
 	sdb_free (ds->ssa);
 	free (ds->comment);
 	free (ds->line);
@@ -1131,8 +1149,16 @@ static void ds_free(RDisasmState *ds) {
 	free (ds->osl);
 	free (ds->sl);
 	free (ds->_tabsbuf);
+	free (ds->flagcolor);
 	// Restore pal_batch and reload palette if needed
 	ds->core->cons->context->pal_batch = ds->pal_batch_save;
+	if (ds->saved_block) {
+		RCore *core = ds->core;
+		free (core->block);
+		core->block = ds->saved_block;
+		core->blocksize = ds->saved_blocksize;
+		r_core_block_size (core, core->blocksize);
+	}
 	R_FREE (ds);
 }
 
@@ -1237,6 +1263,45 @@ static const char *get_reg_at(RAnalFunction *fcn, st64 delta, ut64 addr) {
 	return r_anal_function_get_var_reg_at (fcn, delta, addr);
 }
 
+static const char *ds_call_type_at(RAnal *anal, ut64 addr) {
+	return sdb_const_getf (anal->sdb_types, NULL,
+		"calllink.%08" PFMT64x, addr);
+}
+
+static char *ds_typed_call_pseudo(RDisasmState *ds) {
+	const char *name = ds_call_type_at (ds->core->anal, ds->at);
+	if (!name) {
+		return NULL;
+	}
+	const ut32 type = ds->analop.type & R_ANAL_OP_TYPE_MASK;
+	if (type != R_ANAL_OP_TYPE_UCALL
+			&& type != R_ANAL_OP_TYPE_UCCALL) {
+		return NULL;
+	}
+	Sdb *TDB = ds->core->anal->sdb_types;
+	const char *cc = r_anal_cc_func (ds->core->anal, name);
+	int argc;
+	if (!cc || !r_type_func_args_count (TDB, name, &argc)) {
+		return NULL;
+	}
+	RStrBuf *sb = r_strbuf_new (name);
+	r_strbuf_append (sb, " (");
+	int i;
+	for (i = 0; i < argc; i++) {
+		const char *loc = r_anal_cc_argloc (ds->core->anal,
+			cc, i, 0, argc);
+		if (!loc) {
+			loc = r_type_func_args_name (TDB, name, i);
+		}
+		if (i > 0) {
+			r_strbuf_append (sb, ", ");
+		}
+		r_strbuf_append (sb, r_str_get (loc));
+	}
+	r_strbuf_append (sb, ")");
+	return r_strbuf_drain (sb);
+}
+
 static void ds_build_op_str(RDisasmState *ds, bool print_color) {
 	RCore *core = ds->core;
 	const bool be = R_ARCH_CONFIG_IS_BIG_ENDIAN (ds->core->rasm->config);
@@ -1289,6 +1354,11 @@ static void ds_build_op_str(RDisasmState *ds, bool print_color) {
 		if (res) {
 			free (ds->opstr);
 			ds->opstr = res;
+		}
+		char *call = ds_typed_call_pseudo (ds);
+		if (call) {
+			free (ds->opstr);
+			ds->opstr = call;
 		}
 	}
 	/* initialize */
@@ -1406,12 +1476,12 @@ static void ds_build_op_str(RDisasmState *ds, bool print_color) {
 				e = strdup (e);
 				ut64 addr = r_num_get (NULL, ox);
 				if (addr > ds->min_ref_addr) {
-					const RList *ls = r_flag_get_list (ds->core->flags, addr);
+					const RVecFlagItemPtr *ls = r_flag_get_vec (ds->core->flags, addr);
 					RFlagItem *fi;
-					RListIter *iter;
-					r_list_foreach (ls, iter, fi) {
+					RFlagItem **iter;
+					r_flag_item_vec_foreach (ls, iter, fi) {
 						const char *fsname = R_UNWRAP3 (fi, space, name);
-						if (fsname && (!strcmp (fsname, "format") || !strcmp (fsname, "segments") || !strcmp (fsname, "sections"))) {
+						if (fsname && R_STR_CMP_ANY (fsname, "format", "segments", "sections", R_FLAGS_FS_REGISTERS)) {
 							// ignore
 						} else {
 							const char *n = (core->flags->realnames) ? fi->realname? fi->realname: fi->name: fi->name;
@@ -1568,6 +1638,56 @@ static void ds_begin_comment(RDisasmState *ds) {
 	}
 }
 
+// Embedded commands may invalidate every borrowed analysis or configuration pointer.
+static char *ds_run_command(RDisasmState *ds, const char *str, bool capture) {
+	RCore *core = ds->core;
+	if (!r_sandbox_check (R_SANDBOX_GRAIN_EXEC)) {
+		return NULL;
+	}
+	char *cmd = strdup (r_str_get (str));
+	if (!cmd) {
+		return NULL;
+	}
+	if (!ds->saved_block) {
+		ut8 *block = r_mem_dup (core->block, core->blocksize);
+		if (!block) {
+			free (cmd);
+			return NULL;
+		}
+		ds->saved_block = core->block;
+		ds->saved_blocksize = core->blocksize;
+		core->block = block;
+	}
+	const ut64 pdf_addr = ds->pdf? ds->pdf->addr: UT64_MAX;
+	const int blocksize = core->blocksize;
+	char *output = NULL;
+	if (capture) {
+		output = r_core_cmd_str_at (core, ds->at, cmd);
+	} else {
+		const ut64 addr = core->addr;
+		r_core_cmd0 (core, cmd);
+		r_core_seek (core, addr, true);
+	}
+	free (cmd);
+	r_core_block_size (core, blocksize);
+	if (ds->pdf) {
+		ds->pdf = r_anal_get_function_at (core->anal, pdf_addr);
+		if (!ds->pdf) {
+			ds->count = ds->lines + 1;
+		}
+	}
+	ds->fcn = r_anal_get_fcn_in (core->anal, ds->at, R_ANAL_FCN_TYPE_NULL);
+	ds->_bbget_fcn = NULL;
+	ds->_bbget_bb = NULL;
+	ds->lastflag = NULL;
+	ds->sfi.name = NULL;
+	ds->ocomment = NULL;
+	ds->cursor_switch_op = NULL;
+	ds->mid_oplen = -1;
+	ds_refresh_refs (ds);
+	return output;
+}
+
 static void ds_print_pins(RDisasmState *ds) {
 	RCore *core = ds->core;
 	const char *lepin = r_anal_pin_at (core->anal, ds->at);
@@ -1578,7 +1698,7 @@ static void ds_print_pins(RDisasmState *ds) {
 			const char *cmd = r_anal_pin_get (core->anal, lepin);
 			if (cmd) {
 				r_cons_newline (ds->core->cons);
-				r_core_cmd0 (core, cmd);
+				ds_run_command (ds, cmd, false);
 			}
 		}
 	}
@@ -1597,10 +1717,10 @@ static void ds_show_refs(RDisasmState *ds) {
 	RAnalRef *ref;
 	R_VEC_FOREACH (refs, ref) {
 		const char *cmt = r_meta_get_string (ds->core->anal, R_META_TYPE_COMMENT, ref->addr);
-		const RList *fls = r_flag_get_list (ds->core->flags, ref->addr);
-		RListIter *iter2;
+		const RVecFlagItemPtr *fls = r_flag_get_vec (ds->core->flags, ref->addr);
+		RFlagItem **iter2;
 		RFlagItem *fis;
-		r_list_foreach (fls, iter2, fis) {
+		r_flag_item_vec_foreach (fls, iter2, fis) {
 			ds_begin_comment (ds);
 			ds_comment (ds, true, "%s (%s)", ds->cmtoken, fis->name);
 		}
@@ -1635,9 +1755,18 @@ static void ds_show_refs(RDisasmState *ds) {
 }
 
 static void ds_show_anos(RDisasmState *ds) {
-	if (ds->show_anos) {
+	if (ds->show_anos && r_anal_get_function_at (ds->core->anal, ds->at)) {
 		r_core_call_at (ds->core, ds->at, "anol");
 	}
+}
+
+// exception region markers describe a range, they don't name the code they cover
+static RFlagItem *closest_named_flag(RCore *core, ut64 addr) {
+	RFlagItem *f = r_flag_get_at (core->flags, addr, true);
+	while (f && f->addr > 0 && f->space && !strcmp (f->space->name, R_FLAGS_FS_TRYCATCH)) {
+		f = r_flag_get_at (core->flags, f->addr - 1, true);
+	}
+	return f;
 }
 
 static void ds_show_xrefs(RDisasmState *ds) {
@@ -1747,7 +1876,7 @@ static void ds_show_xrefs(RDisasmState *ds) {
 					}
 				}
 				if (ds->asm_demangle) {
-					f = r_flag_get_by_spaces (core->flags, false, fun->addr, R_FLAGS_FS_SYMBOLS, NULL);
+					f = r_flag_get_by_spaces (core->flags, false, fun->addr, R_FLAGS_FS_SYMBOLS, R_FLAGS_FS_IMPORTS, NULL);
 					if (f && f->demangled && f->realname) {
 						realname = strdup (f->realname);
 					}
@@ -1758,12 +1887,12 @@ static void ds_show_xrefs(RDisasmState *ds) {
 				}
 				r_list_append (addrs, r_num_dup (refi->addr));
 			} else {
-				f = r_flag_get_at (core->flags, refi->addr, true);
+				f = closest_named_flag (core, refi->addr);
 				if (f) {
 					if (!is_at_second_last) {
 						const RAnalRef *next = RVecAnalRef_at (xrefs, i + 1);
 						ut64 next_addr = next->addr;
-						next_f = r_flag_get_at (core->flags, next_addr, true);
+						next_f = closest_named_flag (core, next_addr);
 						if (next_f && f->addr == next_f->addr) {
 							if (xci < 32) {
 								xrefs_char[xci++] = r_anal_ref_perm_tochar (refi);
@@ -1777,7 +1906,7 @@ static void ds_show_xrefs(RDisasmState *ds) {
 						RFlagItem *f_sym = f;
 						if (!r_str_startswith (f_sym->name, "sym.")) {
 							f_sym = r_flag_get_by_spaces (core->flags, false, f->addr,
-									R_FLAGS_FS_SYMBOLS, NULL);
+									R_FLAGS_FS_SYMBOLS, R_FLAGS_FS_IMPORTS, NULL);
 						}
 						if (f_sym && f_sym->demangled && f_sym->realname) {
 							f = f_sym;
@@ -1797,15 +1926,15 @@ static void ds_show_xrefs(RDisasmState *ds) {
 			ds_pre_xrefs (ds, fcnlines);
 			const char* plural = r_list_length (addrs) > 1 ? "S" : "";
 			const char* plus = fun ? "" : "+";
-			ds_comment (ds, false, "%s%s%s%s XREF%s from %s @ ",
+			ds_comment (ds, false, "%s%s%s%s XREF%s from %s%s",
 				COLOR (ds, pal_comment), ds->cmtoken, keyhint, r_anal_ref_type_tostring (refi->type), plural,
-				realname ? realname : name);
+				realname ? realname : name, r_list_empty (addrs)? "": " @ ");
 			ut64 *addrptr;
 
 			int i = 0;
 			RListIter *it;
 			r_list_foreach (addrs, it, addrptr) {
-				if (R_STR_ISNOTEMPTY (addrptr)) {
+				if (addrptr) {
 					char ch = xrefs_char [i++];
 					ds_comment (ds, false, "%s%s0x%"PFMT64x"(%c)",
 						it == addrs->head ? "" : ", ", plus, *addrptr, ch);
@@ -1823,6 +1952,7 @@ static void ds_show_xrefs(RDisasmState *ds) {
 			ds_comment (ds, false, "%s", COLOR_RESET (ds));
 			ds_newline (ds);
 			r_list_purge (addrs);
+			xci = 0;
 			R_FREE (name);
 			free (realname);
 		} else {
@@ -1953,16 +2083,23 @@ static int handleMidBB(RCore *core, RDisasmState *ds) {
 	// a bb (and fcn) can be as small as 1 byte, and advancing i based on
 	// bb->size is unsound if basic blocks can nest or overlap
 	for (i = 1; i < ds->oplen; i++) {
-		RAnalFunction *fcn = r_anal_get_fcn_in (core->anal, ds->at + i, 0);
-		if (fcn) {
-			RAnalBlock *bb = ds_bbat (ds, fcn, ds->at + i);
-			if (bb && bb->addr > ds->at) {
-				ds->hasMidbb = true;
-				return bb->addr - ds->at;
-			}
+		if (r_anal_get_block_at (core->anal, ds->at + i)) {
+			ds->hasMidbb = true;
+			return i;
 		}
 	}
 	return 0;
+}
+
+static void ds_update_mid_marks(RDisasmState *ds) {
+	if (ds->mid_at == ds->at && ds->mid_oplen == ds->oplen) {
+		return;
+	}
+	ds->midflag_skip = handleMidFlags (ds->core, ds, true);
+	ds->hasMidbb = false;
+	ds->midbb_skip = ds->midbb? handleMidBB (ds->core, ds): 0;
+	ds->mid_at = ds->at;
+	ds->mid_oplen = ds->oplen;
 }
 
 R_API int r_core_flag_in_middle(RCore *core, ut64 at, int oplen, int *midflags) {
@@ -1998,10 +2135,7 @@ static void ds_print_show_cursor(RDisasmState *ds) {
 		cursor_addr < (ds->at + ds->asmop.size);
 
 	bool has_bp = r_bp_get_at (core->dbg->bp, ds->at);
-	(void)handleMidFlags (core, ds, false);
-	if (ds->midbb) {
-		(void)handleMidBB (core, ds);
-	}
+	ds_update_mid_marks (ds);
 
 	const bool use_utf = cons->use_utf8;
 	const bool has_mid = ds->hasMidflag || ds->hasMidbb;
@@ -2419,8 +2553,9 @@ static void ds_show_functions(RDisasmState *ds) {
 				r_cons_printf (cons, "%s ", f->pin);
 			}
 			r_cons_print (cons, sig);
-			if (f->is_noreturn) {
-				r_cons_printf (cons, " // noreturn");
+			if (f->is_noreturn || f->is_inline) {
+				r_cons_printf (cons, " // %s%s%s", f->is_noreturn? "noreturn": "",
+					f->is_noreturn && f->is_inline? " ": "", f->is_inline? "inline": "");
 			}
 			free (sig);
 		}
@@ -2750,8 +2885,7 @@ static void ds_show_comments_right(RDisasmState *ds) {
 	ds->show_cmt_right = scr;
 }
 
-static ut64 flagVal(const void *a) {
-	const RFlagItem *fa = a;
+static ut64 flagVal(const RFlagItem *fa) {
 	return r_str_hash64 (fa->realname? fa->realname: fa->name);
 }
 
@@ -2811,39 +2945,55 @@ static bool is_first(const char *fs) {
 	return false;
 }
 
-static RList *custom_sorted_flags(const RList *flaglist) {
+static bool flag_vec_has_name(const RVecFlagItemPtr *list, const RFlagItem *flag) {
+	const ut64 hash = flagVal (flag);
+	RFlagItem **iter;
+	RFlagItem *fi;
+	r_flag_item_vec_foreach (list, iter, fi) {
+		if (hash == flagVal (fi)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static RVecFlagItemPtr *custom_sorted_flags(const RVecFlagItemPtr *flaglist) {
 	if (!flaglist) {
 		return NULL;
 	}
-	RListIter *iter;
+	RVecFlagItemPtr *res = RVecFlagItemPtr_new ();
+	if (!res) {
+		return NULL;
+	}
+	RVecFlagItemPtr rest;
+	RVecFlagItemPtr tail;
+	RVecFlagItemPtr_init (&rest);
+	RVecFlagItemPtr_init (&tail);
+	RFlagItem **iter;
 	RFlagItem *fi;
-	RList *list = r_list_uniq (flaglist, flagVal);
-	RList *res = r_list_newf (NULL);
-	RList *rest = r_list_newf (NULL);
-	RList *tail = r_list_newf (NULL);
-	r_list_foreach (list, iter, fi) {
+	r_flag_item_vec_foreach (flaglist, iter, fi) {
+		if (flag_vec_has_name (res, fi) || flag_vec_has_name (&rest, fi)) {
+			continue;
+		}
 		const char *fs = fi->space? fi->space->name: NULL;
 		if (is_first (fs)) {
-			r_list_append (res, fi);
+			RVecFlagItemPtr_push_back (res, &fi);
 		} else {
-			r_list_append (rest, fi);
+			RVecFlagItemPtr_push_back (&rest, &fi);
 		}
 	}
-	r_list_foreach (rest, iter, fi) {
+	R_VEC_FOREACH (&rest, iter) {
+		fi = *iter;
 		const char *fs = R_UNWRAP3 (fi, space, name);
 		if (fs && !strcmp (fs, "registers")) {
-			r_list_append (tail, fi);
+			RVecFlagItemPtr_push_back (&tail, &fi);
 		} else {
-			r_list_append (res, fi);
+			RVecFlagItemPtr_push_back (res, &fi);
 		}
 	}
-	r_list_foreach (tail, iter, fi) {
-		r_list_append (res, fi);
-	}
-	r_list_free (tail);
-	r_list_free (rest);
-	list->free = NULL;
-	r_list_free (list);
+	RVecFlagItemPtr_append (res, &tail, NULL);
+	RVecFlagItemPtr_fini (&tail);
+	RVecFlagItemPtr_fini (&rest);
 	return res;
 }
 
@@ -2851,7 +3001,6 @@ static RList *custom_sorted_flags(const RList *flaglist) {
 static bool ds_show_flags(RDisasmState *ds, bool overlapped) {
 	RCons *cons = ds->core->cons;
 	RFlagItem *flag;
-	RListIter *iter;
 
 	if (ds->asm_flags_right || !ds->show_flags) {
 		return false;
@@ -2861,8 +3010,8 @@ static bool ds_show_flags(RDisasmState *ds, bool overlapped) {
 	ut64 switch_addr = UT64_MAX;
 	int case_start = -1, case_prev = 0, case_current = 0;
 	RAnalFunction *f = r_anal_get_function_at (ds->core->anal, ds->at);
-	const RList *flaglist = r_flag_get_list (core->flags, ds->at);
-	RList *uniqlist = custom_sorted_flags (flaglist);
+	const RVecFlagItemPtr *flaglist = r_flag_get_vec (core->flags, ds->at);
+	RVecFlagItemPtr *uniqlist = custom_sorted_flags (flaglist);
 	const char *ellipsis = r_print_ellipsis (core->print, NULL, NULL);
 	int count = 0;
 	bool outline = !ds->flags_inline;
@@ -2871,7 +3020,10 @@ static bool ds_show_flags(RDisasmState *ds, bool overlapped) {
 	bool docolon = true;
 	int nth = 0;
 	bool any = false;
-	r_list_foreach (uniqlist, iter, flag) {
+	size_t i;
+	for (i = 0; i < r_flag_item_vec_length (uniqlist); i++) {
+		flag = *RVecFlagItemPtr_at (uniqlist, i);
+		bool last = i + 1 == r_flag_item_vec_length (uniqlist);
 		if (!overlapped && f && f->addr == flag->addr && !strcmp (flag->name, f->name)) {
 			// do not show non-overlapped flags that have the same name as the function
 			// do not show flags that have the same name as the function
@@ -2904,13 +3056,13 @@ static bool ds_show_flags(RDisasmState *ds, bool overlapped) {
 					switch_addr = saddr;
 					case_prev = case_current;
 					case_start = case_current;
-					if (iter != uniqlist->tail) {
+					if (!last) {
 						continue;
 					}
 				}
 				if (case_current == case_prev + 1 && switch_addr == saddr) {
 					case_prev = case_current;
-					if (iter != uniqlist->tail) {
+					if (!last) {
 						continue;
 					}
 				}
@@ -2971,8 +3123,8 @@ static bool ds_show_flags(RDisasmState *ds, bool overlapped) {
 					nth = 0;
 				} else if (case_prev != case_start) {
 					ds_printf_font (ds, ds->font_flag, "case %d...%d:", case_start, case_prev);
-					if (iter != uniqlist->head && iter != uniqlist->tail) {
-						iter = iter->p;
+					if (i > 0 && !last) {
+						i--;
 					}
 					case_start = case_current;
 				} else {
@@ -2995,7 +3147,7 @@ static bool ds_show_flags(RDisasmState *ds, bool overlapped) {
 					}
 				}
 				if (name) {
-					r_str_ansi_filter (name, NULL, NULL, -1);
+					r_str_ansi_strip (name);
 					if (!ds->flags_inline || nth == 0) {
 						if (ds->flags_prefix) {
 							r_cons_printf (cons, FLAG_PREFIX);
@@ -3038,7 +3190,7 @@ static bool ds_show_flags(RDisasmState *ds, bool overlapped) {
 		}
 		ds_newline (ds);
 	}
-	r_list_free (uniqlist);
+	RVecFlagItemPtr_free (uniqlist);
 	return any;
 }
 
@@ -3098,6 +3250,18 @@ static void ds_update_ref_lines(RDisasmState *ds) {
 		ds->line = NULL;
 		ds->line_col = NULL;
 		ds->prev_line_col = NULL;
+	}
+}
+
+// the Cr command may delete any meta item, including its own: callers must not use it after this
+static void ds_print_meta_run(RDisasmState *ds, const char *str, ut64 size) {
+	RCore *core = ds->core;
+	r_cons_printf (core->cons, "%s (Cr %d %s)\n", ds->cmtoken, (int)size, r_str_get (str));
+	char *s = ds_run_command (ds, str, true);
+	if (s) {
+		r_str_trim (s);
+		r_cons_print (core->cons, s);
+		free (s);
 	}
 }
 
@@ -3161,37 +3325,17 @@ static int ds_disassemble(RDisasmState *ds, ut8 *buf, int len) {
 	}
 	// handle meta here //
 	if (!ds->asm_meta) {
-		size_t i = 0;
 		if (meta && meta_size > 0 && meta->type != R_META_TYPE_HIDE) {
-			// XXX this is just noise. should be rewritten
-			switch (meta->type) {
-			case R_META_TYPE_DATA:
-#if 0
-				if (!R_STR_ISEMPTY (meta->str)) {
-					r_cons_printf (".data: %s\n", meta->str);
-				}
-#endif
-				i += meta_size;
-				break;
-			case R_META_TYPE_STRING:
-				i += meta_size;
-				break;
+			const int meta_type = meta->type;
+			switch (meta_type) {
 			case R_META_TYPE_FORMAT:
 				r_cons_printf (cons, ".format : %s\n", meta->str);
-				i += meta_size;
 				break;
 			case R_META_TYPE_MAGIC:
 				r_cons_printf (cons, ".magic : %s\n", meta->str);
-				i += meta_size;
 				break;
 			case R_META_TYPE_RUN:
-				{
-					char *s = r_core_cmd_strf (core, "%s@%"PFMT64d, meta->str, ds->at);
-					r_str_trim (s);
-					r_cons_printf (cons, "%s (Cr %d %s)\n%s", ds->cmtoken, (int)meta_size, meta->str, s);
-					free (s);
-					i += meta_size;
-				}
+				ds_print_meta_run (ds, meta->str, meta_size);
 				break;
 			default:
 				break;
@@ -3202,7 +3346,7 @@ static int ds_disassemble(RDisasmState *ds, ut8 *buf, int len) {
 			r_anal_op_set_bytes (&ds->asmop, 0, buf, sz);
 			const char *tail = (meta_size > max_meta)? ellipsis: "";
 			r_strf_buffer (256);
-			switch (meta->type) {
+			switch (meta_type) {
 			case R_META_TYPE_STRING:
 				r_anal_op_set_mnemonic (&ds->asmop, 0, r_strf (".string \"%s%s\"", meta->str, tail));
 				break;
@@ -3247,7 +3391,7 @@ static int ds_disassemble(RDisasmState *ds, ut8 *buf, int len) {
 			}
 			}
 			ds->oplen = meta_size;
-			return i;
+			return meta_size;
 		}
 	}
 
@@ -3595,30 +3739,52 @@ static char *get_reloff(RDisasmState *ds, ut64 at, st64 *delta) {
 	return r_core_get_reloff (ds->core, ds->show_reloff_to, at, delta);
 }
 
+static const char *ds_flag_color(RDisasmState *ds, ut64 at, bool instruction) {
+	RFlag *flags = ds->core->flags;
+	if (at < ds->flagcolor_from || at >= ds->flagcolor_next) {
+		RFlagItem *flag = r_flag_get_at (flags, at, true);
+		RFlagsAtOffset *next = at == UT64_MAX? NULL: r_skiplist_get_geq_key (flags->by_addr, at + 1);
+		ds->flagcolor_from = flag? flag->addr: 0;
+		ds->flagcolor_next = next? next->addr: UT64_MAX;
+		if (flag != ds->colorflag) {
+			ds->colorflag = flag;
+			R_FREE (ds->flagcolor);
+			const char *color = flag? r_flag_item_set_color (flags, flag, NULL): NULL;
+			if (R_STR_ISNOTEMPTY (color)) {
+				ds->flagcolor = r_cons_pal_parse (ds->core->cons, color, NULL);
+			}
+		}
+	}
+	RFlagItem *flag = ds->colorflag;
+	ut64 start = instruction? ds->at: at;
+	return flag && flag->size && (start < flag->addr || start - flag->addr < flag->size)? ds->flagcolor: NULL;
+}
+
+static const char *ds_byte_color(void *user, ut64 offset, ut8 ch, bool verbose) {
+	RDisasmState *ds = user;
+	const char *patched = r_core_patched_byte_color (ds->core, ds->core->addr + offset);
+	return patched? patched: ds_flag_color (ds, ds->core->addr + offset, false);
+}
+
 static void ds_print_offset(RDisasmState *ds) {
 	RCore *core = ds->core;
 	RCons *cons = core->cons;
 	ut64 at = ds->vat;
 
 	bool hasCustomColor = false;
-	// probably tooslow
-	RFlagItem *f = r_flag_get_at (core->flags, at, 1);
+	RFlagItem *f = ds->show_flag_in_offset? r_flag_get_at (core->flags, at, true): NULL;
 	const char *fcolor = NULL;
 	if (f && ds->show_flag_in_offset && f->addr == at) {
 		ds_newline (ds);
 		if (ds_show_flags (ds, false)) {
 			ds_begin_cont (ds);
 		}
-		fcolor = r_flag_item_set_color (core->flags, f, NULL);
 	}
-	if (ds->show_color && f && fcolor) {
-		if (ds->at >= f->addr && ds->at < f->addr + f->size) {
-			char *k = r_cons_pal_parse (cons, fcolor, NULL);
-			if (R_STR_ISNOTEMPTY (k)) {
-				r_cons_printf (cons, "%s", k);
-				hasCustomColor = true;
-				free (k);
-			}
+	if (ds->show_color && ds->show_offset) {
+		fcolor = ds_flag_color (ds, ds->at + R_MAX (ds->oplen - 1, 0), true);
+		if (R_STR_ISNOTEMPTY (fcolor)) {
+			r_cons_print (cons, fcolor);
+			hasCustomColor = true;
 		}
 	}
 	// r_print_set_screenbounds (core->print, at);
@@ -3643,7 +3809,7 @@ static void ds_print_offset(RDisasmState *ds) {
 			core->print->flags = 0;
 			print_offset_font (core, ds->font_addr, at, (at == ds->dest) || show_trace, delta, label);
 			core->print->flags = of;
-			r_cons_print (core->cons, Color_RESET);
+			r_cons_print (core->cons, core->print->resetbg? Color_RESET: Color_RESET_NOBG);
 		} else {
 			if (ds->show_offset_focus) {
 				ut64 bb = r_anal_get_bbaddr (core->anal, at);
@@ -3713,26 +3879,100 @@ static void ds_adistrick_comments(RDisasmState *ds) {
 	}
 }
 
+// ahi b sets 2, binary as for instructions. 1 (now ahi s, a string for instructions) stays binary for data,
+// as when ahi b set 1
+static bool data_type_is_binary(int ib) {
+	return ib == 1 || ib == 2;
+}
+
+static const char *data_type_name(int ib, int size) {
+	const bool isSigned = (data_type_is_binary (ib) || ib == 8 || ib == 10);
+	switch (size) {
+	case 1: return isSigned? ".char": ".byte";
+	case 2: return isSigned? ".int16": ".word";
+	case 4: return isSigned? ".int32": ".dword";
+	case 8: return isSigned? ".int64": ".qword";
+	}
+	// 3 (htons) and 31 (smi) are ahi bases, not sizes
+	return NULL;
+}
+
+// ".int64 ", 64 binary digits, "b" and the terminator
+#define DATA_TYPE_STRSZ 80
+
+// write the text pd shows for a data item into out, false when pd shows a hexdump instead
+static bool data_type_tostring(char *out, size_t outsz, const ut8 *obuf, int ib, int size, bool be, ut64 *value) {
+	const char *type = data_type_name (ib, size);
+	if (!type || size < 1 || (size_t)size > sizeof (ut64)) {
+		return false;
+	}
+	ut8 buf[sizeof (ut64)] = {0};
+	memcpy (buf, obuf, size);
+	const ut64 n = r_read_ble (buf, be, size * 8);
+	if (value) {
+		*value = n;
+	}
+	char bits[(sizeof (ut64) * 8) + 1];
+	if (data_type_is_binary (ib)) {
+		// most significant byte first, so the digits show the value as in the other bases
+		r_write_ble (buf, n, true, size * 8);
+		r_str_bits (bits, buf, size * 8, NULL);
+		snprintf (out, outsz, "%s %sb", type, bits);
+		return true;
+	}
+	switch (ib) {
+	case 3:
+		snprintf (out, outsz, "%s %d", type, ntohs (n & 0xFFFF));
+		break;
+	case 8:
+		snprintf (out, outsz, "%s %" PFMT64o "o", type, n);
+		break;
+	case 10:
+		snprintf (out, outsz, "%s %" PFMT64d, type, n);
+		break;
+	case 31:
+		snprintf (out, outsz, "%s 0x%02x", type, (ut32)(n & UT32_MAX) >> 1);
+		break;
+	default:
+		snprintf (out, outsz, "%s 0x%0*" PFMT64x, type, size * 2, n);
+		break;
+	}
+	return true;
+}
+
+// whether assembling the text from data_type_tostring gives back the same bytes
+static bool data_type_assembles(int ib, int size, ut64 n) {
+	switch (ib) {
+	case 3:
+	case 8:
+	case 31:
+		return false;
+	case 1:
+	case 2:
+	case 10:
+		if (size == 1) {
+			return false; // there is no .char directive
+		}
+		break;
+	}
+	// the assembler takes .word, .dword, .int16 and .int32 as signed values
+	switch (size) {
+	case 2: return n <= ST16_MAX;
+	case 4: return n <= ST32_MAX;
+	}
+	return true;
+}
+
 // TODO move into RAnal.meta
 static bool ds_print_data_type(RDisasmState *ds, const ut8 *obuf, int ib, int size) {
 	RCore *core = ds->core;
-	const char *type = NULL;
-	char msg[64];
-	const bool isSigned = (ib == 1 || ib == 8 || ib == 10);
-	switch (size) {
-	case 1: type = isSigned? ".char": ".byte"; break;
-	case 2: type = isSigned? ".int16": ".word"; break;
-	case 3: type = "htons"; break;
-	case 4: type = isSigned? ".int32": ".dword"; break;
-	case 8: type = isSigned? ".int64": ".qword"; break;
-	case 31: type = ".smi"; break;
-	default: return false;
-	}
-	ut8 buf[sizeof (ut64)] = {0};
-	memcpy (buf, obuf, R_MIN (sizeof (ut64), size));
 	// adjust alignment
 	const bool be = R_ARCH_CONFIG_IS_BIG_ENDIAN (core->rasm->config);
-	ut64 n = r_read_ble (buf, be, size * 8);
+	char str[DATA_TYPE_STRSZ];
+	ut64 n = 0;
+	if (!data_type_tostring (str, sizeof (str), obuf, ib, size, be, &n)) {
+		return false;
+	}
 	if (ds->asm_hint_imm) { // thats not really an imm.. but well dont add more hints for now
 		(void) ds_print_shortcut (ds, n, ds->asm_hint_pos);
 	}
@@ -3759,41 +3999,7 @@ static bool ds_print_data_type(RDisasmState *ds, const ut8 *obuf, int ib, int si
 	if (R_STR_ISNOTEMPTY (ds->color_mov)) {
 		r_cons_print (cons, ds->color_mov);
 	}
-	switch (ib) {
-	case 1:
-		r_str_bits (msg, buf, size * 8, NULL);
-		r_cons_printf (cons, "%s %sb", type, msg);
-		break;
-	case 3:
-		r_cons_printf (cons, "%s %d", type, ntohs (n & 0xFFFF));
-		break;
-	case 8:
-		r_cons_printf (cons, "%s %" PFMT64o "o", type, n);
-		break;
-	case 10:
-		r_cons_printf (cons, "%s %" PFMT64d, type, n);
-		break;
-	case 31:
-		r_cons_printf (cons, "%s 0x%02x", type, (ut32)(n & UT32_MAX) >> 1);
-		break;
-	default:
-		switch (size) {
-		case 1:
-			r_cons_printf (cons, "%s 0x%02" PFMT64x, type, n);
-			break;
-		case 2:
-			r_cons_printf (cons, "%s 0x%04" PFMT64x, type, n);
-			break;
-		case 4:
-			r_cons_printf (cons, "%s 0x%08" PFMT64x, type, n);
-			break;
-		case 8:
-			r_cons_printf (cons, "%s 0x%016" PFMT64x, type, n);
-			break;
-		default:
-			return false;
-		}
-	}
+	r_cons_printf (cons, "%s", str);
 
 	if (size == 4 || size == 8) {
 		if (isarm (core)) {
@@ -3804,10 +4010,10 @@ static bool ds_print_data_type(RDisasmState *ds, const ut8 *obuf, int ib, int si
 			}
 		}
 		if (n >= ds->min_ref_addr) {
-			const RList *flags = r_flag_get_list (core->flags, n);
-			RListIter *iter;
+			const RVecFlagItemPtr *flags = r_flag_get_vec (core->flags, n);
+			RFlagItem **iter;
 			RFlagItem *fi;
-			r_list_foreach (flags, iter, fi) {
+			r_flag_item_vec_foreach (flags, iter, fi) {
 				r_cons_printf (cons, " %s %s", ds->cmtoken, fi->name);
 			}
 		}
@@ -3928,23 +4134,12 @@ static bool ds_print_meta_infos(RDisasmState *ds, ut8* buf, int len, int idx, in
 			ret = true;
 			break;
 		case R_META_TYPE_RUN:
-			{
-				int obs = core->blocksize;
-				ut8 *oblock = core->block;
-				core->block = r_mem_dup (core->block, core->blocksize);
-				// XXX temporal seek causes UAF char *s = r_core_cmd_strf (core, "%s@%"PFMT64d, mi->str, ds->at);
-				char *s = r_core_cmd_strf (core, "s %"PFMT64d";%s;s-", ds->at, mi->str);
-				r_str_trim (s);
-				r_cons_printf (cons, "%s (Cr %d %s)\n%s", ds->cmtoken, (int)mi_size, mi->str, s);
-				free (s);
-				ds->asmop.size = mi_size;
-				ds->oplen = mi_size;
-				ret = true;
-				free (core->block);
-				core->block = oblock;
-				core->blocksize = obs;
-			}
-			break;
+			ds_print_meta_run (ds, mi->str, mi_size);
+			ds->asmop.size = mi_size;
+			ds->oplen = mi_size;
+			// the remaining nodes may be gone
+			RVecIntervalNodePtr_free (metas);
+			return true;
 		case R_META_TYPE_DATA:
 			hexlen = len - idx;
 			delta = ds->at - node->start;
@@ -4028,7 +4223,7 @@ static bool ds_print_meta_infos(RDisasmState *ds, ut8* buf, int len, int idx, in
 				r_print_format (core->print, ds->at, buf + idx,
 						len - idx, mi->str, R_PRINT_MUSTSEE, NULL, NULL);
 				const char *cons_buf = r_cons_get_buffer (core->cons, &len_after);
-				if (len_after > len_before && buf && cons_buf[len_after - 1] == '\n') {
+				if (len_after > len_before && cons_buf && cons_buf[len_after - 1] == '\n') {
 					r_cons_drop (cons, 1);
 				}
 				ds->oplen = ds->asmop.size = (int)mi_size;
@@ -4215,7 +4410,10 @@ static void ds_print_bytes(RDisasmState *ds) {
 				ds->print->nbcolor = 0;
 			}
 			// R2R db/cmd/cmd_disassembly
-			nstr = r_print_hexpair (ds->print, str, n);
+			RPrint print = *ds->print;
+			print.user = ds;
+			print.colorfor = ds_byte_color;
+			nstr = r_print_hexpair (&print, str, n);
 			if (r_str_ansi_len (nstr) > nb) {
 				if (!core->print->bytespace) { //  && !ds->show_bytes_align) {
 					if (nb % 2) {
@@ -4225,25 +4423,35 @@ static void ds_print_bytes(RDisasmState *ds) {
 						}
 					}
 				}
-				char *p = (char *)r_str_ansi_chrn (nstr, nb);
-				if (p) {
-					off = true;
-					if (!core->print->bytespace) {
-						p--;
+				const char *cp = r_str_ansi_chrn (nstr, nb);
+				if (cp) {
+					if (cp > nstr && !core->print->bytespace) {
+						cp--;
 					}
-				//	eprintf ("PP(%s)=(%s) %d\n", nstr, p, r_str_ansi_len (p));
-					p[0] = '.';
-					p[1] = '.';
-					if (ds->show_bytes_align) {
-						p[2] = '\0';
-					} else {
-						if (core->print->bytespace) {
-							int pos = ds->nbytes + 2;
-							memset (p + 2, ' ', pos - 2);
-							p[pos] = 0;
+					const size_t cut = cp - nstr;
+					const char *reset = "";
+					if ((ds->print->flags & R_PRINT_FLAGS_COLOR) || ds->print->cur_enabled) {
+						reset = ds->print->resetbg? Color_RESET: Color_RESET_NOBG;
+					}
+					const size_t reset_len = strlen (reset);
+					// the ellipsis and padding land after the cut
+					char *tmp = realloc (nstr, cut + reset_len + ds->nbytes + 4);
+					if (tmp) {
+						off = true;
+						nstr = tmp;
+						char *p = nstr + cut;
+						p[0] = '.';
+						p[1] = '.';
+						memcpy (p + 2, reset, reset_len);
+						p += 2 + reset_len;
+						if (ds->show_bytes_align) {
+							p[0] = '\0';
+						} else if (core->print->bytespace) {
+							memset (p, ' ', ds->nbytes);
+							p[ds->nbytes] = 0;
 						} else {
-							p[2] = ' ';
-							p[3] = '\0';
+							p[0] = ' ';
+							p[1] = '\0';
 						}
 					}
 				}
@@ -4301,12 +4509,6 @@ static void ds_print_bytes(RDisasmState *ds) {
 
 R_VEC_TYPE(RVecUT64, ut64);
 
-static int bb_cmp(const void *a, const void *b) {
-	const RAnalBlock *ba = a;
-	const RAnalBlock *bb = b;
-	return ba->addr - bb->addr;
-}
-
 static int cmp_ut64(const ut64 *a, const ut64 *b) {
 	return (*a > *b)? 1: (*a < *b)? -1: 0;
 }
@@ -4325,13 +4527,14 @@ static bool vec_ut64_insert_sorted(RVecUT64 *vec, ut64 addr) {
 	return true;
 }
 
-static int inbounds(RList *bbs, ut64 addr) {
+static int inbounds(RVecAnalBlockPtr *bbs, ut64 addr) {
 	int count = 0;
 	RAnalBlock *bb;
-	RListIter *iter;
+	RAnalBlock **iter;
 	RVecUT64 vec;
 	RVecUT64_init (&vec);
-	r_list_foreach (bbs, iter, bb) {
+	R_VEC_FOREACH (bbs, iter) {
+		bb = *iter;
 		if (bb->jump == UT64_MAX) {
 			continue;
 		}
@@ -4358,14 +4561,15 @@ static int inbounds(RList *bbs, ut64 addr) {
 static int instruction_depth(RCore *core, RAnalFunction *f, RAnalBlock *obb) {
 	if (!obb->depth && f) {
 		RAnalBlock *bb;
-		RListIter *iter;
-		r_list_sort (f->bbs, bb_cmp);
-		r_list_foreach (f->bbs, iter, bb) {
+		RAnalBlock **iter;
+		r_anal_function_sort_blocks (f);
+		R_VEC_FOREACH (&f->bbs, iter) {
+			bb = *iter;
 			if (bb->depth) {
 				// dont compute twice
 				break;
 			}
-			bb->depth = inbounds (f->bbs, bb->addr);
+			bb->depth = inbounds (&f->bbs, bb->addr);
 		}
 	}
 	return obb->depth;
@@ -4540,7 +4744,7 @@ static void ds_print_fcn_name(RDisasmState *ds) {
 	if (!f && ds->core->flags && (!ds->core->vmode || (!ds->subjmp && !ds->subnames))) {
 		const char *arch;
 		RFlagItem *flag = r_flag_get_by_spaces (ds->core->flags, false, ds->analop.jump,
-				R_FLAGS_FS_CLASSES, R_FLAGS_FS_SYMBOLS, NULL);
+				R_FLAGS_FS_CLASSES, R_FLAGS_FS_SYMBOLS, R_FLAGS_FS_IMPORTS, NULL);
 		if (flag && flag->name
 				&& ds->opstr && !strstr (ds->opstr, flag->name)
 				&& (r_str_startswith (flag->name, "sym.")
@@ -4551,7 +4755,7 @@ static void ds_print_fcn_name(RDisasmState *ds) {
 			if (flag_sym->demangled && ds->core->vmode && ds->asm_demangle
 					&& (r_str_startswith (flag->name, "sym.")
 						|| (flag_sym = r_flag_get_by_spaces (ds->core->flags, false,
-							ds->analop.jump, R_FLAGS_FS_SYMBOLS, NULL)))) {
+							ds->analop.jump, R_FLAGS_FS_SYMBOLS, R_FLAGS_FS_IMPORTS, NULL)))) {
 				return;
 			}
 			ds_begin_comment (ds);
@@ -4586,7 +4790,7 @@ static void ds_print_fcn_name(RDisasmState *ds) {
 					&& ds->asm_demangle
 					&& (flag_sym = r_flag_get_by_spaces (ds->core->flags, false,
 						ds->analop.jump,
-						R_FLAGS_FS_SYMBOLS, NULL))
+						R_FLAGS_FS_SYMBOLS, R_FLAGS_FS_IMPORTS, NULL))
 					&& flag_sym->demangled) {
 				return;
 			}
@@ -4881,8 +5085,6 @@ static void ds_print_dwarf(RDisasmState *ds) {
 static void ds_print_asmop_payload(RDisasmState *ds, const ut8 *buf) {
 	if (ds->show_varaccess) {
 		RCons *cons = ds->core->cons;
-		// XXX assume analop is filled
-		//r_anal_op (core->anal, &ds->analop, ds->at, core->block+i, core->blocksize-i);
 		int v = ds->analop.ptr;
 		switch (ds->analop.stackop) {
 		case R_ANAL_STACK_GET:
@@ -5035,16 +5237,14 @@ static RFlagItem *ds_sized_str_flag(RDisasmState *ds, ut64 addr) {
 	}
 	RFlagItem *match = NULL;
 	int count = 0;
-	const RList *list = r_flag_get_list (flags, addr);
-	if (list) {
-		RFlagItem *fi;
-		RListIter *iter;
-		r_list_foreach (list, iter, fi) {
-			if (fi->addr == addr && fi->name && r_str_startswith (fi->name, "str.")) {
-				count++;
-				if ((int)fi->size == size) {
-					match = fi;
-				}
+	const RVecFlagItemPtr *list = r_flag_get_vec (flags, addr);
+	RFlagItem **iter;
+	RFlagItem *fi;
+	r_flag_item_vec_foreach (list, iter, fi) {
+		if (fi->addr == addr && fi->name && r_str_startswith (fi->name, "str.")) {
+			count++;
+			if ((int)fi->size == size) {
+				match = fi;
 			}
 		}
 	}
@@ -5138,6 +5338,12 @@ static inline bool is_filtered_flag(RDisasmState *ds, const char *name) {
 
 static bool flag_name_in_opstr(RFlagItem *f, const char *opstr) {
 	return f && opstr && (strstr (opstr, f->name) || (f->realname && strstr (opstr, f->realname)));
+}
+
+// a reloc here means the slot holds an address, not text
+static bool ds_is_ptr_slot(RDisasmState *ds, ut64 addr) {
+	return r_core_getreloc (ds->core, addr, 1)
+		&& !r_meta_get_in (ds->core->anal, addr, R_META_TYPE_STRING);
 }
 
 /* convert numeric value in opcode to ascii char or number */
@@ -5278,7 +5484,9 @@ static void ds_print_ptr(RDisasmState *ds, int len, int idx) {
 					r_io_read_at (ds->core->io, ds->analop.ptr,
 						      (ut8 *)str, sizeof (str) - 1);
 					str[sizeof (str) - 1] = 0;
-					if (!string_printed && str[0] && r_str_is_printable_incl_newlines (str)) {
+					if (!string_printed && str[0]
+						&& r_str_is_printable_incl_newlines (str)
+						&& !ds_is_ptr_slot (ds, ds->analop.ptr)) {
 						ds_print_str (ds, str, sizeof (str), ds->analop.ptr);
 						string_printed = true;
 					}
@@ -5392,7 +5600,7 @@ static void ds_print_ptr(RDisasmState *ds, int len, int idx) {
 				}
 			}
 			if (print_msg) {
-				if (!string_printed) {
+				if (!string_printed && !ds_is_ptr_slot (ds, refaddr)) {
 					ds_print_str (ds, msg, len, refaddr);
 					string_printed = true;
 				}
@@ -5435,7 +5643,7 @@ static void ds_print_ptr(RDisasmState *ds, int len, int idx) {
 					}
 				} else {
 					if (r_core_anal_address (core, refaddr) & R_ANAL_ADDR_TYPE_ASCII) {
-						if (!string_printed && print_msg) {
+						if (!string_printed && print_msg && !ds_is_ptr_slot (ds, refaddr)) {
 							ds_print_str (ds, msg, len, refaddr);
 							string_printed = true;
 						}
@@ -5446,7 +5654,7 @@ static void ds_print_ptr(RDisasmState *ds, int len, int idx) {
 			kind = r_anal_data_kind (core->anal, refaddr, (const ut8*)msg, len - 1);
 			if (kind) {
 				if (!strcmp (kind, "text")) {
-					if (!string_printed && print_msg) {
+					if (!string_printed && print_msg && !ds_is_ptr_slot (ds, refaddr)) {
 						ds_print_str (ds, msg, len, refaddr);
 						string_printed = true;
 					}
@@ -5503,7 +5711,7 @@ static void ds_print_demangled(RDisasmState *ds) {
 	case R_ANAL_OP_TYPE_JMP:
 	case R_ANAL_OP_TYPE_UJMP:
 	case R_ANAL_OP_TYPE_CALL:
-		f = r_flag_get_by_spaces (core->flags, false, ds->analop.jump, R_FLAGS_FS_SYMBOLS, NULL);
+		f = r_flag_get_by_spaces (core->flags, false, ds->analop.jump, R_FLAGS_FS_SYMBOLS, R_FLAGS_FS_IMPORTS, NULL);
 		if (f && f->demangled && f->realname && ds->opstr && !strstr (ds->opstr, f->realname)) {
 			ds_begin_nl_comment (ds);
 			ds_comment (ds, true, "%s %s", ds->cmtoken, f->realname);
@@ -5551,11 +5759,15 @@ static void ds_print_relocs(RDisasmState *ds) {
 			const char *rel_imp_name = r_bin_name_tostring2 (rel->import->name, pref);
 			r_cons_printf (cons, "%s RELOC %d %s", ds->cmtoken, rel->type, rel_imp_name);
 		} else if (rel->symbol) {
-			const char *rel_sym_name = r_bin_name_tostring2 (rel->symbol->name, pref);
-			r_cons_printf (cons, "%s RELOC %d %s @ 0x%08" PFMT64x,
-					ds->cmtoken,
-					rel->type, rel_sym_name,
-					rel->symbol->vaddr);
+			RBinSymbol *sym = rel->symbol;
+			const char *rel_sym_name = r_bin_name_tostring2 (sym->name, pref);
+			const ut64 sym_addr = sym->paddr == UT64_MAX? sym->vaddr
+				: r_bin_get_vaddr (core->bin, sym->paddr, sym->vaddr);
+			r_cons_printf (cons, "%s RELOC %d %s", ds->cmtoken, rel->type, rel_sym_name);
+			// an unplaced symbol (a common one before the link) has no address to show
+			if (sym_addr != UT64_MAX) {
+				r_cons_printf (cons, " @ 0x%08" PFMT64x, sym_addr);
+			}
 			if (rel->addend) {
 				if (rel->addend > 0) {
 					r_cons_printf (cons, " + 0x%" PFMT64x, rel->addend);
@@ -5665,6 +5877,10 @@ static char *ds_getstring(RDisasmState *ds, const char *str, int len, const char
 	return escstr;
 }
 
+static bool unresolved_addr(ut64 addr) {
+	return !addr || addr == UT32_MAX || addr == UT64_MAX;
+}
+
 static bool myregwrite(REsil *esil, const char *name, ut64 *val) {
 	char str[64], *msg = NULL;
 	RDisasmState *ds = esil->user;
@@ -5701,24 +5917,19 @@ static bool myregwrite(REsil *esil, const char *name, ut64 *val) {
 		ds->emuptr = *val;
 		// support cstring here
 		{
-			ut64 cstr0 = r_read_ble64 (str, be);
-			ut64 cstr1 = r_read_ble64 (str + 8, be);
-			ut64 cstr2 = r_read_ble64 (str + 16, be);
-			ut64 addr = cstr0;
-			if (!(*val >> 32)) {
-				addr = addr & UT32_MAX;
-			}
-			if (cstr0 == 0 && cstr1 < 0x1000) {
-				ut64 addr = cstr2;
-				if (!(*val >> 32)) {
-					addr = addr & UT32_MAX;
-				}
-				(void)r_io_read_at (esil->anal->iob.io, addr,
+			const ut64 mask = (*val >> 32)? UT64_MAX: UT32_MAX;
+			const ut64 cstr0 = r_read_ble64 (str, be);
+			const ut64 cstr1 = r_read_ble64 (str + 8, be);
+			const ut64 cstr2 = r_read_ble64 (str + 16, be);
+			const ut64 addr = cstr0 & mask;
+			const ut64 cstr_addr = cstr2 & mask;
+			if (cstr0 == 0 && cstr1 < 0x1000 && !unresolved_addr (cstr_addr)) {
+				(void)r_io_read_at (esil->anal->iob.io, cstr_addr,
 					(ut8*)str, sizeof (str)-1);
 			//	eprintf ("IS CSTRING 0x%llx %s\n", addr, str);
-				type = r_str_newf ("(cstr 0x%08"PFMT64x") ", addr);
+				type = r_str_newf ("(cstr 0x%08"PFMT64x") ", cstr_addr);
 				ds->printed_str_addr = cstr2;
-			} else if (r_io_is_valid_offset (esil->anal->iob.io, addr, 0)) {
+			} else if (!unresolved_addr (addr) && r_io_is_valid_offset (esil->anal->iob.io, addr, 0)) {
 				ds->printed_str_addr = cstr0;
 				type = r_str_newf ("(pstr 0x%08"PFMT64x") ", addr);
 				(void)r_io_read_at (esil->anal->iob.io, addr,
@@ -5838,7 +6049,7 @@ static void ds_pre_emulation(RDisasmState *ds) {
 	if (!ds->pre_emu) {
 		return;
 	}
-	RFlagItem *f = r_flag_get_at (ds->core->flags, ds->core->addr, true);
+	RFlagItem *f = closest_named_flag (ds->core, ds->core->addr);
 	if (!f) {
 		return;
 	}
@@ -5950,16 +6161,6 @@ static const char *cc_arg_reg(RAnal *anal, const char *loc) {
 	return first && *first != '^'? first: NULL;
 }
 
-static bool cc_arg_on_stack(RAnal *anal, const char *loc) {
-	const char *first = loc? r_anal_cc_location_first (anal, loc): NULL;
-	return first && *first == '^';
-}
-
-static const char *get_cc_arg_reg(RCore *core, const char *cc, int nth) {
-	const char *loc = r_anal_cc_argloc (core->anal, cc, nth, 0, 0);
-	return cc_arg_reg (core->anal, loc);
-}
-
 static const char *getarg(RCore *core, const char *cc, int nth) {
 	const char *loc = r_anal_cc_argloc (core->anal, cc, nth, 0, 0);
 	const char *reg = cc_arg_reg (core->anal, loc);
@@ -5977,32 +6178,42 @@ static const char *getarg(RCore *core, const char *cc, int nth) {
 	return NULL;
 }
 
-// print function arguments when emu.str=true
-static void print_fcn_arg(RCore *core, int nth, const char *type, const char *name,
-			   const char *fmt, ut64 addr, const int on_stack, int asm_types) {
-	if (on_stack == 1 && asm_types > 1) {
-		r_cons_printf (core->cons, "%s", type);
+// print function arguments when emu.str=true; -1 is the unresolved marker, so a real value never prints as one
+static void print_arg_val(RCore *core, ut64 rv, bool resolved, bool is_signed) {
+	if (!resolved) {
+		r_cons_printf (core->cons, "-1");
+	} else if (rv < 64 || (is_signed && (st64)rv < 0)) {
+		r_cons_printf (core->cons, "%"PFMT64d, (st64)rv);
+	} else {
+		r_cons_printf (core->cons, "0x%"PFMT64x, rv);
 	}
-	if (addr == UT32_MAX || addr == UT64_MAX || addr == 0) {
+}
+
+static void print_fcn_arg(RCore *core, int nth, const RAnalFuncArg *arg, int asm_types) {
+	const char *fmt = arg->fmt;
+	ut64 addr = arg->src;
+	if (arg->on_stack && asm_types > 1) {
+		r_cons_printf (core->cons, "%s", r_str_get (arg->orig_c_type));
+	}
+	if (unresolved_addr (addr)) {
 		// if argument address cannot be resolved, fallback to use the calling convention
-		const char *cc = r_config_get (core->config, "anal.cc"); // XXX
-		const char *reg = getarg (core, cc, nth);
-		if (reg) {
-			ut64 rv = r_reg_getv (core->anal->reg, reg);
-			if (rv >> 63) {
-				fmt = NULL;
-			} else if (rv < 64) {
-				fmt = NULL;
-			} else {
-				addr = rv;
-			}
-		} else {
+		const char *reg = getarg (core, r_config_get (core->config, "anal.cc"), nth); // XXX
+		const ut64 rv = reg? r_reg_getv (core->anal->reg, reg): UT64_MAX;
+		// a tiny or negative value is not an address worth formatting
+		if (rv >> 63 || rv < 64) {
 			fmt = NULL;
+		} else {
+			addr = rv;
 		}
+	}
+	if (arg->on_stack && !arg->value_set) {
+		fmt = NULL; // the slot is unmapped, so pf would format io fill bytes into a fabricated value
+	} else if (fmt && (strcmp (fmt, "z") || !r_io_is_valid_offset (core->io, arg->on_stack? arg->value: addr, R_PERM_R))) {
+		fmt = NULL; // arguments hold values; only readable string pointers should be dereferenced
 	}
 	if (fmt) {
 		char *res = NULL;
-		char *safe_name = r_str_sanitize_r2 (name);
+		char *safe_name = r_str_sanitize_r2 (arg->name);
 		const bool is_z = !strcmp (fmt, "z");
 		const char *strconv = is_z ? r_config_get (core->config, "scr.strconv") : NULL;
 		if (is_z && strconv && strstr (strconv, "raw")) { // TODO. raw or none?
@@ -6013,7 +6224,7 @@ static void print_fcn_arg(RCore *core, int nth, const char *type, const char *na
 			free (s);
 		} else {
 			char *cmd = r_str_newf ("pf%s %s%s %s",
-				(asm_types == 2)? "": "q", (on_stack == 1) ? "*" : "", fmt, safe_name);
+				(asm_types == 2)? "": "q", arg->on_stack? "*": "", fmt, safe_name);
 			res = r_core_call_str_at (core, addr, cmd);
 			free (cmd);
 		}
@@ -6035,20 +6246,18 @@ static void print_fcn_arg(RCore *core, int nth, const char *type, const char *na
 		}
 		free (res);
 	} else {
-		const char *cc = r_config_get (core->config, "anal.cc"); // XXX
-		const char *reg = get_cc_arg_reg (core, cc, nth);
-		if (reg) {
-			ut64 rv = r_reg_getv (core->anal->reg, reg);
-			if (rv >> 63) {
-				r_cons_printf (core->cons, "-1");
-			} else if (rv < 64) {
-				r_cons_printf (core->cons, "%"PFMT64d, rv);
-			} else {
-				r_cons_printf (core->cons, "0x%"PFMT64x, rv);
+		ut64 v = arg->value;
+		// a mapped stack slot is evidence; an all-ones register is just one the emulation never wrote
+		bool resolved = arg->value_set && (arg->on_stack || v != UT64_MAX);
+		if (!arg->value_set) {
+			// the callee has no usable convention, so fall back to the configured one
+			const char *reg = getarg (core, r_config_get (core->config, "anal.cc"), nth); // XXX
+			if (reg) {
+				v = r_reg_getv (core->anal->reg, reg);
+				resolved = v != UT64_MAX;
 			}
-		} else {
-			r_cons_printf (core->cons, "-1");
 		}
+		print_arg_val (core, v, resolved, arg->value_signed);
 	}
 	r_cons_trim (core->cons);
 }
@@ -6103,7 +6312,7 @@ static void ds_comment_call(RDisasmState *ds) {
 	RAnalFuncArg *arg;
 	RListIter *iter;
 	RListIter *nextele;
-	const char *fcn_name = NULL;
+	const char *fcn_name = ds_call_type_at (core->anal, ds->at);
 	char *key = NULL;
 	ut64 pcv = ds->analop.jump;
 	if (ds->analop.type == R_ANAL_OP_TYPE_RCALL) {
@@ -6119,25 +6328,29 @@ static void ds_comment_call(RDisasmState *ds) {
 		}
 	}
 	RAnalFunction *fcn = r_anal_get_function_at (core->anal, pcv);
-	if (fcn) {
-		fcn_name = fcn->name;
-	} else {
-		RFlagItem *item = r_flag_get_in (core->flags, pcv);
-		if (item) {
-			fcn_name = item->name;
+	if (!fcn_name) {
+		if (fcn) {
+			fcn_name = fcn->name;
+		} else {
+			RFlagItem *item = r_flag_get_in (core->flags, pcv);
+			if (item) {
+				fcn_name = item->name;
+			}
 		}
 	}
 	if (fcn_name) {
 		key = r_type_func_name (core->anal->sdb_types, fcn_name);
 	}
 	int nargs = DEFAULT_NARGS;
+	if (key && !r_type_func_args_count (core->anal->sdb_types, key, &nargs)) {
+		R_FREE (key);
+	}
 	if (key) {
 		if (ds->asm_types < 1) {
 			free (key);
 			return;
 		}
 		const char *fcn_type = r_type_func_ret (core->anal->sdb_types, key);
-		nargs = r_type_func_args_count (core->anal->sdb_types, key);
 		// remove other comments
 		delete_last_comment (ds);
 		// ds_comment_start (ds, "");
@@ -6154,44 +6367,14 @@ static void ds_comment_call(RDisasmState *ds) {
 			}
 		}
 	}
-	ut64 s_width = (core->anal->config->bits == 64)? 8: 4;
-	ut64 spv = r_reg_getv (core->anal->reg, "SP");
-	r_reg_setv (core->anal->reg, "SP", spv + s_width); // temporarily set stack ptr to sync with carg.c
-	RList *list = r_core_get_func_args (core, fcn_name);
+	RList *list = r_core_get_func_args (core, fcn_name, true);
 	// show function arguments
 	if (!r_list_empty (list)) {
 		int nth = 0;
-		// bool warning = false;
 		r_list_foreach (list, iter, arg) {
-			bool on_stack = cc_arg_on_stack (core->anal, arg->cc_source);
 			nextele = r_list_iter_get_next (iter);
-#if 0
-			if (!arg->size) {
-				if (ds->asm_types == 2) {
-					ds_comment_middle (ds, "%s: unk_size", arg->c_type);
-				}
-				warning = true;
-			}
-			if (arg->fmt) {
-				if (ds->asm_types > 1) {
-					if (warning) {
-						ds_comment_middle (ds, "_format");
-					} else {
-						ds_comment_middle (ds, "%s : unk_format", arg->c_type);
-					}
-				} else {
-					ds_comment_middle (ds, "?");
-				}
-				ds_comment_middle (ds, nextele?", ":")");
-			} else {
-				// TODO: may need ds_comment_esil
-				print_fcn_arg (core, nth, arg->orig_c_type, arg->name, arg->fmt, arg->src, on_stack, ds->asm_types);
-				ds_comment_middle (ds, nextele?", ":")");
-			}
-#else
-			print_fcn_arg (core, nth, arg->orig_c_type, arg->name, arg->fmt, arg->src, on_stack, ds->asm_types);
+			print_fcn_arg (core, nth, arg, ds->asm_types);
 			ds_comment_middle (ds, nextele?", ":")");
-#endif
 			nth++;
 		}
 		ds_comment_end (ds, "");
@@ -6206,6 +6389,13 @@ static void ds_comment_call(RDisasmState *ds) {
 	if (fcn) {
 		// @TODO: fcn->nargs should be updated somewhere and used here instead
 		nargs = r_anal_var_count_args (fcn);
+		if (nargs < 1) {
+			// arg vars may not be recovered yet, but a dyncc carries the argcount
+			const char *fcncc = r_anal_function_cc (fcn);
+			if (fcncc && r_str_startswith (fcncc, "dyncc:")) {
+				nargs = r_anal_cc_max_arg (core->anal, fcncc);
+			}
+		}
 	}
 	if (nargs > 0) {
 		ds_comment_esil (ds, true, false, "%s", ds->show_color? ds->pal_comment : "");
@@ -6234,7 +6424,6 @@ static void ds_comment_call(RDisasmState *ds) {
 		}
 		ds_comment_end (ds, ")");
 	}
-	r_reg_setv (core->anal->reg, "SP", spv); // reset stack ptr
 }
 
 // modifies anal register state
@@ -6345,8 +6534,11 @@ static void ds_print_calls_hints(RDisasmState *ds) {
 	RAnal *anal = ds->core->anal;
 	Sdb *TDB = anal->sdb_types;
 	char *name;
-	char *full_name = NULL;
-	if (ds->analop.type == R_ANAL_OP_TYPE_CALL) {
+	const char *full_name = NULL;
+	const char *call_type = ds_call_type_at (anal, ds->at);
+	if (call_type) {
+		full_name = call_type;
+	} else if (ds->analop.type == R_ANAL_OP_TYPE_CALL) {
 		// RAnalFunction *fcn = r_anal_get_fcn_in (anal, ds->analop.jump, -1);
 		RAnalFunction *fcn = r_anal_get_function_at (anal, ds->analop.jump);
 		if (!fcn) {
@@ -6369,16 +6561,17 @@ static void ds_print_calls_hints(RDisasmState *ds) {
 	} else if (!(name = r_type_func_guess (TDB, full_name))) {
 		return;
 	}
-	ds_begin_comment (ds);
 	const char *fcn_type = r_type_func_ret (TDB, name);
-	if (!fcn_type || !*fcn_type) {
+	int arg_max;
+	if (R_STR_ISEMPTY (fcn_type) || !r_type_func_args_count (TDB, name, &arg_max)) {
 		free (name);
 		return;
 	}
+	ds_begin_comment (ds);
 	char *cmt = r_str_newf ("%s %s%s%s(", ds->cmtoken, fcn_type,
 		fcn_type[strlen (fcn_type) - 1] == '*' ? "" : " ",
 		name);
-	int i, arg_max = r_type_func_args_count (TDB, name);
+	int i;
 	if (!arg_max) {
 		cmt = r_str_append (cmt, "void)");
 	} else {
@@ -6441,17 +6634,18 @@ static void ds_print_comments_right(RDisasmState *ds) {
 		mi = NULL;
 	}
 	if (ds->asm_flags_right) {
-		const RList *flaglist = r_flag_get_list (core->flags, ds->at);
+		const RVecFlagItemPtr *flaglist = r_flag_get_vec (core->flags, ds->at);
 		RFlagItem *fi;
-		RListIter *iter;
-		if (!r_list_empty (flaglist)) {
+		RFlagItem **iter;
+		if (flaglist && !RVecFlagItemPtr_empty (flaglist)) {
 			ds_align_comment (ds);
 			if (ds->show_color) {
 				r_cons_print (core->cons, ds->color_comment);
 			}
 			r_cons_print (core->cons, ";-- ");
-			r_list_foreach (flaglist, iter, fi) {
-				ds_printf_font (ds, ds->font_flag, "%s%s", fi->name, iter->n? ", ": " ");
+			r_flag_item_vec_foreach (flaglist, iter, fi) {
+				ds_printf_font (ds, ds->font_flag, "%s%s", fi->name,
+					iter + 1 != R_VEC_END_ITER (flaglist)? ", ": " ");
 			}
 		}
 		return;
@@ -6786,10 +6980,11 @@ static char *ds_sub_jumps(RDisasmState *ds, const char *str) {
 					if (numstart > hstr && numstart[-1] == '@') {
 						numstart--;
 					}
-					char* numstr = r_str_ndup (numstart, nptr - numstart);
-					if (numstr) {
-						hstr = r_str_replace (hstr, numstr, kwname, 0);
-						free (numstr);
+					// replace the number found here, not its first occurrence: `movw r0, 0` holds a 0 in `r0`
+					char *res = r_str_newf ("%.*s%s%s", (int)(numstart - hstr), hstr, kwname, nptr);
+					if (res) {
+						free (hstr);
+						hstr = res;
 					}
 					free (kwname);
 				}
@@ -6801,7 +6996,64 @@ static char *ds_sub_jumps(RDisasmState *ds, const char *str) {
 	return NULL;
 }
 
+static void ds_trycatch_init(RDisasmState *ds) {
+	r_list_free (ds->trycatches);
+	ds->trycatches = NULL;
+	if (!ds->show_lines || ds->pj || !r_config_get_b (ds->core->config, "asm.trycatch")) {
+		return;
+	}
+	RBinFile *bf = r_bin_cur (ds->core->bin);
+	const RVecRBinTrycatch *regions = bf? r_bin_file_get_trycatch (bf): NULL;
+	if (!regions) {
+		return;
+	}
+	ds->trycatches = r_list_new ();
+	ut64 start = r_core_pava (ds->core, ds->addr);
+	const RBinTrycatch *tc;
+	R_VEC_FOREACH (regions, tc) {
+		if (tc->from < tc->to && tc->to > start
+				&& (tc->from <= start || tc->from - start < ds->len)) {
+			r_list_append (ds->trycatches, (void *)tc);
+		}
+	}
+}
+
+static void ds_print_trycatch(RDisasmState *ds) {
+	RCons *cons = ds->core->cons;
+	RListIter *iter;
+	const RBinTrycatch *tc;
+	r_list_foreach (ds->trycatches, iter, tc) {
+		bool inside = ds->vat >= tc->from && ds->vat < tc->to;
+		ds->in_try |= inside;
+		if (!inside || !ds->show_comments || (ds->vat != tc->from && ds->lines)) {
+			continue;
+		}
+		ds_begin_line (ds);
+		ds_pre_line (ds);
+		if (ds->show_color) {
+			r_cons_print (cons, ds->pal_comment);
+		}
+		const char *kind = r_bin_trycatch_kind_tostring (tc->kind);
+		r_cons_printf (cons, "; try 0x%08" PFMT64x "-0x%08" PFMT64x " %s", tc->from, tc->to, kind);
+		if (tc->type || tc->catch_all) {
+			r_cons_printf (cons, " (%s)", tc->type? tc->type: "...");
+		}
+		r_cons_printf (cons, " -> 0x%08" PFMT64x, tc->handler);
+		if (ds->core->vmode && ds->asm_hints && ds->asm_hint_jmp) {
+			r_cons_print (cons, " ");
+			ds_print_shortcut (ds, tc->handler, 0);
+		}
+		if (ds->show_color) {
+			r_cons_print (cons, Color_RESET);
+		}
+		ds_newline (ds);
+	}
+}
+
 static bool line_highlighted(RDisasmState *ds) {
+	if (ds->in_try) {
+		return true;
+	}
 	if (ds->asm_highlight != UT64_MAX && ds->vat == ds->asm_highlight) {
 		return true;
 	}
@@ -6828,8 +7080,9 @@ static RAnalSwitchOp *switch_op_for_cursor(RCore *core, ut64 cursor_addr, RAnalO
 	if (!fcn) {
 		return NULL;
 	}
-	RListIter *iter;
-	r_list_foreach (fcn->bbs, iter, bb) {
+	RAnalBlock **iter;
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		bb = *iter;
 		RAnalSwitchOp *sop = bb->switch_op;
 		if (sop && sop->jump_addr == cursor_addr) {
 			return sop;
@@ -6937,6 +7190,7 @@ R_API int r_core_print_disasm(RCore *core, ut64 addr, ut8 *buf, int len, int cou
 		pj_a (ds->pj);
 	}
 toro:
+	ds_trycatch_init (ds);
 	// uhm... is this necessary? imho can be removed
 	r_asm_set_pc (core->rasm, r_core_pava (core, ds->addr));
 	core->cons->vline = r_config_get_b (core->config, "scr.utf8")
@@ -7020,6 +7274,7 @@ toro:
 			ds->index += inc, count_bytes? ds->lines += inc: ds->lines++) {
 		ds->at = ds->addr + ds->index;
 		ds->vat = r_core_pava (core, ds->at);
+		ds->in_try = false;
 
 		if (r_cons_is_breaked (cons) || r_cons_was_breaked (cons)) {
 			R_FREE (nbuf);
@@ -7045,7 +7300,7 @@ toro:
 		if (core->print->flags & R_PRINT_FLAGS_UNALLOC) {
 			if (!core->anal->iob.is_valid_offset (core->anal->iob.io, ds->at, 0)) {
 				ds_begin_line (ds);
-				ds_print_labels (ds, f);
+				ds_print_labels (ds, ds->fcn);
 				ds_setup_print_pre (ds, false, false);
 				ds_print_lines_left (ds);
 				core->print->resetbg = (ds->asm_highlight == UT64_MAX);
@@ -7148,35 +7403,34 @@ toro:
 			if (fmt) {
 				r_cons_printf (core->cons, "(%s)\n", link_type);
 				r_core_callf_at (core, ds->addr + ds->index, "pf %s", fmt);
-				const ut32 type_bitsize = r_type_get_bitsize (core->anal->sdb_types, link_type);
+				const ut32 type_bitsize = r_anal_type_bitsize (core->anal, link_type);
 				// always round up when calculating byte_size from bit_size of types
 				// could be struct with a bitfield entry
 				inc = (type_bitsize >> 3) + (!!(type_bitsize & 0x7));
 				free (fmt);
 				continue;
 			}
+		}
+		int left = ds_left (ds);
+		R_LOG_DEBUG ("BEFORE: ds->index=%#x len=%#x left=%#x ds->addr=%#" PFMT64x " ds->at=%#" PFMT64x " ds->count=%#x ds->lines=%#x",
+			ds->index, len, left, ds->addr, ds->at, ds->count, ds->lines);
+		if (left < max_op_size && !count_bytes) {
+			R_LOG_DEBUG ("Not enough bytes to disassemble, going to retry");
+			goto retry;
+		}
+		const int real_oplen = ds->oplen;
+		int disasm_ret = ds_disassemble (ds, (ut8 *)ds_bufat (ds), left);
+		// hack over hack, this tracks metadata size vs instruction size vs padding
+		if (disasm_ret == ds->oplen) {
+			ds->oplen = disasm_ret;
 		} else {
-			int left = ds_left (ds);
-			R_LOG_DEBUG ("BEFORE: ds->index=%#x len=%#x left=%#x ds->addr=%#" PFMT64x " ds->at=%#" PFMT64x " ds->count=%#x ds->lines=%#x",
-				ds->index, len, left, ds->addr, ds->at, ds->count, ds->lines);
-			if (left < max_op_size && !count_bytes) {
-				R_LOG_DEBUG ("Not enough bytes to disassemble, going to retry");
-				goto retry;
-			}
-			const int real_oplen = ds->oplen;
-			int ret = ds_disassemble (ds, (ut8 *)ds_bufat (ds), left);
-			// hack over hack, this tracks metadata size vs instruction size vs padding
-			if (ret == ds->oplen) {
-				ds->oplen = ret;
-			} else {
-				ds->oplen = real_oplen; // overwritten by ds_disassemble
-			}
-			R_LOG_DEBUG ("AFTER: ret=%d len=%#x left=%#x ds->addr=%#" PFMT64x " ds->at=%#" PFMT64x " ds->count=%#x ds->lines=%#x",
-				ret, len, left, ds->addr, ds->at, ds->count, ds->lines);
-			if (ret == -31337) {
-				inc = ds->oplen; // minopsz maybe? or we should add invopsz
-				continue;
-			}
+			ds->oplen = real_oplen; // overwritten by ds_disassemble
+		}
+		R_LOG_DEBUG ("AFTER: ret=%d len=%#x left=%#x ds->addr=%#" PFMT64x " ds->at=%#" PFMT64x " ds->count=%#x ds->lines=%#x",
+			disasm_ret, len, left, ds->addr, ds->at, ds->count, ds->lines);
+		if (disasm_ret == -31337) {
+			inc = ds->oplen; // minopsz maybe? or we should add invopsz
+			continue;
 		}
 
 		ds_atabs_option (ds);
@@ -7204,10 +7458,9 @@ toro:
 		if (ds->at >= addr) {
 			r_print_set_rowoff (core->print, ds->lines, ds->at - addr, calc_row_offsets);
 		}
-		skip_bytes_flag = handleMidFlags (core, ds, true);
-		if (ds->midbb) {
-			skip_bytes_bb = handleMidBB (core, ds);
-		}
+		ds_update_mid_marks (ds);
+		skip_bytes_flag = ds->midflag_skip;
+		skip_bytes_bb = ds->midbb_skip;
 		ds_show_anos (ds);
 		if (!ds->show_flag_in_offset) {
 			ds_show_flags (ds, false);
@@ -7244,6 +7497,7 @@ toro:
 		ds_adistrick_comments (ds);
 		/* XXX: This is really cpu consuming.. need to be fixed */
 		ds_show_functions (ds);
+		ds_print_trycatch (ds);
 		if (ds->cmt_wrap && ds->comment) {
 			const int maxcols = 70; // XXX maybe configurable?
 			size_t clen = strlen (ds->comment);
@@ -7300,7 +7554,7 @@ toro:
 		ds_print_labels (ds, f);
 		ds_setup_print_pre (ds, false, false);
 		ds_print_lines_left (ds);
-		core->print->resetbg = (ds->asm_highlight == UT64_MAX);
+		core->print->resetbg = (ds->asm_highlight == UT64_MAX) && !ds->in_try;
 		ds_start_line_highlight (ds);
 		if (ds->show_offseg) {
 			core->print->flags |= R_PRINT_FLAGS_SEGOFF;
@@ -7780,6 +8034,16 @@ static ut64 bwdisasm_window(RCore *core, ut64 from, int nb_opcodes, int *nbytes)
 	return start;
 }
 
+// fill the block with n bytes from the current address, growing it if needed
+static bool read_block(RCore *core, int n) {
+	if (n > core->blocksize && !r_core_block_size (core, n)) {
+		R_LOG_ERROR ("Cannot read that much!");
+		return false;
+	}
+	r_io_read_at (core->io, core->addr, core->block, n);
+	return true;
+}
+
 static bool handle_backwards_disasm(RCore *core, int *nb_opcodes, int *nb_bytes) {
 	if (!*nb_opcodes && !*nb_bytes) {
 		return false;
@@ -7803,38 +8067,16 @@ static bool handle_backwards_disasm(RCore *core, int *nb_opcodes, int *nb_bytes)
 				core->addr = old_offset;
 				nbytes = core->blocksize;
 			}
-			if (nbytes > core->blocksize) {
-				r_core_block_size (core, nbytes);
-				if (nbytes > core->blocksize) {
-					R_LOG_ERROR ("Cannot read that much!");
-					return false;
-				}
-			}
-			r_io_read_at (core->io, core->addr, core->block, nbytes);
+			return read_block (core, nbytes);
 		}
 	} else {
 		if (*nb_bytes < 0) { // Disassemble backward `nb_bytes` bytes
 			*nb_bytes = -*nb_bytes;
 			core->addr -= *nb_bytes;
-			if (*nb_bytes > core->blocksize) {
-				ut64 obsz = core->blocksize;
-				r_core_block_size (core, *nb_bytes);
-				if (core->blocksize == *nb_bytes) {
-					r_io_read_at (core->io, core->addr, core->block, *nb_bytes);
-				} else {
-					R_LOG_ERROR ("Cannot read that much!");
-					r_core_block_size (core, obsz);
-					return false;
-				}
-				r_core_block_size (core, obsz);
-			} else {
-				r_io_read_at (core->io, core->addr, core->block, *nb_bytes);
-			}
-		} else {
-			if (*nb_bytes > core->blocksize) {
-				r_core_block_size (core, *nb_bytes);
-				r_io_read_at (core->io, core->addr, core->block, *nb_bytes);
-			}
+			return read_block (core, *nb_bytes);
+		}
+		if (*nb_bytes > core->blocksize) {
+			return read_block (core, *nb_bytes);
 		}
 	}
 	return true;
@@ -7853,6 +8095,72 @@ R_API int r_core_print_disasm_instructions(RCore *core, int nb_bytes, int nb_opc
 	return ret;
 }
 
+
+// flags, comment, refs and xrefs of the pdj entry at `at`
+static void json_flags_comment_refs(RCore *core, PJ *pj, ut64 at) {
+	/* add flags */
+	{
+		const RVecFlagItemPtr *flags = r_flag_get_vec (core->flags, at);
+		RFlagItem *flag;
+		RFlagItem **iter;
+		if (flags && !RVecFlagItemPtr_empty (flags)) {
+			pj_k (pj, "flags");
+			pj_a (pj);
+			r_flag_item_vec_foreach (flags, iter, flag) {
+				pj_s (pj, flag->name);
+			}
+			pj_end (pj);
+		}
+	}
+	/* add comments */
+	{
+		// TODO: slow because we are encoding b64
+		const char *comment = r_meta_get_string (core->anal, R_META_TYPE_COMMENT, at);
+		if (comment) {
+			char *b64comment = sdb_encode ((const ut8*)comment, -1);
+			if (b64comment) {
+				pj_ks (pj, "comment", b64comment);
+				free (b64comment);
+			}
+		}
+	}
+	/* add refs */
+	{
+		RVecAnalRef *refs = r_anal_refs_get (core->anal, at);
+		if (refs && !RVecAnalRef_empty (refs)) {
+			pj_k (pj, "refs");
+			pj_a (pj);
+			RAnalRef *ref;
+			R_VEC_FOREACH (refs, ref) {
+				pj_o (pj);
+				pj_kn (pj, "addr", ref->addr);
+				pj_ks (pj, "type", r_anal_ref_type_tostring (ref->type));
+				pj_ks (pj, "perm", r_anal_ref_perm_tostring (ref));
+				pj_end (pj);
+			}
+			pj_end (pj);
+		}
+		RVecAnalRef_free (refs);
+	}
+	/* add xrefs */
+	{
+		RVecAnalRef *xrefs = r_anal_xrefs_get (core->anal, at);
+		if (xrefs && !RVecAnalRef_empty (xrefs)) {
+			pj_k (pj, "xrefs");
+			pj_a (pj);
+			RAnalRef *ref;
+			R_VEC_FOREACH (xrefs, ref) {
+				pj_o (pj);
+				pj_kn (pj, "addr", ref->addr);
+				pj_ks (pj, "type", r_anal_ref_type_tostring (ref->type));
+				pj_ks (pj, "perm", r_anal_ref_perm_tostring (ref));
+				pj_end (pj);
+			}
+			pj_end (pj);
+		}
+		RVecAnalRef_free (xrefs);
+	}
+}
 
 /* Disassemble `nb_opcodes` instructions, or bytes if `nb_bytes` is enabled (as JSON) */
 R_IPI int r_core_print_disasm_json_ipi(RCore *core, ut64 addr, ut8 *buf, int nb_bytes, int nb_opcodes, PJ *pj, const void *pdu_condition) {
@@ -7905,8 +8213,8 @@ R_IPI int r_core_print_disasm_json_ipi(RCore *core, ut64 addr, ut8 *buf, int nb_
 		}
 	}
 	core->addr = addr;
+	r_core_seek_arch_bits (core, addr);
 
-	// TODO: add support for anal hints
 	// If using #bytes i = j
 	// If using #opcodes, j is the offset from start address. i is the
 	// offset in current disassembly buffer (256 by default)
@@ -7916,7 +8224,6 @@ R_IPI int r_core_print_disasm_json_ipi(RCore *core, ut64 addr, ut8 *buf, int nb_
 	// k = delta from addr
 	ds = ds_init (core, true);
 	bool result = false;
-	const bool be = R_ARCH_CONFIG_IS_BIG_ENDIAN (core->rasm->config);
 
 	r_cons_break_push (core->cons, NULL, NULL);
 	for (;;) {
@@ -7928,7 +8235,10 @@ R_IPI int r_core_print_disasm_json_ipi(RCore *core, ut64 addr, ut8 *buf, int nb_
 		int skip_bytes_flag = 0, skip_bytes_bb = 0;
 
 		at = addr + k;
-		ds_hint_begin (ds, ds->at);
+		r_core_seek_arch_bits (core, at);
+		ds->at = at;
+		ds_hint_begin (ds, at);
+		const bool be = R_ARCH_CONFIG_IS_BIG_ENDIAN (core->rasm->config);
 		r_asm_set_pc (core->rasm, at);
 		// 32 is the biggest opcode length in intel
 		// Make sure we have room for it
@@ -7948,6 +8258,54 @@ R_IPI int r_core_print_disasm_json_ipi(RCore *core, ut64 addr, ut8 *buf, int nb_
 			}
 		} else if (i >= nb_bytes) {
 			break;
+		}
+		RIntervalNode *data = ds->asm_meta? r_meta_get_in (core->anal, at, R_META_TYPE_DATA): NULL;
+		if (data) {
+			// Cd data is shown as data like pd does: a typed value or hex.cols sized lines
+			const ut64 left = r_meta_node_size (data) - (at - data->start);
+			const int ib = ds->hint? ds->hint->immbase: 0;
+			const int cols = R_MAX (core->print->cols, 1);
+			// pd shows a typed item in one line whatever hex.cols is
+			const bool whole = at == data->start && left <= sizeof (ut64) && data_type_name (ib, (int)left);
+			int size = whole? (int)left: (int)R_MIN (left, (ut64)cols);
+			if (dis_opcodes == 1 && i > 0 && size > nb_bytes - i) {
+				// refill buf so the whole line is in it
+				r_io_read_at (core->io, at, buf, nb_bytes);
+				i = 0;
+			}
+			// stay inside buf and the requested bytes
+			size = R_MIN (size, nb_bytes - i);
+			if (size < 1) {
+				break;
+			}
+			const ut8 *bytes = buf + i;
+			// ".hex " followed by the bytes, which are also the "bytes" field
+			char *hexop = malloc (6 + ((size_t)size * 2));
+			if (!hexop) {
+				break;
+			}
+			memcpy (hexop, ".hex ", 5);
+			r_hex_bin2str (bytes, size, hexop + 5);
+			char str[DATA_TYPE_STRSZ];
+			ut64 n = 0;
+			const bool typed = whole && (ut64)size == left
+				&& data_type_tostring (str, sizeof (str), bytes, ib, size, be, &n);
+			pj_o (pj);
+			pj_kn (pj, "addr", at);
+			pj_ki (pj, "size", size);
+			pj_ks (pj, "opcode", (typed && data_type_assembles (ib, size, n))? str: hexop);
+			pj_ks (pj, "disasm", typed? str: hexop);
+			pj_ks (pj, "bytes", hexop + 5);
+			pj_ks (pj, "type", "data");
+			json_flags_comment_refs (core, pj, at);
+			pj_end (pj);
+			free (hexop);
+			i += size;
+			k += size;
+			j++;
+			line++;
+			result = true;
+			continue;
 		}
 		const bool opseudo = core->rasm->pseudo;
 		core->rasm->pseudo = false;
@@ -7996,7 +8354,6 @@ R_IPI int r_core_print_disasm_json_ipi(RCore *core, ut64 addr, ut8 *buf, int nb_
 			}
 		}
 		ds->oplen = asmop.size;
-		ds->at = at;
 		skip_bytes_flag = handleMidFlags (core, ds, false);
 		if (ds->midbb) {
 			skip_bytes_bb = handleMidBB (core, ds);
@@ -8030,6 +8387,10 @@ R_IPI int r_core_print_disasm_json_ipi(RCore *core, ut64 addr, ut8 *buf, int nb_
 
 		pj_o (pj);
 		pj_kn (pj, "addr", at);
+		if (ds->hint && ds->hint->immbase) {
+			pj_ki (pj, "immbase", ds->hint->immbase);
+			pj_ki (pj, "nword", ds->hint->nword);
+		}
 		if (ds->analop.ptr != UT64_MAX) {
 			pj_kn (pj, "ptr", ds->analop.ptr);
 		}
@@ -8093,68 +8454,7 @@ R_IPI int r_core_print_disasm_json_ipi(RCore *core, ut64 addr, ut8 *buf, int nb_
 				pj_kn (pj, "fail", ds->analop.fail);
 			}
 		}
-		/* add flags */
-		{
-			const RList *flags = r_flag_get_list (core->flags, at);
-			RFlagItem *flag;
-			RListIter *iter;
-			if (flags && !r_list_empty (flags)) {
-				pj_k (pj, "flags");
-				pj_a (pj);
-				r_list_foreach (flags, iter, flag) {
-					pj_s (pj, flag->name);
-				}
-				pj_end (pj);
-			}
-		}
-		/* add comments */
-		{
-			// TODO: slow because we are encoding b64
-			const char *comment = r_meta_get_string (core->anal, R_META_TYPE_COMMENT, at);
-			if (comment) {
-				char *b64comment = sdb_encode ((const ut8*)comment, -1);
-				if (b64comment) {
-					pj_ks (pj, "comment", b64comment);
-					free (b64comment);
-				}
-			}
-		}
-		/* add refs */
-		{
-			RVecAnalRef *refs = r_anal_refs_get (core->anal, at);
-			if (refs && !RVecAnalRef_empty (refs)) {
-				pj_k (pj, "refs");
-				pj_a (pj);
-				RAnalRef *ref;
-				R_VEC_FOREACH (refs, ref) {
-					pj_o (pj);
-					pj_kn (pj, "addr", ref->addr);
-					pj_ks (pj, "type", r_anal_ref_type_tostring (ref->type));
-					pj_ks (pj, "perm", r_anal_ref_perm_tostring (ref));
-					pj_end (pj);
-				}
-				pj_end (pj);
-			}
-			RVecAnalRef_free (refs);
-		}
-		/* add xrefs */
-		{
-			RVecAnalRef *xrefs = r_anal_xrefs_get (core->anal, at);
-			if (xrefs && !RVecAnalRef_empty (xrefs)) {
-				pj_k (pj, "xrefs");
-				pj_a (pj);
-				RAnalRef *ref;
-				R_VEC_FOREACH (xrefs, ref) {
-					pj_o (pj);
-					pj_kn (pj, "addr", ref->addr);
-					pj_ks (pj, "type", r_anal_ref_type_tostring (ref->type));
-					pj_ks (pj, "perm", r_anal_ref_perm_tostring (ref));
-					pj_end (pj);
-				}
-				pj_end (pj);
-			}
-			RVecAnalRef_free (xrefs);
-		}
+		json_flags_comment_refs (core, pj, at);
 
 		pj_end (pj);
 		i += ds->oplen + asmop.payload + (ds->asmop.payload % ds->core->rasm->dataalign); // bytes
@@ -8537,6 +8837,7 @@ toro:
 					r_cons_println (core->cons, opstr);
 				}
 				free (tmpopstr);
+				r_anal_op_fini (&analop);
 			} else {
 				char *asm_str = strdup (asmop.mnemonic);
 				if (asm_ucase) {
@@ -8576,6 +8877,7 @@ toro:
 				}
 			}
 		}
+		r_anal_op_fini (&asmop);
 		i += ret;
 	}
 	r_anal_op_fini (&asmop);

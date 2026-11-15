@@ -1,6 +1,7 @@
 NAME=abp
 FILE=bins/mach0/mac-ls2
 CMDS=<<EOF
+e anal.vars=false
 aaa
 abp 0x10000168b @ 0x1000011e8
 EOF
@@ -19,6 +20,7 @@ RUN
 NAME=abp2
 FILE=bins/mach0/mac-ls2
 CMDS=<<EOF
+e anal.vars=false
 aaa
 abp 0x1000015ac @ 0x1000011e8
 EOF
@@ -37,6 +39,7 @@ RUN
 NAME=abp3
 FILE=bins/mach0/mac-ls2
 CMDS=<<EOF
+e anal.vars=false
 aaa
 abp 0x1000016cd @ 0x1000011e8
 EOF
@@ -57,6 +60,7 @@ RUN
 NAME=abpj
 FILE=bins/mach0/mac-ls2
 CMDS=<<EOF
+e anal.vars=false
 aaa
 abpj 0x10000168b @ 0x1000011e8
 EOF
@@ -151,7 +155,7 @@ pdb @@= 0x000067d0 0x00004df0 0x000132d0 0x000132de 0x00004960
 | `- args(rdx)
 |           0x000067d0      f30f1efa       endbr64
 |           0x000067d4      31ed           xor ebp, ebp
-|           0x000067d6      4989d1         mov r9, rdx                 ; arg3
+|           0x000067d6      4989d1         mov r9, rdx                 ; arg1
 |           0x000067d9      5e             pop rsi
 |           0x000067da      4889e2         mov rdx, rsp
 |           0x000067dd      4883e4f0       and rsp, 0xfffffffffffffff0
@@ -162,7 +166,7 @@ pdb @@= 0x000067d0 0x00004df0 0x000132d0 0x000132de 0x00004960
 |           0x000067f1      488d3df8e5..   lea rdi, [main]             ; 0x4df0
 \           0x000067f8      ff15d2c70100   call qword [reloc.__libc_start_main] ; [0x22fd0:8]=0
             ; DATA XREF from entry0 @ 0x67f1(r)
-/ 6603: int main (int argc, char **argv);
+/ 6603: int main (int argc, char **argv, char **envp);
 | `- args(rdi, rsi) vars(10:sp[0x40..0x74])
 |           0x00004df0      f30f1efa       endbr64
 |           0x00004df4      4157           push r15
@@ -191,14 +195,14 @@ pdb @@= 0x000067d0 0x00004df0 0x000132d0 0x000132de 0x00004960
 |           0x00004e50      488d3d8991..   lea rdi, [0x0000dfe0]
 |           0x00004e57      c70597e301..   mov dword [obj.exit_failure], 2 ; [0x231f8:4]=1
 |           0x00004e61      e8fa260100     call sub.__cxa_atexit
-|           0x00004e66      c6054bf401..   mov byte [0x000242b8], 1    ; [0x242b8:1]=0
+|           0x00004e66      c6054bf401..   mov byte [global.0x242b8], 1 ; [0x242b8:1]=0
 |           0x00004e6d      48b8000000..   movabs rax, 0x8000000000000000
-|           0x00004e77      488905f2f4..   mov qword [0x00024370], rax ; [0x24370:8]=0
+|           0x00004e77      488905f2f4..   mov qword [global.0x24370], rax ; [0x24370:8]=0
 |           0x00004e7e      8b055ce30100   mov eax, dword [obj.ls_mode] ; [0x231e0:4]=1
-|           0x00004e84      c70582f301..   mov dword [0x00024210], 0   ; [0x24210:4]=0
-|           0x00004e8e      48c705e7f4..   mov qword [0x00024380], 0   ; [0x24380:8]=0
-|           0x00004e99      48c705d4f4..   mov qword [0x00024378], 0xffffffffffffffff ; [0x24378:8]=0
-|           0x00004ea4      c6052df401..   mov byte [0x000242d8], 0    ; [0x242d8:1]=0
+|           0x00004e84      c70582f301..   mov dword [global.0x24210], 0 ; [0x24210:4]=0
+|           0x00004e8e      48c705e7f4..   mov qword [global.0x24380], 0 ; [0x24380:8]=0
+|           0x00004e99      48c705d4f4..   mov qword [global.0x24378], 0xffffffffffffffff ; [0x24378:8]=0
+|           0x00004ea4      c6052df401..   mov byte [global.0x242d8], 0 ; [0x242d8:1]=0
 |           0x00004eab      83f802         cmp eax, 2
 |       ,=< 0x00004eae      0f842e0e0000   je 0x5ce2
             ; CALL XREF from main @ 0x4e1b(x)
@@ -222,5 +226,23 @@ pdb @@= 0x000067d0 0x00004df0 0x000132d0 0x000132de 0x00004960
 / 11: char *sym.imp.strrchr (const char *s, int c);
 |           0x00004960      f30f1efa       endbr64
 \           0x00004964      f2ff2535e4..   bnd jmp qword [reloc.strrchr] ; [0x22da0:8]=0x4290
+EOF
+RUN
+
+NAME=abpe does not recurse forever through a self calling function
+FILE=-
+ARGS=-a x86 -b 64
+TIMEOUT=10
+CMDS=<<EOF
+s 0x10
+wx 55e8faffffff5dc3
+af
+abpe* 0x100
+?e done
+EOF
+EXPECT=<<EOF
+f orip=`dr?PC`
+aepc orip
+done
 EOF
 RUN

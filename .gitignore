@@ -1,4 +1,6 @@
 clang-log/
+.claude
+.pmai/
 .cache
 .clang_complete
 .tmp-format
@@ -80,6 +82,7 @@ binr/r2pm/r2pm
 binr/r2pm/r2pm.exe
 binr/*/_CodeSignature/*
 build
+build-uefi
 build_sdb
 config-user.mk
 libr/bin/d/dll/dll
@@ -94,10 +97,12 @@ libr/include/r_version.h
 libr/include/r_version.h.tmp
 libr/arch/p/arm/v35/arch-arm64
 libr/arch/p/arm/v35/arch-armv7
+libr/anal/c2/a.out
 shlr/java/out
 shlr/java/out.exe
 shlr/spp/config.h
 subprojects/.wraplock
+subprojects/packagecache
 subprojects/otezip
 subprojects/sdb
 subprojects/capstone

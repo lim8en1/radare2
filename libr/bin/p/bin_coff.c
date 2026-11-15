@@ -181,7 +181,7 @@ static bool _fill_bin_symbol(RBin *rbin, struct r_bin_coff_obj *bin, ut32 idx, R
 		}
 		break;
 		}
-	ptr->size = 4;
+	ptr->attr.size = 4;
 	ptr->ordinal = 0;
 	free (coffname);
 	return true;
@@ -350,11 +350,11 @@ static void truncate_section(RBinSection *ptr, const struct r_bin_coff_obj *obj)
 	// file_end in [0,2^33) as both arguments in [0,2^32), thus no overflow.
 	if (R_UNLIKELY (file_start > obj->size)) {
 		R_LOG_WARN ("File range of section \"%s\" is fully out of bounds (%#" PRIx64 "..%#" PRIx64 "), but file size is %#" PRIx64 ")",
-			    ptr->name, file_start, file_end, obj->size);
+			    ptr->name, file_start, file_end, (ut64)obj->size);
 		ptr->size = 0;
 	} else if (R_UNLIKELY (file_end > obj->size)) {
 		R_LOG_WARN ("File range of section \"%s\" is partially out of bounds (%#" PRIx64 "..%#" PRIx64 "), but file size is %#" PRIx64 ")",
-			    ptr->name, file_start, file_end, obj->size);
+			    ptr->name, file_start, file_end, (ut64)obj->size);
 		ptr->size = obj->size - file_start;
 	}
 }
@@ -510,7 +510,7 @@ static RList *libs(RBinFile *bf) {
 
 static ut32 _read_le32(RBin *rbin, ut64 addr) {
 	ut8 data[4] = {0};
-	if (!rbin->iob.read_at (rbin->iob.io, addr, data, sizeof (data))) {
+	if (rbin->iob.read_at (rbin->iob.io, addr, data, sizeof (data)) != sizeof (data)) {
 		return UT32_MAX;
 	}
 	return r_read_le32 (data);
@@ -518,7 +518,7 @@ static ut32 _read_le32(RBin *rbin, ut64 addr) {
 
 static ut16 _read_le16(RBin *rbin, ut64 addr) {
 	ut8 data[2] = {0};
-	if (!rbin->iob.read_at (rbin->iob.io, addr, data, sizeof (data))) {
+	if (rbin->iob.read_at (rbin->iob.io, addr, data, sizeof (data)) != sizeof (data)) {
 		return UT16_MAX;
 	}
 	return r_read_le16 (data);
@@ -526,7 +526,7 @@ static ut16 _read_le16(RBin *rbin, ut64 addr) {
 
 #define BYTES_PER_IMP_RELOC 8
 
-static RList *_relocs_list(RBin *rbin, struct r_bin_coff_obj *co, bool patch, ut64 imp_map) {
+static RVecRBinReloc *_relocs_list(RBin *rbin, struct r_bin_coff_obj *co, bool patch, ut64 imp_map) {
 	if (!rbin || !co || !co->scn_hdrs) {
 		return NULL;
 	}
@@ -543,7 +543,16 @@ static RList *_relocs_list(RBin *rbin, struct r_bin_coff_obj *co, bool patch, ut
 		ht_uu_free (imp_vaddr_ht);
 		return NULL;
 	}
-	RList *list_rel = r_list_newf ((RListFree)r_bin_reloc_free);
+	RVecRBinReloc *list_rel = RVecRBinReloc_new ();
+	HtUU *slot_rows = patch? ht_uu_new0 (): NULL;
+	if (!list_rel || (patch && !slot_rows)) {
+		RVecRBinReloc_free (list_rel);
+		ht_uu_free (slot_rows);
+		ht_uu_free (imp_vaddr_ht);
+		return NULL;
+	}
+	// relocation tables never overlap, so together they cannot exceed the file size
+	ut64 left = co->size;
 	for (i = 0; i < f_nscns; i++) {
 		if (!co->scn_hdrs[i].s_nreloc) {
 			continue;
@@ -553,6 +562,11 @@ static RList *_relocs_list(RBin *rbin, struct r_bin_coff_obj *co, bool patch, ut
 		if (relptr > co->size || size > co->size - relptr) {
 			break;
 		}
+		if (size > left) {
+			R_LOG_WARN ("Ignoring overlapping relocation tables from section %d", i);
+			break;
+		}
+		left -= size;
 		for (j = 0; j < co->scn_hdrs[i].s_nreloc; j++) {
 			const ut64 at = relptr + (ut64)j * sizeof (struct coff_reloc);
 			struct coff_reloc rel = {
@@ -564,7 +578,10 @@ static RList *_relocs_list(RBin *rbin, struct r_bin_coff_obj *co, bool patch, ut
 			if (!symbol) {
 				continue;
 			}
-			RBinReloc *reloc = R_NEW0 (RBinReloc);
+			RBinReloc *reloc = RVecRBinReloc_emplace_back (list_rel);
+			if (!reloc) {
+				break;
+			}
 			reloc->symbol = symbol;
 			reloc->paddr = co->scn_hdrs[i].s_scnptr + rel.r_vaddr;
 			if (co->scn_va) {
@@ -676,24 +693,27 @@ static RList *_relocs_list(RBin *rbin, struct r_bin_coff_obj *co, bool patch, ut
 				}
 				if (patch && plen) {
 					rbin->iob.overlay_write_at (rbin->iob.io, reloc->vaddr, patch_buf, plen);
-					if (symbol->is_imported) {
-						reloc->vaddr = sym_vaddr;
+					if (symbol->is_imported && (co->scn_hdrs[i].s_flags & COFF_SCN_MEM_EXECUTE)) {
+						reloc->to_slot = true;
+						if (ht_uu_insert (slot_rows, sym_vaddr, 1)) {
+							r_bin_reloc_slot_row (list_rel, reloc, sym_vaddr);
+						}
 					}
 				}
 			}
-			r_list_append (list_rel, reloc);
 		}
 	}
 	ht_uu_free (imp_vaddr_ht);
+	ht_uu_free (slot_rows);
 	return list_rel;
 }
 
-static RList *relocs(RBinFile *bf) {
+static RVecRBinReloc *relocs(RBinFile *bf) {
 	struct r_bin_coff_obj *bin = (struct r_bin_coff_obj*)bf->bo->bin_obj;
 	return _relocs_list (bf->rbin, bin, false, UT64_MAX);
 }
 
-static RList *patch_relocs(RBinFile *bf) {
+static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->rbin && bf->rbin->iob.io && bf->rbin->iob.io->desc, NULL);
 	RBin *b = bf->rbin;
 	RBinObject *bo = r_bin_cur_object (b);
@@ -812,6 +832,7 @@ static RBinInfo *info(RBinFile *bf) {
  		ret->machine = strdup ("mips");
  		ret->arch = strdup ("mips");
  		ret->bits = 32;
+		ret->default_cc = strdup ("o32"); // these words are NT, and NT mips is o32
  		break;
 	case COFF_FILE_MACHINE_I386:
 		ret->machine = strdup ("i386");
@@ -837,6 +858,7 @@ static RBinInfo *info(RBinFile *bf) {
 		ret->machine = strdup ("AMD64");
 		ret->arch = strdup ("x86");
 		ret->bits = 64;
+		ret->default_cc = strdup ("ms"); // x86-64 coff is windows or uefi
 		break;
 	case COFF_FILE_MACHINE_H8300:
 		ret->machine = strdup ("H8300");

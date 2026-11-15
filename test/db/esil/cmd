@@ -18,10 +18,10 @@ dr PC=0xdeadbeef
 aes
 EOF
 EXPECT=<<EOF
-its a trap 0xdeadbeef 0x6
+its a trap 3735928559 3735928559
 EOF
 EXPECT_ERR=<<EOF
-ERROR: ESIL stopped at 0xdeadbeef: execute error (execute-err)
+ERROR: ESIL stopped at 0xdeadbeef: execute error (execute-err at 0xdeadbeef)
 EOF
 RUN
 
@@ -37,7 +37,7 @@ aes
 EOF
 EXPECT=<<EOF
 type: ill
-its a trap 0x0 0x7
+its a trap 0 7
 EOF
 EXPECT_ERR=
 RUN
@@ -91,7 +91,7 @@ EXPECT=<<EOF
 segfault at 0x00000000
 EOF
 EXPECT_ERR=<<EOF
-ERROR: ESIL stopped at 0x00000000: execute error (execute-err)
+ERROR: ESIL stopped at 0x00000000: execute error (execute-err at 0x00000000)
 EOF
 RUN
 
@@ -131,9 +131,9 @@ aer rax=0xdeadbeef
 aes
 EOF
 EXPECT=<<EOF
-its an ioer 0x0 0x0
-its an ioer 0x0 0x0
-its an ioer 0x0 0x1
+its an ioer 0 0
+its an ioer 0 0
+its an ioer 0 1
 EOF
 EXPECT_ERR=<<EOF
 ERROR: ESIL stopped at 0x00000000: write error (write-err at 0xdeadbeef)
@@ -150,7 +150,7 @@ aer rax=0xdeadbeef
 aes
 EOF
 EXPECT=<<EOF
-trapped 0x0 0xdeadbeef
+trapped 0 3735928559
 EOF
 EXPECT_ERR=<<EOF
 ERROR: ESIL stopped at 0x00000000: write error (write-err at 0xdeadbeef)
@@ -194,7 +194,7 @@ e cmd.esil.step=?e step triggered
 aes
 EOF
 EXPECT=<<EOF
-step triggered 0x0 0x0
+step triggered 0 0
 EOF
 RUN
 
@@ -202,12 +202,39 @@ NAME=cmd.esil.stepout
 FILE=-
 ARGS=-a x86 -b 64
 CMDS=<<EOF
-wx c3
+wx 90
 e cmd.esil.stepout=?e stepout triggered
-aa
-aef 0
+aes
 EOF
 EXPECT=<<EOF
 stepout triggered 0 0
+EOF
+RUN
+
+NAME=ae???j native and body fields
+FILE=-
+CMDS=<<EOF
+ae???j~{}~&"body": "1,+"
+ae???j~{}~&info,"1,+"~?
+?vi `ae???j~{}~&"native",false~?` - `ae???j~{}~"body"~?`
+?vi `ae???j~{}~&"native",true~?` + `ae???j~{}~&"native",false~?` - `ae???j~{}~"name"~?`
+ae???j~{}~&type,"math":0
+ae???j~{=}~memr+memw[-1]:0
+ae???~^: ++ (1
+ae???~^: + (2
+ae???~^: = (2
+ae???~^: += (2
+EOF
+EXPECT=<<EOF
+    "body": "1,+",
+0
+0
+0
+    "type": "math",
+"math+memr+memw"
+: ++ (1 -- 1) \ 1,+ (math)
+: + (2 -- 1) \  (math)
+: = (2 -- 0) \  (regw)
+: += (2 -- 0) \ DUP,ROT,SWAP,+,SWAP,= (math+regw)
 EOF
 RUN

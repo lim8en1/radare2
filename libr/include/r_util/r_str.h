@@ -2,6 +2,7 @@
 #define R_STR_H
 
 #include "r_str_util.h"
+#include "r_str_any.h"
 #include <r_list.h>
 #include <r_vec.h>
 #include <r_types_base.h>
@@ -36,8 +37,7 @@ typedef struct {
 	ut16 to;
 } RStringSlice;
 
-R_VEC_TYPE (RVecStringSlice, RStringSlice);
-
+R_VEC_TYPE (RVecStringSlice, RStringSlice)
 
 typedef int (*RStrRangeCallback) (void *, int);
 
@@ -115,6 +115,7 @@ R_API size_t r_str_utf8_codepoint(const char *s, size_t left);
 R_API bool r_str_char_fullwidth(const char *s, size_t left);
 R_API int r_str_write(int fd, const char *b);
 R_API void r_str_sanitize(char *c);
+R_API bool r_str_is_r2safe(const char *str);
 R_API void r_str_sanitize_space(char *c);
 R_API char *r_str_sanitize_sdb_key(const char *s);
 R_API const char *r_str_casestr(const char *a, const char *b);
@@ -144,6 +145,7 @@ R_API int r_str_rwx(const char *str);
 R_API int r_str_replace_ch(char *s, char a, char b, bool g);
 R_API int r_str_replace_char(char *s, int a, int b);
 R_API int r_str_replace_char_once(char *s, int a, int b);
+R_API void r_str_normalize_newlines(char *str);
 R_API void r_str_remove_char(char *str, char c);
 R_API const char *r_str_perm(int perm, bool with_dash);
 R_API const char *r_str_rwx_i(int rwx);  // Deprecated: use r_str_perm(rwx, false)
@@ -163,7 +165,7 @@ R_API bool r_str_is_printable_limited(const char *str, int size);
 R_API bool r_str_is_printable_incl_newlines(const char *str);
 R_API char *r_str_appendlen(char *ptr, const char *string, int slen);
 R_API char *r_str_newf(const char *fmt, ...) R_PRINTF_CHECK(1, 2);
-R_API char *r_str_newvf(const char *fmt, va_list ap);
+R_API char *r_str_newvf(const char *fmt, va_list ap) R_PRINTF_CHECK(1, 0);
 R_API int r_str_distance(const char *a, const char *b);
 R_API char *r_str_newlen(const char *str, int len);
 R_API const char *r_str_sysbits(const RSysBits v);
@@ -193,8 +195,10 @@ R_API const char *r_str_word_get0(const char *str, int idx);
 R_API char *r_str_word_get_first(const char *string);
 R_API void r_str_trim(char *str);
 R_API void r_str_trim_emptylines(char *str);
-R_API int r_str_ntrim(char *str, int n);
+R_API size_t r_str_ntrim(char *str, size_t n);
 R_API char *r_str_md2txt(const char *md, const RMarkdownOptions *options);
+R_API char *r_str_md2txt_width(const char *md, const RMarkdownOptions *options, int width);
+R_API char *r_str_md2txt_ex(const char *md, const RMarkdownOptions *options, int width, bool highlight);
 R_API char *r_str_wrap(const char *str, int w);
 R_API char *r_str_trim_dup(const char *str);
 R_API char *r_str_trim_ndup(const char *str, size_t n);
@@ -205,8 +209,10 @@ R_API char *r_str_trim_head_digits(const char *str);
 R_API const char *r_str_trim_head_wp(const char *str);
 R_API void r_str_trim_tail(char *str);
 R_API void r_str_trim_args(char *str);
+R_API void r_str_unquote(char *str);
 R_API ut32 r_str_hash(const char *str);
 R_API ut64 r_str_hash64(const char *str);
+R_API ut64 r_str_hash64_seed(const char *s, size_t len, ut64 seed);
 R_API char *r_str_trim_nc(char *str);
 R_API const char *r_str_nstr(const char *from, const char *to, int size);
 R_API const char *r_str_lchr(const char *str, char chr);
@@ -249,6 +255,7 @@ R_API int r_str_path_unescape(char *path);
 R_API char *r_str_path_escape(const char *path);
 R_API int r_str_unescape(char *buf);
 R_API char *r_str_sanitize_r2(const char *buf);
+R_API char *r_str_r2arg(const char *arg);
 R_API char *r_str_escape_raw(const ut8 *buf, int sz);
 R_API char *r_str_escape(const char *buf);
 R_API char *r_str_escape_sh(const char *buf);
@@ -278,7 +285,7 @@ R_API size_t r_str_nlen_w(const char *s, int n);
 R_API size_t r_wstr_clen(const char *s);
 R_API char *r_str_prepend(char *ptr, const char *string);
 R_API char *r_str_prefix_all(const char *s, const char *pfx);
-R_API char *r_str_append(char *ptr, const char *string);
+R_API R_OWNED char *r_str_append(R_OWNED char *ptr, R_NOALIAS const char *string);
 R_API char *r_str_append_owned(char *ptr, char *string);
 R_API char *r_str_appendf(char *ptr, const char *fmt, ...) R_PRINTF_CHECK(2, 3);
 R_API char *r_str_appendch(char *x, char y);
@@ -314,6 +321,7 @@ R_UNUSED static inline bool r_str_startswith_inline(const char *str, const char 
 	return !strncmp (str, needle, strlen (needle));
 }
 #define r_str_startswith r_str_startswith_inline
+
 R_UNUSED static const char *r_str_skip_prefix(const char *str, const char *prefix) {
 	if (r_str_startswith (str, prefix)) {
 		str += strlen (prefix);
@@ -338,7 +346,7 @@ R_API const char *r_str_sep(const char *base, const char *sep);
 R_API const char *r_str_rsep(const char *base, const char *p, const char *sep);
 R_API char *r_str_donut(int size);
 R_API char *r_str_version(const char *program);
-R_API char *r_str_ss(const char* msg, const char *nl, int cs);
+R_API R_OWNED char *r_str_ss(const char * R_NONNULL msg, const char * R_NULLABLE nl, int cs);
 
 R_API char *r_font_render(const char *s, const char *family);
 R_API const char *r_font_name(int i);
@@ -357,9 +365,9 @@ R_API void r_string_free(RString *s);
 R_API RString r_string_from(const char *is, int len);
 R_API void r_string_unweak(RString *a);
 R_API void r_string_trim(RString *s);
-R_API R_WIP RString r_string_newf(const char *fmt, ...);
+R_API R_WIP RString r_string_newf(const char *fmt, ...) R_PRINTF_CHECK(1, 2);
 R_API bool r_string_append(RString *a, const char * R_NONNULL s);
-R_API void r_string_appendf(RString *a, const char * R_NONNULL fmt, ...);
+R_API void r_string_appendf(RString *a, const char * R_NONNULL fmt, ...) R_PRINTF_CHECK(2, 3);
 
 R_API char *r_str_pseudo_transform(const char **rules, const char *asm_str);
 R_API char *r_str_pseudo_subvar(char *pseudo, void *varmap);

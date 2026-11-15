@@ -15,8 +15,16 @@ static int rd_label(PluginData *pd, const char **p, bool *exists, struct label *
 static int rd_character(PluginData *pd, const char **p, int *valid);
 static int compute_ref(PluginData *pd, struct reference *ref, int allow_invalid);
 
-#define write_one_byte(x, y) pd->obuf[pd->obuflen++] = x
-#define wrtb(x) pd->obuf[pd->obuflen++] = x
+// count every byte but store only the ones that fit
+static void write_byte(PluginData *pd, int b) {
+	if (pd->obuflen < pd->obufsz) {
+		pd->obuf[pd->obuflen] = b;
+	}
+	pd->obuflen++;
+}
+
+#define write_one_byte(x, y) write_byte (pd, x)
+#define wrtb(x) write_byte (pd, x)
 
 /* Z80 opcode encoding constants */
 #define Z80_HL_ENCODING 6 /* [hl] register encoding for bit/res/set/shift ops */
@@ -138,25 +146,26 @@ static const char *mnemonics[] = {
  * ~ + - (unary)  rd_factor
  */
 
+#define Z80_MAX_EXPR_DEPTH 128
+
 static int do_rd_expr(PluginData *pd, const char **p, char delimiter, int *valid, int level,
 	int *check);
 
 static int rd_number(PluginData *pd, const char **p, const char **endp, int base) {
-	int result = 0, i;
+	ut32 result = 0;
 	char num[] = "0123456789abcdefghijklmnopqrstuvwxyz";
 	num[base] = '\0';
 	char *c;
 	*p = delspc (*p);
 	while (**p && (c = strchr (num, tolower ((const unsigned char)**p)))) {
-		i = c - num;
-		result = result * base + i;
+		result = result * base + (c - num);
 		(*p)++;
 	}
 	if (endp) {
 		*endp = *p;
 	}
 	*p = delspc (*p);
-	return result;
+	return (int)result;
 }
 
 static int rd_otherbasenumber(PluginData *pd, const char **p, int *valid) {
@@ -167,12 +176,14 @@ static int rd_otherbasenumber(PluginData *pd, const char **p, int *valid) {
 	if (**p == '0' || !isalnum ((const unsigned char)**p)) {
 		return set_invalid (valid);
 	}
+	// the character after '@' is the base: '1'..'9' select 2..10, 'b'..'z' select 2..26
 	const char c = **p;
 	(*p)++;
-	if (isalpha ((const unsigned char)**p)) {
-		return rd_number (pd, p, NULL, tolower ((unsigned char)c) - 'a' + 1);
+	const int base = isalpha ((const unsigned char)c)? tolower ((const unsigned char)c) - 'a' + 1: c - '0' + 1;
+	if (base < 2) {
+		return set_invalid (valid);
 	}
-	return rd_number (pd, p, NULL, c - '0' + 1);
+	return rd_number (pd, p, NULL, base);
 }
 
 static int rd_character(PluginData *pd, const char **p, int *valid) {
@@ -389,6 +400,9 @@ static int rd_value(PluginData *pd, const char **p, int *valid, int level, int *
 		(*p)++;
 		dummy_check = 0;
 		retval = not ^ (sign *do_rd_expr (pd, p, ')', valid, level, &dummy_check));
+		if (**p != ')') {
+			return set_invalid (valid);
+		}
 		++*p;
 		return retval;
 	case '0':
@@ -472,7 +486,8 @@ rd_factor(PluginData *pd, const char **p, int *valid, int level, int *check) {
 			if (value == 0) {
 				return -1;
 			}
-			result /= value;
+			// INT_MIN / -1 traps on x86
+			result = (value == -1)? (int)(0U - (ut32)result): result / value;
 		}
 		*p = delspc (*p);
 	}
@@ -517,23 +532,18 @@ static int rd_expr_shift(PluginData *pd, const char **p, int *valid, int level, 
 static int rd_expr_unequal(PluginData *pd, const char **p, int *valid, int level, int *check) {
 	int result = rd_expr_shift (pd, p, valid, level, check);
 	*p = delspc (*p);
-	if (**p == '<' && (*p)[1] == '=') {
+	while ((**p == '<' || **p == '>') && (*p)[1] != **p) {
+		const char op = **p;
+		const bool or_equal = (*p)[1] == '=';
 		*check = 0;
-		(*p) += 2;
-		return result <= rd_expr_unequal (pd, p, valid, level, check);
-	} else if (**p == '>' && (*p)[1] == '=') {
-		*check = 0;
-		(*p) += 2;
-		return result >= rd_expr_unequal (pd, p, valid, level, check);
-	}
-	if (**p == '<' && (*p)[1] != '<') {
-		*check = 0;
-		(*p)++;
-		return result < rd_expr_unequal (pd, p, valid, level, check);
-	} else if (**p == '>' && (*p)[1] != '>') {
-		*check = 0;
-		(*p)++;
-		return result > rd_expr_unequal (pd, p, valid, level, check);
+		(*p) += or_equal? 2: 1;
+		const int rhs = rd_expr_shift (pd, p, valid, level, check);
+		if (op == '<') {
+			result = or_equal? result <= rhs: result < rhs;
+		} else {
+			result = or_equal? result >= rhs: result > rhs;
+		}
+		*p = delspc (*p);
 	}
 	return result;
 }
@@ -541,17 +551,16 @@ static int rd_expr_unequal(PluginData *pd, const char **p, int *valid, int level
 static int rd_expr_equal(PluginData *pd, const char **p, int *valid, int level, int *check) {
 	int result = rd_expr_unequal (pd, p, valid, level, check);
 	*p = delspc (*p);
-	if (**p == '=') {
+	while (**p == '=' || (**p == '!' && (*p)[1] == '=')) {
+		const bool equal = **p == '=';
 		*check = 0;
 		++*p;
 		if (**p == '=') {
 			++*p;
 		}
-		return result == rd_expr_equal (pd, p, valid, level, check);
-	} else if (**p == '!' && (*p)[1] == '=') {
-		*check = 0;
-		(*p) += 2;
-		return result != rd_expr_equal (pd, p, valid, level, check);
+		const int rhs = rd_expr_unequal (pd, p, valid, level, check);
+		result = equal? result == rhs: result != rhs;
+		*p = delspc (*p);
 	}
 	return result;
 }
@@ -559,10 +568,11 @@ static int rd_expr_equal(PluginData *pd, const char **p, int *valid, int level, 
 static int rd_expr_and(PluginData *pd, const char **p, int *valid, int level, int *check) {
 	int result = rd_expr_equal (pd, p, valid, level, check);
 	*p = delspc (*p);
-	if (**p == '&') {
+	while (**p == '&') {
 		*check = 0;
 		(*p)++;
-		result &= rd_expr_and (pd, p, valid, level, check);
+		result &= rd_expr_equal (pd, p, valid, level, check);
+		*p = delspc (*p);
 	}
 	return result;
 }
@@ -570,10 +580,11 @@ static int rd_expr_and(PluginData *pd, const char **p, int *valid, int level, in
 static int rd_expr_xor(PluginData *pd, const char **p, int *valid, int level, int *check) {
 	int result = rd_expr_and (pd, p, valid, level, check);
 	*p = delspc (*p);
-	if (**p == '^') {
+	while (**p == '^') {
 		*check = 0;
 		(*p)++;
-		result ^= rd_expr_xor (pd, p, valid, level, check);
+		result ^= rd_expr_and (pd, p, valid, level, check);
+		*p = delspc (*p);
 	}
 	return result;
 }
@@ -581,10 +592,11 @@ static int rd_expr_xor(PluginData *pd, const char **p, int *valid, int level, in
 static int rd_expr_or(PluginData *pd, const char **p, int *valid, int level, int *check) {
 	int result = rd_expr_xor (pd, p, valid, level, check);
 	*p = delspc (*p);
-	if (**p == '|') {
+	while (**p == '|') {
 		*check = 0;
 		(*p)++;
-		result |= rd_expr_or (pd, p, valid, level, check);
+		result |= rd_expr_xor (pd, p, valid, level, check);
+		*p = delspc (*p);
 	}
 	return result;
 }
@@ -592,12 +604,13 @@ static int rd_expr_or(PluginData *pd, const char **p, int *valid, int level, int
 static int do_rd_expr(PluginData *pd, const char **p, char delimiter, int *valid, int level, int *check) {
 	/* read an expression. delimiter can _not_ be '?' */
 	*p = delspc (*p);
-	if (!**p || **p == delimiter) {
+	if (!**p || **p == delimiter || pd->expr_depth >= Z80_MAX_EXPR_DEPTH) {
 		if (valid) {
 			*valid = 0;
 		}
 		return 0;
 	}
+	pd->expr_depth++;
 	int result = rd_expr_or (pd, p, valid, level, check);
 	*p = delspc (*p);
 	if (**p == '?') {
@@ -623,6 +636,7 @@ static int do_rd_expr(PluginData *pd, const char **p, char delimiter, int *valid
 			*valid = 0;
 		}
 	}
+	pd->expr_depth--;
 	return result;
 }
 
@@ -816,6 +830,13 @@ static int rd_byte(PluginData *pd, const char **p, char delimiter) {
 	return 1;
 }
 
+/* read a db/dw/ds operand up to the delimiter */
+static bool rd_data_value(PluginData *pd, const char **p, char delimiter, int *value) {
+	int valid;
+	*value = rd_expr (pd, p, delimiter, &valid, pd->sp);
+	return valid || pd->sizing;
+}
+
 /* read (SP), DE, or AF */
 static inline int rd_ex1(PluginData *pd, const char **p) {
 #define DE 2
@@ -937,7 +958,7 @@ static int rd_jp(PluginData *pd, const char **p) {
 	int i;
 	const char *list[] = {
 		"nz", "z", "nc", "c", "po", "pe", "p", "m", "( ix )", "( iy )",
-		"(hl)", NULL
+		"( hl )", NULL
 	};
 	i = indx (pd, p, list, 0, NULL);
 	if (i < 9) {
@@ -1005,7 +1026,7 @@ static int rd_r_add(PluginData *pd, const char **p) {
 	}
 	if (i <= 4) { /* i[xy][hl]  */
 		pd->indexed = 0xdd + 0x20 *(i > 2);
-		return 6 - (i & 1);
+		return 5 + (i & 1);
 	}
 	i -= 4;
 	if (i < 9) {
@@ -1061,7 +1082,7 @@ static int rd_r(PluginData *pd, const char **p) {
 	}
 	if (i <= 4) {
 		pd->indexed = 0xdd + 0x20 *(i > 2);
-		return 6 - (i & 1);
+		return 5 + (i & 1);
 	}
 	i -= 4;
 	if (i < 9) {
@@ -1088,16 +1109,12 @@ static int rd_r_(PluginData *pd, const char **p) {
 
 /* read a number from 0 to 7, for bit, set or res */
 static int rd_0_7(PluginData *pd, const char **p) {
-	*p = delspc (*p);
-	if (**p == 0) {
+	int valid;
+	pd->bitsetres = delspc (*p);
+	const int bit_num = rd_expr (pd, p, ',', &valid, pd->sp);
+	if (!valid || bit_num < 0 || bit_num > 7) {
 		return 0;
 	}
-	int bit_num = **p - '0';
-	if (bit_num < 0 || bit_num > 7) {
-		return 0;
-	}
-	pd->bitsetres = *p;
-	skipword (pd, p, ',');
 	return bit_num + 1; /* return 1-8 to indicate bit 0-7 */
 }
 
@@ -1208,10 +1225,14 @@ static int rd_lda(PluginData *pd, const char **p) {
 	int i;
 	const char *list[] = {
 		"( sp )", "( iy +)", "( de )", "( bc )", "( ix +)", "b", "c", "d", "e", "h",
-		"l", "( hl )", "a", "i", "r", "(*)", "[iy*]", "[ix*]", "*", NULL
+		"l", "( hl )", "a", "i", "r", "(*)", "[iy*]", "[ix*]",
+		"ixh", "ixl", "iyh", "iyl", "*", NULL
 	};
 	const char *nn;
 	i = indx (pd, p, list, 0, &nn);
+	if (i < 2) { /* nothing matched or (sp) */
+		return 0;
+	}
 	if (i == 2 || i == 5) {
 		pd->indexed = (i == 2)? 0xFD: 0xDD;
 		pd->indexjmp = nn;
@@ -1227,7 +1248,11 @@ static int rd_lda(PluginData *pd, const char **p) {
 		pd->indexjmp = nn;
 		return 7;
 	}
-	if (i == 19) {
+	if (i >= 19 && i <= 22) {
+		pd->indexed = i <= 20? 0xdd: 0xfd;
+		return 5 + ((i - 19) & 1);
+	}
+	if (i == 23) {
 		/* wildcard: numeric constant */
 		pd->readbyte = nn;
 		return A_N;
@@ -1303,18 +1328,31 @@ static int rd_sp(PluginData *pd, const char **p) {
 	return 1;
 }
 
-static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
+static int assemble(PluginData *pd, const char *str, unsigned char *_obuf, int _obufsz) {
 	const char *ptr;
 	char *bufptr;
 	int r, s; /* registers */
 
 	pd->obuflen = 0;
 	pd->obuf = _obuf;
-	int cmd, cont = 1;
+	pd->obufsz = _obufsz;
+	int cmd;
 	pd->z80buffer = strdup (str);
-	if (!cont) {
-		free (pd->z80buffer);
-		return pd->obuflen;
+	char quote = 0;
+	for (bufptr = pd->z80buffer; *bufptr; bufptr++) {
+		if (quote) {
+			if (*bufptr == '\\' && bufptr[1]) {
+				bufptr++;
+			} else if (*bufptr == quote) {
+				quote = 0;
+			}
+		} else if (*bufptr == '"' || (*bufptr == '\'' && (bufptr == pd->z80buffer || !isalnum ((ut8)bufptr[-1])))) {
+			quote = *bufptr;
+		} else if (*bufptr == '[') {
+			*bufptr = '(';
+		} else if (*bufptr == ']') {
+			*bufptr = ')';
+		}
 	}
 	for (bufptr = pd->z80buffer; (bufptr = strchr (bufptr, '\n'));) {
 		*bufptr = ' ';
@@ -1365,7 +1403,7 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 			break;
 		}
 		r--;
-		wrtb (0x88 + r);
+		wrtb (0x88 + r + (pd->writebyte? 0x40: 0));
 		break;
 	case Z80_ADD:
 		if (! (r = rd_r_add (pd, &ptr))) {
@@ -1388,18 +1426,18 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 				break;
 			}
 			r--;
-			wrtb (0x80 + r);
+			wrtb (0x80 + r + (pd->writebyte? 0x40: 0));
 			break;
 		}
 		r--;
-		wrtb (0x80 + r);
+		wrtb (0x80 + r + (pd->writebyte? 0x40: 0));
 		break;
 	case Z80_AND:
 		if (! (r = rd_r (pd, &ptr))) {
 			break;
 		}
 		r--;
-		wrtb (0xA0 + r);
+		wrtb (0xA0 + r + (pd->writebyte? 0x40: 0));
 		break;
 	case Z80_BIT:
 		if (! (r = rd_0_7 (pd, &ptr))) {
@@ -1426,6 +1464,7 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 		} else {
 			wrtb (0xCD);
 		}
+		rd_word (pd, &ptr, '\0');
 		break;
 	case Z80_CCF:
 		wrtb (0x3F);
@@ -1435,7 +1474,7 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 			break;
 		}
 		r--;
-		wrtb (0xB8 + r);
+		wrtb (0xB8 + r + (pd->writebyte? 0x40: 0));
 		break;
 	case Z80_CPD:
 		emit_ed_opcode (pd, 0xA9);
@@ -1460,7 +1499,7 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 			break;
 		}
 		if (r < 0) {
-			r--;
+			r++;
 			wrtb (0x05 - 8 * r);
 			break;
 		}
@@ -1471,6 +1510,7 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 		wrtb (0xF3);
 		break;
 	case Z80_DJNZ:
+		rd_byte (pd, &ptr, '\0');
 		wrtb (0x10);
 		break;
 	case Z80_EI:
@@ -1571,12 +1611,14 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 		} else {
 			wrtb (0xC3);
 		}
+		rd_word (pd, &ptr, '\0');
 		break;
 	case Z80_JR:
 		r = rd_jr (pd, &ptr);
 		if (r) {
 			rd_comma (&ptr);
 		}
+		rd_byte (pd, &ptr, '\0');
 		wrtb (0x18 + 8 * r);
 		break;
 	case Z80_LD:
@@ -1593,7 +1635,7 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 			break;
 		case ld_HL:
 			r = rd_ld_hl (pd, &ptr) - 1;
-			wrtb (0x70 + r);
+			wrtb (pd->writebyte? 0x36: 0x70 + r);
 			break;
 		case ld_NN:
 			if (! (r = rd_ld_nn (pd, &ptr))) {
@@ -1617,19 +1659,8 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 				emit_ed_opcode (pd, 0x57 + 8 *(r == A_R? 1: 0));
 				break;
 			}
-			if (r == A_N) {
-				const char n = r_num_math (NULL, pd->readbyte);
+			if (r == A_N && pd->readbyte) {
 				wrtb (0x3E);
-				wrtb (n);
-				break;
-			}
-			if (r == 7 && pd->indexed) {
-				/* indexed addressing: ld a, [ix+n] or ld a, [iy+n] */
-				const char n = r_num_math (NULL, pd->indexjmp);
-				wrtb (pd->indexed);
-				wrtb (0x7E);
-				wrtb (n);
-				pd->indexed = 0;
 				break;
 			}
 			if (r < 0) {
@@ -1648,10 +1679,8 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 			if (! (s = rd_ldbcdehla (pd, &ptr))) {
 				break;
 			}
-			if (s == 7) {
-				const char n = r_num_math (NULL, pd->readbyte);
+			if (pd->writebyte) {
 				wrtb (0x08 *(r - 7) + 0x6);
-				wrtb (n);
 			} else {
 				wrtb (0x40 + 0x08 *(r - 7) + (s - 1));
 			}
@@ -1713,7 +1742,7 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 			break;
 		}
 		r--;
-		wrtb (0xB0 + r);
+		wrtb (0xB0 + r + (pd->writebyte? 0x40: 0));
 		break;
 	case Z80_OTDR:
 		emit_ed_opcode (pd, 0xBB);
@@ -1837,9 +1866,15 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 	case Z80_RRD:
 		emit_ed_opcode (pd, 0x67);
 		break;
-	case Z80_RST:
-		ptr = "";
+	case Z80_RST: {
+		int valid;
+		const int value = rd_expr (pd, &ptr, '\0', &valid, pd->sp);
+		if (!pd->sizing && (!valid || value < 0 || value > 0x38 || (value & 7))) {
+			break;
+		}
+		wrtb (0xC7 + value);
 		break;
+	}
 	case Z80_SBC:
 		if (! (r = rd_a_hl (pd, &ptr))) {
 			break;
@@ -1856,7 +1891,7 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 			break;
 		}
 		r--;
-		wrtb (0x98 + r);
+		wrtb (0x98 + r + (pd->writebyte? 0x40: 0));
 		break;
 	case Z80_SCF:
 		wrtb (0x37);
@@ -1890,6 +1925,7 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 			wrtb (0x20 + r);
 		}
 		break;
+	case Z80_SLL:
 	case Z80_SLI:
 		if (! (r = rd_r_(pd, &ptr))) {
 			break;
@@ -1928,14 +1964,14 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 			}
 		}
 		r--;
-		wrtb (0x90 + r);
+		wrtb (0x90 + r + (pd->writebyte? 0x40: 0));
 		break;
 	case Z80_XOR:
 		if (! (r = rd_r (pd, &ptr))) {
 			break;
 		}
 		r--;
-		wrtb (0xA8 + r);
+		wrtb (0xA8 + r + (pd->writebyte? 0x40: 0));
 		break;
 	case Z80_DEFB:
 	case Z80_DB:
@@ -1955,10 +1991,16 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 						break;
 					}
 				}
-				++ptr;
+				if (*ptr) {
+					++ptr;
+				}
 			} else {
-				/* Read expression.  */
-				skipword (pd, &ptr, ',');
+				int value;
+				if (!rd_data_value (pd, &ptr, ',', &value)) {
+					pd->obuflen = 0;
+					break;
+				}
+				write_one_byte (value, 0);
 			}
 			ptr = delspc (ptr);
 			if (*ptr == ',') {
@@ -1973,38 +2015,43 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 		break;
 	case Z80_DEFW:
 	case Z80_DW:
-		if (!rd_word (pd, &ptr, ',')) {
+		ptr = delspc (ptr);
+		if (!*ptr) {
 			R_LOG_ERROR ("No data for word definition");
 			break;
 		}
 		while (1) {
+			int value;
+			if (!rd_data_value (pd, &ptr, ',', &value)) {
+				pd->obuflen = 0;
+				break;
+			}
+			wrtb (value);
+			wrtb (value >> 8);
 			ptr = delspc (ptr);
 			if (*ptr != ',') {
 				break;
 			}
 			++ptr;
-			if (!rd_word (pd, &ptr, ',')) {
-				R_LOG_ERROR ("Missing expression in defw");
-			}
 		}
 		break;
 	case Z80_DEFS:
 	case Z80_DS:
 		r = rd_expr (pd, &ptr, ',', NULL, pd->sp);
 		if (r < 0) {
-			R_LOG_ERROR ("ds should have its first argument >=0 (not -0x%x)", -r);
+			R_LOG_ERROR ("ds should have its first argument >=0 (not %d)", r);
 			break;
 		}
+		int fill = 0;
 		ptr = delspc (ptr);
 		if (*ptr) {
 			rd_comma (&ptr);
-			pd->readbyte = 0;
-			rd_byte (pd, &ptr, '\0');
-			pd->writebyte = 0;
-			break;
+			if (!rd_data_value (pd, &ptr, '\0', &fill)) {
+				break;
+			}
 		}
-		for (i = 0; i < r; i++) {
-			write_one_byte (0, 0);
+		for (i = 0; i < r && pd->obuflen <= pd->obufsz; i++) {
+			write_one_byte (fill, 0);
 		}
 		break;
 	case Z80_END:
@@ -2034,10 +2081,58 @@ static int assemble(PluginData *pd, const char *str, unsigned char *_obuf) {
 		return 0;
 	}
 
+	if (pd->obuflen > 0 && pd->indexed) {
+		if (pd->obuflen >= pd->obufsz) {
+			free (pd->z80buffer);
+			return -1;
+		}
+		memmove (pd->obuf + 1, pd->obuf, pd->obuflen);
+		pd->obuf[0] = pd->indexed;
+		pd->obuflen++;
+		if (pd->indexjmp) {
+			const char *expr = pd->indexjmp;
+			int valid;
+			const int value = rd_expr (pd, &expr, ')', &valid, pd->sp);
+			if (!valid && !pd->sizing) {
+				free (pd->z80buffer);
+				return -1;
+			}
+			wrtb (value);
+		}
+	}
+	if (pd->obuflen > 0 && pd->readword) {
+		const char *expr = pd->readword;
+		int valid;
+		const int value = rd_expr (pd, &expr, pd->mem_delimiter, &valid, pd->sp);
+		if (!valid && !pd->sizing) {
+			free (pd->z80buffer);
+			return -1;
+		}
+		wrtb (value);
+		wrtb (value >> 8);
+	}
+	if (pd->obuflen > 0 && pd->readbyte) {
+		const char *expr = pd->readbyte;
+		int valid;
+		int value = rd_expr (pd, &expr, pd->mem_delimiter, &valid, pd->sp);
+		if (!valid && !pd->sizing) {
+			free (pd->z80buffer);
+			return -1;
+		}
+		if (cmd == Z80_JR || cmd == Z80_DJNZ) {
+			value = (ut16)(value - pd->addr - 2);
+			if (!pd->sizing && value > 127 && value < 0xff80) {
+				R_LOG_DEBUG ("Relative branch target out of range at 0x%x: %s", pd->addr, str);
+				free (pd->z80buffer);
+				return -1;
+			}
+		}
+		wrtb (value);
+	}
 	free (pd->z80buffer);
-	return pd->obuflen;
+	return pd->obuflen > pd->obufsz? -1: pd->obuflen;
 }
 
-R_IPI int z80asm(PluginData *pd, unsigned char *outbuf, const char *s) {
-	return assemble (pd, s, outbuf);
+R_IPI int z80asm(PluginData *pd, unsigned char *outbuf, int outbufsz, const char *s) {
+	return assemble (pd, s, outbuf, outbufsz);
 }

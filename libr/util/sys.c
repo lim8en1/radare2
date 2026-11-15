@@ -1,4 +1,4 @@
-/* radare - LGPL - Copyright 2009-2025 - pancake */
+/* radare - LGPL - Copyright 2009-2026 - pancake */
 
 #include <r_userconf.h>
 #include <stdlib.h>
@@ -34,6 +34,11 @@ extern int backtrace_symbols_fd(void**, size_t, int);
 
 static R_TH_LOCAL char** Genv = NULL;
 static R_TH_LOCAL bool Gunsignable = false; // OK
+
+#if R2_USE_BUNDLE_PREFIX
+static char *macho_detect_bundle_location(void);
+static char *macho_path_for_address_or_main(const void *addr);
+#endif
 
 #if (__linux__ && __GNU_LIBRARY__) || defined(NETBSD_WITH_BACKTRACE) || \
   defined(FREEBSD_WITH_BACKTRACE) || __DragonFly__ || __sun
@@ -167,7 +172,7 @@ R_API void r_sys_signable(bool v) {
 
 R_API int r_sys_fork(void) {
 	if (!r_sandbox_check (R_SANDBOX_GRAIN_EXEC)) {
-		return false;
+		return -1;
 	}
 #if HAVE_FORK
 #if R2__WINDOWS__
@@ -309,20 +314,28 @@ R_API RList *r_sys_dir(const char *path) {
 }
 
 R_API char *r_sys_cmd_strf(const char *fmt, ...) {
-	char *ret, cmd[4096];
+	R_RETURN_VAL_IF_FAIL (fmt, NULL);
 	va_list ap;
 	va_start (ap, fmt);
-	vsnprintf (cmd, sizeof (cmd), fmt, ap);
-	ret = r_sys_cmd_str (cmd, NULL, NULL);
+	char *cmd = r_str_newvf (fmt, ap);
 	va_end (ap);
+	if (!cmd) {
+		return NULL;
+	}
+	char *ret = r_sys_cmd_str (cmd, NULL, NULL);
+	free (cmd);
 	return ret;
 }
+
+#define UNXZ_MAXSIZE (256 * 1024 * 1024)
+
+static int sys_cmd_str_full(const char *cmd, const char *input, int ilen, char **output, int *len, char **sterr, size_t maxlen);
 
 R_API ut8 *r_sys_unxz(const ut8 *buf, size_t len, size_t *olen) {
 	char *err = NULL;
 	ut8 *out = NULL;
 	int _olen = 0;
-	int rc = r_sys_cmd_str_full ("xz -d", (const char *)buf, (int)len, (char **)&out, &_olen, &err);
+	int rc = sys_cmd_str_full ("xz -d", (const char *)buf, (int)len, (char **)&out, &_olen, &err, UNXZ_MAXSIZE);
 	if (rc == 0 || rc == 1) {
 		if (olen) {
 			*olen = (size_t)_olen;
@@ -384,7 +397,9 @@ R_API void r_sys_backtrace(void) {
 		printf ("[%d] pc == %p fp == %p\n", depth++, saved_pc, saved_fp);
 	}
 #else
+#if !R2_UEFI
 #pragma message ("TODO: r_sys_bt : unimplemented")
+#endif
 #endif
 #endif
 }
@@ -638,7 +653,7 @@ R_API char *r_sys_getenv(const char *key) {
 			goto err_r_sys_get_env;
 		}
 	} else if (TMP_BUFSIZE < dwRet) {
-		tmp_ptr = (LPTSTR)realloc (envbuf, dwRet * sizeof (TCHAR));
+		tmp_ptr = (LPTSTR)r_array_resize (envbuf, dwRet, sizeof (TCHAR));
 		if (!tmp_ptr) {
 			goto err_r_sys_get_env;
 		}
@@ -763,7 +778,7 @@ R_API bool r_sys_aslr(int val) {
 }
 
 #if R2__UNIX__ && HAVE_SYSTEM
-R_API int r_sys_cmd_str_full(const char *cmd, const char *input, int ilen, char **output, int *len, char **sterr) {
+static int sys_cmd_str_full(const char *cmd, const char *input, int ilen, char **output, int *len, char **sterr, size_t maxlen) {
 	if (!r_sandbox_check (R_SANDBOX_GRAIN_EXEC)) {
 		return false;
 	}
@@ -839,7 +854,7 @@ R_API int r_sys_cmd_str_full(const char *cmd, const char *input, int ilen, char 
 		}
 		close (sh_err[1]);
 		close (sh_in[0]);
-		if (R_STR_ISEMPTY (inputptr)) {
+		if (!inputptr || ilen <= 0) {
 			close (sh_in[1]);
 			sh_in[1] = -1;
 		}
@@ -862,7 +877,7 @@ R_API int r_sys_cmd_str_full(const char *cmd, const char *input, int ilen, char 
 			if (sterr) {
 				FD_SET (sh_err[0], &rfds);
 			}
-			if (inputptr && *inputptr && written < ilen) {
+			if (sh_in[1] >= 0) {
 				FD_SET (sh_in[1], &wfds);
 				if (sh_in[1] > maxfd) {
 					maxfd = sh_in[1];
@@ -881,6 +896,13 @@ R_API int r_sys_cmd_str_full(const char *cmd, const char *input, int ilen, char 
 
 			if (output && FD_ISSET (sh_out[0], &rfds)) {
 				if ((bytes = read (sh_out[0], buffer, sizeof (buffer))) < 1) {
+					break;
+				}
+				if (maxlen && out_len + bytes > maxlen) {
+					R_LOG_ERROR ("Command output exceeds %" PFMTSZu " bytes", maxlen);
+					r_sandbox_kill (pid, SIGKILL);
+					R_FREE (outputptr);
+					out_len = 0;
 					break;
 				}
 				char *tmp = realloc (outputptr, out_len + bytes + 1);
@@ -903,7 +925,7 @@ R_API int r_sys_cmd_str_full(const char *cmd, const char *input, int ilen, char 
 				*sterr = tmp;
 				memcpy (*sterr + err_len, buffer, bytes);
 				err_len += bytes;
-			} else if (FD_ISSET (sh_in[1], &wfds) && written < ilen) {
+			} else if (sh_in[1] >= 0 && FD_ISSET (sh_in[1], &wfds) && written < ilen) {
 				int inputptr_len = ilen >= 0? ilen - written: strlen (inputptr + written);
 				inputptr_len = R_MIN (inputptr_len, sizeof (buffer));
 				bytes = write (sh_in[1], inputptr + written, inputptr_len);
@@ -957,24 +979,42 @@ R_API int r_sys_cmd_str_full(const char *cmd, const char *input, int ilen, char 
 	return false;
 }
 #elif R2__WINDOWS__
-R_API int r_sys_cmd_str_full(const char *cmd, const char *input, int ilen, char **output, int *len, char **sterr) {
-	return r_sys_cmd_str_full_w32 (cmd, input, ilen, output, len, sterr);
+static int sys_cmd_str_full(const char *cmd, const char *input, int ilen, char **output, int *len, char **sterr, size_t maxlen) {
+	int outlen = 0;
+	bool ret = r_sys_cmd_str_full_w32 (cmd, input, ilen, output, &outlen, sterr);
+	if (output && maxlen && (size_t)outlen > maxlen) {
+		R_LOG_ERROR ("Command output exceeds %" PFMTSZu " bytes", maxlen);
+		R_FREE (*output);
+		outlen = 0;
+		ret = false;
+	}
+	if (len) {
+		*len = outlen;
+	}
+	return ret;
 }
 #else
-R_API int r_sys_cmd_str_full(const char *cmd, const char *input, int ilen, char **output, int *len, char **sterr) {
+static int sys_cmd_str_full(const char *cmd, const char *input, int ilen, char **output, int *len, char **sterr, size_t maxlen) {
 	R_LOG_ERROR ("RSyscmd.strFull() is not yet implemented for this platform");
 	return false;
 }
 #endif
 
+R_API int r_sys_cmd_str_full(const char *cmd, const char *input, int ilen, char **output, int *len, char **sterr) {
+	return sys_cmd_str_full (cmd, input, ilen, output, len, sterr, 0);
+}
+
 R_API int r_sys_cmdf(const char *fmt, ...) {
-	int ret;
-	char cmd[4096];
+	R_RETURN_VAL_IF_FAIL (fmt, -1);
 	va_list ap;
 	va_start (ap, fmt);
-	vsnprintf (cmd, sizeof (cmd), fmt, ap);
-	ret = r_sys_cmd (cmd);
+	char *cmd = r_str_newvf (fmt, ap);
 	va_end (ap);
+	if (!cmd) {
+		return -1;
+	}
+	int ret = r_sys_cmd (cmd);
+	free (cmd);
 	return ret;
 }
 
@@ -1005,7 +1045,7 @@ R_API int r_sys_cmdbg(const char *str) {
 
 R_API int r_sys_cmd(const char *str) {
 	if (r_sandbox_enable (0)) {
-		return false;
+		return -1;
 	}
 	// setvbuf (stdout, NULL, _IONBF, 0);
 	return r_sandbox_system (str, 1);
@@ -1023,7 +1063,12 @@ R_API char *r_sys_cmd_str(const char *cmd, const char *input, int *len) {
 R_API bool r_sys_mkdir(const char *dir) {
 	bool ret;
 
-	if (r_sandbox_enable (0)) {
+	if (r_sandbox_enable (false) && !r_sandbox_check_writepath (dir)) {
+#if R2__WINDOWS__
+		SetLastError (ERROR_ACCESS_DENIED);
+#else
+		errno = EACCES;
+#endif
 		return false;
 	}
 #if R2__WINDOWS__
@@ -1068,19 +1113,14 @@ R_API bool r_sys_mkdirp(const char *dir) {
 			break;
 		}
 		*ptr = 0;
-		if (!r_sys_mkdir (path) && r_sys_mkdir_failed ()) {
-#if 0
-			if (!r_sandbox_check (R_SANDBOX_GRAIN_FILES)) {
-				R_LOG_ERROR ("fail '%s' of '%s'", path, dir);
-			}
-#endif
+		if (!r_file_is_directory (path) && !r_sys_mkdir (path) && r_sys_mkdir_failed ()) {
 			free (path);
 			return false;
 		}
 		*ptr = slash;
 		ptr++;
 	}
-	if (!r_sys_mkdir (path) && r_sys_mkdir_failed ()) {
+	if (!r_file_is_directory (path) && !r_sys_mkdir (path) && r_sys_mkdir_failed ()) {
 		ret = false;
 	}
 	free (path);
@@ -1266,10 +1306,10 @@ R_API char *r_w32_handle_to_path(HANDLE processHandle) {
 	const DWORD maxlength = MAX_PATH;
 	char *filename = calloc ((MAX_PATH * 2) + 2, 1);
 	char *result = NULL;
-	DWORD length = r_w32_GetModuleFileNameEx (processHandle, NULL, (LPSTR)filename, maxlength);
+	DWORD length = r_w32_GetModuleFileNameEx (processHandle, NULL, (LPTSTR)filename, maxlength);
 	if (length == 0) {
 		// Upon failure fallback to GetProcessImageFileName
-		length = r_w32_GetProcessImageFileName (processHandle, filename, maxlength);
+		length = r_w32_GetProcessImageFileName (processHandle, (LPTSTR)filename, maxlength);
 		if (length == 0) {
 			R_LOG_ERROR ("calling GetProcessImageFileName failed");
 			return NULL;
@@ -1541,6 +1581,45 @@ R_API int r_sys_getpid(void) {
 #endif
 }
 
+R_API bool r_sys_open(const char * R_NONNULL target, const char * R_NULLABLE opener, bool bg) {
+	R_RETURN_VAL_IF_FAIL (R_STR_ISNOTEMPTY (target), false);
+	char *escaped_path = r_str_escape_sh (target);
+	if (!escaped_path) {
+		return false;
+	}
+	char *opener_cmd = NULL;
+#if R2__WINDOWS__
+	if (R_STR_ISEMPTY (opener) || !strcmp (opener, "start")) {
+		opener = "start \"\"";
+	}
+#else
+	if (R_STR_ISEMPTY (opener)) {
+		const char *openers[] = { "xdg-open", "open", NULL };
+		int i;
+		for (i = 0; openers[i]; i++) {
+			char *opener_path = r_file_path (openers[i]);
+			if (opener_path) {
+				char *escaped_opener = r_str_escape_sh (opener_path);
+				if (escaped_opener) {
+					opener_cmd = r_str_newf ("\"%s\"", escaped_opener);
+				}
+				free (escaped_opener);
+				free (opener_path);
+				break;
+			}
+		}
+		opener = opener_cmd;
+	}
+#endif
+	bool res = false;
+	if (R_STR_ISNOTEMPTY (opener)) {
+		res = r_sys_cmdf ("%s \"%s\"%s", opener, escaped_path, bg? " &": "") == 0;
+	}
+	free (opener_cmd);
+	free (escaped_path);
+	return res;
+}
+
 R_API bool r_sys_tts(const char *txt, bool bg) {
 	int i;
 	R_RETURN_VAL_IF_FAIL (txt, false);
@@ -1583,6 +1662,9 @@ R_API char *r_sys_get_src_dir_w32(void) {
 #endif
 
 R_API char *r_sys_prefix(const char *pfx) {
+#if R2_USE_BUNDLE_PREFIX
+	return macho_detect_bundle_location ();
+#else
 	char *r2prefix = r_sys_getenv ("R2_PREFIX");
 	if (R_STR_ISEMPTY (r2prefix)) {
 		free (r2prefix);
@@ -1600,7 +1682,37 @@ R_API char *r_sys_prefix(const char *pfx) {
 		r_sys_setenv ("R2_PREFIX", pfx);
 	}
 	return r2prefix;
+#endif
 }
+
+#if R2_USE_BUNDLE_PREFIX
+static char *macho_detect_bundle_location(void) {
+	char *macho_path = macho_path_for_address_or_main (macho_detect_bundle_location);
+	char *macho_dir = r_file_dirname (macho_path);
+	free (macho_path);
+
+#if TARGET_OS_OSX
+	char *resources = r_file_new (macho_dir, "Resources", NULL);
+	free (macho_dir);
+	return resources;
+#else
+	return macho_dir;
+#endif
+}
+
+static char *macho_path_for_address_or_main(const void *addr) {
+	Dl_info info;
+	if (dladdr (addr, &info) && info.dli_fname) {
+		return strdup (info.dli_fname);
+	}
+
+	ut32 size = 0;
+	_NSGetExecutablePath (NULL, &size);
+	char *buf = malloc (size);
+	_NSGetExecutablePath (buf, &size);
+	return buf;
+}
+#endif
 
 R_API RSysInfo *r_sys_info(void) {
 #if R2__UNIX__
@@ -1739,11 +1851,9 @@ R_API int r_sys_endian_fromstring(const char *str) {
 
 R_API R_MUSTUSE char *r_file_home(const char *str) {
 	char *dst, *home = r_sys_getenv (R_SYS_HOME);
-	if (!home) {
-		home = r_file_tmpdir ();
-		if (!home) {
-			return NULL;
-		}
+	if (R_STR_ISEMPTY (home)) {
+		free (home);
+		return NULL;
 	}
 	size_t length = strlen (home) + 1;
 	if (R_STR_ISNOTEMPTY (str)) {

@@ -45,8 +45,8 @@ static void addSection(RLuaHeader *lh, RBinFile *bf, const char *name, ut64 addr
 }
 
 static void addSections(RLuaHeader *lh, LuaFunction *func, ParseStruct *parseStruct) {
-	char *string = (func->name_size == 0 || func->name_ptr == 0)
-		? r_str_newf ("0x%"PFMT64x, func->offset) : func->name_ptr;
+	bool ownedString = func->name_size == 0 || func->name_ptr == 0;
+	char *string = ownedString? r_str_newf ("0x%"PFMT64x, func->offset): func->name_ptr;
 
 	r_strf_buffer (R_BIN_SIZEOF_STRINGS);
 
@@ -63,7 +63,9 @@ static void addSections(RLuaHeader *lh, LuaFunction *func, ParseStruct *parseStr
 	addSection (lh, bf, r_strf ("debuginfo.%s", string),
 			func->debug_offset, func->offset + func->size - func->debug_offset, false);
 
-	free (string);
+	if (ownedString) {
+		free (string);
+	}
 }
 
 static bool sections_vec(RBinFile *bf) {
@@ -105,7 +107,7 @@ static void addString(const ut8 *buf, ut64 offset, ut64 length, ParseStruct *par
 	binstring->vaddr = binstring->paddr = offset;
 	binstring->ordinal = 0;
 	binstring->size = length;
-	binstring->length = length;
+	binstring->length = binstring->string? strlen (binstring->string): 0;
 }
 
 static void addSymbol(RVecRBinSymbol *vec, char *name, ut64 addr, ut32 size, const char *type) {
@@ -116,7 +118,7 @@ static void addSymbol(RVecRBinSymbol *vec, char *name, ut64 addr, ut32 size, con
 		return;
 	}
 	sym->vaddr = sym->paddr = addr;
-	sym->size = size;
+	sym->attr.size = size;
 	sym->type = type;
 }
 
@@ -190,8 +192,15 @@ static bool symbols_vec(RBinFile *bf) {
 	}
 
 	RVecRBinSymbol *ret = &bf->bo->symbols_vec;
-	/* transfer header-parsed symbols into the bin object's vec */
-	RVecRBinSymbol_swap (ret, &lh->symbols);
+	// copy the header symbols, this runs again on every rebase
+	RVecRBinSymbol_clear (ret);
+	RBinSymbol *hs;
+	R_VEC_FOREACH (&lh->symbols, hs) {
+		RBinSymbol *sym = RVecRBinSymbol_emplace_back (ret);
+		if (sym) {
+			r_bin_symbol_copy (sym, hs);
+		}
+	}
 
 	ParseStruct parseStruct = {0};
 	parseStruct.onFunction = handleFuncSymbol;

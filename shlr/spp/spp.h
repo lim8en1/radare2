@@ -91,16 +91,26 @@ typedef struct s_strbuf_t {
 } SStrBuf;
 #endif
 
+struct Proc;
+
 typedef struct {
 	SStrBuf *cout;
 	FILE *fout;
+	struct Proc *proc;
 	int size;
 } Output;
 
 typedef struct SppState {
+	void *user;
+	FILE *pipe_fd;
+	char *switch_str;
 	int lineno;
 	int echo[MAXIFL];
 	int ifl;
+	bool failed;
+	bool seen_else[MAXIFL];
+	unsigned int include_depth;
+	const char *include_dir;
 } SppState;
 
 typedef struct SppBuf {
@@ -142,6 +152,7 @@ typedef struct Proc {
 	int default_echo;
 	SppState state;
 	SppBuf buf;
+	char *(*filter)(const char *input);
 } SppProc;
 
 typedef struct spp_t {
@@ -157,6 +168,9 @@ S_API void spp_io(FILE *in, Output *out);
 S_API void spp_proc_list(void);
 S_API void spp_proc_list_kw(void);
 S_API void spp_proc_set(SppProc *p, const char *arg, int fail);
+S_API const SppProc *spp_default_proc(void);
+/* Evaluation uses an isolated copy of p, or the default processor when NULL. */
+S_API char *spp_eval_str(SppProc *p, const char *code);
 
 S_API Spp *spp_new(SppProc *proc);
 S_API char *spp_parse(Spp *s, const char *input);

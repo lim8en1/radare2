@@ -5,6 +5,8 @@
 #undef R_LOG_ORIGIN
 #define R_LOG_ORIGIN "core.bin"
 #include <r_core.h>
+#include <r_anal_priv.h>
+#include "cbin.h"
 #include "../bin/i/private.h"
 
 #define is_in_range(at, from, sz) ((at) >= (from) && (at) < ((from) + (sz)))
@@ -30,14 +32,20 @@ static void pair(RCore *core, const char *key, const char *val) {
 	}
 }
 
-static bool is_safe_r2_script_arg(const char *s) {
-	if (!R_STR_ISNOTEMPTY (s) || !r_str_is_printable (s)) {
-		return false;
+static char *sdb_key_name(RCore *core, const char *key, const char *suffix, bool sanitize) {
+	const char *end = strstr (key, suffix);
+	if (!end) {
+		return NULL;
 	}
-	char *safe = r_str_sanitize_r2 (s);
-	bool res = safe && !strcmp (safe, s);
-	free (safe);
-	return res;
+	char *name = r_str_ndup (key, end - key);
+	if (name && sanitize) {
+		r_flag_name_filter (core->flags, name);
+	}
+	return name;
+}
+
+static bool is_single_line(const char *s) {
+	return !strpbrk (s, "\r\n");
 }
 
 static void pair_bool(RCore *core, PJ *pj, const char *key, bool val) {
@@ -105,6 +113,13 @@ static ut64 rva(RBin *bin, ut64 paddr, ut64 vaddr, int va) {
 	return (va == VA_NOREBASE)? vaddr: paddr;
 }
 
+static ut64 compute_addr(RBin *bin, ut64 paddr, ut64 vaddr, int va) {
+	if (paddr == UT64_MAX && va == VA_TRUE && bin->cur && bin->cur->bo) {
+		return r_bin_file_get_vaddr (bin->cur, paddr, vaddr);
+	}
+	return paddr == UT64_MAX? vaddr: rva (bin, paddr, vaddr, va);
+}
+
 R_API bool r_core_bin_set_by_fd(RCore *core, ut64 bin_fd) {
 	if (r_bin_file_set_cur_by_fd (core->bin, bin_fd)) {
 		r_core_bin_set_cur (core, r_bin_cur (core->bin));
@@ -114,7 +129,6 @@ R_API bool r_core_bin_set_by_fd(RCore *core, ut64 bin_fd) {
 }
 
 R_API void r_core_bin_export_info(RCore *core, int mode) {
-	char *flagname = NULL, *offset = NULL;
 	SdbList *ls = NULL;
 	RBinFile *bf = r_bin_cur (core->bin);
 	if (!bf) {
@@ -140,23 +154,23 @@ R_API void r_core_bin_export_info(RCore *core, int mode) {
 	ls_foreach (ls, iter, kv) {
 		char *k = sdbkv_key (kv);
 		char *v = sdbkv_value (kv);
-		char *dup = strdup (k);
-		// printf ("?e (%s) (%s)\n", k, v);
-		if ((flagname = strstr (dup, ".offset"))) {
-			*flagname = 0;
-			flagname = dup;
+		char *flagname = sdb_key_name (core, k, ".offset", IS_MODE_RAD (mode));
+		if (flagname) {
 			if (IS_MODE_RAD (mode)) {
-				r_cons_printf (core->cons, "'@%s'f %s\n", v, flagname);
+				if (is_single_line (v)) {
+					r_cons_printf (core->cons, "'@%s'f %s\n", v, flagname);
+				}
 			} else if (IS_MODE_SET (mode)) {
 				ut64 nv = r_num_math (core->num, v);
 				r_flag_set (core->flags, flagname, nv, 0);
 			}
-			free (offset);
-			offset = strdup (v);
 		}
-		if (strstr (dup, ".cparse")) {
+		free (flagname);
+		if (strstr (k, ".cparse")) {
 			if (IS_MODE_RAD (mode)) {
-				r_cons_printf (core->cons, "'td %s\n", v);
+				if (is_single_line (v)) {
+					r_cons_printf (core->cons, "'td %s\n", v);
+				}
 			} else if (IS_MODE_SET (mode)) {
 				char *code = r_str_newf ("%s;", v);
 				char *errmsg = NULL;
@@ -172,47 +186,39 @@ R_API void r_core_bin_export_info(RCore *core, int mode) {
 				}
 			}
 		}
-		free (dup);
 	}
-	R_FREE (offset);
 	ls_foreach (ls, iter, kv) {
 		char *k = sdbkv_key (kv);
 		char *v = sdbkv_value (kv);
-		char *dup = strdup (k);
-		if ((flagname = strstr (dup, ".format"))) {
-			*flagname = 0;
-			if (!offset) {
-				offset = strdup ("0");
-			}
-			flagname = dup;
+		char *flagname = sdb_key_name (core, k, ".format", IS_MODE_RAD (mode));
+		if (flagname) {
 			if (IS_MODE_RAD (mode)) {
-				r_cons_printf (core->cons, "pf.%s %s\n", flagname, v);
+				if (is_single_line (v)) {
+					r_cons_printf (core->cons, "'pf.%s %s\n", flagname, v);
+				}
 			} else if (IS_MODE_SET (mode)) {
 				sdb_set (core->print->formats, flagname, v, 0);
 			}
 		}
-		free (dup);
+		free (flagname);
 	}
 	ls_foreach (ls, iter, kv) {
 		char *k = sdbkv_key (kv);
 		char *v = sdbkv_value (kv);
-		char *dup = strdup (k);
-		if ((flagname = strstr (dup, ".format"))) {
-			*flagname = 0;
-			if (!offset) {
-				offset = strdup ("0");
-			}
-			flagname = dup;
+		char *flagname = sdb_key_name (core, k, ".format", false);
+		if (flagname) {
 			int fmtsize = r_print_format_struct_size (core->print, v, 0, 0);
 			const char *off = sdb_const_getf (db, NULL, "%s.offset", flagname);
 			if (fmtsize < 1) {
-				free (dup);
+				free (flagname);
 				continue;
 			}
 			fmtsize += 4;
 			if (off) {
 				if (IS_MODE_RAD (mode)) {
-					r_cons_printf (core->cons, "'@%s'Cf %d %s\n", off, fmtsize, v);
+					if (is_single_line (off) && is_single_line (v)) {
+						r_cons_printf (core->cons, "'@%s'Cf %d %s\n", off, fmtsize, v);
+					}
 				} else if (IS_MODE_SET (mode)) {
 					ut64 addr = r_num_get (NULL, off);
 					ut8 *buf = malloc (fmtsize);
@@ -228,11 +234,13 @@ R_API void r_core_bin_export_info(RCore *core, int mode) {
 				}
 			}
 		}
-		if ((flagname = strstr (dup, ".size"))) {
-			*flagname = 0;
-			flagname = dup;
+		free (flagname);
+		flagname = sdb_key_name (core, k, ".size", IS_MODE_RAD (mode));
+		if (flagname) {
 			if (IS_MODE_RAD (mode)) {
-				r_cons_printf (core->cons, "fl %s %s\n", flagname, v);
+				if (is_single_line (v)) {
+					r_cons_printf (core->cons, "'fl %s %s\n", flagname, v);
+				}
 			} else if (IS_MODE_SET (mode)) {
 				RFlagItem *fi = r_flag_get (core->flags, flagname);
 				if (fi) {
@@ -242,10 +250,9 @@ R_API void r_core_bin_export_info(RCore *core, int mode) {
 				}
 			}
 		}
-		free (dup);
+		free (flagname);
 	}
 leave:
-	free (offset);
 	ls_free (ls);
 	if (IS_MODE_SET (mode)) {
 		r_flag_space_pop (core->flags);
@@ -347,7 +354,7 @@ R_API bool r_core_bin_set_cur(RCore *core, RBinFile *binfile) {
 	return true;
 }
 
-static void _print_strings(RCore *core, RVecRBinString *list, PJ *pj, int mode, int va, ut64 skip, ut64 count) {
+static void _print_strings(RCore *core, RVecRBinString *list, PJ *pj, int mode, int va, ut64 skip, ut64 count, int type_filter) {
 	RTable *table = r_core_table_new (core, "strings");
 	if (!table) {
 		return;
@@ -358,7 +365,7 @@ static void _print_strings(RCore *core, RVecRBinString *list, PJ *pj, int mode, 
 	int maxstr = r_config_get_i (core->config, "bin.str.max");
 	RBin *bin = core->bin;
 	RBinObject *obj = r_bin_cur_object (bin);
-	RBinString *string;
+	RBinString *it, *string;
 	RBinSection *section;
 
 	bin->options.minstrlen = minstr;
@@ -377,7 +384,9 @@ static void _print_strings(RCore *core, RVecRBinString *list, PJ *pj, int mode, 
 	}
 	RBinString b64 = { 0 };
 	if (list) {
-	R_VEC_FOREACH (list, string) {
+	R_VEC_FOREACH (list, it) {
+		// string may point to the decoded b64 copy, never use it as the cursor
+		string = it;
 		const char *section_name, *type_string;
 		ut64 paddr = string->paddr;
 		ut64 vaddr = rva (core->bin, paddr, string->vaddr, va);
@@ -388,6 +397,9 @@ static void _print_strings(RCore *core, RVecRBinString *list, PJ *pj, int mode, 
 			continue;
 		}
 		if (maxstr && string->length > maxstr) {
+			continue;
+		}
+		if (type_filter && string->type != type_filter) {
 			continue;
 		}
 #if FALSE_POSITIVES
@@ -408,7 +420,7 @@ static void _print_strings(RCore *core, RVecRBinString *list, PJ *pj, int mode, 
 		section_name = section? section->name: "";
 		type_string = r_bin_string_type (string->type);
 		if (b64str) {
-			ut8 *s = r_base64_decode_dyn (string->string, -1, NULL);
+			ut8 *s = r_base64_decode_dyn (string->string, -1, NULL, true);
 			if (R_STR_ISNOTEMPTY (s) && IS_PRINTABLE (*s)) {
 				// TODO: add more checks
 				free (b64.string);
@@ -416,6 +428,8 @@ static void _print_strings(RCore *core, RVecRBinString *list, PJ *pj, int mode, 
 				b64.string = (char *)s;
 				b64.size = strlen (b64.string);
 				string = &b64;
+			} else {
+				free (s);
 			}
 		}
 		// Apply pagination for non-table output modes
@@ -439,7 +453,7 @@ static void _print_strings(RCore *core, RVecRBinString *list, PJ *pj, int mode, 
 			char *str = (core->bin->prefix)
 				? r_str_newf ("%s.str.%s", core->bin->prefix, string->string)
 				: r_str_newf ("str.%s", string->string);
-			r_name_filter (str, -1);
+			r_flag_name_filter (core->flags, str);
 			RFlagItem *fi = r_flag_set (core->flags, str, vaddr, string->size);
 			if (fi) {
 				r_flag_item_set_rawname (core->flags, fi, string->string);
@@ -503,7 +517,7 @@ static void _print_strings(RCore *core, RVecRBinString *list, PJ *pj, int mode, 
 			char *str = (core->bin->prefix)
 				? r_str_newf ("%s.str.%s", core->bin->prefix, string->string)
 				: r_str_newf ("str.%s", string->string);
-			r_name_filter (str, -1);
+			r_flag_name_filter (core->flags, str);
 			r_cons_printf (core->cons, "'f %s %u 0x%08" PFMT64x "\n"
 						"'@0x%08" PFMT64x "'Cs %u\n",
 				str, string->size, vaddr,
@@ -598,7 +612,7 @@ static void _print_strings(RCore *core, RVecRBinString *list, PJ *pj, int mode, 
 	R_CRITICAL_LEAVE (core);
 }
 
-R_IPI bool bin_raw_strings(RCore *core, PJ *pj, int mode, int va, ut64 skip, ut64 count) {
+R_IPI bool bin_raw_strings(RCore *core, PJ *pj, int mode, int va, ut64 skip, ut64 count, int type_filter) {
 	RBinFile *bf = r_bin_cur (core->bin);
 	bool new_bf = false;
 	if (bf && bf->file && strstr (bf->file, "malloc://")) {
@@ -641,7 +655,7 @@ R_IPI bool bin_raw_strings(RCore *core, PJ *pj, int mode, int va, ut64 skip, ut6
 		va = false;
 	}
 	RVecRBinString *strings = r_bin_raw_strings (bf, 0);
-	_print_strings (core, strings, pj, mode, va, skip, count);
+	_print_strings (core, strings, pj, mode, va, skip, count, type_filter);
 	RVecRBinString_free (strings);
 	if (new_bf) {
 		r_unref (bf->buf);
@@ -652,7 +666,7 @@ R_IPI bool bin_raw_strings(RCore *core, PJ *pj, int mode, int va, ut64 skip, ut6
 	return true;
 }
 
-R_IPI bool bin_strings(RCore *core, PJ *pj, int mode, int va, ut64 skip, ut64 count) {
+R_IPI bool bin_strings(RCore *core, PJ *pj, int mode, int va, ut64 skip, ut64 count, int type_filter) {
 	RBinFile *binfile = r_bin_cur (core->bin);
 	RBinPlugin *plugin = r_bin_file_cur_plugin (binfile);
 	int rawstr = r_config_get_i (core->config, "bin.str.raw");
@@ -674,7 +688,7 @@ R_IPI bool bin_strings(RCore *core, PJ *pj, int mode, int va, ut64 skip, ut64 co
 	}
 	RVecRBinString *list = r_bin_get_strings (core->bin);
 	if (list) {
-		_print_strings (core, list, pj, mode, va, skip, count);
+		_print_strings (core, list, pj, mode, va, skip, count, type_filter);
 		return true;
 	}
 	return false;
@@ -801,7 +815,7 @@ R_API void r_core_anal_cc_init(RCore *core) {
 		free (dbhomepath);
 		return;
 	}
-	sdb_reset (cc);
+	r_anal_cc_reset (core->anal);
 	set_default_cc (core);
 	R_FREE (cc->path);
 	if (r_file_exists (dbhomepath)) {
@@ -821,11 +835,66 @@ R_API void r_core_anal_cc_init(RCore *core) {
 	free (anal_arch);
 }
 
+typedef struct {
+	RList *libraries;
+	RStrBuf *types;
+} TypeLibraryMatch;
+
+static bool match_library_types(void *user, const char *key, const char *value) {
+	TypeLibraryMatch *match = user;
+	if (!r_str_startswith (key, "library.") || R_STR_ISEMPTY (value)) {
+		return true;
+	}
+	RListIter *iter;
+	const char *lib;
+	r_list_foreach (match->libraries, iter, lib) {
+		const char *name = r_file_basename (lib);
+		if (r_str_startswith (name, "lib")) {
+			name += 3;
+		}
+		if (r_str_glob (name, key + 8)) {
+			if (r_strbuf_length (match->types) && !r_strbuf_append (match->types, ",")) {
+				return false;
+			}
+			return r_strbuf_append (match->types, value);
+		}
+	}
+	return true;
+}
+
+static void set_library_types(RCore *core, RBinObject *obj) {
+	r_core_anal_type_init (core);
+	RAnalPriv *priv = R_ANAL_PRIV (core->anal);
+	RStrBuf *types = r_strbuf_new ("");
+	if (!types) {
+		return;
+	}
+	TypeLibraryMatch match = { obj? obj->libs: NULL, types };
+	if (!priv->types_index || !sdb_foreach (priv->types_index, match_library_types, &match)) {
+		r_strbuf_free (types);
+		return;
+	}
+	char *names = r_strbuf_drain (types);
+	if (!names) {
+		return;
+	}
+	if (!strcmp (priv->types_libraries? priv->types_libraries: "", names)) {
+		free (names);
+		return;
+	}
+	free (priv->types_libraries);
+	priv->types_libraries = names;
+	priv->types_dirty = true;
+}
+
 static bool bin_info(RCore *core, PJ *pj, int mode, ut64 laddr) {
 	int i, j, v;
 	char str[32];
 	RBinInfo *info = r_bin_get_info (core->bin);
 	RBinFile *bf = r_bin_cur (core->bin);
+	if (IS_MODE_SET (mode)) {
+		set_library_types (core, bf? bf->bo: NULL);
+	}
 	if (!bf) {
 		if (IS_MODE_JSON (mode)) {
 			pj_o (pj);
@@ -1039,7 +1108,8 @@ static bool bin_info(RCore *core, PJ *pj, int mode, ut64 laddr) {
 				pair_bool (core, pj, "signed", info->signature);
 			}
 			pair_bool (core, pj, "sanitize", info->has_sanitizers);
-			pair_bool (core, pj, "static", r_bin_is_static (core->bin));
+			const bool is_static = r_list_empty (obj->libs) || (info->dbg_info & R_BIN_DBG_STATIC);
+			pair_bool (core, pj, "static", is_static);
 			if (info->rclass && !strcmp (info->rclass, "mdmp")) {
 				v = sdb_num_get (bf->sdb, "mdmp.streams", 0);
 				if (v != -1) {
@@ -1137,27 +1207,12 @@ static void file_lines_free_kv(HtPPKv *kv) {
 #define BIN_DWARF_STARTUP_LINE_LIMIT (16 * 1024 * 1024)
 
 static bool bin_addrline_is_large_dwarf(RBinFile *bf, const char **section_name, ut64 *section_size) {
-	RBinObject *o = bf? bf->bo: NULL;
-	if (!o) {
-		return false;
+	// compressed line tables count with their inflated size
+	const ut64 size = (bf && bf->bo)? r_bin_dwarf_line_size (bf, section_name): 0;
+	if (section_size) {
+		*section_size = size;
 	}
-	RBinSection *section;
-	R_VEC_FOREACH (&o->sections_vec, section) {
-		const char *name = section->name;
-		if (!name || strstr (name, "debug_line_str")) {
-			continue;
-		}
-		if (strstr (name, "debug_line") || strstr (name, "dwline")) {
-			if (section_name) {
-				*section_name = name;
-			}
-			if (section_size) {
-				*section_size = section->size;
-			}
-			return section->size > BIN_DWARF_STARTUP_LINE_LIMIT;
-		}
-	}
-	return false;
+	return size > BIN_DWARF_STARTUP_LINE_LIMIT;
 }
 
 static void bin_addrline_warn_large_dwarf(RBinFile *bf, bool skipped) {
@@ -1238,18 +1293,29 @@ static void bin_addrline_break_end(RCore *core, bool *state) {
 }
 
 static void bin_dwarf_process_info(RCore *core, RBinFile *bf, RVecDwarfAbbrevDecl *da) {
-	RBinDwarfDebugInfo *info = r_bin_dwarf_parse_info (bf, da, R_MODE_SET);
+	RBinDwarfDebugInfo *info = r_bin_dwarf_parse_info (bf, da);
 	if (!info) {
 		return;
 	}
 	HtUP *loc_table = r_bin_dwarf_parse_loc (bf, core->anal->config->bits / 8);
+	RBinDwarfLocLists *loclists = r_bin_dwarf_loclists_new (bf);
 	RAnalDwarfContext ctx = {
 		.info = info,
-		.loc = loc_table
+		.loc = loc_table,
+		.loclists = loclists,
+		.loclist_foreach = r_bin_dwarf_loclists_foreach
 	};
 	r_anal_dwarf_process_info (core->anal, &ctx);
 	r_bin_dwarf_free_loc (loc_table);
+	r_bin_dwarf_loclists_free (loclists);
 	r_bin_dwarf_free_debug_info (info);
+}
+
+static void bin_dwarf_print_string(RCore *core, char *text) {
+	if (text) {
+		r_cons_print (core->cons, text);
+	}
+	free (text);
 }
 
 static bool bin_addrline_maybe(RCore *core, PJ *pj, int mode, bool allow_large) {
@@ -1302,32 +1368,42 @@ static bool bin_addrline_maybe(RCore *core, PJ *pj, int mode, bool allow_large) 
 			bin_addrline_warn_large_dwarf (bf, false);
 		}
 		if (mode == R_MODE_PRINT && large_dwarf) {
-			R_LOG_WARN ("Streaming large DWARF debug dump directly to the console to avoid buffering several GB of output");
 			bin_cons_stream_begin (core, &stream_state);
 			bin_addrline_break_begin (core, &parser_break_pushed);
 		}
-		RVecDwarfAbbrevDecl *da = r_bin_dwarf_parse_abbrev (bf, mode);
+		RVecDwarfAbbrevDecl *da = r_bin_dwarf_parse_abbrev (bf);
 		if (da) {
 			if (mode == R_MODE_PRINT) {
 				if (!r_cons_is_breaked (core->cons)) {
-					r_bin_dwarf_print_info (bf, da);
+					bin_dwarf_print_string (core, r_bin_dwarf_print_abbrev (da));
 				}
 				if (!r_cons_is_breaked (core->cons)) {
-					r_bin_dwarf_print_loc_stream (bf, core->anal->config->bits / 8);
+					bin_dwarf_print_string (core, r_bin_dwarf_print_info (bf, da));
 				}
 				if (!r_cons_is_breaked (core->cons)) {
-					r_bin_dwarf_parse_aranges (bf, mode);
+					bin_dwarf_print_string (core, r_bin_dwarf_print_loc_stream (bf, core->anal->config->bits / 8));
+				}
+				if (!r_cons_is_breaked (core->cons)) {
+					bin_dwarf_print_string (core, r_bin_dwarf_print_loclists_stream (bf));
+				}
+				if (!r_cons_is_breaked (core->cons)) {
+					bin_dwarf_print_string (core, r_bin_dwarf_print_aranges (bf));
 				}
 			} else {
-				r_bin_dwarf_parse_comp_dirs (bf, da);
 				if (mode == R_MODE_SET) {
+					// The full info walk records compilation directories as it parses each CU.
 					bin_dwarf_process_info (core, bf, da);
+				} else {
+					r_bin_dwarf_parse_comp_dirs (bf, da);
 				}
 			}
 			r_bin_dwarf_free_debug_abbrev (da);
 		}
 		if (!r_cons_is_breaked (core->cons)) {
-			list = ownlist = r_bin_dwarf_parse_line (bf, mode);
+			char *text = NULL;
+			bool want_text = mode == R_MODE_PRINT || bin_addrline_is_script_mode (mode);
+			list = ownlist = r_bin_dwarf_parse_line (bf, mode, want_text? &text: NULL);
+			bin_dwarf_print_string (core, text);
 		}
 		bin_addrline_break_end (core, &parser_break_pushed);
 		bin_cons_stream_end (core, &stream_state);
@@ -1472,7 +1548,6 @@ R_API bool r_core_pdb_info(RCore *core, const char *file, PJ *pj, int mode) {
 	}
 	RBinPdb pdb = { 0 };
 
-	pdb.cb_printf = r_cons_gprintf;
 	if (!r_bin_pdb_parser (&pdb, file)) {
 		if (jsonmode) {
 			pj_o (pj);
@@ -1509,11 +1584,23 @@ R_API bool r_core_pdb_info(RCore *core, const char *file, PJ *pj, int mode) {
 	// records, ~400s) and is not needed by consumers that only want names.
 	const bool want_types = r_config_get_b (core->config, "pdb.types");
 	if (want_types) {
-		pdb.print_types (&pdb, pj, fmt_mode);
+		char *types = pdb.print_types (&pdb, pj, fmt_mode);
+		if (types) {
+			r_cons_print (core->cons, types);
+			free (types);
+		}
 	}
-	pdb.print_gvars (&pdb, baddr, pj, fmt_mode);
+	char *gvars = pdb.print_gvars (&pdb, baddr, pj, fmt_mode);
+	if (gvars) {
+		r_cons_print (core->cons, gvars);
+		free (gvars);
+	}
 	if (pdb.print_procs) {
-		pdb.print_procs (&pdb, baddr, pj, fmt_mode);
+		char *procs = pdb.print_procs (&pdb, baddr, pj, fmt_mode);
+		if (procs) {
+			r_cons_print (core->cons, procs);
+			free (procs);
+		}
 	}
 	// Save compound types into SDB
 	char *decls = NULL;
@@ -1554,7 +1641,7 @@ static RList *bin_source_files(RCore *core) {
 		return NULL;
 	}
 	RList *files = NULL;
-	RVecDwarfAbbrevDecl *da = r_bin_dwarf_parse_abbrev (binfile, R_MODE_SET);
+	RVecDwarfAbbrevDecl *da = r_bin_dwarf_parse_abbrev (binfile);
 	if (da) {
 		files = r_bin_dwarf_parse_comp_unit_files (binfile, da);
 		r_bin_dwarf_free_debug_abbrev (da);
@@ -1697,7 +1784,7 @@ static bool bin_entry(RCore *core, PJ *pj, int mode, ut64 laddr, int va, bool in
 				hvaddr = rva (core->bin, hpaddr, entry->hvaddr, va);
 			}
 		}
-		ut64 at = rva (core->bin, paddr, entry->vaddr, va);
+		ut64 at = compute_addr (core->bin, paddr, entry->vaddr, va);
 		const char *type = r_bin_entry_type_string (entry->type);
 		if (!type) {
 			type = "unknown";
@@ -1796,7 +1883,7 @@ static bool bin_entry(RCore *core, PJ *pj, int mode, ut64 laddr, int va, bool in
 		r_table_free (table);
 	} else if (IS_MODE_SET (mode)) {
 		if (entry) {
-			ut64 at = rva (core->bin, entry->paddr, entry->vaddr, va);
+			ut64 at = compute_addr (core->bin, entry->paddr, entry->vaddr, va);
 			r_core_seek (core, at, false);
 		}
 	} else if (IS_MODE_RAD (mode)) {
@@ -1844,31 +1931,50 @@ static ut8 bin_reloc_size(RBinReloc *reloc) {
 }
 
 // name can be optionally used to explicitly set the used base name (for example for demangling), otherwise the import name will be used.
-static char *construct_reloc_name(RBinReloc *R_NONNULL reloc, const char *R_NULLABLE name) {
-	RStrBuf *buf = r_strbuf_new ("");
-
+// builds "<pfx><libname_><name>" in a single allocation, NULL if the reloc has no name
+static char *construct_reloc_name(RBinReloc *R_NONNULL reloc, const char *R_NULLABLE name, const char *pfx) {
+	char ifunc[32];
+	if (!name) {
+		if (reloc->import) {
+			name = r_bin_name_tostring (reloc->import->name);
+		} else if (reloc->symbol) {
+			name = r_bin_name_tostring (reloc->symbol->name);
+		}
+		if (R_STR_ISEMPTY (name)) {
+			if (reloc->is_ifunc) {
+				// addend is the function pointer for the resolving ifunc
+				snprintf (ifunc, sizeof (ifunc), "ifunc_%" PFMT64x, reloc->addend);
+				name = ifunc;
+			} else {
+				// TODO implement constant relocs.
+				return NULL;
+			}
+		}
+	}
 	// (optional) libname_
+	const char *lib = NULL;
 	if (reloc->import && reloc->import->libname) {
-		r_strbuf_appendf (buf, "%s_", reloc->import->libname);
+		lib = reloc->import->libname;
 	} else if (reloc->symbol && reloc->symbol->libname) {
-		r_strbuf_appendf (buf, "%s_", reloc->symbol->libname);
+		lib = reloc->symbol->libname;
 	}
-
-	// actual name
-	if (name) {
-		r_strbuf_append (buf, name);
-	} else if (reloc->import) {
-		r_strbuf_append (buf, r_bin_name_tostring (reloc->import->name));
-	} else if (reloc->symbol) {
-		r_strbuf_append (buf, r_bin_name_tostring (reloc->symbol->name));
-	} else if (reloc->is_ifunc) {
-		// addend is the function pointer for the resolving ifunc
-		r_strbuf_appendf (buf, "ifunc_%" PFMT64x, reloc->addend);
-	} else {
-		// TODO implement constant relocs.
-		r_strbuf_set (buf, "");
+	const size_t plen = strlen (pfx);
+	const size_t llen = lib? strlen (lib): 0;
+	const size_t nlen = strlen (name);
+	char *res = malloc (plen + llen + 1 + nlen + 1);
+	if (!res) {
+		return NULL;
 	}
-	return r_strbuf_drain (buf);
+	char *p = res;
+	memcpy (p, pfx, plen);
+	p += plen;
+	if (lib) {
+		memcpy (p, lib, llen);
+		p += llen;
+		*p++ = '_';
+	}
+	memcpy (p, name, nlen + 1);
+	return res;
 }
 
 typedef struct {
@@ -1880,10 +1986,25 @@ typedef struct {
 	bool reloc_xrefs;
 	bool is_pe;
 	bool is32;
+	char *flagpfx; // "[bin.prefix.]reloc."
+	size_t flagpfx_len;
+	int cdsz; // size of the data meta added for each reloc, 0 to skip
+	RIOMap *map; // map of the previous reloc, relocs are sorted so most hit it
+	ut64 meta_end; // end of the last data meta added, to skip overlapping ones
 } RelocInfo;
+
+static void ri_fini(RelocInfo *ri) {
+	free (ri->flagpfx);
+}
 
 static void ri_init(RCore *core, RelocInfo *ri) {
 	ri->core = core;
+	ri->flagpfx = core->bin->prefix? r_str_newf ("%s.reloc.", core->bin->prefix): strdup ("reloc.");
+	ri->flagpfx_len = strlen (ri->flagpfx);
+	RBinObject *bo = core->bin->cur? core->bin->cur->bo: NULL;
+	const int bits = bo && bo->info? bo->info->bits: 0;
+	ri->cdsz = (bits == 64)? 8: (bits == 32 || bits == 16)? 4: 0;
+	ri->meta_end = UT64_MAX;
 	ri->bin_demangle = r_config_get_b (core->config, "bin.demangle");
 	ri->keep_lib = r_config_get_b (core->config, "bin.demangle.pfxlib");
 	ri->reloc_xrefs = r_config_get_b (core->config, "bin.relocs.xrefs");
@@ -1928,47 +2049,43 @@ static void set_bin_relocs(RelocInfo *ri, RBinReloc *reloc, ut64 addr, Sdb **db,
 				}
 			}
 		}
-		r_anal_hint_set_size (core->anal, reloc->vaddr, 4);
-		r_meta_set (core->anal, R_META_TYPE_DATA, reloc->vaddr, 4, NULL);
+		r_anal_hint_set_size (core->anal, addr, 4);
+		r_meta_set (core->anal, R_META_TYPE_DATA, addr, 4, NULL);
 		free (module);
 	}
 
-	char *reloc_name = construct_reloc_name (reloc, NULL);
-	if (R_STR_ISEMPTY (reloc_name)) {
+	// "[prefix.]reloc.[lib_]name" built in one go, r_flag_set filters the name itself
+	char *flagname = construct_reloc_name (reloc, NULL, ri->flagpfx);
+	if (!flagname) {
 		char name[32] = { 0 };
-		r_io_read_at (core->io, reloc->addend, (ut8 *)name, sizeof (name));
+		const ut64 target = a2b (core->bin, reloc->addend);
+		r_io_read_at (core->io, target, (ut8 *)name, sizeof (name));
 		name[sizeof (name) - 1] = 0;
 		if (name[0] && name[1] && isalpha (name[0]) && isalpha (name[1])) {
-			r_name_filter (name, -1);
+			r_flag_name_filter (core->flags, name);
 			R_LOG_DEBUG ("Naming fixup reloc with string %s", name);
-			free (reloc_name);
-			reloc_name = r_str_newf ("fixup.%s", name);
+			flagname = r_str_newf ("%sfixup.%s", ri->flagpfx, name);
 			if (ri->reloc_xrefs) {
-				r_anal_xrefs_set (core->anal, reloc->vaddr, reloc->addend, R_ANAL_REF_TYPE_DATA);
+				r_anal_xrefs_set (core->anal, addr, target, R_ANAL_REF_TYPE_DATA);
 			}
 		} else {
-			free (reloc_name);
 			return;
 		}
 	}
-	char *flagname = core->bin->prefix
-		? r_str_newf ("%s.reloc.%s", core->bin->prefix, reloc_name)
-		: r_str_newf ("reloc.%s", reloc_name);
 	if (reloc->laddr) {
-		char *internal_reloc = r_str_newf ("rsym.%s", reloc_name);
+		// the "[lib_]name" part of the flag, skipping the "[prefix.]reloc." prefix
+		char *internal_reloc = r_str_newf ("rsym.%s", flagname + ri->flagpfx_len);
 		(void)r_flag_set (core->flags, internal_reloc, reloc->laddr, bin_reloc_size (reloc));
 		free (internal_reloc);
 	}
-	free (reloc_name);
 	char *demname = NULL;
 	if (ri->bin_demangle) {
 		demname = r_bin_demangle (core->bin->cur, ri->lang, flagname, addr, ri->keep_lib);
 		if (demname) {
 			free (flagname);
-			flagname = r_str_newf ("reloc.%s", demname);
+			flagname = r_str_newf ("%s%s", ri->flagpfx, demname);
 		}
 	}
-	r_name_filter (flagname, 0);
 	if (addr == UT64_MAX) {
 		R_LOG_DEBUG ("Cannot resolve reloc %s", demname);
 	} else {
@@ -1987,24 +2104,25 @@ static void set_bin_relocs(RelocInfo *ri, RBinReloc *reloc, ut64 addr, Sdb **db,
 }
 
 /* Define new data at relocation address if it's not in an executable section */
-static void add_metadata(RCore *core, RBinReloc *reloc, ut64 addr, int mode) {
-	RBinFile *binfile = core->bin->cur;
-	RBinObject *binobj = binfile? binfile->bo: NULL;
-	RBinInfo *info = binobj? binobj->info: NULL;
-
-	int cdsz = info? (info->bits == 64? 8: info->bits == 32? 4
-					: info->bits == 16? 4
-								: 0)
-			: 0;
+static void add_metadata(RelocInfo *ri, RBinReloc *reloc, ut64 addr, int mode) {
+	RCore *core = ri->core;
+	const int cdsz = ri->cdsz;
 	if (cdsz == 0) {
 		return;
 	}
-	RIOMap *map = r_io_map_get_at (core->io, addr);
-	if (!map || map->sperm & R_PERM_X) {
+	if (!ri->map || !r_io_map_contain (ri->map, addr)) {
+		ri->map = r_io_map_get_at (core->io, addr);
+	}
+	if (!ri->map || ri->map->sperm & R_PERM_X) {
 		return;
 	}
 	if (IS_MODE_SET (mode)) {
-		r_meta_set (core->anal, R_META_TYPE_DATA, reloc->vaddr, cdsz, NULL);
+		// relocs are sorted by vaddr: skip the ones inside the previous data meta
+		if (ri->meta_end != UT64_MAX && addr < ri->meta_end && addr >= ri->meta_end - cdsz) {
+			return;
+		}
+		r_meta_set (core->anal, R_META_TYPE_DATA, addr, cdsz, NULL);
+		ri->meta_end = addr + cdsz;
 	} else if (IS_MODE_RAD (mode)) {
 		r_cons_printf (core->cons, "'@0x%08" PFMT64x "'Cd %d\n", addr, cdsz);
 	}
@@ -2032,28 +2150,21 @@ static inline bool is_file_reloc(RBinReloc *core) {
 	return is_file_symbol (core->symbol);
 }
 
-static bool warn_if_dbg(RCore *core) {
-	RIODesc *desc = NULL;
-	RIOMap *map = r_io_map_get_at (core->io, 0); // core->addr);
-	if (map) {
-		desc = r_io_desc_get (core->io, map->fd);
-	} else {
-		RBinFile *bf = core->bin->cur;
-		int fd;
-		if (bf) {
-			fd = bf->fd;
-		} else {
-			fd = r_io_fd_get_current (core->io);
-		}
-		if (fd != -1) {
-			desc = r_io_desc_get (core->io, fd);
+static bool has_dbg_desc(RIO *io) {
+	RIODesc *desc;
+	for (desc = r_io_desc_get_lowest (io); desc; desc = r_io_desc_get_next (io, desc)) {
+		if (r_io_desc_info (desc).isdbg) {
+			return true;
 		}
 	}
-	if (desc && r_io_desc_is_dbg (desc)) {
-		R_LOG_ERROR ("bin.relocs and io.cache should not be used for %s", desc->uri);
-		return false;
+	return false;
+}
+
+static ut64 symbol_addr(RBin *bin, RBinSymbol *symbol, int va) {
+	if (va == VA_TRUE && bin->cur) {
+		return r_bin_file_get_symbol_vaddr (bin->cur, symbol);
 	}
-	return true;
+	return compute_addr (bin, symbol->paddr, symbol->vaddr, va);
 }
 
 static bool bin_relocs(RCore *core, PJ *pj, int mode, int va) {
@@ -2066,25 +2177,19 @@ static bool bin_relocs(RCore *core, PJ *pj, int mode, int va) {
 	char *sdb_module = NULL;
 
 	R_TIME_PROFILE_BEGIN;
-	int fd = r_io_fd_get_current (core->io);
-	if (fd != -1) {
-		RIODesc *desc = r_io_desc_get (core->io, fd);
-		if (desc && r_io_desc_is_dbg (desc)) {
-			R_LOG_DEBUG ("Ignoring reloc patching in debugger mode");
-			r_table_free (table);
-			return false;
-		}
-	}
+	RBinFile *bf = core->bin->cur;
+	const bool dbg_target = bf && r_io_desc_info (r_io_desc_get (core->io, bf->fd)).isdbg;
 
 	va = VA_TRUE; // XXX relocs always vaddr?
 	// this has been created for reloc object files
-	RRBTree *relocs = r_bin_get_relocs (core->bin);
+	RVecRBinReloc *relocs = dbg_target? NULL: r_bin_get_relocs (core->bin);
 	const bool apply_relocs = r_config_get_b (core->config, "bin.relocs.apply");
 	const bool bc = r_config_get_b (core->config, "bin.cache");
-	if (apply_relocs) {
-		if (!warn_if_dbg (core)) {
-			return false;
-		}
+	// slots and io.cache would hide the process or keep writes from it
+	const bool dbg = has_dbg_desc (core->io);
+	if (dbg) {
+		R_LOG_DEBUG ("Relocs are not patched in debugger mode");
+	} else if (apply_relocs) {
 		// TODO: remove the bin.cache crap
 		if (bc) {
 			if (! (core->io->cachemode & R_PERM_W)) {
@@ -2092,25 +2197,20 @@ static bool bin_relocs(RCore *core, PJ *pj, int mode, int va) {
 			}
 			core->bin->iob.overlay_write_at = r_io_cache_write_at;
 		}
-		relocs = r_bin_patch_relocs (core->bin->cur); // XXX other way to get RBinFile?
+		relocs = r_bin_patch_relocs (bf);
 		if (bc) {
 			core->bin->iob.overlay_write_at = r_io_vwrite_to_overlay_at;
 		} else {
 			r_io_drain_overlay (core->io);
 		}
-	} else {
-		if (bc) {
-			if (!warn_if_dbg (core)) {
-				return false;
-			}
-			if (! (core->io->cachemode & R_PERM_W)) {
-				r_config_set_b (core->config, "io.cache", true);
-			}
-			core->bin->iob.overlay_write_at = r_io_write_at;
-			relocs = r_bin_patch_relocs (core->bin->cur); // XXX other way to get RBinFile?
-		} else if (relocs) {
-			R_LOG_WARN ("Relocs has not been applied. Please use `-e bin.relocs.apply=true` or `-e bin.cache=true` next time");
+	} else if (bc) {
+		if (! (core->io->cachemode & R_PERM_W)) {
+			r_config_set_b (core->config, "io.cache", true);
 		}
+		core->bin->iob.overlay_write_at = r_io_write_at;
+		relocs = r_bin_patch_relocs (bf);
+	} else if (relocs) {
+		R_LOG_HINT ("Relocs not applied, some references may not resolve: use -e bin.relocs.apply=true");
 	}
 	if (!relocs) {
 		if (pj) {
@@ -2131,20 +2231,23 @@ static bool bin_relocs(RCore *core, PJ *pj, int mode, int va) {
 		r_flag_space_set (core->flags, R_FLAGS_FS_RELOCS);
 	}
 
-	RRBNode *node;
 	RBinReloc *reloc;
+	const char *last_name = NULL;
+	ut64 last_addr = UT64_MAX;
 	RelocInfo ri = { 0 };
 	ri_init (core, &ri);
-	r_crbtree_foreach (relocs, node, RBinReloc, reloc) {
+	R_VEC_FOREACH (relocs, reloc) {
 		ut64 addr = rva (core->bin, reloc->paddr, reloc->vaddr, va);
 		if (IS_MODE_SET (mode) && (is_section_reloc (reloc) || is_file_reloc (reloc))) {
 			/*
 			 * Skip section reloc because they will have their own flag.
 			 * Skip also file reloc because not useful for now.
 			 */
+		} else if (reloc->to_slot && (IS_MODE_SET (mode) || IS_MODE_RAD (mode))) {
+			// the slot's own row names the import and types the slot
 		} else if (IS_MODE_SET (mode)) {
 			set_bin_relocs (&ri, reloc, addr, &db, &sdb_module);
-			add_metadata (core, reloc, addr, mode);
+			add_metadata (&ri, reloc, addr, mode);
 		} else if (IS_MODE_SIMPLEST (mode)) {
 			if (reloc->import) {
 				r_cons_printf (core->cons, "0x%08" PFMT64x "\n", addr);
@@ -2155,10 +2258,17 @@ static bool bin_relocs(RCore *core, PJ *pj, int mode, int va) {
 				r_cons_printf (core->cons, "0x%08" PFMT64x "  %s\n", addr, name);
 			}
 		} else if (IS_MODE_RAD (mode)) {
-			char *name = reloc->import
-				? strdup (r_bin_name_tostring (reloc->import->name))
-				: (reloc->symbol? strdup (r_bin_name_tostring (reloc->symbol->name)): NULL);
+			const char *rname = reloc->import
+				? r_bin_name_tostring (reloc->import->name)
+				: (reloc->symbol? r_bin_name_tostring (reloc->symbol->name): NULL);
+			if (rname && last_name && addr == last_addr && !strcmp (rname, last_name)) {
+				// relocs sharing a slot would repeat the same flag and meta
+				continue;
+			}
+			char *name = rname? strdup (rname): NULL;
 			if (name) {
+				last_name = rname;
+				last_addr = addr;
 				if (bin_demangle) {
 					char *mn = r_bin_demangle (core->bin->cur, NULL, name, addr, keep_lib);
 					if (mn) {
@@ -2170,11 +2280,11 @@ static bool bin_relocs(RCore *core, PJ *pj, int mode, int va) {
 				// char *n = r_name_filter_quoted_shell (name);
 				{
 					char *n = strdup (name);
-					r_name_filter (n, -1);
+					r_flag_name_filter (core->flags, n);
 					r_cons_printf (core->cons, "'f %s%s%s %d 0x%08" PFMT64x "\n",
 						r_str_get_fail (core->bin->prefix, "reloc."),
 						core->bin->prefix? ".": "", n, reloc_size, addr);
-					add_metadata (core, reloc, addr, mode);
+					add_metadata (&ri, reloc, addr, mode);
 					free (n);
 					free (name);
 				}
@@ -2187,8 +2297,8 @@ static bool bin_relocs(RCore *core, PJ *pj, int mode, int va) {
 						core->bin->prefix? ".": "", n, reloc_size, saddr);
 				}
 #endif
-			} else {
-				ut64 v = reloc->symbol? reloc->symbol->vaddr: reloc->addend;
+			} else if (!dbg) {
+				ut64 v = reloc->symbol? symbol_addr (core->bin, reloc->symbol, va): reloc->addend;
 				ut64 a = addr;
 				r_cons_printf (core->cons, "'@0x%" PFMT64x "'wv8 0x%" PFMT64x "\n", a, v);
 			}
@@ -2216,10 +2326,11 @@ static bool bin_relocs(RCore *core, PJ *pj, int mode, int va) {
 			}
 			pj_ks (pj, "type", bin_reloc_type_name (reloc));
 			pj_kn (pj, "ntype", reloc->ntype);
-			pj_kn (pj, "vaddr", reloc->vaddr);
+			pj_kn (pj, "vaddr", addr);
 			pj_kn (pj, "paddr", reloc->paddr);
-			if (reloc->symbol) {
-				pj_kn (pj, "sym_va", reloc->symbol->vaddr);
+			// an unplaced symbol (a common one before the link) has no address to state
+			if (reloc->symbol && reloc->symbol->vaddr != UT64_MAX) {
+				pj_kn (pj, "sym_va", symbol_addr (core->bin, reloc->symbol, va));
 			}
 			pj_kb (pj, "is_ifunc", reloc->is_ifunc);
 			// end reloc item
@@ -2243,7 +2354,7 @@ static bool bin_relocs(RCore *core, PJ *pj, int mode, int va) {
 					name = mn;
 				}
 			}
-			char *reloc_name = construct_reloc_name (reloc, name);
+			char *reloc_name = construct_reloc_name (reloc, name, "");
 			RStrBuf *buf = r_strbuf_new (reloc_name);
 			free (reloc_name);
 			R_FREE (name);
@@ -2285,7 +2396,7 @@ static bool bin_relocs(RCore *core, PJ *pj, int mode, int va) {
 	r_table_free (table);
 	R_FREE (sdb_module);
 	sdb_free (db);
-	db = NULL;
+	ri_fini (&ri);
 
 	R_TIME_PROFILE_END;
 	return true;
@@ -2363,6 +2474,25 @@ R_API ut64 r_core_bin_impaddr(RBin *bin, int va, const char *name) {
 	return addr;
 }
 
+static bool import_has_signature(RCore *core, RBinImport *import, const char *name) {
+	if (import->type && strcmp (import->type, R_BIN_TYPE_FUNC_STR)) {
+		return false;
+	}
+	Sdb *types = core->anal->sdb_types;
+	if (r_type_func_prototype_exist (types, name)) {
+		return true;
+	}
+	char *fname = r_str_newf ("sym.imp.%s", name);
+	if (!fname) {
+		return false;
+	}
+	char *key = r_type_func_name (types, fname);
+	bool found = key != NULL;
+	free (fname);
+	free (key);
+	return found;
+}
+
 static bool bin_imports(RCore *core, PJ *pj, int mode, int va, const char *name) {
 	RBinInfo *info = r_bin_get_info (core->bin);
 	bool bin_demangle = r_config_get_b (core->config, "bin.demangle");
@@ -2392,7 +2522,11 @@ static bool bin_imports(RCore *core, PJ *pj, int mode, int va, const char *name)
 	} else if (IS_MODE_RAD (mode)) {
 		r_cons_println (core->cons, "fs imports");
 	} else if (IS_MODE_NORMAL (mode)) {
-		r_table_set_columnsf (table, "nXssss", "nth", "vaddr", "bind", "type", "lib", "name");
+		if (core->table_query) {
+			r_table_set_columnsf (table, "nXssssb", "nth", "vaddr", "bind", "type", "lib", "name", "sig");
+		} else {
+			r_table_set_columnsf (table, "nXssss", "nth", "vaddr", "bind", "type", "lib", "name");
+		}
 	}
 	if (imports_vec) {
 		RBinImport *import;
@@ -2436,6 +2570,7 @@ static bool bin_imports(RCore *core, PJ *pj, int mode, int va, const char *name)
 				if (import->type) {
 					pj_ks (pj, "type", import->type);
 				}
+				pj_kb (pj, "sig", import_has_signature (core, import, iname));
 				if (import->classname && import->classname[0]) {
 					pj_ks (pj, "classname", import->classname);
 					pj_ks (pj, "descriptor", import->descriptor);
@@ -2453,12 +2588,15 @@ static bool bin_imports(RCore *core, PJ *pj, int mode, int va, const char *name)
 			} else {
 				const char *bind = r_str_get_fail (import->bind, "NONE");
 				const char *type = r_str_get_fail (import->type, "NONE");
-				if (import->classname && import->classname[0]) {
-					r_table_add_rowf (table, "nXssss", (ut64)import->ordinal, addr, bind, type, r_str_get (libname),
-						r_strf ("%s.%s", import->classname, symname));
+				const char *rowname = (import->classname && import->classname[0])
+					? r_strf ("%s.%s", import->classname, symname)
+					: symname;
+				if (core->table_query) {
+					r_table_add_rowf (table, "nXssssb", (ut64)import->ordinal, addr, bind, type, r_str_get (libname),
+						rowname, import_has_signature (core, import, iname));
 				} else {
 					r_table_add_rowf (table, "nXssss", (ut64)import->ordinal, addr, bind, type, r_str_get (libname),
-						symname);
+						rowname);
 				}
 
 				if (import->descriptor && import->descriptor[0]) {
@@ -2508,15 +2646,12 @@ static const char *symbol_flag_prefix(RBinSymbol *sym) {
 	return "sym";
 }
 
-static char *construct_symbol_flagname(const char *pfx, const char *libname, const char *symname) {
+static char *construct_symbol_flagname(RCore *core, const char *pfx, const char *libname, const char *symname) {
 	char *s = r_str_newf ("%s.%s%s%s", pfx, r_str_get (libname), libname? "_": "", symname);
 	if (s) {
-		r_name_filter (s, -1);
-		char *R = r_name_filter_quoted_shell (s);
-		free (s);
-		return R;
+		r_flag_name_filter (core->flags, s);
 	}
-	return NULL;
+	return s;
 }
 
 /* Return a unique flag name derived from `basename`. If a flag with that
@@ -2540,17 +2675,17 @@ static bool rawname_matches(const char *raw, const char *name) {
 
 static char *unique_symflag_for_addr(RCore *core, const char *pfx, const char *lib,
 	const char *basename, ut64 vaddr, const char *mangled) {
-	char *base = construct_symbol_flagname (pfx, lib, basename);
+	char *base = construct_symbol_flagname (core, pfx, lib, basename);
 	if (!base) {
 		return NULL;
 	}
-	const RList *lst = r_flag_get_list (core->flags, vaddr);
+	const RVecFlagItemPtr *lst = r_flag_get_vec (core->flags, vaddr);
 	if (lst) {
 		RFlagItem *match = NULL;
 		RFlagItem *firstsym = NULL;
-		RListIter *it;
+		RFlagItem **it;
 		RFlagItem *f_at;
-		r_list_foreach (lst, it, f_at) {
+		r_flag_item_vec_foreach (lst, it, f_at) {
 			if (!f_at || !f_at->name || !r_str_startswith (f_at->name, "sym.")) {
 				continue;
 			}
@@ -2632,17 +2767,27 @@ typedef struct {
 	char *methflag; // methods flag sym.[class].[method]
 } SymName;
 
+// mach0 names LC_FUNCTION_STARTS entries func.<addr>; thumb entries keep the low bit in the name
+static inline bool is_func_start(const RBinSymbol *symbol, const char *name) {
+	if (!r_str_startswith (name, "func.")) {
+		return false;
+	}
+	char *end = NULL;
+	const ut64 named_addr = strtoull (name + strlen ("func."), &end, 16);
+	return !*end && (named_addr & ~1ULL) == (symbol->vaddr & ~1ULL);
+}
+
 static void set_symbol_flag(RCore *core, RBinSymbol *symbol, const SymName *sn, ut64 addr, const char *display_name, int mode) {
 	const char *fn = sn->nameflag;
 	if (R_STR_ISEMPTY (fn)) {
 		return;
 	}
 	if (IS_MODE_RAD (mode) && r_str_startswith (fn, "sym.")) {
-		const RList *lst = r_flag_get_list (core->flags, addr);
+		const RVecFlagItemPtr *lst = r_flag_get_vec (core->flags, addr);
 		if (lst) {
 			RFlagItem *fi;
-			RListIter *it;
-			r_list_foreach (lst, it, fi) {
+			RFlagItem **it;
+			r_flag_item_vec_foreach (lst, it, fi) {
 				if (fi && fi->name && r_str_startswith (fi->name, "sym.")) {
 					return;
 				}
@@ -2662,15 +2807,31 @@ static void set_symbol_flag(RCore *core, RBinSymbol *symbol, const SymName *sn, 
 	}
 	RFlagItem *fi = r_flag_get (core->flags, fnp);
 	if (fi) {
-		fi->size = symbol->size;
+		fi->size = symbol->attr.size;
 	} else {
-		fi = r_flag_set (core->flags, fnp, addr, symbol->size);
+		fi = r_flag_set (core->flags, fnp, addr, symbol->attr.size);
 	}
 	if (fi) {
 		r_flag_item_set_realname (core->flags, fi, display_name);
-		r_flag_item_set_rawname (core->flags, fi, sn->name);
+		if (!fi->rawname || !is_func_start (symbol, sn->name)) {
+			r_flag_item_set_rawname (core->flags, fi, sn->name);
+		}
 		if (sn->demname) {
 			fi->demangled = true;
+		}
+		if (!symbol->is_imported && symbol->type && !strcmp (symbol->type, R_BIN_TYPE_OBJECT_STR)
+			&& !r_anal_global_get (core->anal, addr)) {
+			const char *name = r_str_startswith (fn, "obj.")? fn + 4: fn;
+			char *global_name = core->bin->prefix
+				? r_str_newf ("%s.global.%s", core->bin->prefix, name)
+				: r_str_newf ("global.%s", name);
+			if (global_name && r_anal_global_add (core->anal, addr - core->flags->base, NULL, global_name)) {
+				RFlagItem *global = r_anal_global_get (core->anal, addr);
+				global->size = symbol->attr.size;
+				r_flag_item_set_realname (core->flags, global, display_name);
+				r_flag_item_set_rawname (core->flags, global, sn->name);
+			}
+			free (global_name);
 		}
 	} else {
 		R_LOG_WARN ("Can't find flag (%s)", fn);
@@ -2679,7 +2840,8 @@ static void set_symbol_flag(RCore *core, RBinSymbol *symbol, const SymName *sn, 
 }
 
 // TODO: this allow_mutation is hacky and must disappear
-static void snInit(RCore *core, SymName *sn, RBinSymbol *sym, const char *lang, bool bin_demangle, bool keep_lib, bool allow_mutation) {
+static void snInit(RCore *core, SymName *sn, RBinSymbol *sym, const char *lang, bool bin_demangle, bool keep_lib, int mode) {
+	const bool allow_mutation = IS_MODE_SET (mode);
 	bin_demangle &= !!lang;
 	if (!core || !sym || !sym->name) {
 		return;
@@ -2688,10 +2850,20 @@ static void snInit(RCore *core, SymName *sn, RBinSymbol *sym, const char *lang, 
 	if (!sym_name) {
 		sym_name = r_bin_name_tostring (sym->name);
 	}
+	const bool has_stored_objc_name = R_STR_ISNOTEMPTY (sym->name->name)
+		&& lang && r_str_startswith (lang, "objc");
 
 	sn->name = r_str_newf ("%s%s", sym->is_imported? "imp.": "", sym_name);
 	sn->libname = sym->libname? strdup (sym->libname): NULL;
+	sn->demname = NULL;
+	if (bin_demangle && sym->paddr && !has_stored_objc_name) {
+		sn->demname = r_bin_demangle (core->bin->cur, lang, sn->name, sym->vaddr, keep_lib);
+	}
+	if (!allow_mutation && !IS_MODE_JSON (mode)) {
+		return;
+	}
 	const char *pfx = symbol_flag_prefix (sym);
+	sn->demflag = sn->demname? construct_symbol_flagname (core, pfx, sym->libname, sn->demname): NULL;
 	const char *symname = sym_name;
 	char *resymname = NULL;
 	if (sym->dup_count > 0) {
@@ -2701,7 +2873,8 @@ static void snInit(RCore *core, SymName *sn, RBinSymbol *sym, const char *lang, 
 	if (bin_demangle) {
 		const char *mangled = r_bin_name_tostring2 (sym->name, 'o');
 		char *demflagbase = NULL;
-		if (symname && (symname[0] == '_' || symname[0] == '$')) {
+		if (!has_stored_objc_name
+				&& symname && (symname[0] == '_' || symname[0] == '$')) {
 			demflagbase = r_bin_demangle (core->bin->cur, lang, symname, sym->vaddr, keep_lib);
 			if (demflagbase && R_STR_ISEMPTY (demflagbase)) {
 				R_FREE (demflagbase);
@@ -2714,40 +2887,31 @@ static void snInit(RCore *core, SymName *sn, RBinSymbol *sym, const char *lang, 
 				sn->nameflag = unique_symflag_for_addr (core, pfx, sym->libname, symname, sym->vaddr, mangled);
 			}
 		} else {
-			sn->nameflag = construct_symbol_flagname (pfx, sym->libname, basename);
+			sn->nameflag = construct_symbol_flagname (core, pfx, sym->libname, basename);
 			if (!sn->nameflag && basename != symname) {
-				sn->nameflag = construct_symbol_flagname (pfx, sym->libname, symname);
+				sn->nameflag = construct_symbol_flagname (core, pfx, sym->libname, symname);
 			}
 		}
 		free (demflagbase);
 		if (!sn->nameflag) {
-			sn->nameflag = construct_symbol_flagname (pfx, sym->libname, symname);
+			sn->nameflag = construct_symbol_flagname (core, pfx, sym->libname, symname);
 		}
 	} else {
-		sn->nameflag = construct_symbol_flagname (pfx, sym->libname, symname);
+		sn->nameflag = construct_symbol_flagname (core, pfx, sym->libname, symname);
 	}
 	free (resymname);
 	if (R_STR_ISNOTEMPTY (sym->classname)) {
 		sn->classname = strdup (sym->classname);
 		sn->classflag = r_str_newf ("sym.%s.%s", sn->classname, sn->name);
-		r_name_filter (sn->classflag, -1);
+		r_flag_name_filter (core->flags, sn->classflag);
 		sn->methname = r_str_newf ("%s::%s", sn->classname, sym_name);
 		sn->methflag = r_str_newf ("sym.%s.%s", sn->classname, sym_name);
-		r_name_filter (sn->methflag, strlen (sn->methflag));
+		r_flag_name_filter (core->flags, sn->methflag);
 	} else {
 		sn->classname = NULL;
 		sn->classflag = NULL;
 		sn->methname = NULL;
 		sn->methflag = NULL;
-	}
-	sn->demname = NULL;
-	sn->demflag = NULL;
-	if (bin_demangle && sym->paddr) {
-		sn->demname = r_bin_demangle (core->bin->cur, lang, sn->name, sym->vaddr, keep_lib);
-		if (sn->demname) {
-			// XXX LEAK
-			sn->demflag = construct_symbol_flagname (pfx, sym->libname, sn->demname);
-		}
 	}
 }
 
@@ -2771,12 +2935,8 @@ static bool its_an_export(RBinSymbol *s) {
 	return (s->bind && !strcmp (s->bind, R_BIN_BIND_GLOBAL_STR));
 }
 
-static ut64 compute_addr(RBin *bin, ut64 paddr, ut64 vaddr, int va) {
-	return paddr == UT64_MAX? vaddr: rva (bin, paddr, vaddr, va);
-}
-
 static void handle_arm_special_symbol(RCore *core, RBinSymbol *symbol, int va) {
-	ut64 addr = compute_addr (core->bin, symbol->paddr, symbol->vaddr, va);
+	ut64 addr = symbol_addr (core->bin, symbol, va);
 	const char *oname = r_bin_name_tostring2 (symbol->name, 'o');
 	// handle $a, $t, $d, $x and their numbered variants ($a.0, $t.1, etc)
 	if (oname[0] == '$' && oname[1] && (!oname[2] || oname[2] == '.')) {
@@ -2804,18 +2964,19 @@ static void handle_arm_special_symbol(RCore *core, RBinSymbol *symbol, int va) {
 	}
 }
 
-static void handle_arm_hint(RCore *core, RBinInfo *info, ut64 paddr, ut64 vaddr, int bits, int va) {
+static void handle_arm_hint(RCore *core, RBinInfo *info, ut64 addr, ut64 paddr, int bits) {
 	if (info->bits > 32) { // we look at 16 or 32 bit only
 		return;
 	}
 
 	int force_bits = 0;
-	ut64 addr = compute_addr (core->bin, paddr, vaddr, va);
-	if (paddr & 1 || bits == 16) {
+	// an entry with no file offset states its mode through bits alone
+	const bool odd = paddr != UT64_MAX && (paddr & 1);
+	if (odd || bits == 16) {
 		force_bits = 16;
 	} else if (info->bits == 16 && bits == 32) {
 		force_bits = 32;
-	} else if (! (paddr & 1) && bits == 32) {
+	} else if (!odd && bits == 32) {
 		force_bits = 32;
 	}
 	if (force_bits) {
@@ -2824,11 +2985,13 @@ static void handle_arm_hint(RCore *core, RBinInfo *info, ut64 paddr, ut64 vaddr,
 }
 
 static void handle_arm_symbol(RCore *core, RBinSymbol *symbol, RBinInfo *info, int va) {
-	handle_arm_hint (core, info, symbol->paddr, symbol->vaddr, symbol->bits, va);
+	ut64 addr = symbol_addr (core->bin, symbol, va);
+	handle_arm_hint (core, info, addr, symbol->paddr, symbol->bits);
 }
 
 static void handle_arm_entry(RCore *core, RBinAddr *entry, RBinInfo *info, int va) {
-	handle_arm_hint (core, info, entry->paddr, entry->vaddr, entry->bits, va);
+	ut64 addr = compute_addr (core->bin, entry->paddr, entry->vaddr, va);
+	handle_arm_hint (core, info, addr, entry->paddr, entry->bits);
 }
 
 static void select_flag_space(RCore *core, RBinSymbol *symbol) {
@@ -2845,7 +3008,7 @@ static void select_flag_space(RCore *core, RBinSymbol *symbol) {
 static void set_symbol_arch(RCore *core, RBinInfo *info, RBinSymbol *symbol) {
 	ut64 addr = symbol->vaddr;
 	const char *arch = NULL;
-	if (symbol->lang == R_BIN_LANG_CIL) {
+	if (symbol->attr.lang == R_BIN_LANG_CIL) {
 		arch = "cil";
 	} else if (symbol->is_imported && info->machine) {
 		if (strstr (info->machine, "386") || strstr (info->machine, "AMD64")) {
@@ -2871,7 +3034,6 @@ static bool bin_symbols(RCore *core, PJ *pj, int mode, ut64 laddr, int va, ut64 
 	RTable *table = r_core_table_new (core, "symbols");
 	bool bin_demangle = r_config_get_b (core->config, "bin.demangle");
 	const bool keep_lib = r_config_get_b (core->config, "bin.demangle.pfxlib");
-	const bool allow_mutation = IS_MODE_SET (mode);
 	if (IS_MODE_JSON (mode)) {
 		if (!printHere) {
 			pj_a (pj);
@@ -2926,11 +3088,11 @@ static bool bin_symbols(RCore *core, PJ *pj, int mode, ut64 laddr, int va, ut64 
 		if (exponly && !its_an_export (symbol)) {
 			continue;
 		}
-		ut64 addr = compute_addr (core->bin, symbol->paddr, symbol->vaddr, va);
-		ut32 len = symbol->size? symbol->size: 1;
+		ut64 addr = symbol_addr (core->bin, symbol, va);
+		ut32 len = symbol->attr.size? symbol->attr.size: 1;
 		if (at != UT64_MAX) {
-			if (symbol->size) {
-				if (!is_in_range (at, addr, symbol->size)) {
+			if (symbol->attr.size) {
+				if (!is_in_range (at, addr, symbol->attr.size)) {
 					continue;
 				}
 			} else {
@@ -2946,8 +3108,9 @@ static bool bin_symbols(RCore *core, PJ *pj, int mode, ut64 laddr, int va, ut64 
 			}
 		}
 		SymName sn = { 0 };
-		snInit (core, &sn, symbol, lang, bin_demangle, keep_lib, IS_MODE_SET (mode));
-		char *r_symbol_name = r_str_escape_utf8 (sn.name, false, true);
+		snInit (core, &sn, symbol, lang, bin_demangle, keep_lib, mode);
+		char *r_symbol_name = IS_MODE_SET (mode) || IS_MODE_NORMAL (mode)
+			? NULL: r_str_escape_utf8 (sn.name, false, true);
 
 		if (IS_MODE_SET (mode) && (is_section_symbol (symbol) || is_file_symbol (symbol))) {
 			/*
@@ -2971,7 +3134,7 @@ static bool bin_symbols(RCore *core, PJ *pj, int mode, ut64 laddr, int va, ut64 
 					char *prname = r_str_newf ("%s.%s", core->bin->prefix, sn.methflag);
 					free (sn.methflag);
 					sn.methflag = prname;
-					r_name_filter (sn.methflag, -1);
+					r_flag_name_filter (core->flags, sn.methflag);
 				}
 				if (fi) {
 					/* Prefer demangled method name when available */
@@ -2987,7 +3150,7 @@ static bool bin_symbols(RCore *core, PJ *pj, int mode, ut64 laddr, int va, ut64 
 						fi = NULL;
 					}
 				} else {
-					fi = r_flag_set (core->flags, sn.methflag, addr, symbol->size);
+					fi = r_flag_set (core->flags, sn.methflag, addr, symbol->attr.size);
 #if 0
 					char *comment = (fi && fi->comment)? strdup (fi->comment): NULL;
 					if (comment) {
@@ -3002,66 +3165,13 @@ static bool bin_symbols(RCore *core, PJ *pj, int mode, ut64 laddr, int va, ut64 
 						r_flag_item_set_rawname (core->flags, fi2, sn.name);
 					}
 				}
-			} else {
-				const char *n = sn.demname? sn.demname: name;
-				const char *fn = sn.nameflag;
-				/* Ignore duplicate sym.* names if the target address already holds one. */
-				if (IS_MODE_RAD (mode) && r_str_startswith (fn, "sym.")) {
-					RFlagItem *fi_at = NULL;
-					const RList *lst = r_flag_get_list (core->flags, addr);
-					if (lst) {
-						RListIter *it;
-						RFlagItem *fi;
-						r_list_foreach (lst, it, fi) {
-							if (fi && fi->name && r_str_startswith (fi->name, "sym.")) {
-								fi_at = fi;
-								break;
-							}
-						}
-					}
-					if (fi_at) {
-						continue; /* already printed/added a sym.* for this addr */
-					}
-				}
-				char *fnp = (core->bin->prefix)? r_str_newf ("%s.%s", core->bin->prefix, fn): strdup (r_str_get (fn));
-				if (addr == UT64_MAX) {
-					R_LOG_DEBUG ("Cannot resolve symbol address %s", n);
-				} else {
-					RFlagItem *fi = r_flag_get (core->flags, fnp); // addr, false);
-					if (fi) {
-						fi->size = symbol->size;
-					} else {
-						fi = r_flag_set (core->flags, fnp, addr, symbol->size);
-					}
-					if (fi) {
-						r_flag_item_set_realname (core->flags, fi, n);
-						RFlagItem *fi2 = r_flag_get (core->flags, fnp);
-						if (fi2) {
-							r_flag_item_set_rawname (core->flags, fi2, sn.name);
-						}
-						// if (fi->addr == 0x10e670) eprintf ("SWE RAW NAME OF 0x%"PFMT64x".. %s\n", fi->addr, fi->rawname);
-						const bool is_demangled = (bool) (size_t)sn.demname;
-						if (is_demangled) {
-							fi->demangled = true;
-						}
-					} else if (fn) {
-						R_LOG_WARN ("Can't find flag (%s)", fn);
-					}
-				}
-				free (fnp);
 			}
-			if (!allow_mutation) {
-				R_FREE (sn.nameflag);
-				sn.nameflag = sn.methflag? strdup (sn.methflag): NULL;
-			}
-			if (allow_mutation) {
-				set_symbol_flag (core, symbol, &sn, addr, sn.demname? sn.demname: name, mode);
-				if (is_dotnet) {
-					set_symbol_arch (core, info, symbol);
-				}
+			set_symbol_flag (core, symbol, &sn, addr, sn.demname? sn.demname: name, mode);
+			if (is_dotnet) {
+				set_symbol_arch (core, info, symbol);
 			}
 			if (sn.demname) {
-				ut64 size = symbol->size > 0? symbol->size: 1;
+				ut64 size = symbol->attr.size > 0? symbol->attr.size: 1;
 				r_meta_set (core->anal, R_META_TYPE_COMMENT, addr, size, sn.demname);
 			}
 			r_flag_space_pop (core->flags);
@@ -3082,20 +3192,42 @@ static bool bin_symbols(RCore *core, PJ *pj, int mode, ut64 laddr, int va, ut64 
 				pj_ks (pj, "classname", symbol->classname);
 			}
 			pj_ki (pj, "ordinal", symbol->ordinal);
-			pj_ks (pj, "bind", symbol->bind);
-			pj_kn (pj, "size", (ut64)symbol->size);
+			if (symbol->bind) {
+				pj_ks (pj, "bind", symbol->bind);
+			}
+			pj_kn (pj, "size", (ut64)symbol->attr.size);
+			if (symbol->hsize) {
+				pj_kn (pj, "hsize", symbol->hsize);
+			}
 			const char *safetyName = r_bin_import_tags (core->bin, name);
 			if (safetyName) {
 				pj_ks (pj, "unsafe", safetyName);
 			}
-			pj_ks (pj, "type", symbol->type);
+			if (symbol->type) {
+				pj_ks (pj, "type", symbol->type);
+			}
+			if (symbol->attr.flags) {
+				char *flags = r_core_bin_attr_tostring (core, symbol->attr.flags, mode);
+				pj_k (pj, "flags");
+				pj_j (pj, flags);
+				free (flags);
+			}
+			if (symbol->arg_count || symbol->cc_arg_count || symbol->ret_count || symbol->arg_prefix) {
+				pj_ki (pj, "arg_first", symbol->arg_first);
+				pj_ki (pj, "arg_count", symbol->arg_count);
+				pj_ki (pj, "cc_arg_count", symbol->cc_arg_count);
+				pj_ki (pj, "ret_count", symbol->ret_count);
+				if (symbol->arg_prefix) {
+					pj_ks (pj, "arg_prefix", symbol->arg_prefix);
+				}
+			}
 			pj_kn (pj, "vaddr", addr);
 			pj_kn (pj, "paddr", symbol->paddr);
 			pj_kb (pj, "is_imported", symbol->is_imported);
 			pj_end (pj);
 		} else if (IS_MODE_SIMPLE (mode)) {
 			const char *n = sn.demname? sn.demname: r_symbol_name;
-			r_cons_printf (core->cons, "0x%08" PFMT64x " %d %s%s%s\n", addr, (int)symbol->size,
+			r_cons_printf (core->cons, "0x%08" PFMT64x " %d %s%s%s\n", addr, (int)symbol->attr.size,
 				r_str_get (sn.libname), sn.libname? " ": "", n);
 		} else if (IS_MODE_SIMPLEST (mode)) {
 			const char *n = sn.demname? sn.demname: r_symbol_name;
@@ -3124,14 +3256,15 @@ static bool bin_symbols(RCore *core, PJ *pj, int mode, ut64 laddr, int va, ut64 
 				}
 				lastfs = 's';
 			}
-			if (core->bin->prefix || *n) { // we don't want unnamed symbol flags
-				char *flagname = construct_symbol_flagname ("sym", sn.libname, n);
+			// no flag for an unnamed symbol, nor for one without an address
+			if ((core->bin->prefix || *n) && addr != UT64_MAX) {
+				char *flagname = construct_symbol_flagname (core, "sym", sn.libname, n);
 				if (!flagname) {
 					goto next;
 				}
 				r_cons_printf (core->cons, "'f %s%s%s %u 0x%08" PFMT64x "\n",
 					r_str_get (core->bin->prefix), core->bin->prefix? ".": "",
-					flagname, symbol->size, addr);
+					flagname, symbol->attr.size, addr);
 				free (flagname);
 			}
 			binfile = r_bin_cur (core->bin);
@@ -3169,7 +3302,7 @@ static bool bin_symbols(RCore *core, PJ *pj, int mode, ut64 laddr, int va, ut64 
 				addr,
 				bind,
 				type,
-				symbol->size,
+				symbol->attr.size,
 				r_str_get (symbol->libname),
 				sn.name, nn);
 		}
@@ -3213,7 +3346,7 @@ static bool bin_symbols(RCore *core, PJ *pj, int mode, ut64 laddr, int va, ut64 
 				bool is_cil_entry = false;
 				RBinSymbol *sym;
 				R_VEC_FOREACH (symbols, sym) {
-					if (sym->vaddr == entry->vaddr && sym->lang == R_BIN_LANG_CIL) {
+					if (sym->vaddr == entry->vaddr && sym->attr.lang == R_BIN_LANG_CIL) {
 						is_cil_entry = true;
 						break;
 					}
@@ -3391,8 +3524,9 @@ static bool io_create_mem_map(RIO *io, RBinSection *sec, ut64 at, ut64 gap) {
 		return false;
 	}
 	// let the section refere to the map as a memory-map
-	free (map->name);
-	map->name = r_str_newf ("mmap.%s", sec->name);
+	char *map_name = r_str_newf ("mmap.%s", sec->name);
+	r_io_map_set_name (map, map_name);
+	free (map_name);
 	return true;
 }
 
@@ -3400,8 +3534,9 @@ static void add_section(RCore *core, RBinSection *sec, ut64 addr, int fd) {
 	if (sec->backing_fd > 0) {
 		RIOMap *map = r_io_map_add (core->io, sec->backing_fd, R_PERM_RWX, 0LL, addr, sec->vsize);
 		if (map) {
-			free (map->name);
-			map->name = r_str_newf ("unpack.%s", sec->name);
+			char *map_name = r_str_newf ("unpack.%s", sec->name);
+			r_io_map_set_name (map, map_name);
+			free (map_name);
 		} else {
 			R_LOG_ERROR ("map failed!");
 		}
@@ -3442,11 +3577,9 @@ static void add_section(RCore *core, RBinSection *sec, ut64 addr, int fd) {
 	}
 	RIOMap *map = r_io_map_add (core->io, fd, perm, sec->paddr, addr, size);
 	if (map) {
-		free (map->name);
-		map->name = map_name;
-	} else {
-		free (map_name);
+		r_io_map_set_name (map, map_name);
 	}
+	free (map_name);
 }
 
 struct io_bin_section_info_t {
@@ -3677,7 +3810,7 @@ static bool bin_sections(RCore *core, PJ *pj, int mode, ut64 laddr, int va, ut64
 		}
 		if (IS_MODE_RAD (mode)) {
 			char *fname = r_str_newf ("%s.%s", type, section->name);
-			r_name_filter (fname, -1);
+			r_flag_name_filter (core->flags, fname);
 			r_cons_printf (core->cons, "'f %s 1 0x%08" PFMT64x "\n", fname, section->vaddr);
 			free (fname);
 		} else if (IS_MODE_SET (mode)) {
@@ -3702,7 +3835,7 @@ static bool bin_sections(RCore *core, PJ *pj, int mode, ut64 laddr, int va, ut64
 			} else {
 				str = r_str_newf ("%s.%s", type, section->name);
 			}
-			r_name_filter (str, -1);
+			r_flag_name_filter (core->flags, str);
 
 			r_flag_set (core->flags, str, addr, size);
 			R_FREE (str);
@@ -3794,7 +3927,7 @@ static bool bin_sections(RCore *core, PJ *pj, int mode, ut64 laddr, int va, ut64
 			break;
 		}
 	}
-	if (IS_MODE_SET (mode) && !r_io_desc_is_dbg (core->io->desc)) {
+	if (IS_MODE_SET (mode) && !r_io_desc_info (core->io->desc).isdbg) {
 		RListIter *it;
 		struct io_bin_section_info_t *ibs;
 		r_list_foreach_prev (io_section_info, it, ibs) {
@@ -3808,12 +3941,17 @@ static bool bin_sections(RCore *core, PJ *pj, int mode, ut64 laddr, int va, ut64
 	}
 	// run the formats now
 	if (!print_segments && r_config_get_b (core->config, "bin.meta")) {
+		// every word becomes a metadata item, so bound the total of all the formats too
+		ut64 budget = 1024 * 1024 * 8;
 		R_VEC_FOREACH (sections, section) {
 			if (R_STR_ISNOTEMPTY (section->format)) {
 				// This is damn slow if section vsize is HUGE
-				if (section->vsize < 1024 * 1024 * 2) {
+				if (section->vsize < 1024 * 1024 * 2 && section->vsize <= budget) {
+					budget -= section->vsize;
 					R_LOG_DEBUG ("(section %s) %s @ 0x%" PFMT64x, section->name, section->format, section->vaddr);
 					r_core_call_at (core, section->vaddr, section->format);
+				} else {
+					R_LOG_DEBUG ("Skipping the format of section %s, too large", section->name);
 				}
 			}
 		}
@@ -3887,26 +4025,26 @@ static bool bin_fields(RCore *core, PJ *pj, int mode, int va) {
 				r_cons_printf (core->cons, "'@0x%" PFMT64x "'CCu base64:%s\n", addr, e);
 				free (e);
 				char *f = r_name_filter_shell (field->format);
-				r_cons_printf (core->cons, "'@0x%" PFMT64x "'Cf %d %s\n", addr, field->size, f);
+				r_cons_printf (core->cons, "'@0x%" PFMT64x "'Cf %u %s\n", addr, field->attr.size, f);
 				free (f);
 			}
-			if (field->size > 0) {
-				if (field->size == 8) {
+			if (field->attr.size > 0) {
+				if (field->attr.size == 8) {
 					r_cons_printf (core->cons, "'@0x%" PFMT64x "'Cd8\n", addr);
-				} else if (field->size == 4) {
+				} else if (field->attr.size == 4) {
 					r_cons_printf (core->cons, "'@0x%" PFMT64x "'Cd4\n", addr);
 				}
 			}
 			if (!field->format_named && R_STR_ISNOTEMPTY (field->format)) {
-				r_cons_printf (core->cons, "pf.%s %s\n", fname, field->format);
+				r_cons_printf (core->cons, "'pf.%s %s\n", fname, field->format);
 			}
 		} else if (IS_MODE_JSON (mode)) {
 			pj_o (pj);
 			pj_ks (pj, "name", r_bin_name_tostring2 (field->name, pref));
 			pj_kN (pj, "vaddr", field->vaddr);
 			pj_kN (pj, "paddr", field->paddr);
-			if (field->size > 0) {
-				pj_kN (pj, "size", field->size);
+			if (field->attr.size > 0) {
+				pj_kN (pj, "size", field->attr.size);
 			}
 			if (v) {
 				pj_kN (pj, "value", v);
@@ -3951,18 +4089,121 @@ static bool bin_fields(RCore *core, PJ *pj, int mode, int va) {
 	return true;
 }
 
-static bool bin_trycatch(RCore *core, PJ *pj, int mode) {
+R_IPI void bin_trycatch_flag(RCore *core, const RBinTrycatch *tc, size_t index, bool set) {
+	const char *suffixes[] = { "from", "to", r_bin_trycatch_kind_tostring (tc->kind) };
+	const ut64 addresses[] = { tc->from, tc->to, tc->handler };
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (suffixes); i++) {
+		r_strf_var (name, 128, "try.%"PFMT64u".%"PFMT64x".%s", (ut64)index, tc->source, suffixes[i]);
+		if (set) {
+			r_flag_set (core->flags, name, addresses[i], 1);
+		} else {
+			r_flag_unset_name (core->flags, name);
+		}
+	}
+}
+
+typedef struct {
+	PJ *pj;
+	size_t idx;
+} TrycatchJson;
+
+static bool bin_trycatch_json_item(const RBinTrycatch *tc, void *user) {
+	TrycatchJson *tj = user;
+	PJ *pj = tj->pj;
+	const char *kind = r_bin_trycatch_kind_tostring (tc->kind);
+	pj_o (pj);
+	pj_kn (pj, "index", tj->idx++);
+	pj_kn (pj, "source", tc->source);
+	pj_kn (pj, "from", tc->from);
+	pj_kn (pj, "to", tc->to);
+	pj_kn (pj, "handler", tc->handler);
+	pj_kn (pj, "filter", tc->filter);
+	if (tc->kind != R_BIN_TRYCATCH_UNSPECIFIED) {
+		pj_ks (pj, "kind", kind);
+		if (tc->kind != R_BIN_TRYCATCH_CLEANUP && tc->kind != R_BIN_TRYCATCH_FINALLY) {
+			pj_kN (pj, "typeFilter", tc->type_filter);
+		}
+		if (tc->type) {
+			pj_ks (pj, "type", tc->type);
+		}
+		if (tc->catch_all) {
+			pj_kb (pj, "catchAll", true);
+		}
+	}
+	pj_end (pj);
+	return true;
+}
+
+// Serialize the regions of a source function as a JSON array in pj.
+// source = UT64_MAX selects all the regions. Returns the number of entries.
+// This is the single JSON representation used by "iwj" and the trycatch
+// array embedded in function json (afij).
+R_IPI int bin_trycatch_json(PJ *pj, RBinFile *bf, ut64 source) {
+	R_RETURN_VAL_IF_FAIL (pj, 0);
+	TrycatchJson tj = { pj, 0 };
+	pj_a (pj);
+	if (bf && source != UT64_MAX) {
+		r_bin_trycatch_foreach (bf, source, bin_trycatch_json_item, &tj);
+	} else if (bf) {
+		const RVecRBinTrycatch *tcs = r_bin_file_get_trycatch (bf);
+		const RBinTrycatch *tc;
+		if (tcs) {
+			R_VEC_FOREACH (tcs, tc) {
+				bin_trycatch_json_item (tc, &tj);
+			}
+		}
+	}
+	pj_end (pj);
+	return tj.idx;
+}
+
+static bool bin_trycatch(RCore *core, PJ *pj, int mode, ut64 source) {
 	RBinFile *bf = r_bin_cur (core->bin);
-	RListIter *iter;
-	RBinTrycatch *tc;
-	RList *trycatch = r_bin_file_get_trycatch (bf);
-	int idx = 0;
-	// fixme: json mode
-	r_list_foreach (trycatch, iter, tc) {
-		r_cons_printf (core->cons, "f try.%d.%" PFMT64x ".from=0x%08" PFMT64x "\n", idx, tc->source, tc->from);
-		r_cons_printf (core->cons, "f try.%d.%" PFMT64x ".to=0x%08" PFMT64x "\n", idx, tc->source, tc->to);
-		r_cons_printf (core->cons, "f try.%d.%" PFMT64x ".catch=0x%08" PFMT64x "\n", idx, tc->source, tc->handler);
+	const RBinTrycatch *tc;
+	const RVecRBinTrycatch *trycatch = bf? r_bin_file_get_trycatch (bf): NULL;
+	RVecRBinTrycatch empty = { 0 };
+	if (!trycatch) {
+		trycatch = &empty;
+	}
+	if (IS_MODE_JSON (mode)) {
+		bin_trycatch_json (pj, bf, source);
+		return true;
+	}
+	size_t idx = 0;
+	if (IS_MODE_SET (mode)) {
+		r_flag_space_push (core->flags, R_FLAGS_FS_TRYCATCH);
+	}
+	R_VEC_FOREACH (trycatch, tc) {
+		if (source != UT64_MAX && tc->source != source) {
+			continue;
+		}
+		const char *kind = r_bin_trycatch_kind_tostring (tc->kind);
+		if (IS_MODE_SET (mode)) {
+			bin_trycatch_flag (core, tc, idx, true);
+		} else if (IS_MODE_RAD (mode)) {
+			r_cons_printf (core->cons, "f try.%"PFMT64u".%"PFMT64x".from=0x%08"PFMT64x"\n", (ut64)idx, tc->source, tc->from);
+			r_cons_printf (core->cons, "f try.%"PFMT64u".%"PFMT64x".to=0x%08"PFMT64x"\n", (ut64)idx, tc->source, tc->to);
+			r_cons_printf (core->cons, "f try.%"PFMT64u".%"PFMT64x".%s=0x%08"PFMT64x"\n", (ut64)idx, tc->source, kind, tc->handler);
+		} else if (IS_MODE_SIMPLE (mode) || IS_MODE_SIMPLEST (mode)) {
+			r_cons_printf (core->cons, "0x%08" PFMT64x " 0x%08" PFMT64x " 0x%08" PFMT64x "\n", tc->from, tc->to, tc->handler);
+		} else {
+			r_cons_printf (core->cons, "%"PFMT64u" 0x%08"PFMT64x"-0x%08"PFMT64x" %s", (ut64)idx, tc->from, tc->to, kind);
+			if (tc->type) {
+				r_cons_printf (core->cons, " (%s)", tc->type);
+			} else if (tc->catch_all) {
+				r_cons_print (core->cons, " (...)");
+			}
+			r_cons_printf (core->cons, " -> 0x%08" PFMT64x " (source 0x%08" PFMT64x, tc->handler, tc->source);
+			if (tc->filter) {
+				r_cons_printf (core->cons, ", filter 0x%08" PFMT64x, tc->filter);
+			}
+			r_cons_print (core->cons, ")\n");
+		}
 		idx++;
+	}
+	if (IS_MODE_SET (mode)) {
+		r_flag_space_pop (core->flags);
 	}
 	return true;
 }
@@ -3980,7 +4221,7 @@ static void classdump_c(RCore *core, RBinClass *c) {
 			const char *ft = f->type? r_bin_name_tostring2 (f->type, pref): NULL;
 			char *n = objc_name_toc (fn);
 			char *t = ft? objc_type_toc (ft): NULL;
-			if (f->offset < 32 && !t) {
+			if (f->attr.offset < 32 && !t) {
 				free (n);
 				continue;
 			}
@@ -3993,7 +4234,7 @@ static void classdump_c(RCore *core, RBinClass *c) {
 			}
 			r_str_replace_char (n, ':', '_');
 			r_str_replace_char (n, '.', '_');
-			r_cons_printf (core->cons, "    %s %s; // 0x%x\n", t, n, f->offset);
+			r_cons_printf (core->cons, "    %s %s; // 0x%x\n", t, n, f->attr.offset);
 			free (t);
 			free (n);
 		}
@@ -4018,7 +4259,7 @@ static void classdump_cxx(RCore *core, RBinClass *c) {
 			const char *ft = r_bin_name_tostring2 (f->type, pref);
 			char *n = objc_name_toc (fn);
 			char *t = ft? objc_type_toc (ft): NULL;
-			if (f->offset < 32 && !t) {
+			if (f->attr.offset < 32 && !t) {
 				free (n);
 				continue;
 			}
@@ -4031,7 +4272,7 @@ static void classdump_cxx(RCore *core, RBinClass *c) {
 			}
 			r_str_replace_char (n, ':', '_');
 			r_str_replace_char (n, '.', '_');
-			r_cons_printf (core->cons, "    %s %s; // 0x%x\n", t, n, f->offset);
+			r_cons_printf (core->cons, "    %s %s; // 0x%x\n", t, n, f->attr.offset);
 			free (t);
 			free (n);
 		}
@@ -4055,10 +4296,13 @@ static void classdump_swift(RCore *core, RBinClass *c) {
 	if (cn) {
 		r_cons_printf (core->cons, "// namespace %s\n\n", pn);
 	}
-	if (c->lang == R_BIN_LANG_OBJC) {
+	if (c->attr.lang == R_BIN_LANG_OBJC) {
 		r_cons_printf (core->cons, "@objc\n");
 	}
-	r_cons_printf (core->cons, "class %s ", klassname);
+	const char *kw = (c->attr.flags & R_BIN_ATTR_INTERFACE)? "protocol"
+		: (c->attr.flags & R_BIN_ATTR_ENUM)? "enum"
+		: (c->attr.flags & R_BIN_ATTR_STRUCT)? "struct": "class";
+	r_cons_printf (core->cons, "%s %s ", kw, klassname);
 	if (!r_list_empty (c->super)) {
 		RBinName *bn;
 		r_list_foreach (c->super, iter, bn) {
@@ -4072,13 +4316,27 @@ static void classdump_swift(RCore *core, RBinClass *c) {
 		if (!f->name) {
 			continue;
 		}
-		const char *var = r_bin_field_kindstr (f);
 		const char *fname = r_bin_name_tostring2 (f->name, pref);
 		const char *ftype = r_bin_name_tostring2 (f->type, pref);
+		if (f->attr.flags & R_BIN_ATTR_ENUM) {
+			if (R_STR_ISNOTEMPTY (ftype)) {
+				r_cons_printf (core->cons, (*ftype == '(')? "  case %s%s\n": "  case %s(%s)\n", fname, ftype);
+			} else {
+				r_cons_printf (core->cons, "  case %s\n", fname);
+			}
+			continue;
+		}
+		if (f->attr.flags & R_BIN_ATTR_ABSTRACT) {
+			r_cons_printf (core->cons, "  associatedtype %s\n", fname);
+			continue;
+		}
+		const char *var = (c->attr.lang == R_BIN_LANG_SWIFT)
+			? ((f->attr.flags & R_BIN_ATTR_CONST)? "let": "var")
+			: r_bin_field_kindstr (f);
 		if (R_STR_ISNOTEMPTY (ftype)) {
-			r_cons_printf (core->cons, "  %s %s : %s;\n", var, fname, ftype);
+			r_cons_printf (core->cons, "  %s %s : %s\n", var, fname, ftype);
 		} else {
-			r_cons_printf (core->cons, "  %s %s;\n", var, fname);
+			r_cons_printf (core->cons, "  %s %s\n", var, fname);
 		}
 	}
 	R_VEC_FOREACH (&c->methods, sym) {
@@ -4087,14 +4345,229 @@ static void classdump_swift(RCore *core, RBinClass *c) {
 		if (ms) {
 			mn = ms + strlen ("method.");
 		}
-		r_cons_printf (core->cons, "  func %s", mn? mn: ms? ms
-								: "method");
+		const char *stat = (sym->attr.flags & R_BIN_ATTR_STATIC)? "static ": "";
+		if (sym->attr.flags & R_BIN_ATTR_GETTER) {
+			r_cons_printf (core->cons, "  %svar %s { get }  // 0x%08" PFMT64x "\n", stat, mn, sym->vaddr);
+			continue;
+		}
+		if (sym->attr.flags & R_BIN_ATTR_SETTER) {
+			r_cons_printf (core->cons, "  %svar %s { set }  // 0x%08" PFMT64x "\n", stat, mn, sym->vaddr);
+			continue;
+		}
+		if (sym->attr.flags & R_BIN_ATTR_CONSTRUCTOR) {
+			if (!strcmp (mn, "init")) {
+				r_cons_printf (core->cons, "  init()  // 0x%08" PFMT64x "\n", sym->vaddr);
+			} else {
+				r_cons_printf (core->cons, "  init %s  // 0x%08" PFMT64x "\n", mn, sym->vaddr);
+			}
+			continue;
+		}
+		r_cons_printf (core->cons, "  %sfunc %s", stat, mn? mn: "method");
 		if (!strchr (mn, '(')) {
 			r_cons_printf (core->cons, "()");
+		}
+		if (sym->attr.flags & R_BIN_ATTR_ASYNC) {
+			r_cons_printf (core->cons, " async");
 		}
 		r_cons_printf (core->cons, " {}  // 0x%08" PFMT64x "\n", sym->vaddr);
 	}
 	r_cons_printf (core->cons, "}\n");
+}
+
+static const char *classdump_dart_method_name(const char *name) {
+	const char *mn = strstr (name, "method.");
+	if (mn) {
+		return mn + strlen ("method.");
+	}
+	mn = strstr (name, "dart.method.");
+	if (mn) {
+		return mn + strlen ("dart.method.");
+	}
+	mn = strstr (name, "getter.");
+	if (mn) {
+		return mn + strlen ("getter.");
+	}
+	mn = strstr (name, "dart.getter.");
+	if (mn) {
+		return mn + strlen ("dart.getter.");
+	}
+	mn = strstr (name, "setter.");
+	if (mn) {
+		return mn + strlen ("setter.");
+	}
+	mn = strstr (name, "dart.setter.");
+	if (mn) {
+		return mn + strlen ("dart.setter.");
+	}
+	return name;
+}
+
+static void classdump_dart(RCore *core, RBinClass *c) {
+	const int pref = r_config_get_b (core->config, "asm.demangle")? 'd': 0;
+	const char *cname = r_bin_name_tostring2 (c->name, pref);
+	char *pn = strdup (cname);
+	char *cn = (char *)r_str_rchr (pn, NULL, '/');
+	if (cn) {
+		*cn++ = 0;
+		r_str_replace_char (pn, '/', '.');
+		r_cons_printf (core->cons, "// library %s\n\n", pn);
+	}
+	char *klassname = cn? cn: pn;
+	r_cons_printf (core->cons, "class %s", klassname);
+	if (!r_list_empty (c->super)) {
+		RBinName *bn;
+		RListIter *iter;
+		bool is_first = true;
+		bool has_interface = false;
+		r_list_foreach (c->super, iter, bn) {
+			const char *super = r_bin_name_tostring2 (bn, pref);
+			if (is_first) {
+				r_cons_printf (core->cons, " extends %s", super);
+				is_first = false;
+			} else {
+				r_cons_printf (core->cons, "%s %s", has_interface? ",": " implements", super);
+				has_interface = true;
+			}
+		}
+	}
+	r_cons_printf (core->cons, " {\n");
+	free (pn);
+	RBinField *f;
+	R_VEC_FOREACH (&c->fields, f) {
+		if (!f->name) {
+			continue;
+		}
+		const char *fname = r_bin_name_tostring2 (f->name, pref);
+		const char *ftype = f->type? r_bin_name_tostring2 (f->type, pref): NULL;
+		if (R_STR_ISEMPTY (fname)) {
+			continue;
+		}
+		r_cons_printf (core->cons, "  %s %s;\n", R_STR_ISNOTEMPTY (ftype)? ftype: "dynamic", fname);
+	}
+	RBinSymbol *sym;
+	R_VEC_FOREACH (&c->methods, sym) {
+		const char *mn = r_bin_name_tostring2 (sym->name, pref);
+		if (R_STR_ISEMPTY (mn)) {
+			mn = "method";
+		}
+		mn = classdump_dart_method_name (mn);
+		if (sym->attr.flags & R_BIN_ATTR_GETTER) {
+			r_cons_printf (core->cons, "  dynamic get %s; // 0x%08" PFMT64x "\n", mn, sym->vaddr);
+		} else if (sym->attr.flags & R_BIN_ATTR_SETTER) {
+			r_cons_printf (core->cons, "  set %s(dynamic value); // 0x%08" PFMT64x "\n", mn, sym->vaddr);
+		} else {
+			r_cons_printf (core->cons, "  dynamic %s", mn);
+			if (!strchr (mn, '(')) {
+				r_cons_printf (core->cons, "()");
+			}
+			r_cons_printf (core->cons, " {} // 0x%08" PFMT64x "\n", sym->vaddr);
+		}
+	}
+	r_cons_printf (core->cons, "}\n");
+}
+
+static const char *classdump_cil_method_name(const char *name) {
+	const char *mn = strstr (name, "method.");
+	if (mn) {
+		return mn + strlen ("method.");
+	}
+	mn = strstr (name, "cil.method.");
+	if (mn) {
+		return mn + strlen ("cil.method.");
+	}
+	return name;
+}
+
+static const char *classdump_cil_visibility(ut64 attr) {
+	if (attr & R_BIN_ATTR_PRIVATE) {
+		return "private ";
+	}
+	if (attr & R_BIN_ATTR_PROTECTED) {
+		return "protected ";
+	}
+	if (attr & R_BIN_ATTR_INTERNAL) {
+		return "internal ";
+	}
+	return "public ";
+}
+
+static char *classdump_cil_name(const char *name) {
+	char *out = strdup (name);
+	r_str_replace_char (out, '/', '.');
+	size_t len = strlen (out);
+	while (len > 0 && out[len - 1] == '.') {
+		out[--len] = 0;
+	}
+	return out;
+}
+
+static void classdump_cil(RCore *core, RBinClass *c) {
+	const int pref = r_config_get_b (core->config, "asm.demangle")? 'd': 0;
+	const char *cname = r_bin_name_tostring2 (c->name, pref);
+	char *fullname = classdump_cil_name (cname);
+	char *klassname = fullname;
+	char *ns = (char *)r_str_rchr (fullname, NULL, '.');
+	if (ns && ns[1]) {
+		*ns++ = 0;
+		r_cons_printf (core->cons, "namespace %s {\n", fullname);
+		klassname = ns;
+	}
+	r_cons_printf (core->cons, "%sclass %s", classdump_cil_visibility (c->attr.flags), klassname);
+	if (!r_list_empty (c->super)) {
+		RBinName *bn;
+		RListIter *iter;
+		bool is_first = true;
+		r_list_foreach (c->super, iter, bn) {
+			const char *super = r_bin_name_tostring2 (bn, pref);
+			r_cons_printf (core->cons, "%s %s", is_first? " :": ",", super);
+			is_first = false;
+		}
+	}
+	r_cons_printf (core->cons, " {\n");
+	RBinField *f;
+	R_VEC_FOREACH (&c->fields, f) {
+		if (!f->name) {
+			continue;
+		}
+		const char *fname = r_bin_name_tostring2 (f->name, pref);
+		const char *ftype = f->type? r_bin_name_tostring2 (f->type, pref): NULL;
+		if (R_STR_ISEMPTY (fname)) {
+			continue;
+		}
+		r_cons_printf (core->cons, "\t%s%s %s;\n",
+			classdump_cil_visibility (f->attr.flags), R_STR_ISNOTEMPTY (ftype)? ftype: "dynamic", fname);
+	}
+	RBinSymbol *sym;
+	R_VEC_FOREACH (&c->methods, sym) {
+		const char *mn = r_bin_name_tostring2 (sym->name, pref);
+		if (R_STR_ISEMPTY (mn)) {
+			mn = "method";
+		}
+		mn = classdump_cil_method_name (mn);
+		const char *visibility = classdump_cil_visibility (sym->attr.flags);
+		const char *modifier = (sym->attr.flags & (R_BIN_ATTR_STATIC | R_BIN_ATTR_CLASS))? "static ": "";
+		if (sym->attr.flags & R_BIN_ATTR_GETTER) {
+			r_cons_printf (core->cons, "\t%s%s dynamic %s { get; } // 0x%08" PFMT64x "\n",
+				visibility, modifier, mn, sym->vaddr);
+		} else if (sym->attr.flags & R_BIN_ATTR_SETTER) {
+			r_cons_printf (core->cons, "\t%s%s dynamic %s { set; } // 0x%08" PFMT64x "\n",
+				visibility, modifier, mn, sym->vaddr);
+		} else if (!strcmp (mn, "ctor") || !strcmp (mn, ".ctor")) {
+			r_cons_printf (core->cons, "\t%s%s%s(); // 0x%08" PFMT64x "\n",
+				visibility, modifier, klassname, sym->vaddr);
+		} else {
+			r_cons_printf (core->cons, "\t%s%sdynamic %s", visibility, modifier, mn);
+			if (!strchr (mn, '(')) {
+				r_cons_printf (core->cons, "()");
+			}
+			r_cons_printf (core->cons, " {} // 0x%08" PFMT64x "\n", sym->vaddr);
+		}
+	}
+	r_cons_printf (core->cons, "}\n");
+	if (ns) {
+		r_cons_printf (core->cons, "}\n");
+	}
+	free (fullname);
 }
 
 static void classdump_java(RCore *core, RBinClass *c) {
@@ -4116,7 +4589,7 @@ static void classdump_java(RCore *core, RBinClass *c) {
 	r_cons_printf (core->cons, "public class %s {\n", cn);
 	free (pn);
 	R_VEC_FOREACH (&c->fields, f) {
-		if (f->name && f->kind == R_BIN_FIELD_KIND_VARIABLE) {
+		if (f->name && f->attr.kind == R_BIN_FIELD_KIND_VARIABLE) {
 			const char *fname = r_bin_name_tostring2 (f->name, pref);
 			const char *tp = r_bin_name_tostring2 (f->type, pref);
 			r_cons_printf (core->cons, "  public %s %s\n", R_STR_ISNOTEMPTY (tp)? tp: "Object", fname);
@@ -4134,11 +4607,31 @@ static void classdump_java(RCore *core, RBinClass *c) {
 }
 
 static bool is_swift(RBinFile *bf) {
-	return (bf->bo->lang == R_BIN_LANG_SWIFT);
+	return R_VPACK_HAS (bf->bo->langs, R_BIN_LANG_SWIFT);
+}
+
+static bool is_dart(RBinFile *bf) {
+	if (R_VPACK_HAS (bf->bo->langs, R_BIN_LANG_DART)) {
+		return true;
+	}
+	if (bf->bo->info && bf->bo->info->lang && !strcmp (bf->bo->info->lang, "dart")) {
+		return true;
+	}
+	return false;
+}
+
+static bool is_cil(RBinFile *bf) {
+	if (R_VPACK_HAS (bf->bo->langs, R_BIN_LANG_CIL)) {
+		return true;
+	}
+	if (bf->bo->info && bf->bo->info->lang && !strcmp (bf->bo->info->lang, "cil")) {
+		return true;
+	}
+	return false;
 }
 
 static bool is_javaish(RBinFile *bf) {
-	if (bf->bo->lang == R_BIN_LANG_JAVA) {
+	if (R_VPACK_HAS (bf->bo->langs, R_BIN_LANG_JAVA)) {
 		return true;
 	}
 	if (bf->bo->info && bf->bo->info->lang && strstr (bf->bo->info->lang, "dalvik")) {
@@ -4186,7 +4679,7 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 			continue;
 		}
 		char *name = strdup (cname);
-		r_name_filter (name, -1);
+		r_flag_name_filter (core->flags, name);
 		ut64 at_min = UT64_MAX;
 		ut64 at_max = 0LL;
 
@@ -4197,8 +4690,8 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 					if (maddr < at_min) {
 						at_min = maddr;
 					}
-					if (maddr + sym->size > at_max) {
-						at_max = maddr + sym->size;
+					if (maddr + sym->attr.size > at_max) {
+						at_max = maddr + sym->attr.size;
 					}
 				}
 			}
@@ -4220,13 +4713,13 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 					} else {
 						const char *sym_name = r_bin_name_tostring (sym->name);
 						// char *mflags = r_core_bin_attr_tostring (core, sym->attr, mode);
-						char *mflags = r_bin_attr_tostring (sym->attr, false);
+						char *mflags = r_bin_attr_tostring (sym->attr.flags, false);
 						r_str_replace_char (mflags, ' ', '.');
 						// XXX probably access flags should not be part of the flag name
 						char *method = r_str_newf ("method%s%s.%s.%s",
 							R_STR_ISEMPTY (mflags)? "": ".", mflags, cname, sym_name);
 						R_FREE (mflags);
-						r_name_filter (method, -1);
+						r_flag_name_filter (core->flags, method);
 						RFlagItem *fi = r_flag_set (core->flags, method, maddr, 1);
 						if (fi) {
 							const char *rawname = r_bin_name_tostring2 (sym->name, 'o');
@@ -4256,7 +4749,7 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 		} else if (IS_MODE_SIMPLE (mode)) {
 			char *supers = csv_supers (c->super);
 			r_cons_printf (core->cons, "0x%08" PFMT64x " [0x%08" PFMT64x " - 0x%08" PFMT64x "] %s %s%s%s\n",
-				c->addr, at_min, at_max, r_bin_lang_tostring (c->lang), cname, *supers? " ": "", supers);
+				c->addr, at_min, at_max, r_bin_lang_tostring (c->attr.lang), cname, *supers? " ": "", supers);
 			free (supers);
 		} else if (IS_MODE_CLASSDUMP (mode)) {
 			if (c) {
@@ -4268,6 +4761,10 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 					if (*lang) {
 						if (!strcmp (lang, "java") || !strcmp (lang, "kotlin")) {
 							classdump_java (core, c);
+						} else if (!strcmp (lang, "dart")) {
+							classdump_dart (core, c);
+						} else if (R_STR_CMP_ANY (lang, "cil", "dotnet", "csharp", "c#")) {
+							classdump_cil (core, c);
 						} else if (!strcmp (lang, "swift")) {
 							classdump_swift (core, c);
 						} else if (!strcmp (lang, "cxx") || !strcmp (lang, "c++")) {
@@ -4288,6 +4785,10 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 								classdump_objc (core, c);
 							} else if (is_javaish (bf) || mode == 'J') {
 								classdump_java (core, c);
+							} else if (is_dart (bf)) {
+								classdump_dart (core, c);
+							} else if (is_cil (bf)) {
+								classdump_cil (core, c);
 							} else if (is_swift (bf) || mode == 'S') {
 								classdump_swift (core, c);
 							} else {
@@ -4300,43 +4801,34 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 				}
 			}
 		} else if (IS_MODE_RAD (mode)) {
-			char *n = r_name_filter_shell (name);
-			r_cons_printf (core->cons, "'f class.%s = 0x%" PFMT64x "\n", n, at_min);
+			char *cn = r_str_sanitize_r2 (cname);
+			if (!cn) {
+				free (name);
+				continue;
+			}
+			r_cons_printf (core->cons, "'f class.%s = 0x%" PFMT64x "\n", name, at_min);
 			if (c->super) {
-				const char *cn = cname;
 				RListIter *iter;
 				RBinName *bn;
 				r_list_foreach (c->super, iter, bn) {
 					char *fsk = strdup (r_bin_name_tostring2 (bn, pref));
-					r_name_filter (fsk, -1);
-					r_cons_printf (core->cons, "'f super.%s.%s = %d\n", cn, fsk, c->index);
+					r_flag_name_filter (core->flags, fsk);
+					r_cons_printf (core->cons, "'f super.%s.%s = %d\n", name, fsk, c->index);
 					free (fsk);
 				}
 			}
 			if (!names_only) {
 				R_VEC_FOREACH (&c->methods, sym) {
-				char *mflags = r_bin_attr_tostring (sym->attr, false);
+				char *mflags = r_bin_attr_tostring (sym->attr.flags, false);
 				r_str_replace_char (mflags, ' ', '.');
-				const char *n = cname; //  r_name_filter_shell (cname);
-				char *sn = r_bin_name_tostring (sym->name); // r_name_filter_shell (sym->name); // symbol contains classname
+				const char *sn = r_bin_name_tostring (sym->name);
 				const char *predot = R_STR_ISNOTEMPTY (mflags)? ".": "";
 				ut64 maddr = compute_addr (core->bin, sym->paddr, sym->vaddr, va);
-				char *cmd = r_str_newf ("'f method.%s%s%s.%s = 0x%" PFMT64x "\n", n, predot, mflags, sn, maddr);
-				// free (n);
-				// free (sn);
-				if (cmd) {
-					// use namefilter thing to create the right flag
-					r_str_replace_char (cmd, ' ', '_');
-					if (strlen (cmd) > 2) {
-						cmd[2] = ' ';
-					}
-					char *eq = (char *)r_str_rchr (cmd, NULL, '=');
-					if (eq && eq != cmd) {
-						eq[-1] = eq[1] = ' ';
-					}
-					r_str_replace_char (cmd, '\n', 0);
-					r_cons_printf (core->cons, "%s\n", cmd);
-					free (cmd);
+				char *flagname = r_str_newf ("method.%s%s%s.%s", cname, predot, mflags, sn);
+				if (flagname) {
+					r_flag_name_filter (core->flags, flagname);
+					r_cons_printf (core->cons, "'f %s = 0x%" PFMT64x "\n", flagname, maddr);
+					free (flagname);
 				}
 				R_FREE (mflags);
 				}
@@ -4346,7 +4838,7 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 				const char *kind = r_bin_field_kindstr (f);
 				const char *fname = r_bin_name_tostring2 (f->name, pref);
 				char *fn = r_str_newf ("field.%s.%s.%s", cname, kind, fname);
-				r_name_filter (fn, -1);
+				r_flag_name_filter (core->flags, fn);
 				ut64 at = compute_addr (core->bin, f->paddr, f->vaddr, va); //  sym->vaddr + (f->vaddr &  0xffff);
 				r_cons_printf (core->cons, "'f %s = 0x%08" PFMT64x "\n", fn, at);
 				free (fn);
@@ -4355,7 +4847,7 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 
 			// C struct
 			if (!names_only) {
-				r_cons_printf (core->cons, "'td struct %s {", cname);
+				r_cons_printf (core->cons, "'td struct %s {", cn);
 				if (RVecRBinField_empty (&c->fields)) {
 					// XXX workaround because we cant register empty structs yet
 					// XXX https://github.com/radareorg/radare2/issues/16342
@@ -4366,31 +4858,48 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 						const char *tn = f->type? r_bin_name_tostring (f->type): NULL;
 						char *n = objc_name_toc (fn);
 						char *t = objc_type_toc (tn);
+						if (!n) {
+							free (t);
+							continue;
+						}
 						if (R_STR_ISEMPTY (t)) {
 							free (t);
 							t = strdup ("void* ");
 						}
-						r_cons_printf (core->cons, " %s %s;", t, n);
+						if (t) {
+							r_str_sanitize (t);
+							r_str_sanitize (n);
+							r_cons_printf (core->cons, " %s %s;", t, n);
+						}
 						free (t);
 						free (n);
 					}
 				}
 				r_cons_printf (core->cons, "};\n");
 			}
-			free (n);
+			free (cn);
 		} else if (IS_MODE_JSON (mode)) {
 			pj_o (pj);
 			pj_ks (pj, "classname", cname);
 			if (rname && rname != cname && strcmp (cname, rname)) {
 				pj_ks (pj, "rawclassname", rname);
 			}
-			if (c->instance_size > 0) {
-				pj_kN (pj, "instance_size", c->instance_size);
+			if (c->attr.size > 0) {
+				pj_kN (pj, "instance_size", c->attr.size);
 			}
 			pj_kn (pj, "addr", c->addr);
-			const char *lang = r_bin_lang_tostring (c->lang);
+			const char *lang = r_bin_lang_tostring (c->attr.lang);
 			if (lang && *lang != '?') {
 				pj_ks (pj, "lang", lang);
+			}
+			if (R_STR_ISNOTEMPTY (c->attr.ns)) {
+				pj_ks (pj, "ns", c->attr.ns);
+			}
+			if (c->attr.flags) {
+				char *cflags = r_core_bin_attr_tostring (core, c->attr.flags, mode);
+				pj_k (pj, "attr");
+				pj_j (pj, cflags);
+				free (cflags);
 			}
 			pj_ki (pj, "index", c->index);
 			if (c->super) {
@@ -4449,8 +4958,8 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 							free (s);
 #endif
 					}
-					if (sym->attr) {
-						char *mflags = r_core_bin_attr_tostring (core, sym->attr, mode);
+					if (sym->attr.flags) {
+						char *mflags = r_core_bin_attr_tostring (core, sym->attr.flags, mode);
 						pj_k (pj, "flags");
 						pj_j (pj, mflags);
 						free (mflags);
@@ -4458,7 +4967,7 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 					if (rname) {
 						pj_ks (pj, "rawname", rname);
 					}
-					const char *lang = r_bin_lang_tostring (sym->lang);
+					const char *lang = r_bin_lang_tostring (sym->attr.lang);
 					if (lang && *lang != '?') {
 						pj_ks (pj, "lang", lang);
 					}
@@ -4477,11 +4986,22 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 					if (R_STR_ISNOTEMPTY (type)) {
 						pj_ks (pj, "type", type);
 					}
-					if (f->attr) {
-						char *mflags = r_core_bin_attr_tostring (core, f->attr, mode);
+					const char *lang = r_bin_lang_tostring (f->attr.lang);
+					if (lang && *lang != '?') {
+						pj_ks (pj, "lang", lang);
+					}
+					const ut64 attr = f->attr.flags & ~R_BIN_ATTR_FIELD_OFFSET;
+					if (attr) {
+						char *mflags = r_core_bin_attr_tostring (core, attr, mode);
 						pj_k (pj, "attr");
 						pj_j (pj, mflags);
 						free (mflags);
+					}
+					if (f->attr.offset || (f->attr.flags & R_BIN_ATTR_FIELD_OFFSET)) {
+						pj_kn (pj, "offset", f->attr.offset);
+					}
+					if (f->attr.size > 0) {
+						pj_ki (pj, "size", f->attr.size);
 					}
 					ut64 faddr = compute_addr (core->bin, f->paddr, f->vaddr, va);
 					pj_kN (pj, "addr", faddr);
@@ -4492,7 +5012,7 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 			pj_end (pj);
 		} else {
 			int m = 0;
-			const char *cl = r_bin_lang_tostring (c->lang);
+			const char *cl = r_bin_lang_tostring (c->attr.lang);
 			r_cons_printf (core->cons, "0x%08" PFMT64x " [0x%08" PFMT64x " - 0x%08" PFMT64x "] %6" PFMT64d " %s class %d %s",
 				c->addr, at_min, at_max, (at_max - at_min), cl, c->index, cname);
 			if (r_list_empty (c->super)) {
@@ -4511,8 +5031,8 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 			}
 			if (!names_only) {
 				R_VEC_FOREACH (&c->methods, sym) {
-				char *mflags = r_core_bin_attr_tostring (core, sym->attr, mode);
-				const char *ls = r_bin_lang_tostring (sym->lang);
+				char *mflags = r_core_bin_attr_tostring (core, sym->attr.flags, mode);
+				const char *ls = r_bin_lang_tostring (sym->attr.lang);
 				const char *sname = r_bin_name_tostring2 (sym->name, pref);
 				ut64 maddr = compute_addr (core->bin, sym->paddr, sym->vaddr, va);
 				r_cons_printf (core->cons, "0x%08" PFMT64x " %s %8s %3d %s %s\n",
@@ -4522,10 +5042,10 @@ static bool bin_classes(RCore *core, PJ *pj, int mode) {
 				}
 			}
 			m = 0;
-			const char *ls = r_bin_lang_tostring (c->lang);
+			const char *ls = r_bin_lang_tostring (c->attr.lang);
 			if (!names_only) {
 				R_VEC_FOREACH (&c->fields, f) {
-				char *mflags = r_core_bin_attr_tostring (core, f->attr, mode);
+				char *mflags = r_core_bin_attr_tostring (core, f->attr.flags, mode);
 				const char *ks = r_bin_field_kindstr (f);
 				ut64 faddr = compute_addr (core->bin, f->paddr, f->vaddr, va);
 				r_cons_printf (core->cons, "0x%08" PFMT64x " %s %8s %3d %s %s\n",
@@ -4575,15 +5095,9 @@ static bool bin_libs(RCore *core, PJ *pj, int mode) {
 			// Nothing to set.
 			// TODO: load libraries with iomaps?
 		} else if (IS_MODE_RAD (mode)) {
-			if (is_safe_r2_script_arg (lib)) {
-				r_cons_printf (core->cons, "'CCa entry0 %s\n", lib);
-			} else {
-				char *b64 = sdb_encode ((const ut8 *)lib, -1);
-				if (b64) {
-					r_cons_printf (core->cons, "'CCa entry0 base64:%s\n", b64);
-					free (b64);
-				}
-			}
+			char *arg = r_str_r2arg (lib);
+			r_cons_printf (core->cons, "'CCa entry0 %s\n", arg);
+			free (arg);
 		} else if (IS_MODE_JSON (mode)) {
 			pj_s (pj, lib);
 		} else {
@@ -4895,6 +5409,7 @@ static void bin_elf_versioninfo(RCore *core, PJ *pj, int mode) {
 	do {
 		char *verneed_path = r_str_newf (format, "verneed", num_verneed++);
 		if (! (sdb = sdb_ns_path (core->sdb, verneed_path, 0))) {
+			free (verneed_path);
 			break;
 		}
 		const char *const section_name = sdb_const_get (sdb, "section_name", 0);
@@ -5173,6 +5688,10 @@ static void bin_mdmp_versioninfo(RCore *core, PJ *pj, int mode) {
 }
 
 static bool bin_versioninfo(RCore *core, PJ *pj, int mode) {
+	if (IS_MODE_RAD (mode)) {
+		// no r2 commands can import this information
+		return true;
+	}
 	if (IS_MODE_JSON (mode)) {
 		pj_a (pj);
 	}
@@ -5285,9 +5804,9 @@ R_API bool r_core_bin_info(RCore *core, ut64 action, PJ *pj, int mode, int va, R
 		}
 	}
 	if ((action & R_CORE_BIN_ACC_RAW_STRINGS)) {
-		ret &= bin_raw_strings (core, pj, mode, va, 0, 0);
+		ret &= bin_raw_strings (core, pj, mode, va, 0, 0, 0);
 	} else if ((action & R_CORE_BIN_ACC_STRINGS)) {
-		ret &= bin_strings (core, pj, mode, va, 0, 0);
+		ret &= bin_strings (core, pj, mode, va, 0, 0, 0);
 	}
 	if ((action & R_CORE_BIN_ACC_INFO)) {
 		ret &= bin_info (core, pj, mode, loadaddr);
@@ -5340,7 +5859,7 @@ R_API bool r_core_bin_info(RCore *core, ut64 action, PJ *pj, int mode, int va, R
 		ret &= bin_classes (core, pj, mode);
 	}
 	if ((action & R_CORE_BIN_ACC_TRYCATCH)) {
-		ret &= bin_trycatch (core, pj, mode);
+		ret &= bin_trycatch (core, pj, mode, at);
 	}
 	if ((action & R_CORE_BIN_ACC_SIZE)) {
 		ret &= bin_size (core, pj, mode);
@@ -5403,16 +5922,12 @@ R_API bool r_core_bin_set_arch_bits(RCore *core, const char *name, const char *_
 		free (arch);
 		arch = strdup (R_SYS_ARCH);
 	}
-	/* Find a file with the requested name/arch/bits */
-	RBinFile *binfile = r_bin_file_find_by_arch_bits (core->bin, arch, bits);
-	if (!binfile) {
-		free (arch);
-		return false;
-	}
+	RBinFile *previous = r_bin_cur (core->bin);
 	if (!r_bin_use_arch (core->bin, arch, bits, name)) {
 		free (arch);
 		return false;
 	}
+	RBinFile *binfile = r_bin_cur (core->bin);
 	R_FREE (arch);
 	// how bin.xtr plugins can inform
 	// if the binbuffer is bigger than the io allocated space, that means that rbin have
@@ -5430,7 +5945,7 @@ R_API bool r_core_bin_set_arch_bits(RCore *core, const char *name, const char *_
 	}
 	// set env if the binfile changed, we are dealing with xtr, or xtr_data
 	// is present (e.g. native fat Mach-O without xtr plugin)
-	if (curfile != binfile || binfile->curxtr || !r_list_empty (binfile->xtr_data)) {
+	if (previous != binfile || binfile->curxtr || !r_list_empty (binfile->xtr_data)) {
 		r_core_bin_set_cur (core, binfile);
 		return r_core_bin_set_env (core, binfile);
 	}
@@ -5521,9 +6036,9 @@ static bool r_core_bin_file_print(RCore *core, RBinFile *bf, PJ *pj, int mode) {
 	switch (mode) {
 	case '*':
 		{
-			char *n = r_name_filter_shell (name);
-			r_cons_printf (core->cons, "oba 0x%08" PFMT64x " %s # %d\n", bf->bo->boffset, n, bf->id);
-			free (n);
+			char *arg = r_str_r2arg (r_str_get (name));
+			r_cons_printf (core->cons, "oba 0x%08" PFMT64x " %s # %d\n", bf->bo->boffset, arg, bf->id);
+			free (arg);
 			break;
 		}
 	case 'q':

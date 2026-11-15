@@ -23,7 +23,7 @@ static RCoreHelpMessage help_msg_t = {
 	"tl", "[?]", "show/Link type to an address",
 	"tn", "[?] [-][addr]", "manage noreturn function attributes and marks",
 	"to", "[?] <path>", "load types from C header file",
-	"tp", "[?]  <type> [addr|varname]", "cast data at <address> to <type> and print it (XXX: type can contain spaces)",
+	"tp", "[?]  <type> [addr|varname]", "cast addr data to type (may have spaces)",
 	"ts", "[?]", "print loaded struct types",
 	"tt", "[?]", "list all loaded typedefs",
 	"tu", "[?]", "print loaded union types",
@@ -70,7 +70,7 @@ static RCoreHelpMessage help_msg_tf = {
 	"tf", "", "list all function definitions loaded",
 	"tf", " <name>", "show function signature",
 	"tf-", "<name>", "delete function type (supports glob with *)",
-	"tfc", " [name]", "list all/given function signatures in C output format with newlines",
+	"tfc", " [name]", "list all/given function signatures in C format with newlines",
 	"tfcj", " <name>", "same as above but in JSON",
 	"tfe", " <name>", "edit function signature with cfg.editor",
 	"tfj", "", "list all function definitions in JSON",
@@ -92,9 +92,9 @@ static RCoreHelpMessage help_msg_to = {
 
 static RCoreHelpMessage help_msg_tp = {
 	"Usage: tp[vx]", " <type> [...]", "Print type",
-	"tp", "  <type> [addr|varname]", "cast data at <address> to <type> and print it (XXX: type can contain spaces)",
+	"tp", "  <type> [addr|varname]", "cast addr data to type (may have spaces)",
 	"tpv", " <type> [@addr]", "show offset formatted for given type",
-	"tpx", " <type> <hexpairs>", "show value for type with specified byte sequence (XXX: type can contain spaces)",
+	"tpx", " <type> <hexpairs>", "type value for byte sequence (may have spaces)",
 	NULL
 };
 
@@ -344,6 +344,16 @@ static void cmd_afcl(RCore *core, const char *input) {
 			char *ccexpr = r_anal_cc_get (core->anal, cc);
 			r_cons_printf (core->cons, "tcc %s\n", ccexpr);
 			free (ccexpr);
+			// tcc redefines the convention, which clears its slots, and the
+			// signature cannot spell a floating return. Restoring the keys
+			// here is what makes the export a round trip.
+			int i;
+			for (i = 0; i < R_ANAL_CC_MAXARG; i++) {
+				const char *fpret = r_anal_cc_fpret (core->anal, cc, i);
+				if (fpret) {
+					r_cons_printf (core->cons, "k anal/cc/cc.%s.fpret%d=%s\n", cc, i, fpret);
+				}
+			}
 		} else {
 			r_cons_println (core->cons, cc);
 		}
@@ -376,7 +386,7 @@ static void cmd_tcc(RCore *core, const char *input) {
 			if (input[2] == '?') {
 				r_cons_cmd_help_match (core->cons, help_msg_tcc, "tcc-*", 0, true);
 			} else {
-				sdb_reset (core->anal->sdb_cc);
+				r_anal_cc_reset (core->anal);
 			}
 		} else if (input[1] == '?') {
 			r_cons_cmd_help_match (core->cons, help_msg_tcc, "tcc-", 0, false);
@@ -418,67 +428,57 @@ static void cmd_tcc(RCore *core, const char *input) {
 	}
 }
 
+// byte width of a type, falling back for the sizeless ones the sdb cannot resolve
+static ut32 type_bytesize(RAnal *anal, const char *type, ut32 fallback) {
+	const ut32 size = r_anal_type_bitsize (anal, type) / 8;
+	return size? size: fallback;
+}
+
 static void add_type_fields_to_json(RCore *core, PJ *pj, const char *struct_name, const char *type_name) {
-	const bool is_union = !strcmp (type_name, "union");
-	// Get struct members list
 	const char *value = sdb_const_getf (core->anal->sdb_types, NULL, "%s.%s", type_name, struct_name);
 	char *members = value? strdup (value): NULL;
 	if (!members) {
 		return;
 	}
-
 	pj_k (pj, "fields");
 	pj_a (pj);
-
-	ut32 current_offset = 0;
 	int i, nargs = r_str_split (members, ',');
 	for (i = 0; i < nargs; i++) {
 		const char *member_name = r_str_word_get0 (members, i);
-		if (!member_name || R_STR_ISEMPTY (member_name)) {
+		if (R_STR_ISEMPTY (member_name)) {
 			continue;
 		}
-		value = sdb_const_getf (core->anal->sdb_types, NULL, "%s.%s.%s", type_name, struct_name, member_name);
-		char *member_details = value? strdup (value): NULL;
-		if (!member_details) {
+		char *key = r_str_newf ("%s.%s.%s", type_name, struct_name, member_name);
+		ut64 offset = 0;
+		int count = 0;
+		char *type = r_type_get_member (core->anal->sdb_types, key, &offset, &count);
+		free (key);
+		if (!type) {
 			continue;
 		}
-		int details_len = r_str_split (member_details, ',');
-		if (details_len >= 3) {
-			const char *type = r_str_word_get0 (member_details, 0);
-			const char *arr_size_str = r_str_word_get0 (member_details, 2);
-			ut32 arr_size = r_num_get (NULL, arr_size_str);
-			arr_size = arr_size ? arr_size : 1;
-			ut32 type_size;
-			if (strchr (type, '*')) {
-				type_size = core->anal->config->bits / 8;
-			} else {
-				ut64 type_bits = r_type_get_bitsize (core->anal->sdb_types, type);
-				type_size = type_bits / 8;
-				if (type_size == 0) {
-					type_size = 1;
-				}
-			}
-			ut32 size = type_size * arr_size;
-			pj_o (pj);
-			pj_ks (pj, "name", member_name);
-			pj_ks (pj, "type", type);
-			pj_ki (pj, "offset", current_offset);
-			pj_ki (pj, "size", size);
-			if (!is_union) {
-				current_offset += size;
-			}
-			if (arr_size > 1) {
-				pj_ki (pj, "array_size", arr_size);
-			}
-			pj_end (pj);
+		const ut64 array_size = count > 0? count: 1;
+		ut64 size;
+		if (r_mul_overflow ((ut64)type_bytesize (core->anal, type, 1), array_size, &size)) {
+			free (type);
+			continue;
 		}
-		free (member_details);
+		pj_o (pj);
+		pj_ks (pj, "name", member_name);
+		pj_ks (pj, "type", type);
+		pj_kn (pj, "offset", offset);
+		pj_kn (pj, "size", size);
+		if (array_size > 1) {
+			pj_kn (pj, "array_size", array_size);
+		}
+		pj_end (pj);
+		free (type);
 	}
 	pj_end (pj);
 	free (members);
 }
 
 static void showFormat(RCore *core, const char *name, int mode) {
+	r_core_return_code (core, R_CMD_RC_SUCCESS);
 	const char *isenum = sdb_const_get (core->anal->sdb_types, name, 0);
 	if (isenum && !strcmp (isenum, "enum")) {
 		R_LOG_INFO ("Type is an enum");
@@ -502,10 +502,13 @@ static void showFormat(RCore *core, const char *name, int mode) {
 				pj_free (pj);
 			} else {
 				if (R_STR_ISNOTEMPTY (fmt)) {
-					if (mode) {
-						r_cons_printf (core->cons, "pf.%s %s\n", name, fmt);
+					if (strpbrk (fmt, "\r\n") || (mode && strpbrk (name, "\r\n"))) {
+						R_LOG_ERROR ("Cannot export a multiline type format");
+						r_core_return_code (core, R_CMD_RC_FAILURE);
+					} else if (mode) {
+						r_cons_printf (core->cons, "'pf.%s %s\n", name, fmt);
 					} else {
-						r_cons_printf (core->cons, "pf %s\n", fmt);
+						r_cons_printf (core->cons, "'pf %s\n", fmt);
 					}
 				} else {
 					// This happens when the type hasnt been fully removed
@@ -515,6 +518,7 @@ static void showFormat(RCore *core, const char *name, int mode) {
 			free (fmt);
 		} else {
 			R_LOG_ERROR ("Cannot find '%s' type", name);
+			r_core_return_code (core, R_CMD_RC_FAILURE);
 		}
 	}
 }
@@ -666,16 +670,34 @@ static void cmd_type_noreturn(RCore *core, const char *input) {
 		break;
 	case '*':
 	case 'r': // "tn*"
-		r_anal_noreturn_list (core->anal, 1);
-		break;
 	case 0: // "tn"
-		r_anal_noreturn_list (core->anal, 0);
+		{
+			char *s = r_anal_noreturn_list (core->anal, *input);
+			r_cons_print (core->cons, s);
+			free (s);
+		}
 		break;
 	default:
 	case '?':
 		r_cons_cmd_help (core->cons, help_msg_tn);
 		break;
 	}
+}
+
+static bool save_parsed_type_result(RCore *core, char *out, char *errmsg) {
+	const bool success = out != NULL;
+	if (out) {
+		r_anal_save_parsed_type (core->anal, out);
+		free (out);
+	}
+	if (errmsg) {
+		R_LOG_ERROR ("%s", errmsg);
+		free (errmsg);
+	} else if (!success) {
+		R_LOG_ERROR ("Cannot parse C type declarations");
+	}
+	r_core_return_code (core, success? R_CMD_RC_SUCCESS: R_CMD_RC_FAILURE);
+	return success;
 }
 
 static void cmd_type_edit(RCore *core, const char *typename, const char *c_cmd) {
@@ -695,17 +717,12 @@ static void cmd_type_edit(RCore *core, const char *typename, const char *c_cmd) 
 		char *str_trimmed = strdup (str);
 		r_str_trim (str_trimmed);
 		if (strcmp (tmp, str_trimmed)) {
-			r_core_callf (core, "t- %s", typename);
 			char *errmsg = NULL;
 			char *out = r_anal_cparse (core->anal, tmp, &errmsg);
 			if (out) {
-				r_anal_save_parsed_type (core->anal, out);
-				free (out);
+				r_core_callf (core, "t- %s", typename);
 			}
-			if (errmsg) {
-				R_LOG_ERROR ("%s", errmsg);
-				free (errmsg);
-			}
+			save_parsed_type_result (core, out, errmsg);
 		}
 		free (str_trimmed);
 		free (tmp);
@@ -736,7 +753,7 @@ static bool stdifenum(void *p, const char *k, const char *v) {
 }
 
 static bool stdifany(void *p, const char *k, const char *v) {
-	return !strcmp (v, "struct") || !strcmp (v, "union") || !strcmp (v, "enum") || !strcmp (v, "type") || !strcmp (v, "typedef");
+	return R_STR_CMP_ANY (v, "struct", "union", "enum", "type", "typedef");
 }
 
 static void types_remove_glob(RCore *core, SdbForeachCallback filter, const char *arg) {
@@ -800,11 +817,11 @@ static int print_struct_union_list_json(RCore *core, Sdb *TDB, SdbForeachCallbac
 		if (fmt) {
 			r_str_trim (fmt);
 			pj_ks (pj, "format", fmt);
-			const char *typeinfo = sdb_const_get (TDB, k, 0);
-			if (typeinfo && (!strcmp (typeinfo, "struct") || !strcmp (typeinfo, "union"))) {
-				add_type_fields_to_json (core, pj, k, typeinfo);
-			}
 			free (fmt);
+		}
+		const char *typeinfo = sdb_const_get (TDB, k, 0);
+		if (typeinfo && (!strcmp (typeinfo, "struct") || !strcmp (typeinfo, "union"))) {
+			add_type_fields_to_json (core, pj, k, typeinfo);
 		}
 		pj_end (pj);
 	}
@@ -816,14 +833,14 @@ static int print_struct_union_list_json(RCore *core, Sdb *TDB, SdbForeachCallbac
 	return 1;
 }
 
-static ut64 struct_type_size(Sdb *TDB, const char *name, const char *kind) {
+static ut64 struct_type_size(RAnal *anal, const char *name, const char *kind) {
 	if (!strcmp (kind, "typedef")) {
-		const char *type = sdb_const_getf (TDB, NULL, "typedef.%s", name);
+		const char *type = sdb_const_getf (anal->sdb_types, NULL, "typedef.%s", name);
 		if (R_STR_ISNOTEMPTY (type)) {
-			return r_type_get_bitsize (TDB, type) / 8;
+			return r_anal_type_bitsize (anal, type) / 8;
 		}
 	}
-	return r_type_get_bitsize (TDB, name) / 8;
+	return r_anal_type_bitsize (anal, name) / 8;
 }
 
 static void print_structs_by_size(RCore *core, Sdb *TDB, ut64 size) {
@@ -839,7 +856,7 @@ static void print_structs_by_size(RCore *core, Sdb *TDB, ut64 size) {
 		if (R_STR_ISEMPTY (name) || !kind) {
 			continue;
 		}
-		if (struct_type_size (TDB, name, kind) == size) {
+		if (struct_type_size (core->anal, name, kind) == size) {
 			r_cons_println (core->cons, name);
 		}
 	}
@@ -1029,7 +1046,7 @@ static RList *collect_type_xrefs(RCore *core, const char *type_name) {
 	return xrefs;
 }
 
-static RList *collect_field_xrefs(RCore *core, const char *type_name, const char *field_name, ut32 field_offset) {
+static RList *collect_field_xrefs(RCore *core, const char *type_name, const char *field_name, ut64 field_offset) {
 	RList *xrefs = r_list_newf (type_xref_free);
 	if (!xrefs) {
 		return NULL;
@@ -1115,7 +1132,7 @@ static void append_xrefs_to_strbuf(RCore *core, RStrBuf *sb, RList *xrefs, bool 
 	}
 }
 
-static void print_struct_union_with_offsets(RCore *core, Sdb *TDB, SdbForeachCallback filter, const char *arg, bool is_union) {
+static void print_struct_union_with_offsets(RCore *core, Sdb *TDB, SdbForeachCallback filter, const char *arg) {
 	char *name = NULL;
 	SdbKv *kv;
 	SdbListIter *iter;
@@ -1159,7 +1176,6 @@ static void print_struct_union_with_offsets(RCore *core, Sdb *TDB, SdbForeachCal
 		}
 		r_strbuf_appendf (sb, "%s0x%08x%s %s %s%s%s {\n", color_addr, 0, color_reset, sdbkv_value (kv), color_name, name, color_reset);
 		char *p, *var = r_str_newf ("%s.%s", sdbkv_value (kv), name);
-		ut32 current_offset = 0;
 		for (n = 0; (p = sdb_array_get (TDB, var, n, NULL)); n++) {
 			char *var2 = r_str_newf ("%s.%s", var, p);
 			if (var2) {
@@ -1167,19 +1183,7 @@ static void print_struct_union_with_offsets(RCore *core, Sdb *TDB, SdbForeachCal
 				int arrnum = 0;
 				char *val = r_type_get_member (TDB, var2, &moff, &arrnum);
 				if (val) {
-					ut32 type_size;
-					if (strchr (val, '*')) {
-						type_size = core->anal->config->bits / 8;
-					} else {
-						ut64 type_bits = r_type_get_bitsize (TDB, val);
-						type_size = type_bits / 8;
-						if (type_size == 0) {
-							type_size = 1;
-						}
-					}
-					ut32 arr_size = arrnum ? arrnum : 1;
-					ut32 size = type_size * arr_size;
-					r_strbuf_appendf (sb, "%s0x%08x%s   %s%s%s", color_addr, current_offset, color_reset, color_type, val, color_reset);
+					r_strbuf_appendf (sb, "%s0x%08"PFMT64x"%s   %s%s%s", color_addr, moff, color_reset, color_type, val, color_reset);
 					if (p && p[0] != '\0') {
 						r_strbuf_appendf (sb, "%s%s%s%s", strstr (val, " *")? "": " ", color_name, p, color_reset);
 						if (arrnum) {
@@ -1187,14 +1191,11 @@ static void print_struct_union_with_offsets(RCore *core, Sdb *TDB, SdbForeachCal
 						}
 					}
 					if (show_xrefs) {
-						RList *field_xrefs = collect_field_xrefs (core, name, p, current_offset);
+						RList *field_xrefs = collect_field_xrefs (core, name, p, moff);
 						append_xrefs_to_strbuf (core, sb, field_xrefs, use_color);
 						r_list_free (field_xrefs);
 					}
 					r_strbuf_append (sb, ";\n");
-					if (!is_union) {
-						current_offset += size;
-					}
 					free (val);
 				}
 				free (var2);
@@ -1202,7 +1203,7 @@ static void print_struct_union_with_offsets(RCore *core, Sdb *TDB, SdbForeachCal
 			free (p);
 		}
 		free (var);
-		r_strbuf_appendf (sb, "%s0x%08x%s };\n", color_addr, current_offset, color_reset);
+		r_strbuf_appendf (sb, "%s0x%08"PFMT64x"%s };\n", color_addr, r_anal_type_bitsize (core->anal, name) / 8, color_reset);
 		if (match) {
 			break;
 		}
@@ -1375,6 +1376,13 @@ static RList *collect_func_xrefs(RCore *core, const char *func_name) {
 	return xrefs;
 }
 
+// the row under the key the caller read the count from, split once
+static char *func_arg_at(Sdb *tdb, const char *func_name, int i, const char **name) {
+	const char *row = sdb_const_getf (tdb, NULL, "func.%s.arg.%d", func_name, i);
+	*name = NULL;
+	return row? r_type_func_arg_split (row, name): NULL;
+}
+
 static void print_func_with_offsets(RCore *core, Sdb *TDB, const char *arg) {
 	SdbKv *kv;
 	SdbListIter *iter;
@@ -1447,14 +1455,10 @@ static void print_func_with_offsets(RCore *core, Sdb *TDB, const char *arg) {
 		int max_cc_args = cc ? r_anal_cc_max_arg (core->anal, cc) : 0;
 		ut32 current_offset = 0;
 		for (i = 0; i < args; i++) {
-			const char *value = sdb_const_getf (TDB, NULL, "func.%s.arg.%d", name, i);
-			char *type = value? strdup (value): NULL;
+			const char *argname;
+			char *type = func_arg_at (TDB, name, i, &argname);
 			if (!type) {
 				continue;
-			}
-			char *argname = strchr (type, ',');
-			if (argname) {
-				*argname++ = 0;
 			}
 
 			const char *arg_loc = NULL;
@@ -1466,22 +1470,14 @@ static void print_func_with_offsets(RCore *core, Sdb *TDB, const char *arg) {
 			}
 
 			ut32 type_size;
-			if (!strcmp (type, "...")) {
-				r_strbuf_appendf (sb, "%s0x%08x%s   %s%s%s%s // %s%s\n",
+			if (r_type_arg_is_vararg (type, argname)) {
+				r_strbuf_appendf (sb, "%s0x%08x%s   %s...%s%s // %s%s\n",
 					color_addr, current_offset, color_reset,
-					color_type, type, color_reset,
+					color_type, color_reset,
 					color_comment, "varargs", color_reset);
 				type_size = 0;
 			} else {
-				if (strchr (type, '*')) {
-					type_size = core->anal->config->bits / 8;
-				} else {
-					ut64 type_bits = r_type_get_bitsize (TDB, type);
-					type_size = type_bits / 8;
-					if (type_size == 0) {
-						type_size = core->anal->config->bits / 8;
-					}
-				}
+				type_size = type_bytesize (core->anal, type, core->anal->config->bits / 8);
 				r_strbuf_appendf (sb, "%s0x%08x%s   %s%s%s %s%s%s%s // %s%s\n",
 					color_addr, current_offset, color_reset,
 					color_type, type, color_reset,
@@ -1518,9 +1514,9 @@ static void print_type_view(RCore *core, const char *arg) {
 		const char *type_kind = sdb_const_get (TDB, arg, 0);
 		if (type_kind) {
 			if (!strcmp (type_kind, "struct")) {
-				print_struct_union_with_offsets (core, TDB, stdifstruct, arg, false);
+				print_struct_union_with_offsets (core, TDB, stdifstruct, arg);
 			} else if (!strcmp (type_kind, "union")) {
-				print_struct_union_with_offsets (core, TDB, stdifunion, arg, true);
+				print_struct_union_with_offsets (core, TDB, stdifunion, arg);
 			} else if (!strcmp (type_kind, "enum")) {
 				print_enum_with_offsets (core, TDB, arg);
 			} else if (!strcmp (type_kind, "type")) {
@@ -1539,8 +1535,8 @@ static void print_type_view(RCore *core, const char *arg) {
 			R_LOG_ERROR ("Type not found: %s", arg);
 		}
 	} else {
-		print_struct_union_with_offsets (core, TDB, stdifstruct, NULL, false);
-		print_struct_union_with_offsets (core, TDB, stdifunion, NULL, true);
+		print_struct_union_with_offsets (core, TDB, stdifstruct, NULL);
+		print_struct_union_with_offsets (core, TDB, stdifunion, NULL);
 		print_enum_with_offsets (core, TDB, NULL);
 		print_basic_type_with_offsets (core, TDB, NULL);
 		print_func_with_offsets (core, TDB, NULL);
@@ -1549,15 +1545,13 @@ static void print_type_view(RCore *core, const char *arg) {
 
 static void enum_members_to_json(PJ *pj, Sdb *TDB, const char *name) {
 	RList *list = r_type_get_enum (TDB, name);
-	if (!r_list_empty (list)) {
-		RListIter *iter;
-		RTypeEnum *member;
-		pj_o (pj);
-		r_list_foreach (list, iter, member) {
-			pj_kn (pj, member->name, r_num_math (NULL, member->val));
-		}
-		pj_end (pj);
+	RListIter *iter;
+	RTypeEnum *member;
+	pj_o (pj);
+	r_list_foreach (list, iter, member) {
+		pj_kn (pj, member->name, r_num_math (NULL, member->val));
 	}
+	pj_end (pj);
 	r_list_free (list);
 }
 
@@ -1684,9 +1678,15 @@ static void print_enum_in_c_format(RCore *core, Sdb *TDB, const char *arg, bool 
 	ls_free (l);
 }
 
+// print_keys callbacks always get a TypePrintCtx, pj is only set in json mode
+typedef struct {
+	RCore *core;
+	RCons *cons; // output of the running command, not necessarily core->cons
+	PJ *pj;
+} TypePrintCtx;
+
 static bool printkey_cb(void *user, const char *k, const char *v) {
-	RCore *core = (RCore *)user;
-	r_cons_println (core->cons, k);
+	r_cons_println (((TypePrintCtx *)user)->cons, k);
 	return true;
 }
 
@@ -1708,30 +1708,21 @@ static void printFunctionTypeC(RCore *core, const char *input) {
 
 	r_cons_printf (core->cons, "%s %s (", ret, name);
 	for (i = 0; i < args; i++) {
-		const char *value = sdb_const_getf (TDB, NULL, "func.%s.arg.%d", name, i);
-		char *type = value? strdup (value): NULL;
+		const char *argname;
+		char *type = func_arg_at (TDB, name, i, &argname);
 		if (!type) {
 			continue;
 		}
-		char *argname = strchr (type, ',');
-		if (argname) {
-			*argname++ = 0;
-		}
-		if (!strcmp (type, "...")) {
-			r_cons_printf (core->cons, "%s%s", (i == 0)? "": ", ", type);
+		if (r_type_arg_is_vararg (type, argname)) {
+			r_cons_printf (core->cons, "%s...", (i == 0)? "": ", ");
 		} else {
-			r_cons_printf (core->cons, "%s%s %s", (i == 0)? "": ", ", type, argname);
+			r_cons_printf (core->cons, "%s%s %s", (i == 0)? "": ", ", type, argname? argname: "(null)");
 		}
 		free (type);
 	}
 	r_cons_printf (core->cons, ");\n");
 	free (res);
 }
-
-typedef struct {
-	RCore *core;
-	PJ *pj;
-} TypePrintCtx;
 
 static void printFunctionTypeJson(TypePrintCtx *ctx, const char *input) {
 	RCore *core = ctx->core;
@@ -1767,13 +1758,9 @@ static void printFunctionTypeJson(TypePrintCtx *ctx, const char *input) {
 	pj_ka (pj, "args");
 	ut32 current_offset = 0;
 	for (i = 0; i < args; i++) {
-		const char *value = sdb_const_getf (tdb, NULL, "func.%s.arg.%d", name, i);
-		char *type = value? strdup (value): NULL;
+		const char *argname;
+		char *type = func_arg_at (tdb, name, i, &argname);
 		if (type) {
-			char *argname = strchr (type, ',');
-			if (argname) {
-				*argname++ = 0;
-			}
 			const char *arg_loc = NULL;
 			if (cc && i < max_cc_args) {
 				arg_loc = r_anal_cc_argloc (core->anal, cc, i, 0, args);
@@ -1782,20 +1769,13 @@ static void printFunctionTypeJson(TypePrintCtx *ctx, const char *input) {
 				arg_loc = "stack";
 			}
 			ut32 type_size = 0;
-			if (strcmp (type, "...")) {
-				if (strchr (type, '*')) {
-					type_size = core->anal->config->bits / 8;
-				} else {
-					ut64 type_bits = r_type_get_bitsize (tdb, type);
-					type_size = type_bits / 8;
-					if (type_size == 0) {
-						type_size = core->anal->config->bits / 8;
-					}
-				}
+			const bool vararg = r_type_arg_is_vararg (type, argname);
+			if (!vararg) {
+				type_size = type_bytesize (core->anal, type, core->anal->config->bits / 8);
 			}
 			pj_o (pj);
-			pj_ks (pj, "type", type);
-			if (strcmp (type, "...")) {
+			pj_ks (pj, "type", vararg? "...": type);
+			if (!vararg) {
 				pj_ks (pj, "name", argname ? argname : "(null)");
 				pj_kn (pj, "size", type_size);
 			}
@@ -1813,11 +1793,11 @@ static void printFunctionTypeJson(TypePrintCtx *ctx, const char *input) {
 
 static void printFunctionType(RCore *core, const char *input) {
 	PJ *pj = r_core_pj_new (core);
-	TypePrintCtx ctx = { .core = core, .pj = pj };
+	TypePrintCtx ctx = { .core = core, .cons = core->cons, .pj = pj };
 	printFunctionTypeJson (&ctx, input);
 	char *s = pj_drain (pj);
 	if (s) {
-		r_cons_printf (core->cons, "%s", s);
+		r_cons_printf (ctx.cons, "%s", s);
 		free (s);
 	}
 }
@@ -1844,44 +1824,55 @@ static bool stdiflink(void *p, const char *k, const char *v) {
 }
 
 static bool print_link_cb(void *p, const char *k, const char *v) {
-	RCore *core = (RCore *)p;
-	r_cons_printf (core->cons, "0x%s = %s\n", k + strlen ("link."), v);
+	r_cons_printf (((TypePrintCtx *)p)->cons, "0x%s = %s\n", k + strlen ("link."), v);
 	return true;
 }
 
 static bool print_link_json_cb(void *p, const char *k, const char *v) {
-	RCore *core = (RCore *)p;
-	r_cons_printf (core->cons, "{\"0x%s\":\"%s\"}", k + strlen ("link."), v);
+	PJ *pj = ((TypePrintCtx *)p)->pj;
+	char *addr = r_str_newf ("0x%s", k + strlen ("link."));
+	pj_o (pj);
+	pj_ks (pj, addr, v);
+	pj_end (pj);
+	free (addr);
 	return true;
 }
 
 static bool print_link_r_cb(void *p, const char *k, const char *v) {
-	RCore *core = (RCore *)p;
-	r_cons_printf (core->cons, "tl %s = 0x%s\n", v, k + strlen ("link."));
+	r_cons_printf (((TypePrintCtx *)p)->cons, "tl %s = 0x%s\n", v, k + strlen ("link."));
 	return true;
 }
 
 static bool print_link_readable_cb(void *p, const char *k, const char *v) {
-	RCore *core = (RCore *)p;
+	TypePrintCtx *ctx = (TypePrintCtx *)p;
+	RCore *core = ctx->core;
 	char *fmt = r_type_format (core->anal->sdb_types, v);
 	if (!fmt) {
 		R_LOG_ERROR ("Can't find type %s", v);
 		return 1;
 	}
-	r_cons_printf (core->cons, "(%s)\n", v);
+	r_cons_printf (ctx->cons, "(%s)\n", v);
 	ut64 at = (ut64)strtoull (k + strlen ("link."), NULL, 16);
 	r_core_callf_at (core, at, "pf %s", fmt);
 	return true;
 }
 
 static bool print_link_readable_json_cb(void *p, const char *k, const char *v) {
-	RCore *core = (RCore *)p;
+	TypePrintCtx *ctx = (TypePrintCtx *)p;
+	RCore *core = ctx->core;
 	char *fmt = r_type_format (core->anal->sdb_types, v);
 	if (fmt) {
-		r_cons_printf (core->cons, "{\"%s\":", v);
 		ut64 at = (ut64)strtoull (k + strlen ("link."), NULL, 16);
-		r_core_callf_at (core, at, "pfj %s", fmt);
-		r_cons_printf (core->cons, "}");
+		char *s = r_core_cmd_strf_at (core, at, "pfj %s", fmt);
+		if (s) {
+			r_str_trim (s);
+		}
+		pj_o (ctx->pj);
+		pj_k (ctx->pj, v);
+		pj_raw (ctx->pj, R_STR_ISNOTEMPTY (s)? s: "null");
+		pj_end (ctx->pj);
+		free (s);
+		free (fmt);
 	} else {
 		R_LOG_ERROR ("Can't find type %s", v);
 	}
@@ -1893,8 +1884,7 @@ static bool stdiftype(void *p, const char *k, const char *v) {
 }
 
 static bool print_typelist_r_cb(void *p, const char *k, const char *v) {
-	RCore *core = (RCore *)p;
-	r_cons_printf (core->cons, "'tk %s=%s\n", k, v);
+	r_cons_printf (((TypePrintCtx *)p)->cons, "'tk %s=%s\n", k, v);
 	return true;
 }
 
@@ -1929,7 +1919,7 @@ static void print_keys(RCore *core, SdbForeachCallback filter, SdbForeachCallbac
 	SdbKv *kv;
 
 	PJ *pj = NULL;
-	TypePrintCtx ctx = { .core = core, .pj = NULL };
+	TypePrintCtx ctx = { .core = core, .cons = core->cons };
 	if (json) {
 		pj = r_core_pj_new (core);
 		pj_o (pj);
@@ -1943,18 +1933,14 @@ static void print_keys(RCore *core, SdbForeachCallback filter, SdbForeachCallbac
 			continue;
 		}
 		if (v) {
-			if (json) {
-				printfn_cb (&ctx, k, v);
-			} else {
-				printfn_cb (core, k, v);
-			}
+			printfn_cb (&ctx, k, v);
 		}
 	}
 	if (pj) {
 		pj_end (pj);
 		pj_end (pj);
 		char *s = pj_drain (pj);
-		r_cons_println (core->cons, s);
+		r_cons_println (ctx.cons, s);
 		free (s);
 	}
 	ls_free (l);
@@ -1988,8 +1974,11 @@ static void set_offset_hint(RCore *core, RAnalOp *op, const char *type, ut64 lad
 	}
 }
 
+// same limit as R_ANAL_MAX_INCSTACK in libr/anal/fcn.c
+#define R_CORE_MAX_INCSTACK (1024 * 1024)
+
 R_API int r_core_get_stacksz(RCore *core, ut64 from, ut64 to) {
-	int stack = 0, maxstack = 0;
+	int stack = 0;
 	ut64 at = from;
 
 	if (from >= to) {
@@ -2004,16 +1993,13 @@ R_API int r_core_get_stacksz(RCore *core, ut64 from, ut64 to) {
 			r_anal_op_free (op);
 			continue;
 		}
-		if ((op->stackop == R_ANAL_STACK_INC) && R_ABS (op->stackptr) < 8096) {
+		if ((op->stackop == R_ANAL_STACK_INC) && R_ABS (op->stackptr) < R_CORE_MAX_INCSTACK) {
 			stack += op->stackptr;
-			if (stack > maxstack) {
-				maxstack = stack;
-			}
 		}
 		at += op->size;
 		r_anal_op_free (op);
 	}
-	return maxstack;
+	return stack;
 }
 
 static void set_retval(RCore *core, RReg *reg, ut64 at) {
@@ -2075,7 +2061,7 @@ R_API void r_core_link_stroff(RCore *core, RAnalFunction *fcn) {
 		return;
 	}
 	RAnalBlock *bb;
-	RListIter *it;
+	RAnalBlock **it;
 	RAnalOp aop = {0};
 	bool ioCache = r_config_get_b (core->config, "io.cache");
 	int stack_fd = -1;
@@ -2127,8 +2113,9 @@ R_API void r_core_link_stroff(RCore *core, RAnalFunction *fcn) {
 	ut64 oldoff = core->addr;
 	r_cons_break_push (core->cons, NULL, NULL);
 	// TODO: The algorithm can be more accurate if blocks are followed by their jmp/fail, not just by address
-	r_list_sort (fcn->bbs, bb_cmpaddr);
-	r_list_foreach (fcn->bbs, it, bb) {
+	r_anal_function_sort_blocks (fcn);
+	R_VEC_FOREACH (&fcn->bbs, it) {
+		bb = *it;
 		ut64 at = bb->addr;
 		ut64 to = bb->addr + bb->size;
 		r_reg_setv (reg, "PC", at);
@@ -2167,6 +2154,7 @@ R_API void r_core_link_stroff(RCore *core, RAnalFunction *fcn) {
 				if (src && src->reg) {
 					src_addr = r_reg_getv (reg, src->reg) + index;
 					src_imm = src->delta;
+					break;
 				}
 			}
 			RAnalValue *dst = RVecRArchValue_at (&aop.dsts, 0);
@@ -2323,10 +2311,10 @@ static int cmd_type(void *data, const char *input) {
 		case '.': // "tu."
 			if (input[2]) {
 				const char *typename = r_str_trim_head_ro (input + 2);
-				char *safe = r_str_sanitize_r2 (typename);
-				if (safe) {
-					r_core_cmdf (core, ".tu %s", safe);
-					free (safe);
+				if (r_str_is_r2safe (typename)) {
+					r_core_cmdf (core, ".tu %s", typename);
+				} else {
+					R_LOG_ERROR ("Invalid type name");
 				}
 			}
 			break;
@@ -2352,7 +2340,7 @@ static int cmd_type(void *data, const char *input) {
 			}
 			break;
 		case 'v': // "tuv"
-			print_struct_union_with_offsets (core, TDB, stdifunion, r_str_trim_head_ro (input + 2), true);
+			print_struct_union_with_offsets (core, TDB, stdifunion, r_str_trim_head_ro (input + 2));
 			break;
 		case ' ':
 			showFormat (core, r_str_trim_head_ro (input + 1), 0);
@@ -2458,10 +2446,10 @@ static int cmd_type(void *data, const char *input) {
 		case '.': // "ts."
 			if (input[2]) {
 				const char *typename = r_str_trim_head_ro (input + 2);
-				char *safe = r_str_sanitize_r2 (typename);
-				if (safe) {
-					r_core_cmdf (core, ".ts %s", safe);
-					free (safe);
+				if (r_str_is_r2safe (typename)) {
+					r_core_cmdf (core, ".ts %s", typename);
+				} else {
+					R_LOG_ERROR ("Invalid type name");
 				}
 			}
 			break;
@@ -2493,7 +2481,7 @@ static int cmd_type(void *data, const char *input) {
 			break;
 		case 's': // "tss"
 			if (input[2] == ' ') {
-				r_cons_printf (core->cons, "%" PFMT64u "\n", (r_type_get_bitsize (TDB, input + 3) / 8));
+				r_cons_printf (core->cons, "%" PFMT64u "\n", (r_anal_type_bitsize (core->anal, input + 3) / 8));
 			} else {
 				r_cons_cmd_help (core->cons, help_msg_ts);
 			}
@@ -2520,7 +2508,7 @@ static int cmd_type(void *data, const char *input) {
 			}
 			break;
 		case 'v': // "tsv"
-			print_struct_union_with_offsets (core, TDB, stdifstruct, r_str_trim_head_ro (input + 2), false);
+			print_struct_union_with_offsets (core, TDB, stdifstruct, r_str_trim_head_ro (input + 2));
 			break;
 		case '?': // "ts?"
 			r_cons_cmd_help (core->cons, help_msg_ts);
@@ -2535,7 +2523,7 @@ static int cmd_type(void *data, const char *input) {
 		if (r_str_startswith (input, "est")) {
 			return cmd_test (core, r_str_trim_head_ro (input + 3));
 		}
-		char *res = NULL, *temp = strchr (input, ' ');
+		char *res = NULL;
 		Sdb *TDB = core->anal->sdb_types;
 		if (input[1] == 'n') { // "ten"
 			char mode = 0;
@@ -2577,6 +2565,7 @@ static int cmd_type(void *data, const char *input) {
 			}
 			break;
 		}
+		const char *temp = strchr (input, ' ');
 		char *name = temp ? strdup (temp + 1): NULL;
 		char *member_name = name ? strchr (name, ' '): NULL;
 
@@ -2734,34 +2723,18 @@ static int cmd_type(void *data, const char *input) {
 					if (tmp) {
 						char *errmsg = NULL;
 						char *out = r_anal_cparse (core->anal, tmp, &errmsg);
-						if (out) {
-							// r_cons_print (core->cons, out);
-							r_anal_save_parsed_type (core->anal, out);
-							free (out);
-						}
-						if (errmsg) {
-							R_LOG_ERROR ("%s", errmsg);
-							free (errmsg);
-						}
+						save_parsed_type_result (core, out, errmsg);
 						free (tmp);
 					}
 				} else {
 					char *errmsg = NULL;
 					char *out = r_anal_cparse_file (core->anal, filename, dir, &errmsg);
-					if (out) {
-						// r_cons_print (core->cons, out);
-						r_anal_save_parsed_type (core->anal, out);
-						free (out);
-					}
-					if (errmsg) {
-						R_LOG_ERROR ("%s", errmsg);
-						free (errmsg);
-					}
+					save_parsed_type_result (core, out, errmsg);
 				}
 				free (homefile);
 			} else if (input[1] == 'u') {
 				// "tou" "touch"
-				char *arg = strchr (input, ' ');
+				const char *arg = strchr (input, ' ');
 				if (arg) {
 					r_file_touch (arg + 1);
 				} else {
@@ -2789,21 +2762,16 @@ static int cmd_type(void *data, const char *input) {
 					char *errmsg = NULL;
 					char *out = r_anal_cparse (core->anal, tmp, &errmsg);
 					if (out) {
-						// remove previous types and save new edited types
 						sdb_reset (TDB);
-						r_anal_save_parsed_type (core->anal, out);
-						free (out);
 					}
-					if (errmsg) {
-						R_LOG_ERROR ("%s", errmsg);
-						free (errmsg);
-					}
+					save_parsed_type_result (core, out, errmsg);
 					free (tmp);
 				}
 				free (str);
 			}
 		} else {
 			R_LOG_ERROR ("Sandbox: system call disabled");
+			r_core_return_code (core, R_CMD_RC_FAILURE);
 		}
 		break;
 	// td - parse string with cparse engine and load types from it
@@ -2825,15 +2793,8 @@ static int cmd_type(void *data, const char *input) {
 				char *errmsg = NULL;
 				char *out = r_anal_cparse (core->anal, tmp, &errmsg);
 				free (tmp);
-				if (out) {
-					r_anal_save_parsed_type (core->anal, out);
-					free (out);
-					free (errmsg);
+				if (save_parsed_type_result (core, out, errmsg)) {
 					break;
-				}
-				if (errmsg) {
-					R_LOG_ERROR ("%s", errmsg);
-					free (errmsg);
 				}
 				r_cons_any_key (core->cons, NULL);
 			}
@@ -2845,16 +2806,10 @@ static int cmd_type(void *data, const char *input) {
 			char *errmsg = NULL;
 			char *out = r_anal_cparse (core->anal, tmp, &errmsg);
 			free (tmp);
-			if (out) {
-				r_anal_save_parsed_type (core->anal, out);
-				free (out);
-			}
-			if (errmsg) {
-				R_LOG_ERROR ("%s", errmsg);
-				free (errmsg);
-			}
+			save_parsed_type_result (core, out, errmsg);
 		} else {
 			R_LOG_ERROR ("Invalid use of td. See td? for help");
+			r_core_return_code (core, R_CMD_RC_FAILURE);
 		}
 		break;
 	case 'v': // "tv"
@@ -2912,7 +2867,11 @@ static int cmd_type(void *data, const char *input) {
 			{
 				r_list_foreach (core->anal->fcns, iter, fcn) {
 					RList *uniq = r_anal_types_from_fcn (core->anal, fcn);
-					char *fname = r_str_sanitize_r2 (fcn->name);
+					char *fname = r_str_arg_escape (fcn->name);
+					if (!fname) {
+						r_list_free (uniq);
+						continue;
+					}
 					if (r_list_length (uniq)) {
 						r_cons_printf (core->cons, "'agn %s\n", fname);
 					}
@@ -2923,6 +2882,7 @@ static int cmd_type(void *data, const char *input) {
 						free (myType);
 					}
 					free (fname);
+					r_list_free (uniq);
 				}
 			}
 			break;
@@ -3006,7 +2966,7 @@ static int cmd_type(void *data, const char *input) {
 			r_str_trim (type);
 			char *tmp = sdb_get (TDB, type, 0);
 			if (R_STR_ISNOTEMPTY (tmp)) {
-				r_type_set_link (TDB, type, addr);
+				r_anal_types_set_link (core->anal, type, addr);
 				RList *fcns = r_anal_get_functions_in (core->anal, core->addr);
 				if (r_list_length (fcns) > 1) {
 					R_LOG_ERROR ("Multiple functions found in here");
@@ -3030,7 +2990,8 @@ static int cmd_type(void *data, const char *input) {
 			char *query = r_str_newf ("link.%08" PFMT64x, addr);
 			const char *link = sdb_const_get (TDB, query, 0);
 			if (link) {
-				print_link_readable_cb (core, query, link);
+				TypePrintCtx ctx = { .core = core, .cons = core->cons };
+				print_link_readable_cb (&ctx, query, link);
 			}
 			free (ptr);
 			free (query);
@@ -3044,7 +3005,7 @@ static int cmd_type(void *data, const char *input) {
 			case ' ': {
 				const char *ptr = input + 3;
 				ut64 addr = r_num_math (core->num, ptr);
-				r_type_unlink (TDB, addr);
+				r_anal_types_unlink (core->anal, addr);
 				break;
 			}
 			}
@@ -3076,18 +3037,12 @@ static int cmd_type(void *data, const char *input) {
 		} else if (input[1] == 'v') { // "tpv"
 			const char *type_name = r_str_trim_head_ro (input + 2);
 			char *fmt = r_type_format (TDB, type_name);
-			if (fmt && *fmt) {
-				ut64 val = core->addr;
-				{
-				char *safe = r_str_sanitize_r2 (fmt);
-				if (safe) {
-					r_core_cmdf (core, "pf %s @v:0x%08" PFMT64x, safe, val);
-					free (safe);
-				}
-			}
+			if (R_STR_ISNOTEMPTY (fmt) && r_str_is_r2safe (fmt)) {
+				r_core_cmdf (core, "pf %s @v:0x%08" PFMT64x, fmt, core->addr);
 			} else {
 				r_cons_cmd_help_match (core->cons, help_msg_tp, "tpv", 0, true);
 			}
+			free (fmt);
 		} else if (input[1] == ' ' || input[1] == 'x' || !input[1]) {
 			char *tmp = strdup (input);
 			char *type_begin = strchr (tmp, ' ');
@@ -3112,15 +3067,11 @@ static int cmd_type(void *data, const char *input) {
 					break;
 				}
 				if (input[1] == 'x' && arg) { // "tpx"
-					{
-					char *safe = r_str_sanitize_r2 (fmt);
-					char *safe_arg = r_str_sanitize_r2 (arg);
-					if (safe && safe_arg) {
-						r_core_cmdf (core, "pf %s @x:%s", safe, safe_arg);
+					if (r_str_is_r2safe (fmt) && r_str_is_r2safe (arg)) {
+						r_core_cmdf (core, "pf %s @x:%s", fmt, arg);
+					} else {
+						R_LOG_ERROR ("Invalid format or hexpairs");
 					}
-					free (safe);
-					free (safe_arg);
-				}
 				} else {
 					ut64 addr = arg ? r_num_math (core->num, arg): core->addr;
 					ut64 original_addr = addr;
@@ -3133,7 +3084,7 @@ static int cmd_type(void *data, const char *input) {
 							}
 						}
 					}
-					int type_size = r_type_get_bitsize (core->anal->sdb_types, type) / 8;
+					int type_size = r_anal_type_bitsize (core->anal, type) / 8;
 					int obs = core->blocksize;
 					if (type_size > obs) {
 						r_core_block_size (core, type_size);

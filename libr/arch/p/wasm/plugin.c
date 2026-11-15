@@ -206,6 +206,8 @@ static inline bool scope_to_cache(HtUP *cache, CFScope *sc) {
 	CFInfo *nfo = R_NEW (CFInfo);
 	nfo->jump = UT64_MAX;
 	nfo->fail = UT64_MAX;
+	// find_br_scope leaves a br without a target scope untouched
+	nfo->type = R_ANAL_OP_TYPE_ILL;
 	if (nfo) {
 		switch (sc->opcode) {
 		case WASM_OP_IF:
@@ -270,6 +272,12 @@ static inline bool parse_control_flow(RArchSession *s, ut64 opaddr) {
 	if (addr == UT64_MAX || end == UT64_MAX) {
 		return cache_dud (cache, opaddr);
 	}
+	// walk each function only once, the entry at its start marks it as walked.
+	// a miss inside a walked function is not an instruction boundary
+	const ut64 fcnaddr = addr;
+	if (ht_up_find (cache, fcnaddr, NULL)) {
+		return cache_dud (cache, opaddr);
+	}
 
 	ut32 len = end - addr;
 	RList *scope = r_list_newf ((RListFree)free);
@@ -285,13 +293,14 @@ static inline bool parse_control_flow(RArchSession *s, ut64 opaddr) {
 	CFScope *lastcf = parse_new_scope (scope, addr, &wop, NULL);
 
 	if (lastcf && len) {
-		ut8 buffer[16];
+		ut8 buffer[64]; // same window as r_anal_op_set_bytes gives to wasm_decode
 		ut8 *ptr = buffer;
 		ut32 readsize = R_MIN (sizeof (buffer), len);
+		int nread;
 
 		// TODO: bigger and fewer reads to speed up
-		while (readsize && read_at (bin->iob.io, addr, buffer, readsize)) {
-			int size = wasm_dis (&wop, ptr, readsize, false);
+		while (readsize && (nread = read_at (bin->iob.io, addr, buffer, readsize)) > 0) {
+			int size = wasm_dis (&wop, ptr, nread, false);
 			if (!parse_op_cf (scope, keep, addr, &wop, &lastcf)) {
 				break;
 			}
@@ -303,6 +312,10 @@ static inline bool parse_control_flow(RArchSession *s, ut64 opaddr) {
 		}
 		ret = cache_offsets (cache, keep);
 	}
+	// mark the function as walked (noop when its first op is already cached)
+	// and remember that the walk found nothing at opaddr
+	cache_dud (cache, fcnaddr);
+	cache_dud (cache, opaddr);
 cleanup:
 	r_list_free (scope);
 	r_list_free (keep);

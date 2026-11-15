@@ -32,10 +32,19 @@ typedef struct {
 } TextLog;
 
 typedef struct {
+	bool enabled;
+	bool configured;
+	int grain;
+	char *expression;
+	char *projectdir; // Canonical dir.projects snapshot for this HTTP session.
+} HttpSandboxPolicy;
+
+typedef struct {
 	RCore *core;
 	int launch;
 	int browse;
 	char *path;
+	HttpSandboxPolicy policy;
 } HttpThread;
 
 typedef struct {
@@ -64,7 +73,7 @@ R_API void r_core_wait(RCore *core) {
 	thread_kill_free (&priv->rapthread);
 }
 
-static void http_logf(RCore *core, const char *fmt, ...) {
+static R_PRINTF_CHECK(2, 3) void http_logf(RCore *core, const char *fmt, ...) {
 	bool http_log_enabled = r_config_get_b (core->config, "http.log");
 	va_list ap;
 	va_start (ap, fmt);
@@ -85,22 +94,13 @@ static void http_logf(RCore *core, const char *fmt, ...) {
 }
 
 static char *rtrcmd(TextLog T, const char *str) {
-	char *res, *ptr2;
 	char *ptr = r_str_uri_encode (str);
 	char *uri = r_str_newf ("http://%s:%s/%s%s", T.host, T.port, T.file, ptr? ptr: str);
-	int len;
 	free (ptr);
-	ptr2 = r_socket_http_get (uri, NULL, NULL, &len);
+	// the body comes NUL terminated without headers, and the caller frees it
+	char *res = r_socket_http_get (uri, NULL, NULL, NULL);
 	free (uri);
-	if (ptr2) {
-		ptr2[len] = 0;
-		res = strstr (ptr2, "\n\n");
-		if (res) {
-			res = strstr (res + 1, "\n\n");
-		}
-		return res? res + 2: ptr2;
-	}
-	return NULL;
+	return res;
 }
 
 static void showcursor(RCore *core, int x) {
@@ -135,11 +135,15 @@ static void rtr_textlog_chat(RCore *core, TextLog T) {
 			strcpy (msg, "T");
 		}
 		ret = rtrcmd (T, msg);
-		r_cons_println (core->cons, ret);
-		free (ret);
+		if (ret) {
+			r_cons_println (core->cons, ret);
+			free (ret);
+		}
 		ret = rtrcmd (T, "Tl");
-		lastmsg = atoi (ret)-1;
-		free (ret);
+		if (ret) {
+			lastmsg = atoi (ret) - 1;
+			free (ret);
+		}
 		if (r_cons_fgets (core->cons, buf, sizeof (buf), 0, NULL) < 0) {
 			goto beach;
 		}
@@ -259,108 +263,7 @@ static const char *rtr_proto_tostring(int proto) {
 #include "rtr_http.inc.c"
 #include "rtr_shell.inc.c"
 
-static int write_reg_val(char *buf, ut64 sz, ut64 reg, int regsize, bool bigendian) {
-	if (!bigendian) {
-		switch (regsize) {
-		case 2:
-			reg = r_swap_ut16 (reg);
-			break;
-		case 4:
-			reg = r_swap_ut32 (reg);
-			break;
-		case 8:
-			reg = r_swap_ut64 (reg);
-			break;
-		default:
-			R_LOG_ERROR ("Unsupported reg size: %d", regsize);
-			return -1;
-		}
-	}
-	return snprintf (buf, sz, regsize == 2 ? "%04"PFMT64x
-			 : regsize == 4 ? "%08"PFMT64x : "%016"PFMT64x, reg);
-}
-
-static int write_big_reg(char *buf, ut64 sz, const utX *val, int regsize, bool bigendian) {
-	switch (regsize) {
-	case 10:
-		if (bigendian) {
-			return snprintf (buf, sz,
-					 "%04x%016"PFMT64x, val->v80.High,
-					 val->v80.Low);
-		}
-		return snprintf (buf, sz,
-				 "%016"PFMT64x"%04x", r_swap_ut64 (val->v80.Low),
-				 r_swap_ut16 (val->v80.High));
-	case 12:
-		if (bigendian) {
-			return snprintf (buf, sz,
-					 "%08"PFMT32x"%016"PFMT64x, val->v96.High,
-					 val->v96.Low);
-		}
-		return snprintf (buf, sz,
-				 "%016"PFMT64x"%08"PFMT32x, r_swap_ut64 (val->v96.Low),
-				 r_swap_ut32 (val->v96.High));
-	case 16:
-		if (bigendian) {
-			return snprintf (buf, sz,
-					 "%016"PFMT64x"%016"PFMT64x, val->v128.High,
-					 val->v128.Low);
-		}
-		return snprintf (buf, sz,
-				 "%016"PFMT64x"%016"PFMT64x,
-				 r_swap_ut64 (val->v128.Low),
-				 r_swap_ut64 (val->v128.High));
-	default:
-		R_LOG_ERROR ("big registers (%d byte(s)) not yet supported", regsize);
-		return -1;
-	}
-}
-
-static int swap_big_regs(char *dest, ut64 sz, const char *src, int regsz) {
-	utX val;
-	char sdup[128] = {0};
-	if (!src || !src[0] || !src[1]) {
-		return -1;
-	}
-	strncpy (sdup, src + 2, sizeof (sdup) - 1);
-	int len = strlen (sdup);
-	memset (&val, 0, sizeof (val));
-	switch (regsz) {
-	case 10:
-		if (len <= 4) {
-			val.v80.High = (ut16) strtoul (sdup, NULL, 16);
-		} else {
-			val.v80.High = (ut16) strtoul (sdup + (len - 4), NULL, 16);
-			sdup[len - 4] = '\0';
-			val.v80.Low = (ut64) strtoull (sdup, NULL, 16);
-		}
-		return snprintf (dest, sz, "0x%04x%016"PFMT64x,
-				 val.v80.High, val.v80.Low);
-	case 12:
-		if (len <= 8) {
-			val.v96.High = (ut32) strtoul (sdup, NULL, 16);
-		} else {
-			val.v96.High = (ut32) strtoul (sdup + (len - 8), NULL, 16);
-			sdup[len - 8] = '\0';
-			val.v96.Low = (ut64) strtoull (sdup, NULL, 16);
-		}
-		return snprintf (dest, sz, "0x%08x%016"PFMT64x,
-				 val.v96.High, val.v96.Low);
-	case 16:
-		if (len <= 16) {
-			val.v128.High = (ut64) strtoul (sdup, NULL, 16);
-		} else {
-			val.v128.High = (ut64) strtoul (sdup + (len - 16), NULL, 16);
-			sdup[len - 16] = '\0';
-			val.v128.Low = (ut64) strtoull (sdup, NULL, 16);
-		}
-		return snprintf (dest, sz, "0x%016"PFMT64x"%016"PFMT64x,
-				 val.v128.High, val.v128.Low);
-	default:
-		R_LOG_ERROR ("big registers (%d byte(s)) not yet supported", regsz);
-		return -1;
-	}
-}
+#include "rtr_gdb.inc.c"
 
 // Handle the gdb 'm' (read memory) command: "m<addr>,<len>".
 // The client-requested length is clamped to the output buffer size to avoid
@@ -385,11 +288,6 @@ static int r_core_rtr_gdb_cb(libgdbr_t *g, void *core_ptr, const char *cmd,
 	int ret;
 	RList *list;
 	RListIter *iter;
-	gdb_reg_t *gdb_reg;
-	RRegItem *r;
-	utX val_big;
-	ut64 reg_val;
-	bool be;
 	RDebugPid *dbgpid;
 	if (!core_ptr || !cmd) {
 		return -1;
@@ -464,86 +362,7 @@ static int r_core_rtr_gdb_cb(libgdbr_t *g, void *core_ptr, const char *cmd,
 			}
 			break;
 		case 'r': // dr
-			r_debug_reg_sync (core->dbg, R_REG_TYPE_ALL, false);
-			be = r_config_get_b (core->config, "cfg.bigendian");
-			if (isspace ((ut8)cmd[2])) { // dr reg
-				const char *name, *val_ptr;
-				char new_cmd[128] = {0};
-				int off = 0;
-				name = cmd + 3;
-				// Temporarily using new_cmd to store reg name
-				if ((val_ptr = strchr (name, '='))) {
-					strncpy (new_cmd, name, R_MIN (val_ptr - name, sizeof (new_cmd) - 1));
-				} else {
-					strncpy (new_cmd, name, sizeof (new_cmd) - 1);
-				}
-				if (!(r = r_reg_get (core->dbg->reg, new_cmd, -1))) {
-					return -1;
-				}
-				if (val_ptr) { // dr reg=val
-					val_ptr++;
-					off = val_ptr - cmd;
-					if (be) {
-						// We don't need to swap
-						r_core_cmd (core, cmd, 0);
-					}
-					// Previous contents are overwritten, since len(name) < off
-					strncpy (new_cmd, cmd, off);
-					if (r->size <= 64) {
-						reg_val = strtoll (val_ptr, NULL, 16);
-						if (write_reg_val (new_cmd + off, sizeof (new_cmd) - off - 1,
-								   reg_val, r->size / 8, be) < 0) {
-							return -1;
-						}
-						return r_core_cmd (core, new_cmd, 0);
-					}
-					// Big registers
-					if (swap_big_regs (new_cmd + off, sizeof (new_cmd) - off - 1,
-							   val_ptr, r->size / 8) < 0) {
-						return -1;
-					}
-					return r_core_cmd (core, new_cmd, 0);
-				}
-				if (r->size <= 64) {
-					reg_val = r_reg_get_value (core->dbg->reg, r);
-					return write_reg_val (out_buf, max_len - 1,
-							      reg_val, r->size / 8, be);
-				}
-				r_reg_get_value_big (core->dbg->reg,
-						     r, &val_big);
-				return write_big_reg (out_buf, max_len - 1,
-						      &val_big, r->size / 8, be);
-			}
-			// dr - Print all registers
-			ret = 0;
-			if (!(gdb_reg = g->registers)) {
-				return -1;
-			}
-			while (*gdb_reg->name) {
-				if (ret + gdb_reg->size * 2 >= max_len - 1) {
-					return -1;
-				}
-				if (gdb_reg->size <= 8) {
-					reg_val = r_reg_getv (core->dbg->reg, gdb_reg->name);
-					if (write_reg_val (out_buf + ret,
-							   gdb_reg->size * 2 + 1,
-							   reg_val, gdb_reg->size, be) < 0) {
-						return -1;
-					}
-				} else {
-					r_reg_get_value_big (core->dbg->reg,
-							     r_reg_get (core->dbg->reg, gdb_reg->name, -1),
-							     &val_big);
-					if (write_big_reg (out_buf + ret, gdb_reg->size * 2 + 1,
-							   &val_big, gdb_reg->size, be) < 0) {
-						return -1;
-					}
-				}
-				ret += gdb_reg->size * 2;
-				gdb_reg++;
-			}
-			out_buf[ret] = '\0';
-			return ret;
+			return gdb_cmd_reg (core->dbg, g->registers, cmd + 2, out_buf, max_len);
 		default:
 			return r_core_cmd (core, cmd, 0);
 		}
@@ -583,75 +402,57 @@ static int r_core_rtr_gdb_cb(libgdbr_t *g, void *core_ptr, const char *cmd,
 
 // path = "<port> <file_name>"
 static int r_core_rtr_gdb_run(RCore *core, int launch, const char *path) {
-	RSocket *sock;
-	int p, ret;
-	char port[10];
-	char *file = NULL, *args = NULL;
-	libgdbr_t *g;
-
 	if (!core || !path) {
 		return -1;
 	}
-	if (!(path = r_str_trim_head_ro (path)) || !*path) {
+	path = r_str_trim_head_ro (path);
+	if (!*path) {
 		R_LOG_ERROR ("gdbserver: Port not specified");
 		return -1;
 	}
-	if (!(p = atoi (path)) || p < 0 || p > 65535) {
+	int p = atoi (path);
+	if (p <= 0 || p > 65535) {
 		R_LOG_ERROR ("gdbserver: Invalid port: %d", p);
 		return -1;
 	}
-	snprintf (port, sizeof (port) - 1, "%d", p);
-	if (!(file = strchr (path, ' '))) {
+	char port[16];
+	snprintf (port, sizeof (port), "%d", p);
+	const char *space = strchr (path, ' ');
+	const char *filename = space? r_str_trim_head_ro (space): "";
+	if (!*filename) {
 		R_LOG_ERROR ("gdbserver: File not specified");
 		return -1;
 	}
-	if (!(file = (char *)r_str_trim_head_ro (file)) || !*file) {
-		R_LOG_ERROR ("gdbserver: File not specified");
-		return -1;
-	}
-	args = strchr (file, ' ');
-	if (args) {
-		*args++ = '\0';
-		if (!(args = (char *)r_str_trim_head_ro (args))) {
-			args = "";
-		}
-	} else {
-		args = "";
-	}
-
+	const char *args = strchr (filename, ' ');
+	char *file = args? r_str_ndup (filename, args - filename): strdup (filename);
 	if (!r_core_file_open (core, file, R_PERM_RX, 0)) {
 		R_LOG_ERROR ("Cannot open file (%s)", file);
+		free (file);
 		return -1;
 	}
-	r_core_file_reopen_debug (core, args);
-
-	if (!(sock = r_socket_new (false))) {
-		R_LOG_ERROR ("gdbserver: Could not open socket for listening");
-		return -1;
-	}
-	if (!r_socket_listen (sock, port, NULL)) {
-		r_socket_free (sock);
+	r_core_file_reopen_debug (core, args? r_str_trim_head_ro (args): "");
+	RSocket *sock = r_socket_new (false);
+	if (!sock || !r_socket_listen (sock, port, NULL)) {
 		R_LOG_ERROR ("gdbserver: Cannot listen on port: %s", port);
-		return -1;
-	}
-	if (!(g = R_NEW0 (libgdbr_t))) {
 		r_socket_free (sock);
-		R_LOG_ERROR ("gdbserver: Cannot alloc libgdbr instance");
+		free (file);
 		return -1;
 	}
+	libgdbr_t *g = R_NEW0 (libgdbr_t);
 	gdbr_init (g, true);
 	int arch = r_sys_arch_id (r_config_get (core->config, "asm.arch"));
 	int bits = r_config_get_i (core->config, "asm.bits");
 	gdbr_set_architecture (g, arch, bits);
 	core->gdbserver_up = 1;
 	R_LOG_INFO ("gdbserver started on port: %s, file: %s", port, file);
+	free (file);
 
 	for (;;) {
 		if (!(g->sock = r_socket_accept (sock))) {
 			break;
 		}
 		g->connected = 1;
-		ret = gdbr_server_serve (g, r_core_rtr_gdb_cb, (void*) core);
+		int ret = gdbr_server_serve (g, r_core_rtr_gdb_cb, (void*) core);
 		r_socket_close (g->sock);
 		g->connected = 0;
 		if (ret < 0) {
@@ -861,6 +662,9 @@ R_API void r_core_rtr_add(RCore *core, const char *_input) {
 			r_socket_free (fd);
 			return;
 		} else {
+			if (r_config_get_b (core->config, "rap.reverse")) {
+				R_LOG_WARN ("Remote RAP servers can run commands in this r2 instance. Use -e rap.reverse=false to disable");
+			}
 			int n = r_socket_rap_client_open (fd, file, 0);
 			R_LOG_INFO ("opened as fd = %d", n);
 		}
@@ -940,49 +744,57 @@ R_API void r_core_rtr_remove(RCore *core, const char *input) {
 
 R_API void r_core_rtr_event(RCore *core, const char *input) {
 	RCorePriv *priv = core->priv;
+	// creates a fifo in the temporary directory and replaces the stderr of the process
+	if (r_sandbox_enable (false)) {
+		R_LOG_ERROR ("The === command is disabled in sandbox mode");
+		return;
+	}
+#if R2__UNIX__ && !__wasi__
 	if (*input == '-') {
-		input++;
-		if (!strcmp (input, "errmsg")) {
-			if (priv->errmsg_tmpfile) {
-				r_file_rm (priv->errmsg_tmpfile);
-				priv->errmsg_tmpfile = NULL;
-				if (priv->errmsg_fd > 0) {
-					close (priv->errmsg_fd);
-				}
-			}
+		if (!strcmp (input + 1, "errmsg") && priv->errmsg_tmpfile) {
+			dup2 (priv->errmsg_stderr, 2);
+			close (priv->errmsg_stderr);
+			close (priv->errmsg_fd);
+			r_file_rm (priv->errmsg_tmpfile);
+			R_FREE (priv->errmsg_tmpfile);
 		}
 		return;
 	}
 	if (!strcmp (input, "errmsg")) {
 		// TODO: support udp, tcp, rap, ...
-#if R2__UNIX__ && !__wasi__
-		char *f = r_file_temp ("errmsg");
-		r_cons_println (core->cons, f);
-		r_file_rm (f);
-		priv->errmsg_tmpfile = strdup (f);
-		int e = mkfifo (f, 0644);
-		if (e == -1) {
-			r_sys_perror ("mkfifo");
-		} else {
-			int ff = open (f, O_RDWR);
-			if (ff != -1) {
-				dup2 (ff, 2);
-				priv->errmsg_fd = ff;
-			} else {
-				R_LOG_ERROR ("Cannot open fifo: %s", f);
-			}
+		if (priv->errmsg_tmpfile) {
+			R_LOG_ERROR ("Already redirected to %s", priv->errmsg_tmpfile);
+			return;
 		}
-		// r_core_event (core, );
-		free (priv->s);
-		free (f);
-		// TODO: those files are leaked when closing r_core_free () should be deleted
-#else
-		R_LOG_ERROR ("Not supported for your platform");
-#endif
-	} else {
-		R_LOG_INFO ("Input (%s)", input);
-		R_LOG_INFO ("Event types: errmsg, stdin, stdout, stderr, #fdn");
+		char *f = r_file_temp ("errmsg");
+		r_file_rm (f);
+		if (mkfifo (f, 0600) == -1) {
+			r_sys_perror ("mkfifo");
+			free (f);
+			return;
+		}
+		int fd = open (f, O_RDWR);
+		if (fd == -1) {
+			R_LOG_ERROR ("Cannot open fifo: %s", f);
+			r_file_rm (f);
+			free (f);
+			return;
+		}
+		r_cons_println (core->cons, f);
+		priv->errmsg_stderr = dup (2);
+		dup2 (fd, 2);
+		priv->errmsg_fd = fd;
+		priv->errmsg_tmpfile = f;
+		return;
 	}
+#else
+	if (!strcmp (input, "errmsg") || !strcmp (input, "-errmsg")) {
+		R_LOG_ERROR ("Not supported for your platform");
+		return;
+	}
+#endif
+	R_LOG_INFO ("Input (%s)", input);
+	R_LOG_INFO ("Event types: errmsg, stdin, stdout, stderr, #fdn");
 }
 
 R_API void r_core_rtr_session(RCore *core, const char *input) {
@@ -995,7 +807,7 @@ static bool r_core_rtr_rap_run(RCore *core, const char *input) {
 	RIODesc *fd = r_io_open_nomap (core->io, file, flags, 0644);
 	RConsContext *c = core->cons->context;
 	if (fd) {
-		if (r_io_is_listener (core->io)) {
+		if (r_io_desc_info (fd).listener) {
 			if (!r_core_serve (core, fd)) {
 				c->breaked = true;
 			}
@@ -1041,6 +853,10 @@ R_API void r_core_rtr_cmd(RCore *core, const char *input) {
 	}
 
 	if (*input == '&') { // "=h&" "=&:9090" -> start in background using taskmode
+		if (r_sandbox_enable (false)) {
+			R_LOG_ERROR ("Background RAP servers are disabled in sandbox mode");
+			return;
+		}
 		if (priv->rapthread) {
 			R_LOG_INFO ("RAP Thread is already running");
 			R_LOG_INFO ("This is experimental and probably buggy. Use at your own risk");
@@ -1084,8 +900,9 @@ R_API void r_core_rtr_cmd(RCore *core, const char *input) {
 		r_socket_close (s);
 		r_strf_var (portstr, 32, "%d", rh->port);
 		if (!r_socket_connect (s, rh->host, portstr, R_SOCKET_PROTO_TCP, 0)) {
+			// the socket is owned by the host table until '=-', keep it (closed) for the next retry
 			R_LOG_ERROR ("Cannot connect to '%s' (%d)", rh->host, rh->port);
-			r_socket_free (s);
+			r_core_return_value (core, R_CMD_RC_FAILURE);
 			return;
 		}
 		r_socket_write (s, (ut8*)cmd, cmd_len);
@@ -1161,7 +978,7 @@ R_API char *r_core_rtr_cmds_query(RCore *core, const char *host, const char *por
 		r_socket_write (s, (void*)cmd, strlen (cmd));
 		//r_socket_write (s, "px\n", 3);
 		for (;;) {
-			int ret = r_socket_read (s, buf, sizeof (buf));
+			int ret = r_socket_read (s, buf, sizeof (buf) - 1);
 			if (ret < 1) {
 				break;
 			}
@@ -1431,14 +1248,43 @@ R_API bool r_core_rtr_cmds(RCore *core, const char * R_NULLABLE port) {
 #endif
 
 /* Session registration API - used to track HTTP sessions for r2agent -L */
+// writes <tmp>/r2/<pid>.pid without following symlinks, returns its path
+R_API char *r_core_session_pidfile_write(const char *data) {
+	char *tmpdir = r_file_tmpdir ();
+	char *dir = r_str_newf ("%s/r2", tmpdir);
+	char *fn = r_str_newf ("%s/%d.pid", dir, r_sys_getpid ());
+	bool ok = false;
+	r_sys_mkdir (dir);
+#if R2__UNIX__ && !__wasi__
+	struct stat st;
+	if (lstat (dir, &st) || !S_ISDIR (st.st_mode) || st.st_uid != geteuid ()) {
+		R_LOG_WARN ("Refusing to use session directory %s: not a directory owned by the current user", dir);
+	} else {
+		// a leftover file with our pid is stale, unlink removes symlinks without following them
+		unlink (fn);
+		int fd = r_sandbox_open (fn, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+		if (fd != -1) {
+			const size_t len = strlen (data);
+			ok = write (fd, data, len) == (ssize_t)len;
+			close (fd);
+			if (!ok) {
+				unlink (fn);
+			}
+		}
+	}
+#else
+	ok = r_file_dump (fn, (const ut8 *)data, strlen (data), false);
+#endif
+	free (dir);
+	free (tmpdir);
+	if (!ok) {
+		R_FREE (fn);
+	}
+	return fn;
+}
+
 R_API bool r_core_session_register(RCore *core, const char *uri, int port) {
 	R_RETURN_VAL_IF_FAIL (core && uri, false);
-	char *tmpdir = r_file_tmpdir ();
-	char *tmpdir_r2 = r_str_newf ("%s/r2", tmpdir);
-	r_sys_mkdir (tmpdir_r2);
-	int pid = r_sys_getpid ();
-	char *fn = r_str_newf ("%s/%d.pid", tmpdir_r2, pid);
-
 	/* Get filename or project name for context */
 	char *filename = NULL;
 	if (core->io && core->io->desc && core->io->desc->uri) {
@@ -1455,21 +1301,15 @@ R_API bool r_core_session_register(RCore *core, const char *uri, int port) {
 	/* Store URI and filename separated by # for parsing */
 	char *suri = r_str_newf ("%s://%s:%d/cmd#%s", uri,
 		r_config_get (core->config, "http.bind"), port, filename);
-	bool res = r_file_dump (fn, (const ut8 *)suri, strlen (suri), false);
-	if (res) {
+	char *fn = r_core_session_pidfile_write (suri);
+	if (fn) {
 		/* Store pidfile path in core for cleanup */
-		if (core->sessionfile) {
-			free (core->sessionfile);
-		}
+		free (core->sessionfile);
 		core->sessionfile = fn;
-	} else {
-		free (fn);
 	}
 	free (suri);
-	free (tmpdir_r2);
-	free (tmpdir);
 	free (filename);
-	return res;
+	return fn != NULL;
 }
 
 R_API bool r_core_session_unregister(RCore *core) {

@@ -38,7 +38,7 @@ static RCmdResult dispatch_handler(RCmdContext *ctx) {
 		&& ctx->parent == state->expected_parent && ctx->cons == state->expected_cons
 		&& r_strs_equals_str (ctx->subcmd, state->expected_subcmd)
 		&& !*ctx->subcmd.b
-		&& r_cmd_ctx_help (ctx) && r_cmd_ctx_mode (ctx, "lx") == 'l';
+		&& r_cmdctx_help (ctx) && r_cmdctx_mode (ctx, "lx") == 'l';
 	RCmdResult result = {
 		.action = state->action,
 		.status = state->status
@@ -65,14 +65,17 @@ static RCmdResult args_handler(RCmdContext *ctx) {
 	state->calls++;
 	const size_t input_len = strlen (state->expected_input);
 	state->args_ok = r_strs_empty (ctx->subcmd)
-		&& !r_cmd_ctx_help (ctx) && !r_cmd_ctx_mode (ctx, "jq")
+		&& !r_cmdctx_help (ctx) && !r_cmdctx_mode (ctx, "jq")
 		&& !strcmp (ctx->subcmd.b, state->expected_input + strlen ("cmd"))
 		&& RVecRStrs_length (&ctx->args) == state->expected_argc;
+	RStrs missing = r_cmdctx_arg (ctx, state->expected_argc);
+	state->args_ok = state->args_ok && !missing.a && !missing.b;
 	size_t i;
 	for (i = 0; state->args_ok && i < state->expected_argc; i++) {
-		RStrs *arg = RVecRStrs_at (&ctx->args, i);
-		state->args_ok = arg && r_strs_equals (*arg, state->expected_args[i])
-			&& arg->a >= ctx->args_storage && arg->b <= ctx->args_storage + input_len;
+		RStrs arg = r_cmdctx_arg (ctx, i);
+		state->args_ok = arg.a && r_strs_equals (arg, state->expected_args[i])
+			&& arg.a >= ctx->args_storage && arg.b <= ctx->args_storage + input_len
+			&& !*arg.b;
 	}
 	RCmdResult result = { 0 };
 	return result;
@@ -107,6 +110,34 @@ static bool test_r_cmd_unregister(void) {
 	mu_assert_true (r_cmd_unregister (cmd, "afl"), "unregister descendant");
 	mu_assert_eq (r_trie_size (cmd->handlers), 0, "registry empty");
 	r_cmd_free (cmd);
+	mu_end;
+}
+
+static RCmdResult counted_handler(RCmdContext *ctx) {
+	int *calls = ctx->handler_user;
+	(*calls)++;
+	return (RCmdResult) { 0 };
+}
+
+static bool test_r_cmd_alias_after_dispatch(void) {
+	int calls = 0;
+	RCons *cons = r_cons_new ();
+	mu_assert_notnull (cons, "create alias console");
+	RCmd *cmd = r_cmd_new (NULL);
+	cmd->cons = cons;
+	mu_assert_true (r_cmd_register (cmd, "alias", counted_handler, &calls), "register alias handler");
+	mu_assert_eq (r_cmd_call (cmd, "alias"), 0, "dispatch before aliases exist");
+	mu_assert_eq (calls, 1, "handler runs before alias creation");
+	mu_assert_true (r_cmd_alias_set_raw (cmd, "alias", (const ut8 *)"value", 6, false), "create data alias");
+	mu_assert_true (r_cmd_alias_set_raw (cmd, "alias", (const ut8 *)"2", 2, true), "append data alias");
+	mu_assert_eq (r_cmd_call (cmd, "alias"), 1, "data alias takes precedence");
+	mu_assert_eq (calls, 1, "alias skips registered handler");
+	mu_assert_streq (r_cons_get_buffer (cons, NULL), "value2", "alias output is captured");
+	mu_assert_true (r_cmd_alias_del (cmd, "alias"), "remove data alias");
+	mu_assert_eq (r_cmd_call (cmd, "alias"), 0, "dispatch after alias removal");
+	mu_assert_eq (calls, 2, "handler resumes after alias removal");
+	r_cmd_free (cmd);
+	r_cons_free (cons);
 	mu_end;
 }
 
@@ -276,14 +307,172 @@ static bool test_r_core_call_context_args(void) {
 	mu_end;
 }
 
+typedef struct {
+	const char *name;
+	size_t prefix;
+	bool exact;
+} UnregisterCurrentState;
+
+static RCmdResult unregister_current_handler(RCmdContext *ctx) {
+	UnregisterCurrentState *state = ctx->handler_user;
+	state->exact = r_cmd_unregister (ctx->cmd, state->name);
+	state->prefix = r_cmd_unregister_prefix (ctx->cmd, state->name);
+	return (RCmdResult) { 0 };
+}
+
+static bool test_r_cmd_unregister_current(void) {
+	RCmd *cmd = r_cmd_new (NULL);
+	UnregisterCurrentState state = {
+		.name = "self",
+	};
+	mu_assert_true (r_cmd_register (cmd, state.name, unregister_current_handler, &state),
+		"register current handler");
+	mu_assert_eq (r_cmd_call (cmd, state.name), 0, "call current handler");
+	mu_assert_false (state.exact, "exact unregister rejects the current handler");
+	mu_assert_eq (state.prefix, 0, "prefix unregister rejects the current handler");
+	mu_assert_true (r_cmd_unregister (cmd, state.name), "unregister handler after its call");
+	r_cmd_free (cmd);
+	mu_end;
+}
+
+typedef struct {
+	RCorePluginSession *session;
+	int calls;
+	int legacy_calls;
+	int fini_calls;
+	bool context_ok;
+} CorePluginState;
+
+static CorePluginState core_plugin_state;
+
+static bool test_core_plugin_init(RCorePluginSession *cps) {
+	core_plugin_state = (CorePluginState) { 0 };
+	core_plugin_state.session = cps;
+	cps->data = &core_plugin_state;
+	return true;
+}
+
+static RCmdResult test_core_plugin_call(RCmdContext *ctx) {
+	RCorePluginSession *cps = ctx->handler_user;
+	CorePluginState *state = cps->data;
+	state->calls++;
+	state->context_ok = cps == state->session
+		&& ctx->user == cps->core
+		&& ctx->cmd == cps->core->rcmd
+		&& ctx->cons == r_core_get_cons (cps->core)
+		&& r_strs_equals_str (ctx->subcmd, "?");
+	return (RCmdResult) { 0 };
+}
+
+static bool test_core_plugin_legacy_call(RCorePluginSession *cps, const char *input) {
+	CorePluginState *state = cps->data;
+	if (!strcmp (input, "legacyplug")) {
+		state->legacy_calls++;
+		return true;
+	}
+	return false;
+}
+
+static bool test_r_core_plugin_context_callback(void) {
+	RCore *core = r_core_new ();
+	mu_assert_notnull (core, "create core");
+	RCorePlugin plugin = {
+		.meta = {
+			.name = "test-context-plugin",
+			.desc = "test contextual core plugin",
+			.license = "MIT",
+		},
+		.init = test_core_plugin_init,
+		.call = test_core_plugin_legacy_call,
+		.command = "ctxplug",
+		.call_ctx = test_core_plugin_call,
+	};
+	mu_assert_true (r_core_plugin_add (core->rcmd, &plugin), "add contextual core plugin");
+	mu_assert_eq (r_core_call (core, "ctxplug?"), 0, "dispatch contextual core plugin");
+	mu_assert_eq (core_plugin_state.calls, 1, "context callback called once");
+	mu_assert_true (core_plugin_state.context_ok, "plugin receives its session and command context");
+	mu_assert_eq (r_core_call (core, "legacyplug"), 1, "legacy callback remains available");
+	mu_assert_eq (core_plugin_state.legacy_calls, 1, "legacy callback called once");
+	mu_assert_true (r_core_plugin_remove (core->rcmd, &plugin), "remove contextual core plugin");
+	r_core_call (core, "ctxplug?");
+	mu_assert_eq (core_plugin_state.calls, 1, "removed plugin is no longer dispatched");
+	r_core_free (core);
+	mu_end;
+}
+
+static bool test_core_plugin_fini(RCorePluginSession *cps) {
+	CorePluginState *state = cps->data;
+	RCore *core = cps->core;
+	state->fini_calls++;
+	state->context_ok = core->config && core->cons && core->io && core->bin && core->rcmd;
+	if (state->context_ok) {
+		r_config_lock (core->config, false);
+		state->context_ok = r_config_rm (core->config, "test.plugin");
+	}
+	return true;
+}
+
+static bool test_r_core_plugin_fini(void) {
+	RCore *core = r_core_new ();
+	RCorePlugin plugin = {
+		.meta = { .name = "test-fini-plugin" },
+		.init = test_core_plugin_init,
+		.fini = test_core_plugin_fini,
+	};
+	r_config_lock (core->config, false);
+	r_config_set (core->config, "test.plugin", "loaded");
+	r_config_lock (core->config, true);
+	mu_assert_true (r_core_plugin_add (core->rcmd, &plugin), "add plugin with finalizer");
+	r_core_free (core);
+	mu_assert_eq (core_plugin_state.fini_calls, 1, "finalize plugin once");
+	mu_assert_true (core_plugin_state.context_ok, "plugin finalizer can use core resources");
+	mu_end;
+}
+
+static bool test_r_cmd_alias_growth(void) {
+	RCmd *cmd = r_cmd_new (NULL);
+	mu_assert_notnull (cmd, "new alias command table");
+	char names[256][128];
+	const size_t lengths[] = {3, 8, 31, 32, 33, 127};
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (names); i++) {
+		size_t len = lengths[i % R_ARRAY_SIZE (lengths)];
+		memset (names[i], 'a', len);
+		snprintf (names[i] + len - 3, 4, "%03x", (unsigned int)i);
+		mu_assert_true (r_cmd_alias_set_cmd (cmd, names[i], "pd 4"), "insert alias");
+	}
+	for (i = 0; i < R_ARRAY_SIZE (names); i++) {
+		RCmdAliasVal *value = r_cmd_alias_get (cmd, names[i]);
+		mu_assert_notnull (value, "alias after table growth");
+		mu_assert_streq ((char *)value->data, "pd 4", "alias value");
+		mu_assert_true (r_cmd_alias_set_cmd (cmd, names[i], "pd 8"), "update alias");
+	}
+	for (i = 0; i < R_ARRAY_SIZE (names); i++) {
+		RCmdAliasVal *value = r_cmd_alias_get (cmd, names[i]);
+		mu_assert_notnull (value, "updated alias exists");
+		mu_assert_streq ((char *)value->data, "pd 8", "updated alias value");
+		mu_assert_true (r_cmd_alias_del (cmd, names[i]), "delete alias");
+		mu_assert_null (r_cmd_alias_get (cmd, names[i]), "deleted alias is missing");
+	}
+	mu_assert_true (r_cmd_alias_set_cmd (cmd, "", "empty"), "empty alias key");
+	mu_assert_notnull (r_cmd_alias_get (cmd, ""), "find empty alias");
+	r_cmd_free (cmd);
+	mu_end;
+}
+
 static int all_tests(void) {
 	mu_run_test (test_r_cmd_register);
 	mu_run_test (test_r_cmd_unregister);
 	mu_run_test (test_r_cmd_prefix_registry);
+	mu_run_test (test_r_cmd_alias_after_dispatch);
+	mu_run_test (test_r_cmd_alias_growth);
 	mu_run_test (test_r_cmd_registry_dispatch);
 	mu_run_test (test_r_cmd_multiword_dispatch);
 	mu_run_test (test_r_cmd_context_args);
 	mu_run_test (test_r_core_call_context_args);
+	mu_run_test (test_r_cmd_unregister_current);
+	mu_run_test (test_r_core_plugin_context_callback);
+	mu_run_test (test_r_core_plugin_fini);
 	return tests_passed != tests_run;
 }
 

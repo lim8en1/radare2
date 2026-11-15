@@ -208,9 +208,37 @@ R_API bool r_io_cache_write_at(RIO *io, ut64 addr, const ut8 *buf, int len) {
 	return true;
 }
 
+static int cache_prefix_size(RIO *io, ut64 addr, int len) {
+	RInterval itv = (RInterval){addr, len};
+	ut64 prefix_size = 0;
+	bool changed;
+	do {
+		changed = false;
+		RIOCacheLayer *layer;
+		RListIter *iter;
+		r_list_foreach (io->cache.layers, iter, layer) {
+			RRBNode *node = _find_entry_ci_node (layer->tree, &itv);
+			RIOCacheItem *ci = node? (RIOCacheItem *)node->data: NULL;
+			while (ci && r_itv_overlap (ci->tree_itv[0], itv)) {
+				const RInterval overlap = r_itv_intersect (ci->tree_itv[0], itv);
+				const ut64 overlap_offset = overlap.addr - addr;
+				const ut64 overlap_end = overlap_offset + overlap.size;
+				if (overlap_offset <= prefix_size && overlap_end > prefix_size) {
+					prefix_size = overlap_end;
+					changed = true;
+				}
+				node = r_rbnode_next (node);
+				ci = node? (RIOCacheItem *)node->data: NULL;
+			}
+		}
+	} while (changed && prefix_size < itv.size);
+	return prefix_size;
+}
+
 // read happens by iterating over all the layers
-R_API bool r_io_cache_read_at(RIO *io, ut64 addr, ut8 *buf, int len) {
-	R_RETURN_VAL_IF_FAIL (io && buf && (len > 0), false);
+static int cache_read_at(RIO *io, ut64 addr, ut8 *buf, int len, bool *overlaid) {
+	*overlaid = false;
+	R_RETURN_VAL_IF_FAIL (io && buf && len > 0, 0);
 #if 0
 	// X perm is the io.cache.. this is disabled by bin.cache.. so many tests fail because of this
 	if (!(io->cache.mode & R_PERM_X)) {
@@ -218,22 +246,22 @@ R_API bool r_io_cache_read_at(RIO *io, ut64 addr, ut8 *buf, int len) {
 	}
 #endif
 	if ((UT64_MAX - len + 1) < addr) {
-		const int olen = len;
-		len = UT64_MAX - addr + 1;
-		if (!r_io_cache_read_at (io, 0ULL, &buf[len], olen - len)) {
-			return false;
-		}
+		const int first_len = UT64_MAX - addr + 1;
+		bool first_overlaid, second_overlaid;
+		const int first = cache_read_at (io, addr, buf, first_len, &first_overlaid);
+		const int second = cache_read_at (io, 0, buf + first_len, len - first_len, &second_overlaid);
+		*overlaid = first_overlaid || second_overlaid;
+		return first == first_len? first + second: first;
 	}
 	RIOCacheLayer *layer;
 	RListIter *iter;
 	RInterval itv = (RInterval){addr, len};
-	bool ret = false;
 	r_list_foreach (io->cache.layers, iter, layer) {
 		RRBNode *node = _find_entry_ci_node (layer->tree, &itv);
 		if (!node) {
 			continue;
 		}
-		ret = true;
+		*overlaid = true;
 		RIOCacheItem *ci = (RIOCacheItem *)node->data;
 		while (ci && r_itv_overlap (ci->tree_itv[0], itv)) {
 			node = r_rbnode_next (node);
@@ -265,7 +293,18 @@ R_API bool r_io_cache_read_at(RIO *io, ut64 addr, ut8 *buf, int len) {
 			ci = node? (RIOCacheItem *)node->data: NULL;
 		}
 	}
-	return ret;
+	return cache_prefix_size (io, addr, len);
+}
+
+R_API bool r_io_cache_read_at(RIO *io, ut64 addr, ut8 *buf, int len) {
+	bool overlaid;
+	(void)cache_read_at (io, addr, buf, len, &overlaid);
+	return overlaid;
+}
+
+R_IPI int r_io_cache_nread_at(RIO *io, ut64 addr, ut8 *buf, int len) {
+	bool overlaid;
+	return cache_read_at (io, addr, buf, len, &overlaid);
 }
 
 R_API bool r_io_cache_writable(RIO *io) {
@@ -295,13 +334,15 @@ R_API bool r_io_cache_at(RIO *io, ut64 addr) {
 R_API int r_io_cache_invalidate(RIO *io, ut64 from, ut64 to, bool many) {
 	R_RETURN_VAL_IF_FAIL (io && from <= to, 0);
 	RInterval itv = (RInterval){from, (to + 1) - from};
-	RIOCacheItem **iter;
 	ut32 invalidated_cache_bytes = 0;
 	RIOCacheLayer *layer;
 	RListIter *liter;
 	r_list_foreach (io->cache.layers, liter, layer) {
-		R_VEC_FOREACH_PREV (layer->vec, iter) {
-			RIOCacheItem *ci = *iter;
+		// walk backwards by index: splitting an item pushes its tail into the
+		// vector, which can reallocate the storage a pointer iterator refers to
+		size_t idx;
+		for (idx = RVecRIOCacheItemPtr_length (layer->vec); idx > 0; idx--) {
+			RIOCacheItem *ci = *RVecRIOCacheItemPtr_at (layer->vec, idx - 1);
 			if (!r_itv_overlap (itv, ci->itv)) {
 				continue;
 			}
@@ -315,7 +356,9 @@ R_API int r_io_cache_invalidate(RIO *io, ut64 from, ut64 to, bool many) {
 				iocache_layer_remove_item (layer->vec, ci);
 				continue;
 			}
-			if (r_itv_include (ci->itv, itv)) {
+			// split only when the hole is strictly inside the item, a hole touching
+			// either end just trims that end below (splitting would leave a 0 sized half)
+			if (r_itv_include (ci->itv, itv) && r_itv_begin (itv) > r_itv_begin (ci->itv) && r_itv_end (itv) < r_itv_end (ci->itv)) {
 				RInterval iitv = (RInterval){r_itv_end (itv), r_itv_end (ci->itv) - r_itv_end (itv)};
 				RIOCacheItem *_ci = iocache_item_new (io, &iitv);
 				if (!_ci) {
@@ -364,19 +407,15 @@ R_API int r_io_cache_invalidate(RIO *io, ut64 from, ut64 to, bool many) {
 			}
 			if (r_itv_begin (ci->itv) < r_itv_begin (itv)) {
 				ci->itv.size = itv.addr - ci->itv.addr;
+				// shrinking, so keeping the old buffers on failure is fine
 				ut8 *cidata = realloc (ci->data, (size_t)r_itv_size (ci->itv));
-				if (!cidata) {
-					R_LOG_ERROR ("Invalid size");
-					continue;
+				if (cidata) {
+					ci->data = cidata;
 				}
 				ut8 *ciodata = realloc (ci->odata, (size_t)r_itv_size (ci->itv));
-				if (!ciodata) {
-					R_LOG_ERROR ("Invalid size");
-					R_FREE (cidata);
-					continue;
+				if (ciodata) {
+					ci->odata = ciodata;
 				}
-				ci->data = cidata;
-				ci->odata = ciodata;
 				if (ci->tree_itv) {
 					if (!r_itv_overlap (ci->itv, ci->tree_itv[0])) {
 						invalidated_cache_bytes += r_itv_size (ci->tree_itv[0]);
@@ -390,9 +429,10 @@ R_API int r_io_cache_invalidate(RIO *io, ut64 from, ut64 to, bool many) {
 				}
 				continue;
 			}
-			memcpy (ci->data, &ci->data[r_itv_end (itv) - r_itv_begin (ci->itv)],
+			// src and dst overlap when more bytes remain than are dropped
+			memmove (ci->data, &ci->data[r_itv_end (itv) - r_itv_begin (ci->itv)],
 				r_itv_end (ci->itv) - r_itv_end (itv));
-			memcpy (ci->odata, &ci->odata[r_itv_end (itv) - r_itv_begin (ci->itv)],
+			memmove (ci->odata, &ci->odata[r_itv_end (itv) - r_itv_begin (ci->itv)],
 				r_itv_end (ci->itv) - r_itv_end (itv));
 			ci->itv.size = r_itv_end (ci->itv) - r_itv_end (itv);
 			ci->itv.addr = r_itv_end (itv);	//this feels so wrong
@@ -413,6 +453,11 @@ R_API int r_io_cache_invalidate(RIO *io, ut64 from, ut64 to, bool many) {
 }
 
 // this uses closed boundary input
+static bool cache_commit_write_at(RIO *io, ut64 addr, const ut8 *buf, int len) {
+	return io->va? r_io_bank_write_at (io, io->bank, addr, buf, len)
+		: r_io_pwrite_at (io, addr, buf, len) == len;
+}
+
 R_API void r_io_cache_commit(RIO *io, ut64 from, ut64 to, bool many) {
 	R_RETURN_IF_FAIL (io && from <= to);
 	RListIter *iter;
@@ -420,19 +465,23 @@ R_API void r_io_cache_commit(RIO *io, ut64 from, ut64 to, bool many) {
 	r_list_foreach (io->cache.layers, iter, layer) {
 		if (from == 0LL && to == UT64_MAX) {
 			RRBNode *node = r_crbtree_first_node (layer->tree);
+			bool all_written = true;
 			while (node) {
 				RIOCacheItem *ci = (RIOCacheItem *)node->data;
 				node = r_rbnode_next (node);
-				bool write_ok = r_io_bank_write_at (io, io->bank, r_itv_begin (ci->tree_itv[0]),
+				bool write_ok = cache_commit_write_at (io, r_itv_begin (ci->tree_itv[0]),
 					&ci->data[r_itv_begin (ci->tree_itv[0]) - r_itv_begin (ci->itv)],
 					r_itv_size (ci->tree_itv[0]));
 				if (write_ok) {
 					ci->written = true;
 				} else {
+					all_written = false;
 					R_LOG_ERROR ("cannot write at 0x%08"PFMT64x, r_itv_begin (ci->itv));
 				}
 			}
-			r_crbtree_clear (layer->tree);
+			if (all_written) {
+				r_crbtree_clear (layer->tree);
+			}
 		} else {
 			RInterval itv = (RInterval){from, (to + 1) - from};
 			RRBNode *node = _find_entry_ci_node (layer->tree, &itv);
@@ -440,7 +489,7 @@ R_API void r_io_cache_commit(RIO *io, ut64 from, ut64 to, bool many) {
 				RIOCacheItem *ci = (RIOCacheItem *)node->data;
 				while (ci && r_itv_overlap (itv, ci->tree_itv[0])) {
 					RInterval its = r_itv_intersect (itv, ci->tree_itv[0]);
-					r_io_bank_write_at (io, io->bank, r_itv_begin (its),
+					cache_commit_write_at (io, r_itv_begin (its),
 						&ci->data[r_itv_begin (its) - r_itv_begin (ci->itv)], r_itv_size (its));
 					node = r_rbnode_next (node);
 					ci = node? (RIOCacheItem *)node->data: NULL;

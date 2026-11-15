@@ -40,11 +40,80 @@ static int on_fcn_delete(RAnal *_anal, void *_user, RAnalFunction *fcn) {
 	return 0;
 }
 
-static int on_fcn_rename(RAnal *_anal, void *_user, RAnalFunction *fcn, const char *oname) {
+static void rename_fcnsig(RAnalFunction *fcn, const char *oname, const char *nname) {
+	RAnal *anal = fcn->anal;
+#define DB anal->sdb_types
+	if (!strcmp (oname, nname)) {
+		return;
+	}
+	char *type_name = r_type_func_key (DB, nname);
+	const bool declared = type_name != NULL;
+	free (type_name);
+	if (declared) {
+		char *linked = r_type_link_at (DB, fcn->addr);
+		char *source = r_type_func_key (DB, oname);
+		if (!linked && source) {
+			r_type_set_link (DB, source, fcn->addr);
+		}
+		free (source);
+		free (linked);
+		return;
+	}
+	// rename type
+	const char *type = sdb_const_get (DB, oname, 0);
+	if (type && !strcmp (type, "func")) {
+		sdb_rename (DB, oname, nname, 0);
+	}
+	// rename args
+	char *k = r_str_newf ("func.%s.args", oname);
+	char *v;
+	const char *argstr = sdb_const_get (DB, k, 0);
+	if (R_STR_ISEMPTY (argstr)) {
+		free (k);
+		return;
+	}
+	int i, args = r_num_get (NULL, argstr);
+	sdb_unset (DB, k, 0);
+	free (k);
+	r_strf_buffer (16);
+	sdb_setf (DB, r_strf ("%d", (int)args), 0, "func.%s.args", nname);
+	// rename arg#
+	for (i = 0; i < args; i++) {
+		k = r_str_newf ("func.%s.arg.%d", oname, i);
+		v = r_str_newf ("func.%s.arg.%d", nname, i);
+		sdb_rename (DB, k, v, 0);
+		free (k);
+		free (v);
+	}
+	// unset the leftovers
+	for (; i < args + 8; i++) {
+		k = r_str_newf ("func.%s.arg.%d", oname, i);
+		sdb_unset (DB, k, 0);
+		free (k);
+	}
+	// rename ret
+	k = r_str_newf ("func.%s.ret", oname);
+	v = sdb_get (DB, k, 0);
+	sdb_unset (DB, k, 0);
+	free (k);
+	k = r_str_newf ("func.%s.ret", nname);
+	sdb_set (DB, k, v, 0);
+	free (k);
+	free (v);
+#undef DB
+}
+
+static int on_fcn_rename(RAnal *anal, void *_user, RAnalFunction *fcn, const char *oname) {
 	RCore *core = (RCore *)_user;
+	RFlagItem *flag = r_flag_get (core->flags, oname);
+	if (flag && flag->space && !strcmp (flag->space->name, R_FLAGS_FS_FUNCTIONS)) {
+		r_flag_rename (core->flags, flag, fcn->name);
+	} else {
+		anal->flg_fcn_set (core->flags, fcn->name, fcn->addr, r_anal_function_size_from_entry (fcn));
+	}
+	rename_fcnsig (fcn, oname, fcn->name);
 	const char *cmd = r_config_get (core->config, "cmd.fcn.rename");
 	if (R_STR_ISNOTEMPTY (cmd)) {
-		// XXX: wat do with old name here?
 		ut64 oaddr = core->addr;
 		ut64 addr = fcn->addr;
 		r_core_seek (core, addr, true);
@@ -84,37 +153,19 @@ static void r_core_debug_syscall_hit(RCore *core) {
 	}
 }
 
-struct getreloc_t {
-	ut64 vaddr;
-	int size;
-};
-
-static int getreloc_tree(void *incoming, void *in, void *user) {
-	struct getreloc_t *gr = (struct getreloc_t *)incoming;
-	RBinReloc *r = (RBinReloc *)in;
-	if ((r->vaddr >= gr->vaddr) && (r->vaddr < (gr->vaddr + gr->size))) {
-		return 0;
-	}
-	if (gr->vaddr > r->vaddr) {
-		return 1;
-	}
-	if (gr->vaddr < r->vaddr) {
-		return -1;
-	}
-	return 0;
-}
-
 R_API RBinReloc *r_core_getreloc(RCore *core, ut64 addr, int size) {
 	R_RETURN_VAL_IF_FAIL (core, NULL);
-	if (size < 1 || addr == UT64_MAX) {
+	RBinObject *bo = r_bin_cur_object (core->bin);
+	if (!bo || !bo->relocs || addr == UT64_MAX) {
 		return NULL;
 	}
-	RRBTree *relocs = r_bin_get_relocs (core->bin);
-	if (R_LIKELY (relocs)) {
-		struct getreloc_t gr = { .vaddr = addr, .size = size };
-		return r_crbtree_find (relocs, &gr, getreloc_tree, NULL);
+	// the reloc table keeps file vaddrs, callers pass mapped ones
+	const st64 shift = bo->info && bo->info->has_va? bo->baddr_shift: 0;
+	const ut64 at = addr - shift;
+	if (shift > 0? at > addr: at < addr) {
+		return NULL;
 	}
-	return NULL;
+	return r_bin_reloc_at (bo->relocs, at, size);
 }
 
 /* returns the address of a jmp/call given a shortcut by the user or UT64_MAX
@@ -278,6 +329,10 @@ static const char *cfgget(RCore *core, const char *k) {
 	return r_config_get (core->config, k);
 }
 
+static bool cfgset(RCore *core, const char *k, const char *v) {
+	return r_config_set (core->config, k, v);
+}
+
 static ut64 numget(RCore *core, const char *k) {
 	return r_num_math (core->num, k);
 }
@@ -326,11 +381,14 @@ R_API char *r_core_call_str_at(RCore *core, ut64 addr, const char *cmd) {
 	// Keep noflush set until pop.
 	core->cons->context->cmd_str_depth--;
 	r_cons_filter (core->cons);
-	const char *static_str = r_cons_get_buffer (core->cons, NULL);
-	char *retstr = strdup (r_str_get (static_str));
+	char *retstr = r_cons_drain (core->cons, NULL);
 	r_cons_pop (core->cons);
 	r_cons_echo (core->cons, NULL);
-	return retstr;
+	return retstr? retstr: strdup ("");
+}
+
+static void core_puts(RCore *core, const char *str) {
+	r_cons_print (core->cons, str);
 }
 
 R_API void r_core_bind(RCore *core, RCoreBind *bnd) {
@@ -344,7 +402,7 @@ R_API void r_core_bind(RCore *core, RCoreBind *bnd) {
 	bnd->cmdStr = (RCoreCmdStr)r_core_cmd_str;
 	bnd->cmdStrF = (RCoreCmdStrF)r_core_cmd_strf;
 	bnd->help = (RCoreBindHelp)core_help;
-	bnd->puts = (RCorePuts)r_cons_print;
+	bnd->puts = (RCorePuts)core_puts;
 	bnd->setArchBits = (RCoreSetArchBits)setab;
 	bnd->getName = (RCoreGetName)getName;
 	bnd->getNameDelta = (RCoreGetNameDelta)getNameDelta;
@@ -352,6 +410,7 @@ R_API void r_core_bind(RCore *core, RCoreBind *bnd) {
 	bnd->cfgGetB = (RCoreConfigGetB)cfggetb;
 	bnd->cfgGetI = (RCoreConfigGetI)cfggeti;
 	bnd->cfgGet = (RCoreConfigGet)cfgget;
+	bnd->cfgSet = (RCoreConfigSet)cfgset;
 	bnd->numGet = (RCoreNumGet)numget;
 	bnd->isMapped = (RCoreIsMapped)__isMapped;
 	bnd->syncDebugMaps = (RCoreDebugMapsSync)__syncDebugMaps;
@@ -402,7 +461,7 @@ static const char *ms_argv[] = {
 
 static const char *radare_argv[] = {
 	"tsn",
-	"whereis", "which", "ls", "rm", "mkdir", "pwd", "cat", "sort", "uniq", "join", "less", "exit", "quit", "#?", "#!", "#sha1", "#crc32", "#pcprint", "#sha256", "#sha512", "#md4", "#md5", "#!python", "#!vala", "#!pipe", "#!qjs", "#!tiny", "*?", "*", "$", "(", "(*", "(-", "()", ".?", ".", "..", "...", ".:", ".--", ".-", ".!", ".(", "./", ".*", "_?", "_", "=?", "=", "=<", "=!", "=+", "=-", "==", "=!=", "!=!", "=:", "=&:", "=g?", "=g", "=h?", "=h", "=h-", "=h--", "=h*", "=h&", "=H?", "=H", "=H&", "<", "/?", "/", "/j", "/j!", "/j!x", "/+", "//", "/a", "/a1", "/ab", "/ad", "/aa", "/as", "/asl", "/at", "/atl", "/af", "/afl", "/ae", "/aej", "/ai", "/aij", "/c", "/ca", "/car", "/d", "/e", "/E", "/Ej", "/f", "/F", "/ag", "/agg", "/g", "/h", "/ht", "/i", "/m", "/mb", "/mm", "/o", "/O", "/p", "/P", "/s", "/s*", "/r?", "/r", "/ra", "/rc", "/re", "/rr", "/rw", "/rc", "/v?", "/v", "/v1", "/v2", "/v4", "/v8", "/V?", "/V", "/V1", "/V2", "/V4", "/V8", "/w", "/wi", "/x", "/z", "!?", "!", "!!", "!!!", "!!!-", "!-", "!-*", "!=!", "a?", "a", "aa", "aa*", "aaa", "aab", "aac", "aac*", "aad", "aae", "aaf", "aaF", "aaFa", "aai", "aaij", "aan", "aang", "aao", "aap", "aar?", "aar", "aar*", "aarj", "aas", "aat", "aaT", "aau", "aav", "a8", "ab", "abb", "acl", "acll", "aclj", "acl*", "ac?", "ac", "ac-", "acn", "acv", "acvf", "acv-", "acb", "acb-", "acm", "acm-", "acmn", "aC?", "aC", "aCe", "ad", "ad4", "ad8", "adf", "adfg", "adt", "adk", "ae?", "ae??", "ae", "aea", "aeA", "aeaf", "aeAf", "aeC", "aec?", "aec", "aecs", "aecc", "aecu", "aecue", "aef", "aefa", "aei", "aeim", "aeip", "aek", "aek-", "aeli", "aelir", "aep?", "aep", "aep-", "aepc", "aer", "aets?", "aets+", "aets-", "aes", "aesp", "aesb", "aeso", "aesou", "aess", "aesu", "aesue", "aetr", "aex", "af?", "af", "afr", "af+", "af-", "afa", "afan", "afb?", "afb", "afb.", "afb+", "afbb", "afbr", "afbi", "afbj", "afbe", "afbt", "afB", "afbc", "afb=", "afB", "afC", "afCl", "afCc", "afc?", "afc", "afcr", "afcrj", "afca", "afcf", "afcfj", "afck", "afcl", "afco", "afcR", "afd", "aff", "afF", "afi", "afl?", "afl", "afl+", "aflc", "aflj", "afll", "afllj", "aflm", "aflq", "aflqj", "afls", "afm", "afM", "afn?", "afna", "afns", "afnsj", "afl=", "afo", "afs", "afS", "aft?", "aft", "afu", "afv?", "afv", "afvr?", "afvr", "afvr*", "afvrj", "afvr-", "afvrg", "afvrs", "afvb?", "afvb", "afvbj", "afvb-", "afvbg", "afvbs", "afvs?", "afvs", "afvs*", "afvsj", "afvs-", "afvsg", "afvss", "afv*", "afvR", "afvW", "afva", "afvd", "afvn", "afvt", "afv-", "af*", "afx", "aF", "ag?", "ag", "aga", "agA", "agc", "agC", "agd", "agf", "agi", "agr", "agR", "agx", "agg", "ag-", "agn?", "agn", "agn-", "age?", "age", "age-", "agl", "agfl", "ah?", "ah", "ah.", "ah-", "ah*", "aha", "ahb", "ahc", "ahe", "ahf", "ahh", "ahi?", "ahi", "ahj", "aho", "ahp", "ahr", "ahs", "ahS", "aht", "ai", "aL", "an", "ao?", "ao", "aoj", "aoe", "aor", "aos", "aom", "aod", "aoda", "aoc", "ao*", "aO", "ap", "ar?", "ar", "ar0", "ara?", "ara", "ara+", "ara-", "aras", "arA", "arC", "arr", "arrj", "ar=", "arb", "arc", "ard", "arn", "aro", "arp?", "arp", "arpi", "arpg", "arp.", "arpj", "arps", "ars", "art", "arw", "as?", "as", "asc", "asca", "asf", "asj", "asl", "ask", "av?", "av", "avj", "av*", "avr", "avra", "avraj", "avrr", "avrD", "at", "ax?", "ax", "ax*", "ax-", "ax-*", "axc", "axC", "axg", "axg*", "axgj", "axd", "axw", "axj", "axF", "axt", "axf", "ax.", "axff", "axffj", "axs", "b?", "b", "b+", "b-", "bf", "bm", "c?", "c", "c1", "c2", "c4", "c8", "cc", "ccd", "cf", "cg?", "cg", "cgf", "cgff", "cgfc", "cgfn", "cgo", "cu?", "cu", "cu1", "cu2", "cu4", "cu8", "cud", "cv", "cv1", "cv2", "cv4", "cv8", "cV", "cV1", "cV2", "cV4", "cV8", "cw?", "cw", "cw*", "cwr", "cwu", "cx", "cx*", "cX", "cl", "cls", "clear", "d?", "db ", "db-", "db-*", "db.", "dbj", "dbc", "dbC", "dbd", "dbe", "dbs", "dbf", "dbm", "dbn", "db?", "dbi", "dbi.", "dbix", "dbic", "dbie", "dbid", "dbis", "dbite", "dbitd", "dbits", "dbh", "dbh-", "dbt", "dbt*", "dbt=", "dbtv", "dbtj", "dbta", "dbte", "dbtd", "dbts", "dbx", "dbw", "dc?", "dc", "dca", "dcb", "dcc", "dccu", "dcf", "dck", "dcp", "dcr", "dcs", "dcs*", "dct", "dcu", "dcu.", "dd?", "dd", "dd-", "dd+", "dd*", "dds", "ddd", "ddr", "ddw", "de", "dg", "dH", "di?", "di", "di*", "diq", "dij", "dk?", "dk", "dko", "dkj", "dL?", "dL", "dLq", "dLj", "dm?", "dm", "dm=", "dm.", "dm*", "dm-", "dmd", "dmh?", "dmh", "dmha", "dmhb", "dmhbg", "dmhc", "dmhf", "dmhg", "dmhi", "dmhm", "dmht", "dmi?", "dmi", "dmi*", "dmi.", "dmiv", "dmj", "dml?", "dml", "dmm?", "dmm", "dmm*", "dmm.", "dmmj", "dmp?", "dmp", "dms?", "dms", "dmsj", "dms*", "dms-", "dmsA", "dmsC", "dmsd", "dmsw", "dmsa", "dmsf", "dmst", "dmS", "dmS*", "do?", "do", "dor", "doo", "dp?", "dp", "dpj", "dpl", "dplj", "dp-", "dp=", "dpa", "dpc", "dpc*", "dpe", "dpf", "dpk", "dpn", "dptn", "dpt", "dr?", "dr", "drps", "drpj", "drr", "drrj", "drs", "drs+", "drs-", "drt", "drt*", "drtj", "drw", "drx", "drx-", ".dr*", ".dr-", "ds?", "ds", "dsb", "dsf", "dsi", "dsl", "dso", "dsp", "dss", "dsu", "dsui", "dsuo", "dsue", "dsuf", "dt?", "dt", "dt%", "dt*", "dt+", "dt-", "dt=", "dtD", "dta", "dtc", "dtd", "dte", "dte-*", "dtei", "dtek", "dtg", "dtg*", "dtgi", "dtr", "dts?", "dts", "dts+", "dts-", "dtsf", "dtst", "dtsC", "dtt", "dw", "dx?", "dx", "dxa", "dxe", "dxr", "dxs", "e?", "e", "e+", "-e", "-i", "e-", "e*", "e!", "ec", "ee?", "ee", "?ed", "ed", "ej", "env", "er", "es", "et", "ev", "evj", "ec?", "ec", "ec*", "ecd", "ecr", "ecs", "ecj", "ecc", "eco", "ecp", "ecn", "ecH?", "ecH", "ecHi", "ecHw", "ecH-", "f?", "f", "f.", "f*", "f-", "f--", "f+", "f=", "fa", "fb", "fc?", "fc", "fC", "fd", "fe-", "fe", "ff", "fi", "fg", "fj", "fl", "fla", "fm", "fn", "fnj", "fo", "fO", "fr", "fR", "fR?", "fs?", "fs", "fs*", "fsj", "fs-", "fs+", "fs-.", "fsq", "fsm", "fss", "fss*", "fssj", "fsr", "ft?", "ft", "ftn", "fV", "fx", "fq", "fz?", "fz", "fz-", "fz.", "fz:", "fz*", "g?", "g", "gw", "gc", "gl?", "gl", "gs", "gi", "gp", "ge", "gr", "gS", "help", "i?", "i", "ij", "iA", "ia", "ib", "ic", "icc", "iC", "id?", "id", "idp", "idpi", "idpi*", "idpd", "iD", "ie", "iee", "iE", "iE.", "ih", "iHH", "ii", "iI", "ik", "il", "iL", "im", "iM", "io", "iO?", "iO", "ir", "iR", "iu", "iux", "ix", "ixu", "ixS", "ixSS", "is", "is.", "iS", "iS.", "iS=", "iSx", "iSS", "iSSx", "it", "iV", "iX", "iz", "izj", "izz", "izzz", "iz-", "iZ", "k?", "k", "ko", "kd", "ks", "kj", "l", "L?", "L", "L-", "Ll", "LL", "La", "Lc", "Ld", "Lh", "Li", "Lo", "m?", "m", "m*", "ml", "m-", "md", "mf?", "mf", "mg", "mo", "mi", "mp", "ms", "my", "o?", "o", "o-", "o--", "o+", "oe", "oa", "oa-", "oq", "oqq", "open", "o*", "o**", "o.", "o=", "ob?", "ob", "ob*", "obo", "oba", "obf", "obj", "obr", "ob-", "ob-*", "obi", "oc", "of", "oi", "oj", "oL", "om", "on", "oo?", "oo", "oo+", "oob", "ood", "oom", "oon", "oon+", "oonn", "oonn+", "op", "opn", "opp", "opr", "ox", "p?", "p-", "p=", "p2", "p3", "p6?", "p6", "p6d", "p6e", "p8?", "p8", "p8f", "p8j", "pa?", "paD", "pad", "pade", "pae", "pA", "pb?", "pb", "pB", "pxb", "pB?", "pc?", "pc", "pc*", "pca", "pcA", "pcd", "pch", "pcj", "pcp", "pcs", "pcS", "pcw", "pC?", "pC", "pCa", "pCA", "pCc", "pCd", "pCD", "pCx", "pCw", "pd?", "pd", "pd--", "pD", "pda", "pdb", "pdc", "pdC", "pdf", "pdi", "pdj", "pdJ", "pdk", "pdl", "pdp", "pdr", "pdr.", "pdR", "pds?", "pds", "pdsb", "pdsf", "pdt", "pD", "pf?", "pf", "pf??", "pf???", "pf.", "pfj", "pfj.", "pf*", "pf*.", "pfc", "pfc.", "pfd", "pfd.", "pfo", "pfq", "pfv", "pfv.", "pfs", "pfs.", "pF?", "pF", "pFa", "pFaq", "pFo", "pFp", "pFx", "pg?", "pg", "pg*", "pg-*", "ph?", "ph", "ph=", "pi?", "pi", "pia", "pib", "pid", "pie", "pif?", "pif", "pifc", "pifcj", "pifj", "pij", "pir", "pI?", "pI", "pIa", "pIb", "pId", "pIe", "pIf?", "pIf", "pIfc", "pIfcj", "pIfj", "pIj", "pIr", "pj?", "pj", "pj.", "pj..", "pk?", "pk", "pK?", "pK", "pm?", "pm", "pq?", "pq", "pqi", "pqz", "pr?", "pr", "prc", "prl", "prx", "prg?", "prg", "prgi", "prgo", "prz", "ps?", "ps", "psb", "psi", "psj", "psp", "pss", "psu", "psw", "psW", "psx", "psz", "ps+", "pt?", "pt", "pt.", "ptd", "pth", "ptn", "pu?", "pu", "puw", "pU", "pv?", "pv", "pv1", "pv2", "pv4", "pv8", "pvz", "pvj", "pvh", "pv1j", "pv2j", "pv4j", "pv8j", "pv1h", "pv2h", "pv4h", "pv8h", "px?", "px", "px/", "px0", "pxa", "pxA?", "pxA", "pxb", "pxc", "pxd?", "pxd", "pxd2", "pxd4", "pxd8", "pxe", "pxf", "pxh", "pxH", "pxi", "pxl", "pxo", "pxq", "pxq", "pxQ", "pxQq", "pxr", "pxrj", "pxs", "pxt", "pxt*", "pxt.", "pxw", "pxW", "pxWq", "pxx", "pxX", "pz?", "pz", "pzp", "pzf", "pzs", "pz0", "pzF", "pze", "pzh", "P?", "P", "Pc", "Pd", "Pi", "Pn", "Pnj", "Po", "Ps", "PS", "P-", "q?", "q", "q!", "q!!", "q!!!", "qy", "qn", "qyy", "qyn", "qny", "qnn", "r?", "r", "r-", "r+", "rh", "s?", "s", "s:", "s-", "s-*", "s--", "s+", "s++", "sj", "s*", "s=", "s!", "s/", "s/x", "s.", "sa", "sb", "sC?", "sC", "sC*", "sf", "sf.", "sg", "sG", "sl?", "sl", "sl+", "sl-", "slc", "sll", "sn", "sp", "so", "sr", "ss", "t?", "t", "tj", "t*", "t-", "t-*", "ta", "tb", "tc", "te?", "te", "tej", "teb", "tec", "ten", "tenj", "tenq", "td?", "td", "td-", "tf", "tk", "tl", "tn", "to", "tos", "tp", "tpx", "ts?", "ts", "tsj", "ts*", "tsc", "tss", "tu?", "tu", "tuj", "tu*", "tuc", "tt?", "tt", "ttj", "ttc", "T?", "T", "T*", "T-", "Tl", "Tj", "Tm", "Ts", "TT", "T=", "T=.", "T=&", "u?", "u", "uw", "us", "uc", "v", "v.", "V", "v!", "vv", "vV", "vVV", "VV", "w?", "w", "w1+", "w1-", "w2+", "w2-", "w4+", "w4-", "w8+", "w8-", "w0", "w", "w6", "w6d", "w6e", "wa", "wa*", "waf", "wao?", "wao", "wA?", "wA", "wB", "wB-", "wc", "wcj", "wc-", "wc+", "wc*", "wcr", "wci", "wcp", "wcp*", "wcpi", "wd", "we?", "we", "wen", "weN", "wes", "wex", "weX", "wf?", "wf", "wff", "wfs", "wF", "wh", "wm", "wo?", "wo", "wo2", "wo4", "woa", "woA", "wod", "woD", "woe", "woE", "wol", "wom", "woo", "wop?", "wop", "wopD", "wopD*", "wopO", "wp?", "wp", "wr", "ws", "wt?", "wt", "wta", "wtf", "wtf!", "wtff", "wts", "wu", "wv?", "wv", "wv1", "wv2", "wv4", "wv8", "ww", "wx?", "wx", "wxf", "wxs", "wz", "x?", "x", "x/", "x0", "xa", "xA?", "xA", "xb", "xc", "xd?", "xd", "xd2", "xd4", "xd8", "xe", "xf", "xh", "xH", "xi", "xl", "xo", "xq", "xq", "xQ", "xQq", "xr", "xrj", "xs", "xt", "xt*", "xt.", "xw", "xW", "xWq", "xx", "xX", "y?", "y", "yz", "yp", "yx", "ys", "yt", "ytf", "yf", "yfa", "yfx", "yw", "ywx", "yy", "yr", "z?", "z", "z*", "zj", "z-", "z-*", "za?", "za??", "za", "zaf", "zaF", "zg", "zo?", "zo", "zoz", "zos", "zf?", "zfd", "zfs", "zfz", "z/?", "z/", "z/*", "zc", "zs?", "zs", "zs-", "zs-*", "zs+", "zsr", "zi", "?", "?v", "?$?", "?@?", "?>?", NULL
+	"whereis", "which", "ls", "rm", "mkdir", "pwd", "cat", "sort", "uniq", "join", "less", "exit", "quit", "#?", "#!", "#sha1", "#crc32", "#pcprint", "#sha256", "#sha512", "#md4", "#md5", "#!python", "#!vala", "#!pipe", "#!qjs", "#!tiny", "*?", "*", "$", "(", "(*", "(-", "()", ".?", ".", "..", "...", ".:", ".--", ".-", ".!", ".(", "./", ".*", "_?", "_", "=?", "=", "=<", "=!", "=+", "=-", "==", "=!=", "!=!", "=:", "=&:", "=g?", "=g", "=h?", "=h", "=h-", "=h--", "=h*", "=h&", "=H?", "=H", "=H&", "<", "/?", "/", "/j", "/j!", "/j!x", "/+", "//", "/a", "/a1", "/ab", "/ad", "/aa", "/as", "/asl", "/at", "/atl", "/af", "/afl", "/ae", "/aej", "/ai", "/aij", "/c", "/ca", "/car", "/d", "/e", "/E", "/Ej", "/f", "/F", "/ag", "/agg", "/g", "/h", "/ht", "/i", "/m", "/mb", "/mm", "/o", "/O", "/p", "/P", "/s", "/s*", "/r?", "/r", "/ra", "/rc", "/re", "/rs", "/rr", "/rw", "/rc", "/v?", "/v", "/v1", "/v2", "/v4", "/v8", "/V?", "/V", "/V1", "/V2", "/V4", "/V8", "/w", "/wi", "/x", "/z", "!?", "!", "!!", "!!!", "!!!-", "!-", "!-*", "!=!", "a?", "a", "aa", "aa*", "aaa", "aab", "aac", "aac*", "aad", "aae", "aaf", "aaF", "aaFa", "aai", "aaij", "aan", "aang", "aao", "aap", "aar?", "aar", "aar*", "aarj", "aas", "aat", "aaT", "aau", "aav", "a8", "ab", "abb", "acl", "acll", "aclj", "acl*", "ac?", "ac", "ac-", "acn", "acv", "acvf", "acv-", "acb", "acb-", "acm", "acm-", "acmn", "aC?", "aC", "aCe", "ad", "ad4", "ad8", "adf", "adfg", "adt", "adk", "ae?", "ae??", "ae", "aea", "aeA", "aeaf", "aeAf", "aeC", "aec?", "aec", "aecs", "aecc", "aecu", "aecue", "aef", "aefa", "aei", "aeim", "aeip", "aek", "aek-", "aeli", "aelir", "aep?", "aep", "aep-", "aepc", "aer", "aets?", "aets+", "aets-", "aes", "aesp", "aesb", "aeso", "aesou", "aess", "aesu", "aesue", "aetr", "aex", "af?", "af", "afr", "af+", "af-", "afa", "afan", "afb?", "afb", "afb.", "afb+", "afbb", "afbr", "afbi", "afbj", "afbe", "afbt", "afB", "afbc", "afb=", "afB", "afC", "afCl", "afCc", "afc?", "afc", "afcr", "afcrj", "afca", "afcf", "afcfj", "afck", "afcl", "afco", "afcR", "afd", "aff", "afF", "afi", "afl?", "afl", "afl+", "aflc", "aflj", "afll", "afllj", "aflm", "aflq", "aflqj", "afls", "afm", "afM", "afn?", "afna", "afns", "afnsj", "afl=", "afo", "afs", "afS", "aft?", "aft", "afu", "afv?", "afv", "afvr?", "afvr", "afvr*", "afvrj", "afvr-", "afvrg", "afvrs", "afvb?", "afvb", "afvbj", "afvb-", "afvbg", "afvbs", "afvs?", "afvs", "afvs*", "afvsj", "afvs-", "afvsg", "afvss", "afv*", "afvR", "afvW", "afva", "afvd", "afvn", "afvt", "afv-", "af*", "afx", "aF", "ag?", "ag", "aga", "agA", "agc", "agC", "agd", "agf", "agi", "agr", "agR", "agx", "agg", "ag-", "agn?", "agn", "agn-", "age?", "age", "age-", "agl", "agfl", "ah?", "ah", "ah.", "ah-", "ah*", "aha", "ahb", "ahc", "ahe", "ahf", "ahh", "ahi?", "ahi", "ahj", "aho", "ahp", "ahr", "ahs", "ahS", "aht", "ai", "aL", "an", "ao?", "ao", "aoj", "aoe", "aor", "aos", "aom", "aod", "aoda", "aoc", "ao*", "aO", "ap", "ar?", "ar", "ar0", "ara?", "ara", "ara+", "ara-", "aras", "arA", "arC", "arr", "arrj", "ar=", "arb", "arc", "ard", "arn", "aro", "arp?", "arp", "arpi", "arpg", "arp.", "arpj", "arps", "ars", "art", "arw", "as?", "as", "asc", "asca", "asf", "asj", "asl", "ask", "av?", "av", "avj", "av*", "avr", "avra", "avraj", "avrr", "avrD", "at", "ax?", "ax", "ax*", "ax-", "ax-*", "axc", "axC", "axg", "axg*", "axgj", "axd", "axw", "axj", "axF", "axt", "axf", "ax.", "axff", "axffj", "axs", "b?", "b", "b+", "b-", "bf", "bm", "c?", "c", "c1", "c2", "c4", "c8", "cc", "ccd", "cf", "cg?", "cg", "cgf", "cgff", "cgfc", "cgfn", "cgo", "cu?", "cu", "cu1", "cu2", "cu4", "cu8", "cud", "cv", "cv1", "cv2", "cv4", "cv8", "cV", "cV1", "cV2", "cV4", "cV8", "cw?", "cw", "cw*", "cwr", "cwu", "cx", "cx*", "cX", "cl", "cls", "clear", "d?", "db ", "db-", "db-*", "db.", "dbj", "dbc", "dbC", "dbd", "dbe", "dbs", "dbf", "dbm", "dbn", "db?", "dbi", "dbi.", "dbix", "dbic", "dbie", "dbid", "dbis", "dbite", "dbitd", "dbits", "dbh", "dbh-", "dbt", "dbt*", "dbt=", "dbtv", "dbtj", "dbta", "dbte", "dbtd", "dbts", "dbx", "dbw", "dc?", "dc", "dca", "dcb", "dcc", "dccu", "dcf", "dck", "dcp", "dcr", "dcs", "dcs*", "dct", "dcu", "dcu.", "dd?", "dd", "dd-", "dd+", "dd*", "dds", "ddd", "ddr", "ddw", "de", "dg", "dH", "di?", "di", "di*", "diq", "dij", "dk?", "dk", "dko", "dkj", "dL?", "dL", "dLq", "dLj", "dm?", "dm", "dm=", "dm.", "dm*", "dm-", "dmd", "dmh?", "dmh", "dmha", "dmhb", "dmhbg", "dmhc", "dmhf", "dmhg", "dmhi", "dmhm", "dmht", "dmi?", "dmi", "dmi*", "dmi.", "dmiv", "dmj", "dml?", "dml", "dmm?", "dmm", "dmm*", "dmm.", "dmmj", "dmp?", "dmp", "dms?", "dms", "dmsj", "dms*", "dms-", "dmsA", "dmsC", "dmsd", "dmsw", "dmsa", "dmsf", "dmst", "dmS", "dmS*", "do?", "do", "dor", "doo", "dp?", "dp", "dpj", "dpl", "dplj", "dp-", "dp=", "dpa", "dpc", "dpc*", "dpe", "dpf", "dpk", "dpn", "dptn", "dpt", "dr?", "dr", "drps", "drpj", "drr", "drrj", "drs", "drs+", "drs-", "drt", "drt*", "drtj", "drw", "drx", "drx-", ".dr*", ".dr-", "ds?", "ds", "dsb", "dsf", "dsi", "dsl", "dso", "dsp", "dss", "dsu", "dsui", "dsuo", "dsue", "dsuf", "dt?", "dt", "dt%", "dt*", "dt+", "dt-", "dt=", "dtD", "dta", "dtc", "dtd", "dtg", "dtg*", "dtgi", "dtr", "dts?", "dts", "dts+", "dts-", "dtsf", "dtst", "dtsC", "dtt", "dw", "dx?", "dx", "dxa", "dxe", "dxr", "dxs", "e?", "e", "e+", "-e", "-i", "e-", "e*", "e!", "ec", "ee?", "ee", "?ed", "ed", "ej", "env", "er", "es", "et", "ev", "evj", "ec?", "ec", "ec*", "ecd", "ecr", "ecs", "ecj", "ecc", "eco", "ecp", "ecn", "ecH?", "ecH", "ecHi", "ecHw", "ecH-", "f?", "f", "f.", "f*", "f-", "f--", "f+", "f=", "fa", "fb", "fc?", "fc", "fC", "fd", "fe-", "fe", "ff", "fi", "fg", "fj", "fl", "fla", "fm", "fn", "fnj", "fo", "fO", "fr", "fR", "fR?", "fs?", "fs", "fs*", "fsj", "fs-", "fs+", "fs-.", "fsq", "fsm", "fss", "fss*", "fssj", "fsr", "ft?", "ft", "ftn", "fV", "fv", "fv?", "fvj", "fvv", "fv*", "fv-", "fx", "fq", "fz?", "fz", "fz-", "fz.", "fz:", "fz*", "g?", "g", "gw", "gc", "gl?", "gl", "gs", "gi", "gp", "ge", "gr", "gS", "help", "i?", "i", "ij", "iA", "ia", "ib", "ic", "icc", "iC", "id?", "id", "idp", "idpi", "idpi*", "idpd", "iD", "ie", "iee", "iE", "iE.", "ih", "iHH", "ii", "iI", "ik", "il", "iL", "im", "iM", "io", "iO?", "iO", "ir", "iR", "iu", "iux", "ix", "ixu", "ixS", "ixSS", "is", "is.", "iS", "iS.", "iS=", "iSx", "iSS", "iSSx", "it", "iV", "iX", "iz", "izj", "izz", "izzz", "iz-", "iZ", "k?", "k", "ko", "kd", "ks", "kj", "l", "L?", "L", "L-", "Ll", "LL", "La", "Lc", "Ld", "Lh", "Li", "Lo", "m?", "m", "m*", "ml", "m-", "md", "mf?", "mf", "mg", "mo", "mi", "mp", "ms", "my", "o?", "o", "o-", "o--", "o+", "oe", "oa", "oa-", "oq", "oqq", "open", "o*", "o**", "o.", "o=", "ob?", "ob", "ob*", "obo", "oba", "obf", "obj", "obr", "ob-", "ob-*", "obi", "oc", "of", "oi", "oj", "oL", "om", "on", "oo?", "oo", "oo+", "oob", "ood", "oom", "oon", "oon+", "oonn", "oonn+", "op", "opn", "opp", "opr", "ox", "p?", "p-", "p=", "p2", "p3", "p6?", "p6", "p6d", "p6e", "p8?", "p8", "p8f", "p8j", "pa?", "paD", "pad", "pade", "pae", "pA", "pb?", "pb", "pB", "pxb", "pB?", "pc?", "pc", "pc*", "pca", "pcA", "pcd", "pch", "pcj", "pcp", "pcs", "pcS", "pcw", "pC?", "pC", "pCa", "pCA", "pCc", "pCd", "pCD", "pCx", "pCw", "pd?", "pd", "pd--", "pD", "pda", "pdb", "pdc", "pdC", "pdf", "pdi", "pdj", "pdJ", "pdk", "pdl", "pdp", "pdr", "pdr.", "pdR", "pds?", "pds", "pdsb", "pdsf", "pdt", "pD", "pf?", "pf", "pf??", "pf???", "pf.", "pfj", "pfj.", "pf*", "pf*.", "pfc", "pfc.", "pfd", "pfd.", "pfo", "pfq", "pfv", "pfv.", "pfs", "pfs.", "pF?", "pF", "pFa", "pFaq", "pFo", "pFp", "pFx", "pg?", "pg", "pg*", "pg-*", "ph?", "ph", "ph=", "pi?", "pi", "pia", "pib", "pid", "pie", "pif?", "pif", "pifc", "pifcj", "pifj", "pij", "pir", "pI?", "pI", "pIa", "pIb", "pId", "pIe", "pIf?", "pIf", "pIfc", "pIfcj", "pIfj", "pIj", "pIr", "pj?", "pj", "pj.", "pj..", "pk?", "pk", "pK?", "pK", "pm?", "pm", "pq?", "pq", "pqi", "pqz", "pr?", "pr", "prc", "prl", "prx", "prg?", "prg", "prgi", "prgo", "prz", "ps?", "ps", "psb", "psi", "psj", "psp", "pss", "psu", "psw", "psW", "psx", "psz", "ps+", "pt?", "pt", "pt.", "ptd", "pth", "ptn", "pu?", "pu", "puw", "pU", "pv?", "pv", "pv1", "pv2", "pv4", "pv8", "pvz", "pvj", "pvh", "pv1j", "pv2j", "pv4j", "pv8j", "pv1h", "pv2h", "pv4h", "pv8h", "px?", "px", "px/", "px0", "pxa", "pxA?", "pxA", "pxb", "pxc", "pxd?", "pxd", "pxd2", "pxd4", "pxd8", "pxe", "pxf", "pxh", "pxH", "pxi", "pxl", "pxo", "pxq", "pxq", "pxQ", "pxQq", "pxr", "pxrj", "pxs", "pxt", "pxt*", "pxt.", "pxw", "pxW", "pxWq", "pxx", "pxX", "pz?", "pz", "pzp", "pzf", "pzs", "pz0", "pzF", "pze", "pzh", "P?", "P", "Pc", "Pd", "Pi", "Pn", "Pnj", "Po", "Ps", "PS", "P-", "q?", "q", "q!", "q!!", "q!!!", "qy", "qn", "qyy", "qyn", "qny", "qnn", "r?", "r", "r-", "r+", "rh", "s?", "s", "s:", "s-", "s-*", "s--", "s+", "s++", "sj", "s*", "s=", "s!", "s/", "s/x", "s.", "sa", "sb", "sC?", "sC", "sC*", "sf", "sf.", "sg", "sG", "sl?", "sl", "sl+", "sl-", "slc", "sll", "sn", "sp", "so", "sr", "ss", "t?", "t", "tj", "t*", "t-", "t-*", "ta", "tb", "tc", "te?", "te", "tej", "teb", "tec", "ten", "tenj", "tenq", "td?", "td", "td-", "tf", "tk", "tl", "tn", "to", "tos", "tp", "tpx", "ts?", "ts", "tsj", "ts*", "tsc", "tss", "tu?", "tu", "tuj", "tu*", "tuc", "tt?", "tt", "ttj", "ttc", "T?", "T", "T*", "T-", "Tl", "Tj", "Tm", "Ts", "TT", "T=", "T=.", "T=&", "u?", "u", "uw", "us", "uc", "v", "v.", "V", "v!", "vv", "vV", "vVV", "VV", "w?", "w", "w1+", "w1-", "w2+", "w2-", "w4+", "w4-", "w8+", "w8-", "w0", "w", "w6", "w6d", "w6e", "wa", "wa*", "waf", "wao?", "wao", "wA?", "wA", "wB", "wB-", "wc", "wcj", "wc-", "wc+", "wc*", "wcr", "wci", "wcp", "wcp*", "wcpi", "wd", "we?", "we", "wen", "weN", "wes", "wex", "weX", "wf?", "wf", "wff", "wfs", "wF", "wh", "wm", "wo?", "wo", "wo2", "wo4", "woa", "woA", "wod", "woD", "woe", "woE", "wol", "wom", "woo", "wop?", "wop", "wopD", "wopD*", "wopO", "wp?", "wp", "wr", "ws", "wt?", "wt", "wta", "wtf", "wtf!", "wtff", "wts", "wu", "wv?", "wv", "wv1", "wv2", "wv4", "wv8", "ww", "wx?", "wx", "wxf", "wxs", "wz", "x?", "x", "x/", "x0", "xa", "xA?", "xA", "xb", "xc", "xd?", "xd", "xd2", "xd4", "xd8", "xe", "xf", "xh", "xH", "xi", "xl", "xo", "xq", "xq", "xQ", "xQq", "xr", "xrj", "xs", "xt", "xt*", "xt.", "xw", "xW", "xWq", "xx", "xX", "y?", "y", "yz", "yp", "yx", "ys", "yt", "ytf", "yf", "yfa", "yfx", "yw", "ywx", "yy", "yr", "z?", "z", "z*", "zj", "z-", "z-*", "za?", "za??", "za", "zaf", "zaF", "zg", "zo?", "zo", "zoz", "zos", "zf?", "zfd", "zfs", "zfz", "z/?", "z/", "z/*", "zc", "zs?", "zs", "zs-", "zs-*", "zs+", "zsr", "zi", "?", "?v", "?$?", "?@?", "?>?", NULL
 };
 
 static void autocomplete_mount_point(RLineCompletion *completion, RCore *core, const char *path) {
@@ -490,12 +549,17 @@ out:
 }
 
 typedef struct {
+	const char *key;
+	const RCmdAliasVal *value;
+} AliasAutocompletion;
+
+R_VEC_TYPE (RVecAliasAutocompletion, AliasAutocompletion);
+
+typedef struct {
 	const char *needle;
 	int needle_len;
 	bool must_be_data;
-	const char **valid_completions;
-	const RCmdAliasVal **valid_completion_vals;
-	int num_completions;
+	RVecAliasAutocompletion completions;
 } AliasAutocompletions;
 
 static bool check_alias_completion(void *in, const void *k, const void *v) {
@@ -510,9 +574,11 @@ static bool check_alias_completion(void *in, const void *k, const void *v) {
 	}
 
 	if (!needle_len || !strncmp (k, needle, needle_len)) {
-		c->valid_completions[c->num_completions] = k;
-		c->valid_completion_vals[c->num_completions] = v;
-		c->num_completions++;
+		AliasAutocompletion completion = {
+			.key = k,
+			.value = val
+		};
+		RVecAliasAutocompletion_push_back (&c->completions, &completion);
 	}
 
 	return true;
@@ -527,20 +593,18 @@ static void autocomplete_alias(RLineCompletion *completion, RCmd *cmd, const cha
 	c.needle_len = needle_len;
 	// Filter out command aliases?
 	c.must_be_data = must_be_data;
-	// Single block, borrowed pointers
-	c.valid_completions = R_NEWS (const char *, cmd->aliases->count);
-	c.valid_completion_vals = R_NEWS (const RCmdAliasVal *, cmd->aliases->count);
-	c.num_completions = 0;
+	RVecAliasAutocompletion_init (&c.completions);
 
 	ht_pp_foreach (cmd->aliases, check_alias_completion, &c);
 	RCore *core = cmd->data;
 	RCons *cons = core->cons;
 
-	const int match_count = c.num_completions;
+	const size_t match_count = RVecAliasAutocompletion_length (&c.completions);
 	if (match_count == 1) {
 		/* If only 1 possible completion, use it */
-		const char *k = c.valid_completions[0];
-		const RCmdAliasVal *val = c.valid_completion_vals[0];
+		AliasAutocompletion *item = RVecAliasAutocompletion_at (&c.completions, 0);
+		const char *k = item->key;
+		const RCmdAliasVal *val = item->value;
 
 		char *v = r_cmd_alias_val_strdup ((RCmdAliasVal *)val);
 		r_cons_printf (cons, "$%s=%s%s\n", k, val->is_data? "$": "", v);
@@ -553,9 +617,10 @@ static void autocomplete_alias(RLineCompletion *completion, RCmd *cmd, const cha
 		free (v);
 	} else if (match_count > 1) {
 		/* If multiple possible completions, show them */
-		for (i = 0; i < c.num_completions; i++) {
-			const char *k = c.valid_completions[i];
-			const RCmdAliasVal *val = c.valid_completion_vals[i];
+		for (i = 0; i < match_count; i++) {
+			AliasAutocompletion *item = RVecAliasAutocompletion_at (&c.completions, i);
+			const char *k = item->key;
+			const RCmdAliasVal *val = item->value;
 
 			char *v = r_cmd_alias_val_strdup ((RCmdAliasVal *)val);
 			char *line = r_str_newf ("$%s=%s%s", k, val->is_data? "$": "", v);
@@ -566,8 +631,21 @@ static void autocomplete_alias(RLineCompletion *completion, RCmd *cmd, const cha
 		}
 	}
 	/* If 0 possible completions, do nothing */
-	free ((void *)c.valid_completions);
-	free ((void *)c.valid_completion_vals);
+	RVecAliasAutocompletion_fini (&c.completions);
+}
+
+typedef struct {
+	RLineCompletion *completion;
+	const char *needle;
+	int needle_len;
+} AliasMinusAutocompletion;
+
+static bool autocomplete_minus_alias(void *user, const void *key, const void *value) {
+	AliasMinusAutocompletion *c = user;
+	if (!strncmp ((const char *)key, c->needle, c->needle_len)) {
+		r_line_completion_push (c->completion, key);
+	}
+	return true;
 }
 
 static void autocomplete_process_path(RLineCompletion *completion, const char *str, const char *path) {
@@ -704,25 +782,21 @@ out:
 // TODO: make it recursive to handle nested struct
 static int autocomplete_pfele(RCore *core, RLineCompletion *completion, char *key, char *pfx, int idx, char *ptr) {
 	int i, ret = 0;
-	int len = strlen (ptr);
 	char *fmt = sdb_get (core->print->formats, key, NULL);
 	if (fmt) {
 		int nargs = r_str_word_set0_stack (fmt);
 		if (nargs > 1) {
 			for (i = 1; i < nargs; i++) {
 				const char *arg = r_str_word_get0 (fmt, i);
-				char *p = strchr (arg, '(');
-				char *p2 = strchr (arg, ')');
-				// remove '(' and ')' from fmt
-				if (p && p2) {
-					arg = p + 1;
-					*p2 = '\0';
-				}
-				if (!len || !strncmp (ptr, arg, len)) {
-					char *s = r_str_newf ("pf%s.%s.%s", pfx, key, arg);
+				const char *p = strchr (arg, '(');
+				const char *p2 = p? strchr (p, ')'): NULL;
+				char *name = p2? r_str_ndup (p + 1, p2 - p - 1): strdup (arg);
+				if (r_str_startswith (name, ptr)) {
+					char *s = r_str_newf ("pf%s.%s.%s", pfx, key, name);
 					r_line_completion_push (completion, s);
 					free (s);
 				}
+				free (name);
 			}
 		}
 	}
@@ -734,6 +808,43 @@ static int autocomplete_pfele(RCore *core, RLineCompletion *completion, char *ke
 	if (!strncmp (buf->data + chr, x, strlen (buf->data + chr))) { \
 		r_line_completion_push (completion, x); \
 	}
+
+static bool autocomplete_has(RLineCompletion *completion, RStrs name) {
+	const size_t length = r_strs_len (name);
+	char **it;
+	R_VEC_FOREACH (&completion->args, it) {
+		if (strlen (*it) == length && !strncmp (*it, name.a, length)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool autocomplete_registered(RStrs name, void *user) {
+	RLineCompletion *completion = user;
+	if (autocomplete_has (completion, name)) {
+		return true;
+	}
+	const size_t length = r_strs_len (name);
+	if (length > ST32_MAX) {
+		return false;
+	}
+	char *command = r_str_ndup (name.a, (int)length);
+	if (!command) {
+		return false;
+	}
+	r_line_completion_push (completion, command);
+	free (command);
+	return !completion->quit;
+}
+
+static void autocomplete_registered_commands(RCore *core, RLineCompletion *completion, RLineBuffer *buf) {
+	const int index = R_MIN (R_MAX (buf->index, 0), (int)sizeof (buf->data) - 1);
+	const char saved = buf->data[index];
+	buf->data[index] = 0;
+	r_cmd_foreach_prefix (core->rcmd, buf->data, autocomplete_registered, completion);
+	buf->data[index] = saved;
+}
 
 static void autocomplete_default(RCore *core, RLineCompletion *completion, RLineBuffer *buf) {
 	RCoreAutocomplete *a = core->autocomplete;
@@ -782,17 +893,12 @@ static void autocomplete_project(RCore *core, RLineCompletion *completion, const
 
 static void autocomplete_minus(RCore *core, RLineCompletion *completion, const char *str) {
 	R_RETURN_IF_FAIL (str);
-	int length = strlen (str);
-	int i;
-
-	char **keys = (char **)r_cmd_alias_keys (core->rcmd);
-	for (i = 0; i < core->rcmd->aliases->count; i++) {
-		if (!strncmp (keys[i], str, length)) {
-			r_line_completion_push (completion, keys[i]);
-		}
-	}
-
-	free (keys);
+	AliasMinusAutocompletion c = {
+		.completion = completion,
+		.needle = str,
+		.needle_len = strlen (str)
+	};
+	ht_pp_foreach (core->rcmd->aliases, autocomplete_minus_alias, &c);
 }
 
 static void autocomplete_breakpoints(RCore *core, RLineCompletion *completion, const char *str) {
@@ -825,7 +931,7 @@ static void autocomplete_flags(RCore *core, RLineCompletion *completion, const c
 // TODO: Should be refactored
 static void autocomplete_sdb(RCore *core, RLineCompletion *completion, const char *str) {
 	R_RETURN_IF_FAIL (core && completion && str);
-	char *pipe = strchr (str, '>');
+	const char *pipe = strchr (str, '>');
 	Sdb *sdb = core->sdb;
 	if (pipe) {
 		str = r_str_trim_head_ro (pipe + 1);
@@ -971,7 +1077,7 @@ static void autocomplete_functions(RCore *core, RLineCompletion *completion, con
 	int n = strlen (str);
 	r_list_foreach (core->anal->fcns, iter, fcn) {
 		char *name = r_core_anal_fcn_name (core, fcn);
-		if (!strncmp (name, str, n)) {
+		if (!strncmp (name, str, n) && r_str_is_r2safe (name)) {
 			r_line_completion_push (completion, name);
 		}
 		free (name);
@@ -994,7 +1100,7 @@ static void autocomplete_vars(RCore *core, RLineCompletion *completion, const ch
 	RAnalVar **it;
 	R_VEC_FOREACH (&fcn->vars, it) {
 		RAnalVar *var = *it;
-		if (!strncmp (var->name, str, len)) {
+		if (!strncmp (var->name, str, len) && r_str_is_r2safe (var->name)) {
 			r_line_completion_push (completion, var->name);
 		}
 	}
@@ -1019,7 +1125,7 @@ static void autocomplete_macro(RCore *core, RLineCompletion *completion, const c
 
 static void autocomplete_file(RLineCompletion *completion, const char *str) {
 	R_RETURN_IF_FAIL (completion && str);
-	char *pipe = strchr (str, '>');
+	const char *pipe = strchr (str, '>');
 	if (pipe) {
 		str = r_str_trim_head_ro (pipe + 1);
 	}
@@ -1029,7 +1135,7 @@ static void autocomplete_file(RLineCompletion *completion, const char *str) {
 
 static void autocomplete_ms_file(RCore *core, RLineCompletion *completion, const char *str) {
 	R_RETURN_IF_FAIL (str);
-	char *pipe = strchr (str, '>');
+	const char *pipe = strchr (str, '>');
 	char *path = strdup ((core->rfs->cwd && *core->rfs->cwd)? (const char *)core->rfs->cwd: "/");
 	if (pipe) {
 		str = r_str_trim_head_ro (pipe + 1);
@@ -1499,7 +1605,7 @@ R_API void r_core_autocomplete(RCore *core, RLineCompletion *completion, RLineBu
 			ADDARG ("ai.write");
 			ADDARG ("ai.exec");
 			ADDARG ("ai.seq");
-			ADDARG ("ai.ascii");
+			ADDARG ("str");
 			ADDARG ("ai.unmap");
 			ADDARG ("graph.box");
 			ADDARG ("graph.box2");
@@ -1520,7 +1626,7 @@ R_API void r_core_autocomplete(RCore *core, RLineCompletion *completion, RLineBu
 			ADDARG ("diff.match");
 			ADDARG ("diff.unmatch");
 		}
-	} else if (r_str_startswith (buf->data, "pf.") || r_str_startswith (buf->data, "pf*.") || r_str_startswith (buf->data, "pfd.") || r_str_startswith (buf->data, "pfc.") || r_str_startswith (buf->data, "pfv.") || r_str_startswith (buf->data, "pfj.")) {
+	} else if (R_STR_STARTSWITH_ANY (buf->data, "pf.", "pf*.", "pfd.", "pfc.", "pfv.", "pfj.")) {
 		char pfx[2];
 		int chr = (buf->data[2] == '.')? 3: 4;
 		if (chr == 4) {
@@ -1555,7 +1661,7 @@ R_API void r_core_autocomplete(RCore *core, RLineCompletion *completion, RLineBu
 		ls_foreach (l, iter, kv) {
 			int len = strlen (buf->data + chr);
 			if (!len || !strncmp (buf->data + chr, sdbkv_key (kv), len)) {
-				if (!strcmp (sdbkv_value (kv), "type") || !strcmp (sdbkv_value (kv), "enum") || !strcmp (sdbkv_value (kv), "struct")) {
+				if (R_STR_CMP_ANY (sdbkv_value (kv), "type", "enum", "struct")) {
 					r_line_completion_push (completion, sdbkv_key (kv));
 				}
 			}
@@ -1577,7 +1683,7 @@ R_API void r_core_autocomplete(RCore *core, RLineCompletion *completion, RLineBu
 		ls_free (l);
 	} else if (buf->data[0] == '$') {
 		autocomplete_alias (completion, core->rcmd, buf->data + 1, false);
-	} else if (!strncmp (buf->data, "ts ", 3) || !strncmp (buf->data, "ta ", 3) || !strncmp (buf->data, "tp ", 3) || !strncmp (buf->data, "tl ", 3) || !strncmp (buf->data, "tpx ", 4) || !strncmp (buf->data, "tss ", 4) || !strncmp (buf->data, "ts* ", 4)) {
+	} else if (R_STR_STARTSWITH_ANY (buf->data, "ts ", "ta ", "tp ", "tl ", "tpx ", "tss ", "ts* ")) {
 		SdbList *l = sdb_foreach_list (core->anal->sdb_types, true);
 		SdbListIter *iter;
 		SdbKv *kv;
@@ -1607,8 +1713,11 @@ R_API void r_core_autocomplete(RCore *core, RLineCompletion *completion, RLineBu
 		autocomplete_flags (core, completion, buf->data);
 	} else if (prompt_type == R_LINE_PROMPT_FILE) {
 		autocomplete_file (completion, buf->data);
-	} else if (!find_autocomplete (core, completion, buf)) {
-		autocomplete_default (core, completion, buf);
+	} else {
+		if (!find_autocomplete (core, completion, buf)) {
+			autocomplete_default (core, completion, buf);
+		}
+		autocomplete_registered_commands (core, completion, buf);
 	}
 }
 
@@ -1618,6 +1727,32 @@ static int autocomplete(RLineCompletion *completion, RLineBuffer *buf, RLineProm
 	return true;
 }
 
+#if R2__UNIX__ && !defined(__wasi__)
+// Non-interactive input from a pipe (r2pipe, `cmds | r2 -`): read the whole
+// line at once. dietline reads one byte at a time with a signal mask and task
+// lock round trip per byte, which dominates long r2pipe commands (~0.5ms for a
+// 150 byte `afn <demangled name>`). No prompt is printed: nobody reads it.
+static int core_fgets_pipe(RCons *cons, char *buf, int len) {
+	if (!fgets (buf, len, cons->fdin)) {
+		return -1;
+	}
+	size_t n = strlen (buf);
+	if (n > 0 && buf[n - 1] != '\n' && !feof (cons->fdin)) {
+		int ch;
+		while ((ch = fgetc (cons->fdin)) != EOF && ch != '\n') {
+			// drop the rest of the oversized line
+		}
+		R_LOG_ERROR ("input is too large");
+		*buf = 0;
+		return 0;
+	}
+	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
+		buf[--n] = 0;
+	}
+	return (int)n;
+}
+#endif
+
 R_API int r_core_fgets(RCons *cons, char *buf, int len) {
 	R_RETURN_VAL_IF_FAIL (buf, -1);
 	RLine *rli = cons->line;
@@ -1626,6 +1761,11 @@ R_API int r_core_fgets(RCons *cons, char *buf, int len) {
 #endif
 	bool prompt = cons->context->is_interactive;
 	buf[0] = '\0';
+#if R2__UNIX__ && !defined(__wasi__)
+	if (!prompt && cons->fdin && !r_cons_isatty (fileno (cons->fdin))) {
+		return core_fgets_pipe (cons, buf, len);
+	}
+#endif
 	if (prompt) {
 		r_line_completion_set (&rli->completion, radare_argc, radare_argv);
 		rli->completion.run = autocomplete;
@@ -1814,7 +1954,7 @@ static char *getvalue(ut64 value, int bits) {
 }
 
 /*
-pxr logic is dupplicated in other places
+pxr logic is duplicated in other places
  * ai, ad
  * no json support
  */
@@ -1875,12 +2015,12 @@ R_API char *r_core_anal_hasrefs_to_depth(RCore *core, ut64 value, PJ *pj, int de
 	}
 	if (value != 0 && value != UT64_MAX) {
 		if (pj) {
-			RListIter *iter;
+			RFlagItem **iter;
 			RFlagItem *f;
-			const RList *flags = r_flag_get_list (core->flags, value);
-			if (flags && !r_list_empty (flags)) {
+			const RVecFlagItemPtr *flags = r_flag_get_vec (core->flags, value);
+			if (flags && !RVecFlagItemPtr_empty (flags)) {
 				pj_ka (pj, "flags");
-				r_list_foreach (flags, iter, f) {
+				r_flag_item_vec_foreach (flags, iter, f) {
 					pj_s (pj, f->name);
 				}
 				pj_end (pj);
@@ -2007,7 +2147,7 @@ R_API char *r_core_anal_hasrefs_to_depth(RCore *core, ut64 value, PJ *pj, int de
 	}
 	{
 		ut8 buf[128], widebuf[256];
-		const char *c = r_config_get_i (core->config, "scr.color")? core->cons->context->pal.ai_ascii: "";
+		const char *c = r_config_get_i (core->config, "scr.color")? core->cons->context->pal.str: "";
 		const char *cend = (c && *c)? Color_RESET: "";
 		int len, r;
 		if (r_io_read_at (core->io, value, buf, sizeof (buf))) {
@@ -2021,8 +2161,8 @@ R_API char *r_core_anal_hasrefs_to_depth(RCore *core, ut64 value, PJ *pj, int de
 				}
 				break;
 			case 2:
-				r = r_utf8_encode_str ((const RRune *)buf, widebuf, sizeof (widebuf) - 1);
-				if (r == -1) {
+				r = r_str_utf16_to_utf8 (widebuf, sizeof (widebuf), buf, len * 2, false);
+				if (r < 0) {
 					R_LOG_ERROR ("Something was wrong with refs");
 				} else {
 					if (pj) {
@@ -2078,9 +2218,10 @@ R_API const char *colorforop(RCore *core, ut64 addr) {
 	if (!fcn) {
 		return NULL;
 	}
-	RListIter *iter;
+	RAnalBlock **iter;
 	RAnalBlock *bb;
-	r_list_foreach (fcn->bbs, iter, bb) {
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		bb = *iter;
 		if (addr >= bb->addr && addr < (bb->addr + bb->size)) {
 			ut64 opat = r_anal_bb_opaddr_at (bb, addr);
 			RAnalOp *op = r_core_anal_op (core, opat, 0);
@@ -2134,7 +2275,7 @@ R_API const char *r_core_anal_optype_colorfor(RCore *core, ut64 addr, ut8 ch, bo
 		return core->cons->context->pal.ai_seq; // Color_MAGENTA;
 	}
 	if (type & R_ANAL_ADDR_TYPE_ASCII) {
-		return core->cons->context->pal.ai_ascii; // Color_YELLOW;
+		return core->cons->context->pal.str; // Color_YELLOW;
 	}
 	return NULL;
 }
@@ -2182,12 +2323,15 @@ static void *r_core_sleep_begin(RCore *core) {
 	return task;
 }
 
+static void core_signal_dispatch(RCore *core);
+
 static void r_core_sleep_end(RCore *core, void *user) {
 	R_CRITICAL_ENTER (core);
 	RCoreTask *task = (RCoreTask *)user;
 	if (task) {
 		r_core_task_sleep_end (task);
 	}
+	core_signal_dispatch (core);
 	R_CRITICAL_LEAVE (core);
 }
 
@@ -2207,7 +2351,7 @@ static void __init_autocomplete_default(RCore *core) {
 		"s", NULL
 	};
 	const char *flags[] = {
-		"*", "s", "s+", "b", "f", "fg", "?", "?v", "ad", "bf", "c1", "db", "dbw", "f-", "fr", "tf", "/a", "/v", "/r", "/re", "aav", "aep", "aef", "afb", "o=", "afc", "axg", "axt", "axf", "dcu", "ag", "agfl", "aecu", "aesu", "aeim", "abp", NULL
+		"*", "s", "s+", "b", "f", "fg", "?", "?v", "ad", "bf", "c1", "db", "dbw", "f-", "fr", "tf", "/a", "/v", "/r", "/re", "/rs", "aav", "aep", "aef", "afb", "o=", "afc", "axg", "axt", "axf", "dcu", "ag", "agfl", "aecu", "aesu", "aeim", "abp", NULL
 	};
 	const char *evals[] = {
 		"-e", "e", "e+", "ee", "et", "e?", "e!", "ev", "evj", NULL
@@ -2244,6 +2388,8 @@ static void __init_autocomplete_default(RCore *core) {
 	__foreach (core, projs, R_CORE_AUTOCMPLT_PRJT);
 	__foreach (core, mounts, R_CORE_AUTOCMPLT_MS);
 
+	RCoreAutocomplete *cat = r_core_autocomplete_find (core->autocomplete, "cat", true);
+	r_core_autocomplete_add (cat, "-m", R_CORE_AUTOCMPLT_FILE, true);
 	r_core_autocomplete_add (core->autocomplete, "-", R_CORE_AUTOCMPLT_MINS, true);
 	r_core_autocomplete_add (core->autocomplete, "zs", R_CORE_AUTOCMPLT_ZIGN, true);
 	r_core_autocomplete_add (core->autocomplete, "fs", R_CORE_AUTOCMPLT_FLSP, true);
@@ -2294,7 +2440,18 @@ static void __init_autocomplete(RCore *core) {
 }
 
 static const char *colorfor_cb(void *user, ut64 addr, ut8 ch, bool verbose) {
-	return r_core_anal_optype_colorfor ((RCore *)user, addr, ch, verbose);
+	RCore *core = (RCore *)user;
+	// verbose callers color by a value (pf pointers, pxw words), not by the byte at addr
+	const char *patched = verbose? NULL: r_core_patched_byte_color (core, addr);
+	return patched? patched: r_core_anal_optype_colorfor (core, addr, ch, verbose);
+}
+
+// The color of a byte written in the io cache this session, or NULL
+R_API const char *r_core_patched_byte_color(RCore *core, ut64 addr) {
+	if (!(core->print->flags & R_PRINT_FLAGS_COLOR) || !r_io_cache_at (core->io, addr)) {
+		return NULL;
+	}
+	return core->cons->context->pal.diff_unmatch;
 }
 
 static char *hasrefs_cb(void *user, ut64 addr, int mode) {
@@ -2392,31 +2549,31 @@ R_API void r_core_autocomplete_reload(RCore *core) {
 }
 
 R_API RFlagItem *r_core_flag_get_by_spaces(RFlag *f, bool prionospace, ut64 off) {
-	return r_flag_get_by_spaces (f, prionospace, off, R_FLAGS_FS_FUNCTIONS, R_FLAGS_FS_SIGNS, R_FLAGS_FS_CLASSES, R_FLAGS_FS_SYMBOLS, R_FLAGS_FS_IMPORTS, R_FLAGS_FS_RELOCS, R_FLAGS_FS_STRINGS, R_FLAGS_FS_RESOURCES, R_FLAGS_FS_SYMBOLS_SECTIONS,
+	RFlagItem *fi = r_flag_get_by_spaces (f, prionospace, off, R_FLAGS_FS_FUNCTIONS, R_FLAGS_FS_SIGNS, R_FLAGS_FS_CLASSES, R_FLAGS_FS_SYMBOLS, R_FLAGS_FS_IMPORTS, R_FLAGS_FS_RELOCS, R_FLAGS_FS_STRINGS, R_FLAGS_FS_RESOURCES, R_FLAGS_FS_SYMBOLS_SECTIONS,
 #if 1
 		R_FLAGS_FS_SECTIONS,
 		R_FLAGS_FS_SEGMENTS,
 #endif
 		NULL);
+	if (!fi) {
+		// nothing in the well known spaces, take whatever else is flagged here
+		fi = r_flag_get_by_spaces (f, prionospace, off, NULL);
+	}
+	if (fi && fi->space && !strcmp (fi->space->name, R_FLAGS_FS_REGISTERS)) {
+		return NULL;
+	}
+	return fi;
 }
 
 static void ev_iowrite_cb(REvent *ev, int type, void *user, void *data) {
 	RCore *core = user;
-	RCorePriv *priv = core->priv;
 	REventIOWrite *iow = data;
 	if (r_config_get_i (core->config, "anal.onchange")) {
-		// works, but loses varnames and such, but at least is not crashing
-		char *cmd = r_str_newf ("af-0x%08" PFMT64x ";af 0x%08" PFMT64x, iow->addr, iow->addr);
-		r_th_lock_enter (priv->cmdqueue_lock);
-		r_list_append (priv->cmdqueue, cmd);
-		r_th_lock_leave (priv->cmdqueue_lock);
-#if 0
 		r_anal_update_analysis_range (core->anal, iow->addr, iow->len);
 		if (core->cons->event_resize && core->cons->event_data) {
 			// Force a reload of the graph
 			core->cons->event_resize (core->cons->event_data);
 		}
-#endif
 	}
 }
 
@@ -2466,25 +2623,73 @@ static bool cbcore(void *user, int type, const char *origin, const char *msg) {
 	return false;
 }
 
-#if R2__UNIX__
-static R_TH_LOCAL RCore *Gcore = NULL;
+#if R2__UNIX__ && !__wasi__
+static volatile sig_atomic_t pending_usr1;
+static volatile sig_atomic_t pending_usr2;
 
-static void cmdusr1(int p) {
-	const char *cmd = r_config_get (Gcore->config, "cmd.usr1");
-	if (R_STR_ISNOTEMPTY (cmd)) {
-		r_core_cmd0 (Gcore, cmd);
-		r_cons_flush (Gcore->cons);
-	}
-}
-
-static void cmdusr2(int p) {
-	const char *cmd = r_config_get (Gcore->config, "cmd.usr2");
-	if (R_STR_ISNOTEMPTY (cmd)) {
-		r_core_cmd0 (Gcore, cmd);
-		r_cons_flush (Gcore->cons);
+static void core_signal_handler(int sig) {
+	if (sig == SIGUSR1) {
+		pending_usr1 = 1;
+	} else if (sig == SIGUSR2) {
+		pending_usr2 = 1;
 	}
 }
 #endif
+
+R_API bool r_core_signal_init(RCore *core) {
+#if R2__UNIX__ && !__wasi__
+	RCorePriv *priv = core->priv;
+	if (priv->signals_enabled) {
+		return true;
+	}
+#if HAVE_SIGACTION
+	struct sigaction action = { 0 };
+	action.sa_handler = core_signal_handler;
+	sigemptyset (&action.sa_mask);
+	if (sigaction (SIGUSR1, &action, &priv->old_usr1)) {
+		return false;
+	}
+	if (sigaction (SIGUSR2, &action, &priv->old_usr2)) {
+		sigaction (SIGUSR1, &priv->old_usr1, NULL);
+		return false;
+	}
+#else
+	priv->old_usr1 = signal (SIGUSR1, core_signal_handler);
+	priv->old_usr2 = signal (SIGUSR2, core_signal_handler);
+#endif
+	priv->signals_enabled = true;
+#endif
+	return true;
+}
+
+static void core_signal_dispatch(RCore *core) {
+#if R2__UNIX__ && !__wasi__
+	RCorePriv *priv = core->priv;
+	if (!priv->signals_enabled || !r_th_tid_equal (core->cons->main_tid, r_th_self ())) {
+		return;
+	}
+	sigset_t blocked, previous;
+	sigemptyset (&blocked);
+	sigaddset (&blocked, SIGUSR1);
+	sigaddset (&blocked, SIGUSR2);
+	r_signal_sigmask (SIG_BLOCK, &blocked, &previous);
+	bool usr1 = pending_usr1;
+	bool usr2 = pending_usr2;
+	pending_usr1 = pending_usr2 = 0;
+	r_signal_sigmask (SIG_SETMASK, &previous, NULL);
+	int i;
+	for (i = 0; i < 2; i++) {
+		if (i? usr2: usr1) {
+			char *cmd = strdup (r_config_get (core->config, i? "cmd.usr2": "cmd.usr1"));
+			if (R_STR_ISNOTEMPTY (cmd)) {
+				r_core_cmd0 (core, cmd);
+				r_cons_flush (core->cons);
+			}
+			free (cmd);
+		}
+	}
+#endif
+}
 
 static void core_visual_init(RCoreVisual *visual) {
 	// Zero the entire struct first
@@ -2501,11 +2706,6 @@ static void core_visual_init(RCoreVisual *visual) {
 }
 
 R_API bool r_core_init(RCore *core) {
-#if R2__UNIX__
-	Gcore = core;
-	r_sys_signal (SIGUSR1, cmdusr1);
-	r_sys_signal (SIGUSR2, cmdusr2);
-#endif
 	r_w32_init ();
 	core->muta = r_muta_new ();
 	core->priv = R_NEW0 (RCorePriv);
@@ -2630,7 +2830,7 @@ R_API bool r_core_init(RCore *core) {
 	r_unref (core->anal->config);
 	core->anal->config = r_ref (core->rasm->config);
 
-	core->anal->reg->endian = core->rasm->config->endian;
+	r_reg_set_endian (core->anal->reg, core->rasm->config->endian);
 #else
 	r_ref_set (core->print->config, core->rasm->config);
 	r_ref_set (core->anal->config, core->rasm->config);
@@ -2650,12 +2850,9 @@ R_API bool r_core_init(RCore *core) {
 	core->print->sdb_types = core->anal->sdb_types;
 	core->rasm->syscall = r_syscall_ref (core->anal->syscall); // BIND syscall anal/asm
 	r_anal_set_user_ptr (core->anal, core);
-	core->anal->cb_printf = (void *)r_cons_gprintf;
 	core->rasm->parse->varlist = r_anal_function_get_var_fields;
 	core->bin = r_bin_new ();
 	r_cons_bind (core->cons, &core->bin->consb);
-	// XXX we should use RConsBind instead of this hardcoded pointer
-	core->bin->cb_printf = (PrintfCallback)r_cons_gprintf;
 	r_bin_set_user_ptr (core->bin, core);
 	core->io = r_io_new ();
 	r_event_hook (core->io->event, R_EVENT_IO_WRITE, ev_iowrite_cb, core);
@@ -2719,8 +2916,6 @@ R_API bool r_core_init(RCore *core) {
 	// XXX pushing uninitialized regstate results in trashed reg values
 	//	r_reg_arena_push (core->dbg->reg); // create a 2 level register state stack
 	//	core->dbg->anal->reg = core->anal->reg; // XXX: dupped instance.. can cause lost pointerz
-	core->io->cb_printf = r_cons_gprintf;
-	core->dbg->cb_printf = r_cons_gprintf;
 	core->dbg->ev = core->ev;
 	core->autocomplete = R_NEW0 (RCoreAutocomplete);
 	r_core_plugins_init (core->rcmd);
@@ -2765,8 +2960,10 @@ R_API void __cons_cb_fkey(RCore *core, int fkey) {
 	}
 }
 
-static char *r_core_editor_cb(void *core, const char *file, const char *str, bool *canceled) {
-	return r_core_editor (core, file, str, canceled);
+static char *core_editor_line(const RCore *core, const char *file, const char *str, int start_line, bool *canceled);
+
+static char *r_core_editor_cb(void *core, const char *file, const char *str, int start_line, bool *canceled) {
+	return core_editor_line (core, file, str, start_line, canceled);
 }
 
 R_API void r_core_bind_cons(RCore *core) {
@@ -2786,15 +2983,30 @@ R_API void r_core_fini(RCore *c) {
 	if (c->chan) {
 		r_th_channel_free (c->chan);
 	}
-#if R2__UNIX__
-	Gcore = NULL;
+#if R2__UNIX__ && !__wasi__
+	if (priv->signals_enabled) {
+#if HAVE_SIGACTION
+		sigaction (SIGUSR1, &priv->old_usr1, NULL);
+		sigaction (SIGUSR2, &priv->old_usr2, NULL);
+#else
+		signal (SIGUSR1, priv->old_usr1);
+		signal (SIGUSR2, priv->old_usr2);
+#endif
+		pending_usr1 = pending_usr2 = 0;
+	}
 #endif
 	r_log_add_callback (cbcore, NULL);
-	r_muta_free (c->muta);
-	r_th_lock_free (c->lock);
 	r_core_task_cancel_all (c, true);
 	r_core_task_join (&c->tasks, NULL, -1);
 	r_core_wait (c);
+	// Plugin finalizers need the configuration and other core resources alive.
+	r_libstore_free (c->libstore);
+	c->libstore = NULL;
+	r_lib_free (c->lib);
+	c->lib = NULL;
+	r_core_plugins_fini (c->rcmd);
+	r_muta_free (c->muta);
+	r_th_lock_free (c->lock);
 	// update_sdb (c);
 	//  clear namespace references before freeing components that own the child sdbs
 	sdb_ns_reset (c->sdb);
@@ -2827,14 +3039,11 @@ R_API void r_core_fini(RCore *c) {
 	free (c->table_query);
 	r_list_free (c->watchers);
 	r_list_free (c->scriptstack);
+	r_list_free (c->scripts);
 	r_core_task_scheduler_fini (&c->tasks);
 	free (c->sessionfile);
-	r_libstore_free (c->libstore);
-	c->libstore = NULL;
-	r_lib_free (c->lib);
-	c->lib = NULL;
 	r_event_free (c->ev);
-	r_core_esil_fini (&c->esil);
+	r_core_esil_fini (c);
 	if (c->anal->esil) {
 		c->anal->esil->anal = NULL;
 	}
@@ -2873,7 +3082,6 @@ R_API void r_core_fini(RCore *c) {
 	free (c->times);
 	free (priv->old_arch);
 	ht_up_free (priv->debug_replay);
-	// Free cmd and its plugins before freeing event system
 	r_cmd_free (c->rcmd);
 	c->rcmd = NULL;
 	free (priv);
@@ -3116,6 +3324,7 @@ R_API int r_core_prompt(RCore *r, int sync) {
 }
 
 R_API int r_core_prompt_exec(RCore *r) {
+	core_signal_dispatch (r);
 	int ret = -1;
 	RCorePriv *priv = r->priv;
 	while (true) {
@@ -3150,10 +3359,29 @@ R_API int r_core_prompt_exec(RCore *r) {
 	return ret;
 }
 
+R_API ut32 r_core_block_size_get(RCore *core) {
+	R_RETURN_VAL_IF_FAIL (core, 0);
+	RCoreTask *task = r_core_task_self (&core->tasks);
+	if (task && task->cur_context) {
+		return task->cur_context->blocksize;
+	}
+	r_th_lock_enter (core->lock);
+	const ut32 blocksize = core->blocksize;
+	r_th_lock_leave (core->lock);
+	return blocksize;
+}
+
+static void core_context_set_block_size(RCore *core, ut32 blocksize) {
+	RCoreTask *task = r_core_task_self (&core->tasks);
+	RCmdContext *ctx = task? task->cur_context: NULL;
+	while (ctx) {
+		ctx->blocksize = blocksize;
+		ctx = ctx->parent;
+	}
+}
+
 R_API int r_core_block_size(RCore *core, int bsize) {
-	const ut64 addr = core->addr;
-	ut8 *bump;
-	int ret = false;
+	R_RETURN_VAL_IF_FAIL (core, false);
 	if (r_sandbox_enable (0)) {
 		// TODO : restrict to filesize?
 		if (bsize > 1024 * 1024 * 32) {
@@ -3161,39 +3389,41 @@ R_API int r_core_block_size(RCore *core, int bsize) {
 			return false;
 		}
 	}
+	r_th_lock_enter (core->lock);
 	if (bsize < 0) {
+		r_th_lock_leave (core->lock);
 		return false;
 	}
 	if (bsize == core->blocksize) {
+		r_th_lock_leave (core->lock);
+		core_context_set_block_size (core, bsize);
 		return true;
 	}
 	if (bsize > core->blocksize_max) {
 		R_LOG_ERROR ("Block size %d is too big", bsize);
 		// r_sys_breakpoint ();
+		r_th_lock_leave (core->lock);
 		return false;
 	}
-	R_CRITICAL_ENTER (core);
-	core->addr = addr;
 	if (bsize < 1) {
 		bsize = 1;
-	} else if (core->blocksize_max && bsize > core->blocksize_max) {
-		R_LOG_ERROR ("bsize is bigger than `bm`. dimmed to 0x%x > 0x%x",
-			bsize,
-			core->blocksize_max);
-		bsize = core->blocksize_max;
 	}
-	bump = realloc (core->block, bsize + 1);
+	ut8 *bump = realloc (core->block, bsize + 1);
+	int ret = false;
 	if (!bump) {
 		R_LOG_ERROR ("Oops. cannot allocate that much (%u)", bsize);
-		ret = false;
 	} else {
 		ret = true;
 		core->block = bump;
 		core->blocksize = bsize;
 		memset (core->block, 0xff, core->blocksize);
+		core->block[bsize] = 0;
 		r_core_block_read (core);
 	}
-	R_CRITICAL_LEAVE (core);
+	r_th_lock_leave (core->lock);
+	if (ret) {
+		core_context_set_block_size (core, bsize);
+	}
 	return ret;
 }
 
@@ -3280,6 +3510,7 @@ reaccept:
 		if (!c) {
 			break;
 		}
+		pipefd = -1;
 		if (r_cons_is_breaked (core->cons)) {
 			goto out_of_function;
 		}
@@ -3509,8 +3740,12 @@ reaccept:
 				r_socket_read_block (c, buf, 4);
 				i = r_read_be32 (buf);
 				{
-					// FIXME: Use r_socket_close
-					int ret = close (i);
+					// only the fd returned by RAP_PACKET_OPEN, never the listener or other descriptors
+					int ret = -1;
+					if (i == pipefd && r_io_fd_close (core->io, i)) {
+						pipefd = -1;
+						ret = 0;
+					}
 					r_write_be32 (buf + 1, ret);
 					buf[0] = RAP_PACKET_CLOSE | RAP_PACKET_REPLY;
 					r_socket_write (c, buf, 5);
@@ -3600,7 +3835,21 @@ R_API int r_core_search_cb(RCore *core, ut64 from, ut64 to, RCoreSearchCallback 
 }
 #endif
 
+static bool editor_supports_line(const char *editor) {
+	int argc;
+	char **argv = r_str_argv (editor, &argc);
+	const char *name = argv && argc? r_file_basename (argv[0]): "";
+	bool supported = !strcmp (name, "vi") || !strcmp (name, "vim") || !strcmp (name, "nvim")
+		|| !strcmp (name, "gvim") || !strcmp (name, "view");
+	r_str_argv_free (argv);
+	return supported;
+}
+
 R_API char *r_core_editor(const RCore *core, const char *file, const char *str, bool *canceled) {
+	return core_editor_line (core, file, str, 0, canceled);
+}
+
+static char *core_editor_line(const RCore *core, const char *file, const char *str, int start_line, bool *canceled) {
 	if (canceled) {
 		*canceled = false;
 	}
@@ -3658,7 +3907,7 @@ R_API char *r_core_editor(const RCore *core, const char *file, const char *str, 
 		RCons *cons = core->cons;
 		RConsEditorCallback cb_editor = cons->cb_editor;
 		cons->cb_editor = NULL;
-		char *result = r_cons_editor (cons, name, NULL, &was_canceled);
+		char *result = r_cons_editor (cons, name, NULL, start_line, &was_canceled);
 		cons->cb_editor = cb_editor;
 		if (!result && !was_canceled) {
 			goto beach;
@@ -3676,7 +3925,10 @@ R_API char *r_core_editor(const RCore *core, const char *file, const char *str, 
 		if (!escaped_name) {
 			goto beach;
 		}
-		const int rc = r_sys_cmdf ("%s \"%s\"", editor, escaped_name);
+		r_cons_set_raw (core->cons, false);
+		const int rc = start_line > 0 && editor_supports_line (editor)
+			? r_sys_cmdf ("%s +%d \"+normal! zt\" \"%s\"", editor, start_line, escaped_name)
+			: r_sys_cmdf ("%s \"%s\"", editor, escaped_name);
 		free (escaped_name);
 		if (rc) {
 			R_LOG_ERROR ("Editor command failed");
@@ -3919,7 +4171,7 @@ R_API char *r_core_md2txt(RCore *core, const char *md, bool slide_titles) {
 		.utf8_curvy = r_config_get_b (core->config, "scr.utf8.curvy"),
 		.slide_titles = slide_titles,
 	};
-	return r_str_md2txt (md, &options);
+	return r_str_md2txt_ex (md, &options, r_cons_get_size (core->cons, NULL), true);
 }
 
 /* Config helper function for PJ json encodings */

@@ -7,11 +7,16 @@
 #include <r_lib.h>
 #include <errno.h>
 
-#if __linux__
+#if HAVE_LIB_SSL
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#endif
+
+#if __linux__ && !R2_UEFI
 #include "i/isotp.h"
 #endif
 
-#if EMSCRIPTEN || __wasi__ || defined(__serenity__) || defined(__MINGW32__)
+#if !R2_NETWORK || EMSCRIPTEN || __wasi__ || defined(__serenity__) || defined(__MINGW32__)
 #define NETWORK_DISABLED 1
 #else
 #define NETWORK_DISABLED 0
@@ -31,7 +36,7 @@ R_API bool r_socket_connect(RSocket *s, const char *host, const char *port, int 
 	return false;
 }
 R_API bool r_socket_spawn(RSocket *s, const char *cmd, unsigned int timeout) {
-	return -1;
+	return false;
 }
 R_API bool r_socket_close_fd(RSocket *s) {
 	return false;
@@ -114,6 +119,35 @@ R_API bool r_socket_is_connected(RSocket *s) {
 		return false;
 	}
 	return (error == 0);
+#endif
+}
+
+/* waits until the socket is readable (or writable when wr is set) */
+/* returns -1 on error, 0 on timeout, 1 when ready */
+static int socket_wait(RSocket *s, bool wr, ut32 secs, ut32 usecs) {
+#if HAVE_POLL
+	// an fd_set only has room for descriptors below FD_SETSIZE, so
+	// FD_SET() and select() on any other descriptor corrupt the stack
+	struct pollfd pfd = { .fd = s->fd, .events = wr? POLLOUT: POLLIN };
+	ut64 msecs = ((ut64)secs * 1000) + (((ut64)usecs + 999) / 1000);
+	int ret = poll (&pfd, 1, (int)R_MIN (msecs, INT_MAX));
+	if (ret > 0 && (pfd.revents & POLLNVAL)) {
+		errno = EBADF;
+		return -1;
+	}
+	return ret;
+#else
+#if R2__UNIX__
+	if (s->fd < 0 || s->fd >= FD_SETSIZE) {
+		errno = s->fd < 0? EBADF: EINVAL;
+		return -1;
+	}
+#endif
+	fd_set fds;
+	FD_ZERO (&fds);
+	FD_SET (s->fd, &fds);
+	struct timeval tv = { secs, usecs };
+	return select (s->fd + 1, wr? NULL: &fds, wr? &fds: NULL, NULL, &tv);
 #endif
 }
 
@@ -254,12 +288,9 @@ R_API bool r_socket_spawn(RSocket *s, const char *cmd, unsigned int timeout) {
 
 R_API bool r_socket_connect(RSocket *s, const char *host, const char *port, int proto, unsigned int timeout) {
 	R_RETURN_VAL_IF_FAIL (s, false);
-	/* Check sandbox network permission - only allow localhost if NETWORK grain is not set */
-	if (!r_sandbox_check (R_SANDBOX_GRAIN_NETWORK)) {
-		if (!r_sandbox_check_localhost (host)) {
-			R_LOG_ERROR ("sandbox: network access denied for '%s'", host);
-			return false;
-		}
+	if (!r_sandbox_check_connect (host)) {
+		R_LOG_ERROR ("sandbox: network access denied for '%s'", host);
+		return false;
 	}
 #if R2__WINDOWS__
 #define gai_strerror gai_strerrorA
@@ -286,7 +317,7 @@ R_API bool r_socket_connect(RSocket *s, const char *host, const char *port, int 
 		}
 #endif
 	} else if (proto == R_SOCKET_PROTO_CAN) {
-#if __linux__
+#if __linux__ && !R2_UEFI
 		// host: can interface name
 		// port: src and dst can identifiers
 		ut32 srcid = 0;
@@ -412,12 +443,7 @@ R_API bool r_socket_connect(RSocket *s, const char *host, const char *port, int 
 				goto success;
 			}
 			if (errno == EINPROGRESS) {
-				struct timeval tv = { timeout, 0 };
-				fd_set wfds;
-				FD_ZERO (&wfds);
-				FD_SET (s->fd, &wfds);
-
-				if (select (s->fd + 1, NULL, &wfds, NULL, &tv) != -1) {
+				if (socket_wait (s, true, timeout, 0) != -1) {
 					if (r_socket_is_connected (s)) {
 						freeaddrinfo (res);
 						goto success;
@@ -449,16 +475,7 @@ success:
 			int error = SSL_get_error (s->sfd, ret);
 			int tries = 10;
 			while (tries && ret && (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE)) {
-				struct timeval tv = { 1, 0 };
-				fd_set rfds, wfds;
-				FD_ZERO (&rfds);
-				FD_ZERO (&wfds);
-				if (error == SSL_ERROR_WANT_READ) {
-					FD_SET (s->fd, &rfds);
-				} else {
-					FD_SET (s->fd, &wfds);
-				}
-				if ((ret = select (s->fd + 1, &rfds, &wfds, NULL, &tv)) < 1) {
+				if (socket_wait (s, error == SSL_ERROR_WANT_WRITE, 1, 0) < 1) {
 					r_socket_close (s);
 					return false;
 				}
@@ -499,11 +516,13 @@ R_API bool r_socket_close(RSocket *s) {
 #if R2__WINDOWS__
 		// https://msdn.microsoft.com/en-us/library/windows/desktop/ms740481 (v=vs.85).aspx
 		shutdown (s->fd, SD_SEND);
-		if (r_socket_ready (s, 0, 250)) {
-			do {
-				char buf = 0;
-				ret = recv (s->fd, &buf, 1, 0);
-			} while (ret != 0 && ret != SOCKET_ERROR);
+		{
+			u_long nonblock = 1;
+			char drain;
+			ioctlsocket (s->fd, FIONBIO, &nonblock);
+			while (recv (s->fd, &drain, 1, 0) > 0) {}
+			nonblock = 0;
+			ioctlsocket (s->fd, FIONBIO, &nonblock);
 		}
 		ret = closesocket (s->fd);
 #else
@@ -586,6 +605,16 @@ R_API bool r_socket_listen(RSocket *s, const char *port, const char *certfile) {
 	if (ret < 0) {
 		return false;
 	}
+#if R2__WINDOWS__
+	{ // On Windows, accepted sockets inherit the listening socket's SO_SNDBUF.
+	  // 1500 truncates HTTP responses; use 64K so r2mcp/=H responses fit.
+		int x = 65536;
+		ret = setsockopt (s->fd, SOL_SOCKET, SO_SNDBUF, (void *)&x, sizeof (int));
+		if (ret < 0) {
+			return false;
+		}
+	}
+#else
 	{ // fix close after write bug //
 		int x = 1500; // FORCE MTU
 		ret = setsockopt (s->fd, SOL_SOCKET, SO_SNDBUF, (void *)&x, sizeof (int));
@@ -593,6 +622,7 @@ R_API bool r_socket_listen(RSocket *s, const char *port, const char *certfile) {
 			return false;
 		}
 	}
+#endif
 	ret = setsockopt (s->fd, SOL_SOCKET, SO_REUSEADDR, (void *)&optval, sizeof optval);
 	if (ret < 0) {
 		return false;
@@ -696,21 +726,10 @@ R_API RSocket *r_socket_accept(RSocket *s) {
 }
 
 R_API RSocket *r_socket_accept_timeout(RSocket *s, unsigned int timeout) {
-	fd_set read_fds;
-	fd_set except_fds;
-
-	FD_ZERO (&read_fds);
-	FD_SET (s->fd, &read_fds);
-
-	FD_ZERO (&except_fds);
-	FD_SET (s->fd, &except_fds);
-
-	struct timeval t = { timeout, 0 };
-
-	int r = select (s->fd + 1, &read_fds, NULL, &except_fds, &t);
+	int r = socket_wait (s, false, timeout, 0);
 	if (r < 0) {
 		r_sys_perror ("select");
-	} else if (r > 0 && FD_ISSET (s->fd, &read_fds)) {
+	} else if (r > 0) {
 		return r_socket_accept (s);
 	}
 
@@ -735,7 +754,10 @@ R_API bool r_socket_block_time(RSocket *s, bool block, int sec, int usec) {
 		return false;
 	}
 #elif R2__WINDOWS__
-	ioctlsocket (s->fd, FIONBIO, (u_long FAR *)&block);
+	{
+		u_long nonblock = block ? 0 : 1;
+		ioctlsocket (s->fd, FIONBIO, &nonblock);
+	}
 #endif
 	if (sec < 0) {
 		sec = 0;
@@ -762,7 +784,6 @@ R_API int r_socket_flush(RSocket *s) {
 /* waits secs until new data is received.	  */
 /* returns -1 on error, 0 is false, 1 is true */
 R_API int r_socket_ready(RSocket *s, int secs, int usecs) {
-	fd_set rfds;
 	if (secs < 0) {
 		secs = 0;
 	}
@@ -772,10 +793,7 @@ R_API int r_socket_ready(RSocket *s, int secs, int usecs) {
 	if (s->fd == R_INVALID_SOCKET) {
 		return -1;
 	}
-	FD_ZERO (&rfds);
-	FD_SET (s->fd, &rfds);
-	struct timeval tv = { secs, usecs };
-	return select (s->fd + 1, &rfds, NULL, NULL, &tv);
+	return socket_wait (s, false, secs, usecs);
 }
 
 R_API char *r_socket_tostring(RSocket *s) {
@@ -835,7 +853,7 @@ R_API int r_socket_write(RSocket *s, const void *buf, int len) {
 			break;
 		}
 		if (ret == len) {
-			return len;
+			return delta + ret;
 		}
 		delta += ret;
 		len -= ret;
@@ -965,6 +983,11 @@ R_API ut8 *r_socket_slurp(RSocket *s, int *len) {
 		*len = 0;
 	}
 	for (;;) {
+		if (copied > INT_MAX - 2 * blockSize) {
+			R_LOG_ERROR ("Stream is too large");
+			copied = 0;
+			break;
+		}
 		int rc = r_socket_read (s, buf + copied, blockSize);
 		if (rc > 0) {
 			copied += rc;

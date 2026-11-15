@@ -293,7 +293,7 @@ static inline int vi_motion_seek_to_char_backward(RLine *line, int c) {
 }
 
 static inline void shift_buffer(RLine *line, int start, int end) {
-	int len = end - start + 1;
+	int len = end - start;
 	free (line->clipboard);
 	line->clipboard = r_str_ndup (line->state.buffer.data + start, len);
 	r_line_clipboard_push (line, line->clipboard);
@@ -405,16 +405,21 @@ static inline int delete_between(RLine *line, int start, int end) {
 }
 
 static void paste(RLine *line) {
-	if (line->clipboard) {
-		char *cursor = line->state.buffer.data + line->state.buffer.index;
-		int dist = (line->state.buffer.data + line->state.buffer.length) - cursor;
-		int len = strlen (line->clipboard);
-		line->state.buffer.length += len;
-		memmove (cursor + len, cursor, dist);
-		memcpy (cursor, line->clipboard, len);
-		line->state.buffer.index += len;
-		D.enable_yank_pop = true;
+	D.enable_yank_pop = false;
+	if (!line->clipboard) {
+		return;
 	}
+	size_t len = strlen (line->clipboard);
+	if (line->state.buffer.length + len >= R_LINE_BUFSIZE) {
+		return;
+	}
+	char *cursor = line->state.buffer.data + line->state.buffer.index;
+	int dist = (line->state.buffer.data + line->state.buffer.length) - cursor;
+	line->state.buffer.length += len;
+	memmove (cursor + len, cursor, dist);
+	memcpy (cursor, line->clipboard, len);
+	line->state.buffer.index += len;
+	D.enable_yank_pop = true;
 }
 
 static void unix_word_rubout(RCons *cons) {
@@ -437,7 +442,7 @@ static void unix_word_rubout(RCons *cons) {
 		if (line->state.buffer.index > line->state.buffer.length) {
 			line->state.buffer.length = line->state.buffer.index;
 		}
-		len = line->state.buffer.index - i + 1;
+		len = line->state.buffer.index - i;
 		free (line->clipboard);
 		line->clipboard = r_str_ndup (line->state.buffer.data + i, len);
 		r_line_clipboard_push (line, line->clipboard);
@@ -1006,8 +1011,10 @@ static void selection_widget_select(RLine *line) {
 		size_t optlen = strlen (opt);
 		if (sp) {
 			int delta = sp - line->state.buffer.data + 1;
-			line->state.buffer.length = R_MIN (delta + optlen, R_LINE_BUFSIZE - 1);
+			optlen = R_MIN (optlen, R_LINE_BUFSIZE - 1 - delta);
+			line->state.buffer.length = delta + optlen;
 			memcpy (line->state.buffer.data + delta, opt, optlen);
+			line->state.buffer.data[line->state.buffer.length] = '\0';
 			line->state.buffer.index = line->state.buffer.length;
 			return;
 		}
@@ -1093,9 +1100,8 @@ R_API void r_line_autocomplete(RCons *cons) {
 		while (len_t > 0 && t[len_t - 1] == ' ') {
 			len_t--;
 		}
-		p[largv0] = '\0';
-
 		if ((p - line->state.buffer.data) + largv0 + 1 + len_t < plen) {
+			p[largv0] = '\0';
 			if (len_t > 0) {
 				int tt = largv0;
 				if (*t != ' ') {
@@ -1117,7 +1123,6 @@ R_API void r_line_autocomplete(RCons *cons) {
 		}
 	} else if (argc > 0) {
 		if (*p) {
-			// TODO: avoid overflow
 			const char *end_word = r_sub_str_rchr (line->state.buffer.data,
 				line->state.buffer.index,
 				line->state.buffer.length,
@@ -1143,6 +1148,11 @@ R_API void r_line_autocomplete(RCons *cons) {
 					min_common_len = j;
 				}
 				root = argv[i];
+			}
+			// the common prefix, the trailing text and the terminator must fit in the line buffer
+			int room = plen - 1 - (int)len_t;
+			if (min_common_len > room) {
+				min_common_len = R_MAX (room, 0);
 			}
 			if (len_t > 0) {
 				int tt = min_common_len;
@@ -1171,7 +1181,7 @@ R_API void r_line_autocomplete(RCons *cons) {
 		const int sep = 3;
 		int slen, col = 10;
 #ifdef R2__WINDOWS__
-		r_cons_win_printf (false, "%s%s\n", line->state.prompt, line->state.buffer.data);
+		r_cons_win_printf (cons, false, "%s%s\n", line->state.prompt, line->state.buffer.data);
 #else
 		printf ("\r%s%s\n", line->state.prompt, line->state.buffer.data);
 #endif
@@ -1205,17 +1215,28 @@ R_API const char *r_line_readline(RCons *cons) {
 
 static inline void rotate_kill_ring(RCons *cons) {
 	RLine *line = cons->line;
-	if (D.enable_yank_pop) {
-		line->state.buffer.index -= strlen (r_list_get_n (line->kill_ring, line->kill_ring_ptr));
-		line->state.buffer.data[line->state.buffer.index] = 0;
-		line->state.buffer.length = line->state.buffer.index;
-		line->kill_ring_ptr -= 1;
-		if (line->kill_ring_ptr < 0) {
-			line->kill_ring_ptr = line->kill_ring->length - 1;
-		}
-		line->clipboard = r_list_get_n (line->kill_ring, line->kill_ring_ptr);
-		paste (line);
+	if (!D.enable_yank_pop) {
+		return;
 	}
+	const char *yanked = r_list_get_n (line->kill_ring, line->kill_ring_ptr);
+	if (!yanked) {
+		return;
+	}
+	size_t yanked_len = strlen (yanked);
+	if (yanked_len > (size_t)line->state.buffer.index) {
+		return;
+	}
+	char *cursor = line->state.buffer.data + line->state.buffer.index;
+	memmove (cursor - yanked_len, cursor, line->state.buffer.length - line->state.buffer.index + 1);
+	line->state.buffer.index -= yanked_len;
+	line->state.buffer.length -= yanked_len;
+	line->kill_ring_ptr -= 1;
+	if (line->kill_ring_ptr < 0) {
+		line->kill_ring_ptr = line->kill_ring->length - 1;
+	}
+	free (line->clipboard);
+	line->clipboard = r_str_new (r_list_get_n (line->kill_ring, line->kill_ring_ptr));
+	paste (line);
 }
 
 static inline void __delete_prev_char(RLine *line) {
@@ -1307,6 +1328,24 @@ static void __print_prompt(RCons *cons) {
 			D.count = 0;
 		}
 	} else {
+#if R2__WINDOWS__
+		if (!cons->vtmode && line->state.buffer.index <= cols) {
+			// legacy console: the line was already blanked by clear_line, so
+			// just place the caret instead of repainting prompt and buffer a
+			// second time; avoids blinking on slow consoles (reactos, xp)
+			fflush (stdout);
+			if (!cons->hStdout) {
+				cons->hStdout = GetStdHandle (STD_OUTPUT_HANDLE);
+			}
+			CONSOLE_SCREEN_BUFFER_INFO csbi;
+			if (GetConsoleScreenBufferInfo (cons->hStdout, &csbi)) {
+				int cx = r_str_ansi_len (line->state.prompt) + line->state.buffer.index;
+				COORD cpos = { (SHORT)R_MIN (cx, csbi.dwSize.X - 1), csbi.dwCursorPosition.Y };
+				SetConsoleCursorPosition (cons->hStdout, cpos);
+				return;
+			}
+		}
+#endif
 		printf ("\r%s%s%s", promptcolor (cons), line->state.prompt, promptcolor (cons));
 	}
 	if (line->state.buffer.index > cols) {
@@ -1754,6 +1793,7 @@ static bool __vi_mode(RCons *cons) {
 static void dietline_print_risprompt(const char *gcomp_line) {
 	RCons *cons = r_cons_singleton ();
 	RLine *line = cons->line;
+	r_cons_clear_line (cons, false, false);
 	if (cons->context->color_mode && *gcomp_line && line->state.buffer.length > 0) {
 		printf ("\r (ri-search): ");
 		const char *text = gcomp_line;
@@ -1792,6 +1832,7 @@ R_API const char *r_line_readline_cb(RCons *cons, RLineReadCallback cb, void *us
 	if (!line->hud || (line->hud && !line->hud->activate)) {
 		line->state.buffer.index = line->state.buffer.length = 0;
 		line->state.buffer.data[0] = '\0';
+		D.enable_yank_pop = false;
 		if (line->hud) {
 			line->hud->activate = true;
 			line->hud->current_entry_n = 0;
@@ -1904,7 +1945,7 @@ repeat:
 				D.gcomp = 0;
 			} else if (prev == 24) { // ^X = 0x18
 				line->state.buffer.data[line->state.buffer.length] = 0; // probably unnecessary
-				tmp_ed_cmd = line->cons->cb_editor (line->user, NULL, line->state.buffer.data, NULL);
+				tmp_ed_cmd = line->cons->cb_editor (line->user, NULL, line->state.buffer.data, 0, NULL);
 				if (tmp_ed_cmd) {
 					/* copied from yank (case 25) */
 					size_t len = r_str_nlen (tmp_ed_cmd, R_LINE_BUFSIZE);
@@ -2022,7 +2063,7 @@ repeat:
 			break;
 		case 25: // ^Y - paste
 			paste (line);
-			D.yank_flag = true;
+			D.yank_flag = D.enable_yank_pop;
 			break;
 		case 29: // ^^ - rotate kill ring
 			rotate_kill_ring (cons);

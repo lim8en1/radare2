@@ -38,7 +38,7 @@ static RCoreHelpMessage help_msg_at = {
 	"~", "word[2]", "grep 3rd column of lines matching word",
 	"~", "word:3[0]", "grep 1st column from the 4th line matching word",
 	"@", " 0x1024", "temporary seek to this address (sym.main+3)",
-	"@addr@", "cmd", "prefix form of the temporary seek (@addr@'cmd for raw calls)",
+	"@addr@", "cmd", "prefix form of temporary seek (@addr@'cmd for raw calls)",
 	"@addr@", "cmd && cmd2", "the prefix seek spans the whole &&/|| chain, but not past ';'",
 	"@", " [addr]!blocksize", "temporary set a new blocksize",
 	"@..", "addr", "temporary partial address seek (see s..)",
@@ -301,8 +301,8 @@ static RCoreHelpMessage help_msg_question = {
 	"Usage: ?[?[?]] expression", "", "",
 	"?_", " hudfile", "load hud menu with given file",
 	"??", "", "show help for ? commands",
-	"?'", "", "show help for the single quote (do not evaluate special characters in command)",
-	"?(", "expr){cmd}[{else}]", "run command if condition matches, otherwise run optional else command",
+	"?'", "", "show help for single quote (no special char evaluation)",
+	"?(", "expr){cmd}[{else}]", "run cmd if condition matches, else run else cmd",
 	"?", " eip-0x804800", "show all representation result for this math expr",
 	"?=", " eip-0x804800", "update $? return code with result of operation",
 	"?==", " x86 `e asm.arch`", "strcmp two strings",
@@ -800,7 +800,7 @@ static int cmd_help(void *data, const char *input) {
 		if (input[1] == '6' && input[2] == '4') {
 			char *buf = NULL;
 			if (input[3] == '-') {
-				buf = (char *)r_base64_decode_dyn (input + 4, -1, NULL);
+				buf = (char *)r_base64_decode_dyn (input + 4, -1, NULL, false);
 			} else if (input[3] == ' ') {
 				buf = r_base64_encode_dyn ((const ut8 *)input + 4, -1);
 			}
@@ -923,7 +923,7 @@ static int cmd_help(void *data, const char *input) {
 					R_LOG_ERROR ("Division by Zero");
 				}
 				if (err) {
-					R_LOG_ERROR (err);
+					R_LOG_ERROR ("%s", err);
 					continue;
 				}
 				char *asnum  = r_num_as_string (NULL, n, false);
@@ -1353,7 +1353,7 @@ static int cmd_help(void *data, const char *input) {
 		case ':': { // "?e:"
 				const char *arg = r_str_trim_head_ro (input + 2);
 				int res_len = 0;
-				ut8 *res = r_base64_decode_dyn (arg, -1, &res_len);
+				ut8 *res = r_base64_decode_dyn (arg, -1, &res_len, false);
 				if (res && res_len > 0) {
 					r_cons_write (core->cons, (const char *)res, res_len);
 				}
@@ -1398,7 +1398,7 @@ static int cmd_help(void *data, const char *input) {
 			break;
 		case 'g': { // "?eg" gotoxy
 			int x = atoi (input + 2);
-			char *arg = strchr (input + 2, ' ');
+			const char *arg = strchr (input + 2, ' ');
 			int y = arg? atoi (arg + 1): 0;
 			r_cons_gotoxy (core->cons, x, y);
 			}
@@ -1514,26 +1514,21 @@ static int cmd_help(void *data, const char *input) {
 		break;
 	case 's': // "?s" sequence from to step
 		{
-			input = r_str_trim_head_ro (input + 1);
-			char *p = strchr (input, ' ');
-			if (p) {
-				*p = '\0';
-				ut64 from = r_num_math (core->num, input);
-				char *p2 = strchr (p + 1, ' ');
-				int step = 0;
-				if (p2) {
-					*p2 = '\0';
-					step = r_num_math (core->num, p2 + 1);
-				}
+			int argc = 0;
+			char **argv = r_str_argv (r_str_trim_head_ro (input + 1), &argc);
+			if (argc >= 2) {
+				ut64 from = r_num_math (core->num, argv[0]);
+				ut64 to = r_num_math (core->num, argv[1]);
+				int step = (argc > 2)? r_num_math (core->num, argv[2]): 0;
 				if (step < 1) {
 					step = 1;
 				}
-				ut64 to = r_num_math (core->num, p + 1);
 				for (; from <= to; from += step) {
 					r_cons_printf (core->cons, "%"PFMT64d" ", from);
 				}
 				r_cons_newline (core->cons);
 			}
+			r_str_argv_free (argv);
 		}
 		break;
 	case 'P': // "?P"
@@ -1574,6 +1569,7 @@ static int cmd_help(void *data, const char *input) {
 		r_cons_set_raw (core->cons, 0);
 		if (!r_cons_is_interactive (core->cons)) {
 			R_LOG_ERROR ("Not running in interactive mode");
+			r_core_return_code (core, R_CMD_RC_FAILURE);
 		} else {
 			switch (input[1]) {
 			case '?': // "?i?"
@@ -1593,6 +1589,7 @@ static int cmd_help(void *data, const char *input) {
 						r_core_return_value (core, r_core_yank_hud_path (core, input + 2, 0) == true);
 					} else {
 						R_LOG_WARN ("?ip requires scr.interactive=true");
+						r_core_return_code (core, R_CMD_RC_FAILURE);
 					}
 				}
 				break;

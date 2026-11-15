@@ -113,6 +113,19 @@ R_API int r_str_replace_char(char *s, int a, int b) {
 	return r_str_replace_ch (s, a, b, true);
 }
 
+R_API void r_str_normalize_newlines(char *str) {
+	R_RETURN_IF_FAIL (str);
+	char *dst = str;
+	for (; *str; str++, dst++) {
+		const bool newline = *str == '\r' || *str == '\n';
+		if (newline && str[1] && str[1] != *str && strchr ("\r\n", str[1])) {
+			str++;
+		}
+		*dst = newline? '\n': *str;
+	}
+	*dst = 0;
+}
+
 R_API void r_str_remove_char(char *str, char c) {
 	while (*str) {
 		if (*str == c) {
@@ -285,21 +298,50 @@ R_API R_MUSTUSE char *r_str_r2_prefix(const char *str) {
 	return res;
 }
 
-// Compute a modified 64 bit DJB hash of a string
-// The fisrt addition is replaced by a xor for speed
-// See the XOR version in http://www.cse.yorku.ca/~oz/hash.html
-R_API ut64 r_str_hash64(const char *s) {
-	ut64 len, h = 5381;
-	if (!s) {
-		return 0;
+static inline ut64 str_hash_tail(const char *s, size_t len) {
+	if (len >= 4) {
+		return r_read_le32 (s) | ((ut64)r_read_le32 (s + len - 4) << ((len - 4) * 8));
 	}
-	for (len = strlen (s); len > 0; len--) {
-		h = (h ^ (h << 5)) ^ *s++;
+	if (len >= 2) {
+		return r_read_le16 (s) | ((ut64)(ut8)s[len - 1] << ((len - 1) * 8));
 	}
+	return len? (ut8)*s: 0;
+}
+
+// Read little-endian words without accessing bytes beyond the supplied length.
+static inline FUNC_ATTR_ALWAYS_INLINE ut64 str_hash64_seed(const char *s, size_t len, ut64 seed) {
+	ut64 h = seed ^ ((ut64)len * 0x9e3779b97f4a7c15ULL);
+	while (len >= 8) {
+		h = (h ^ r_read_le64 (s)) * 0xff51afd7ed558ccdULL;
+		h ^= h >> 32;
+		s += 8;
+		len -= 8;
+	}
+	h = (h ^ str_hash_tail (s, len)) * 0xc4ceb9fe1a85ec53ULL;
+	h ^= h >> 29;
 	return h;
 }
 
-// Compute a modified 32bit DJB hash of a string.
+R_API ut64 r_str_hash64_seed(const char *s, size_t len, ut64 seed) {
+	return str_hash64_seed (s, len, seed);
+}
+
+R_API ut64 r_str_hash64(const char *s) {
+	if (!s || !*s) {
+		return 0;
+	}
+	if (!s[1]) {
+		return str_hash64_seed (s, 1, 0);
+	}
+	if (!s[2]) {
+		return str_hash64_seed (s, 2, 0);
+	}
+	if (!s[3]) {
+		return str_hash64_seed (s, 3, 0);
+	}
+	return str_hash64_seed (s, strlen (s), 0);
+}
+
 R_API ut32 r_str_hash(const char *s) {
 	return (ut32)r_str_hash64 (s);
 }
@@ -747,35 +789,35 @@ R_API char *r_str_trunc_ellipsis(const char *str, int len) {
 }
 
 R_API char *r_str_newvf(const char *fmt, va_list ap) {
+	// format into a stack buffer first, most strings fit and this avoids
+	// running the formatter twice (once to measure, once to fill)
+	char tmp[256];
 	va_list ap2;
 	va_copy (ap2, ap);
-	int ret = vsnprintf (NULL, 0, fmt, ap2);
-	ret++;
-	char *p = calloc (1, ret);
-	if (p) {
-		(void)vsnprintf (p, ret, fmt, ap);
-	}
+	int ret = vsnprintf (tmp, sizeof (tmp), fmt, ap2);
 	va_end (ap2);
+	if (ret < 0) {
+		return NULL;
+	}
+	const size_t len = (size_t)ret;
+	char *p = malloc (len + 1);
+	if (p) {
+		if (len < sizeof (tmp)) {
+			memcpy (p, tmp, len + 1);
+		} else {
+			(void)vsnprintf (p, len + 1, fmt, ap);
+		}
+	}
 	return p;
 }
 
 R_API char *r_str_newf(const char *fmt, ...) {
-	va_list ap, ap2;
-
-	va_start (ap, fmt);
 	if (!strchr (fmt, '%')) {
-		char *p = strdup (fmt);
-		va_end (ap);
-		return p;
+		return strdup (fmt);
 	}
-	va_copy (ap2, ap);
-	int ret = vsnprintf (NULL, 0, fmt, ap2);
-	ret++;
-	char *p = calloc (1, ret);
-	if (p) {
-		(void)vsnprintf (p, ret, fmt, ap);
-	}
-	va_end (ap2);
+	va_list ap;
+	va_start (ap, fmt);
+	char *p = r_str_newvf (fmt, ap);
 	va_end (ap);
 	return p;
 }
@@ -816,20 +858,16 @@ R_API bool r_str_cmp_list(const char *list, const char *item, char sep) {
 	if (!list || !item) {
 		return false;
 	}
-	int i = 0, j = 0;
-	for (; list[i] && list[i] != sep; i++, j++) {
-		if (item[j] != list[i]) {
-			while (list[i] && list[i] != sep) {
-				i++;
-			}
-			if (!list[i]) {
-				return false;
-			}
-			j = -1;
-			continue;
+	const size_t item_len = strlen (item);
+	while (list && *list) {
+		const char *next = sep? strchr (list, sep): NULL;
+		const size_t list_len = next? (size_t)(next - list): strlen (list);
+		if (list_len == item_len && !strncmp (list, item, item_len)) {
+			return true;
 		}
+		list = next? next + 1: NULL;
 	}
-	return true;
+	return false;
 }
 
 R_API char *r_str_word_get_first(const char *text) {
@@ -855,8 +893,8 @@ R_API char *r_str_ndup(const char *ptr, int len) {
 	if (!ptr || len < 0) {
 		return NULL;
 	}
-	size_t plen = r_str_nlen (ptr, len);
-	size_t olen = R_MIN (len, plen);
+	const char *nul = memchr (ptr, 0, len);
+	const size_t olen = nul? (size_t)(nul - ptr): (size_t)len;
 	char *out = malloc (olen + 1);
 	if (!out) {
 		return NULL;
@@ -1248,31 +1286,22 @@ R_API int r_str_unescape(char *buf) {
 	return i;
 }
 
+#define R_STR_R2_SPECIAL "`${}~|;#@&\\\"\n\r<>"
+
 R_API void r_str_sanitize(char *c) {
 	if (c) {
 		for (; *c; c++) {
-			switch (*c) {
-			case '`':
-			case '$':
-			case '{':
-			case '}':
-			case '~':
-			case '|':
-			case ';':
-			case '#':
-			case '@':
-			case '&':
-			case '\\':
-			case '"':
-			case '\n':
-			case '\r':
-			case '<':
-			case '>':
+			if (strchr (R_STR_R2_SPECIAL, *c)) {
 				*c = '_';
-				break;
 			}
 		}
 	}
+}
+
+// true when the string can be pasted into an r2 command line verbatim
+R_API bool r_str_is_r2safe(const char *str) {
+	R_RETURN_VAL_IF_FAIL (str, false);
+	return !strpbrk (str, R_STR_R2_SPECIAL) && r_str_is_printable (str);
 }
 
 R_API void r_str_sanitize_space(char *c) {
@@ -1302,6 +1331,17 @@ R_API char *r_str_sanitize_sdb_key(const char *s) {
 	}
 	char *cur = ret;
 	while (len > 0) {
+		if ((ut8)*s >= 0x80) {
+			RRune ch;
+			int size = r_utf8_decode ((const ut8 *)s, R_MIN (len, 4), &ch);
+			if (size > 1 && ch >= 0xa0 && ch != 0x2028 && ch != 0x2029) {
+				memcpy (cur, s, size);
+				cur += size;
+				s += size;
+				len -= size;
+				continue;
+			}
+		}
 		char c = *s;
 		if (! (c >= 'a' && c <= 'z') && ! (c >= 'A' && c <= 'Z') && ! (c >= '0' && c <= '9') && c != '_' && c != ':') {
 			c = '_';
@@ -1456,6 +1496,18 @@ R_API char *r_str_sanitize_r2(const char *buf) {
 	return new_buf;
 }
 
+// the argument itself when an r2 script can replay it verbatim, base64:<b64> otherwise
+R_API char *r_str_r2arg(const char *arg) {
+	R_RETURN_VAL_IF_FAIL (arg, NULL);
+	if (*arg && r_str_is_r2safe (arg) && !r_str_startswith (arg, "base64:")) {
+		return strdup (arg);
+	}
+	char *b64 = r_base64_encode_dyn ((const ut8 *)arg, -1);
+	char *res = r_str_newf ("base64:%s", r_str_get (b64));
+	free (b64);
+	return res;
+}
+
 R_API char *r_str_escape_sql(const char *buf) {
 	R_RETURN_VAL_IF_FAIL (buf, NULL);
 	char *res = r_str_replace (strdup (buf), "'", "\\'", true);
@@ -1474,7 +1526,7 @@ R_API char *r_str_escape_sh(const char *buf) {
 	while (*p) {
 		switch (*p) {
 #if R2__UNIX__
-		case '!':
+		// '!' needs no escape: sh -c does no history expansion
 		case '$':
 		case '`':
 #endif
@@ -1860,93 +1912,121 @@ R_API char *r_str_format_msvc_argv(size_t argc, const char **argv) {
 	return r_strbuf_drain_nofree (&sb);
 }
 
-static int rune_display_width(RRune ch) {
-	if (ch == 0x200d || R_BETWEEN (0x0300, ch, 0x036f) ||
-		R_BETWEEN (0xfe00, ch, 0xfe0f) ||
-		R_BETWEEN (0xe0100, ch, 0xe01ef)) {
-		return 0;
-	}
-	if (ch < 0x80) {
-		return 1;
-	}
-	// CJK and wide characters
-	if ((ch >= 0x1100 && ch <= 0x115F) || // Hangul Jamo
-		(ch >= 0x2600 && ch <= 0x27BF) || // Emoji symbols
-		(ch >= 0x2E80 && ch <= 0x9FFF) || // CJK
-		(ch >= 0xAC00 && ch <= 0xD7AF) || // Hangul Syllables
-		(ch >= 0xF900 && ch <= 0xFAFF) || // CJK Compatibility Ideographs
-		(ch >= 0xFE10 && ch <= 0xFE1F) || // Vertical Forms
-		(ch >= 0xFE30 && ch <= 0xFE4F) || // CJK Compatibility Forms
-		(ch >= 0x1F000 && ch <= 0x1FAFF) || // Emojis and symbols
-		(ch >= 0x20000 && ch <= 0x2FFFF)) { // CJK Extension B, C, D, E, F
-		return 2;
-	}
-	return 1;
-}
+enum {
+	RUNE_WIDTH_MASK = 3,
+	RUNE_VARIATION = 4,
+	RUNE_PICTOGRAPHIC = 8,
+	RUNE_MODIFIER_BASE = 16,
+	RUNE_REGIONAL = 32,
+	RUNE_KEYCAP = 64,
+};
 
-/* Skip past a CSI sequence (escape [ ... terminator) and return new position */
-static const char *__ansi_skip_csi(const char *str) {
-	if (str[0] == 0x1b && str[1] == '[') {
-		const char *ptr = str + 2;
-		while (*ptr && *ptr != 'J' && *ptr != 'm' && *ptr != 'H' && *ptr != 'K') {
-			ptr++;
-		}
-		if (*ptr) {
-			ptr++;
-		}
-		return ptr;
-	}
-	return str;
-}
+#include "str_utf8_width.inc.c"
 
-static size_t __str_ansi_length(char const *str) {
+#define RUNE_PROPS(c) (utf8_width_pages[(utf8_width_index[(c) >> 7] << 7) | ((c) & 0x7f)])
+
+static size_t str_ansi_length(const char *s, size_t left) {
 	size_t i = 1;
-	if (str[0] == 0x1b) {
-		if (str[1] == '[') {
+	if (*s == 0x1b) {
+		if (i < left && s[i] == '[') {
 			i++;
-			while (str[i] && str[i] != 'J' && str[i] != 'm' && str[i] != 'H' && str[i] != 'K') {
+			while (i < left && s[i] && s[i] != 'J' && s[i] != 'm' && s[i] != 'H' && s[i] != 'K') {
 				i++;
 			}
-		} else if (str[1] == '#') {
-			while (str[i] && str[i] != 'q') {
+		} else if (i < left && s[i] == '#') {
+			while (i < left && s[i] && s[i] != 'q') {
 				i++;
 			}
 		}
-		if (str[i]) {
+		if (i < left && s[i]) {
 			i++;
 		}
-	} else {
-		// not ANSI, get UTF-8 length
-		RRune ch;
-		int len = r_utf8_decode ((const ut8 *)str, -1, &ch);
-		i = len > 0? len: 1;
+	} else if ((ut8)*s >= 0x80) {
+		int n = r_utf8_decode ((const ut8 *)s, left == SIZE_MAX? -1: R_MIN (left, 4), NULL);
+		i = n > 0? n: 1;
 	}
 	return i;
 }
 
-static size_t str_dwidth(const char *str, size_t slen, bool ansi) {
+static size_t display_skip_ansi(const char *s, size_t i, size_t left, bool ansi) {
+	while (ansi && i < left && s[i] == 0x1b) {
+		i += str_ansi_length (s + i, left - i);
+	}
+	return i;
+}
+
+static inline FUNC_ATTR_ALWAYS_INLINE size_t display_cluster(const char *s, size_t left, bool ansi, int *w) {
+	RRune ch = (ut8)*s;
+	int n = ch < 0x80? 1: r_utf8_decode ((const ut8 *)s, R_MIN (left, 4), &ch);
+	if (n < 1) {
+		*w = ((ut8)*s & 0xc0) == 0x80? 0: 1;
+		return 1;
+	}
+	ut8 p = R_BETWEEN (0x4e00, ch, 0x9fff)? 2: RUNE_PROPS (ch);
+	*w = p & RUNE_WIDTH_MASK;
+	size_t len = n;
+	if (!(p & ~RUNE_WIDTH_MASK) || len == left || ((ut8)s[len] < 0x80 && (!ansi || s[len] != 0x1b))) {
+		return len;
+	}
+	ut8 flags = p;
+	for (;;) {
+		size_t i = display_skip_ansi (s, len, left, ansi);
+		if (i == left || (ut8)s[i] < 0x80) {
+			break;
+		}
+		RRune f;
+		n = r_utf8_decode ((const ut8 *)s + i, R_MIN (left - i, 4), &f);
+		if (n < 1) {
+			break;
+		}
+		ut8 fprops = RUNE_PROPS (f);
+		if ((p & RUNE_VARIATION) && R_BETWEEN (0xfe0e, f, 0xfe0f)) {
+			*w = f == 0xfe0f? 2: p & RUNE_WIDTH_MASK;
+			if (f == 0xfe0e) {
+				flags &= ~RUNE_PICTOGRAPHIC;
+			}
+		} else if (((flags & RUNE_KEYCAP) && f == 0x20e3)
+				|| (flags & fprops & RUNE_REGIONAL)) {
+			*w = 2;
+			flags &= ~(RUNE_KEYCAP | RUNE_REGIONAL);
+		} else if ((flags & RUNE_MODIFIER_BASE) && R_BETWEEN (0x1f3fb, f, 0x1f3ff)) {
+			flags &= ~RUNE_MODIFIER_BASE;
+		} else if (ch == 0x200d && (flags & fprops & RUNE_PICTOGRAPHIC)) {
+			size_t end = display_skip_ansi (s, i + n, left, ansi);
+			if ((fprops & RUNE_VARIATION) && left - end >= 3 && !strncmp (s + end, "\xef\xb8\x8e", 3)) {
+				break;
+			}
+			*w = 2;
+			flags = fprops;
+		} else if (fprops & RUNE_WIDTH_MASK) {
+			break;
+		}
+		ch = f;
+		p = fprops;
+		len = i + n;
+	}
+	return len;
+}
+
+static size_t str_dwidth(const char *s, size_t slen, bool ansi) {
 	size_t i = 0, len = 0;
-	const size_t maxlen = slen > 0? slen: (size_t)-1;
-	while (str[i] && i < maxlen) {
-		if (ansi && str[i] == 0x1b) {
-			i += __str_ansi_length (str + i);
+	const char *end = slen? memchr (s, 0, slen): s + strlen (s);
+	const size_t max = end? end - s: slen;
+	while (i < max) {
+		const ut8 c = (ut8)s[i];
+		if (ansi && c == 0x1b) {
+			i += str_ansi_length (s + i, max - i);
 			continue;
 		}
-		if (((ut8)str[i] & 0xc0) == 0x80) {
-			i++;
-			continue;
-		}
-		RRune ch;
-		const size_t left_sz = maxlen - i;
-		const int left = slen > 0? R_MIN (left_sz, INT_MAX): -1;
-		int ulen = r_utf8_decode ((const ut8 *)str + i, left, &ch);
-		if (ulen > 0) {
-			len += rune_display_width (ch);
-			i += ulen;
-		} else {
+		// Keep plain ASCII runs out of Unicode property lookups.
+		if (c < 0x80 && (!R_BETWEEN ('#', c, '9') || i + 1 == max || ((ut8)s[i + 1] < 0x80 && (!ansi || s[i + 1] != 0x1b)))) {
 			len++;
 			i++;
+			continue;
 		}
+		int w;
+		i += display_cluster (s + i, max - i, ansi, &w);
+		len += w;
 	}
 	return (ansi && slen > 0 && len < 1)? 1: len;
 }
@@ -1968,22 +2048,28 @@ static size_t __str_ansi_sanitize_length(char const *str) {
 	return i;
 }
 
-// remove ansi escape codes from string, decolorizing it
-// TODO : optimize by just using two counter variables instead of strcpy ()
+// remove ansi escape codes from string in place, decolorizing it
 R_API size_t r_str_ansi_strip(char *str) {
-	size_t i = 0;
-	while (str[i]) {
-		size_t chlen = __str_ansi_length (str + i);
-		size_t sanitize_len = __str_ansi_sanitize_length (str + i);
-		if (str[i] == 0x1b && chlen > 1) {
-			r_str_cpy (str + i, str + i + chlen);
+	size_t r = 0, w = 0;
+	while (str[r]) {
+		const size_t chlen = str_ansi_length (str + r, SIZE_MAX);
+		const size_t sanitize_len = __str_ansi_sanitize_length (str + r);
+		if (str[r] == 0x1b && chlen > 1) {
+			r += chlen;
 		} else if (sanitize_len > 0) {
-			r_str_cpy (str + i, str + i + sanitize_len);
+			r += sanitize_len;
+		} else if (w > 0 && (ut8)str[w - 1] == 0xc2 && (ut8)str[r] >= 0x80 && (ut8)str[r] <= 0x9f) {
+			// a cut joined a stray 0xc2 with the second byte of a C1 control code
+			w--;
+			r++;
 		} else {
-			i += chlen;
+			memmove (str + w, str + r, chlen);
+			w += chlen;
+			r += chlen;
 		}
 	}
-	return i;
+	str[w] = 0;
+	return w;
 }
 
 #if 0
@@ -2133,7 +2219,7 @@ R_API size_t r_wstr_clen(const char *s) {
 R_API const char *r_str_ansi_chrn(const char *str, size_t n) {
 	int len, i, li;
 	for (li = i = len = 0; str[i] && (n != len); i++) {
-		size_t chlen = __str_ansi_length (str + i);
+		size_t chlen = str_ansi_length (str + i, SIZE_MAX);
 		if (chlen > 1) {
 			if (str[i] == 0x1b) {
 				// ANSI escape sequence, skip without incrementing len
@@ -2143,7 +2229,7 @@ R_API const char *r_str_ansi_chrn(const char *str, size_t n) {
 				RRune ch;
 				int ulen = r_utf8_decode ((const ut8 *)str + i, chlen, &ch);
 				if (ulen > 0) {
-					len += rune_display_width (ch);
+					len += (RUNE_PROPS (ch) & RUNE_WIDTH_MASK);
 				} else {
 					len += 1; // invalid, assume 1
 				}
@@ -2184,10 +2270,15 @@ R_API void r_str_ansi_filterbg(char *str) {
 
 // replace \x1b[0m with \x[0m + bgcolor
 R_API char *r_str_ansi_resetbg(const char *str, const char *bgcolor) {
+	R_RETURN_VAL_IF_FAIL (str && bgcolor, NULL);
+	char *resetbg = r_str_newf (Color_RESET "%s", bgcolor);
+	if (!resetbg) {
+		return NULL;
+	}
 	char *res = strdup (str);
-	char *resetbg = r_str_newf ("\x1b[0m%s", bgcolor);
-	res = r_str_replace_all (res, "\x1b[0m", "(ºvº)");
-	res = r_str_replace_all (res, "(ºvº)", resetbg);
+	if (res) {
+		res = r_str_replace (res, Color_RESET, resetbg, true);
+	}
 	free (resetbg);
 	return res;
 }
@@ -2210,126 +2301,117 @@ R_API int r_str_ansi_filter(char *str, char **R_NULLABLE out, int **R_NULLABLE c
 		return 0;
 	}
 	if (len < 0) {
-		len = strlen (str);
+		const size_t slen = strlen (str);
+		if (slen > INT_MAX - 1) {
+			return -1;
+		}
+		len = slen;
 	}
-	char *tmp = malloc (len + 1);
-	if (!tmp) {
-		return -1;
-	}
-	memcpy (tmp, str, len + 1);
-	int *cps = calloc (len + 1, sizeof (int));
-	if (!cps) {
-		free (tmp);
-		return -1;
-	}
-
-	for (i = j = 0; i < len; i++) {
-		if (tmp[i] == 0x1b) {
-			size_t chlen = __str_ansi_length (str + i);
-			if (chlen > 1) {
-				i += chlen;
-				i--;
-			}
-		} else {
-			str[j] = tmp[i];
-			cps[j] = i;
-			j++;
+	int *cps = NULL;
+	if (cposs) {
+		cps = calloc (len + 1, sizeof (int));
+		if (!cps) {
+			return -1;
 		}
 	}
-	str[j] = tmp[i];
 	if (out) {
-		*out = tmp;
-	} else {
-		free (tmp);
+		*out = r_str_ndup (str, len);
 	}
-	if (cposs) {
+	// compact in place, the write cursor never passes the read cursor
+	for (i = j = 0; i < len; i++) {
+		if (str[i] == 0x1b) {
+			const size_t chlen = str_ansi_length (str + i, len - i);
+			if (chlen > 1) {
+				i += chlen - 1;
+			}
+			continue;
+		}
+		if (cps) {
+			cps[j] = i;
+		}
+		str[j++] = str[i];
+	}
+	if (cps) {
+		cps[j] = i;
 		*cposs = cps;
-	} else {
-		free (cps);
 	}
+	str[j] = str[i];
 	return j;
 }
 
-R_API char *r_str_ansi_crop(const char *str, ut32 x, ut32 y, ut32 x2, ut32 y2) {
-	char *r, *r_end, *ret;
-	const char *s, *s_start;
-	size_t r_len, str_len = 0, nr_of_lines = 0;
-	ut32 ch = 0, cw = 0;
-	if (x2 <= x || y2 <= y || !str) {
+static char *str_crop(const char *str, ut32 x, ut32 y, ut32 x2, ut32 y2, bool ansi) {
+	if (!str || !x2 || y2 <= y || (ansi && x2 <= x)) {
 		return strdup ("");
 	}
-	s = s_start = str;
-	while (*s) {
-		str_len++;
-		if (*s == '\n') {
-			nr_of_lines++;
+	ut32 ch = 0, cw = 0;
+	while (ch < y) {
+		str = strchr (str, '\n');
+		if (!str) {
+			return strdup ("");
 		}
+		str++;
+		ch++;
+	}
+	size_t str_len = strlen (str), nr_of_lines = 0, r_len;
+	const char *s = str, *str_end = str + str_len;
+	while (ansi && nr_of_lines < y2 - y && (s = strchr (s, '\n'))) {
+		nr_of_lines++;
 		s++;
 	}
-	r_len = str_len + nr_of_lines * strlen (Color_RESET) + 1;
-	r = ret = malloc (r_len);
-	if (!r) {
+	if (r_mul_overflow_size_t (nr_of_lines, ansi? sizeof (Color_RESET) - 1: 0, &r_len)
+		|| r_add_overflow_size_t (r_len, str_len, &r_len)
+		|| r_add_overflow_size_t (r_len, 1, &r_len)) {
 		return NULL;
 	}
-	r_end = r + r_len;
+	char *ret = malloc (r_len);
+	if (!ret) {
+		return NULL;
+	}
+	char *r = ret;
 	while (*str) {
-		/* crop height */
-		if (ch >= y2) {
-			if (r > ret) {
-				r--;
-			}
-			break;
-		}
 		if (*str == '\n') {
-			if (ch >= y && ch < y2) {
-				const char *reset = Color_RESET "\n";
-				if (strlen (reset) < (r_end - r)) {
-					const int reset_length = strlen (reset);
-					memcpy (r, reset, reset_length + 1);
-					r += reset_length;
-				}
+			if (ansi) {
+				memcpy (r, Color_RESET, sizeof (Color_RESET) - 1);
+				r += sizeof (Color_RESET) - 1;
 			}
+			*r++ = '\n';
 			str++;
 			ch++;
+			if (ch == y2 && *str) {
+				r--;
+				break;
+			}
 			cw = 0;
 		} else {
-			if (ch >= y && ch < y2) {
-				if ((*str & 0xc0) == 0x80) {
-					if (cw > x) {
-						*r++ = *str++;
-					} else {
-						str++;
-					}
-					continue;
-				}
-				if (r_str_char_fullwidth (str, str_len - (str - s_start))) {
-					cw++;
-					if (cw == x) {
-						*r++ = ' ';
-						str++;
-						continue;
-					}
-				}
-				if (*str == 0x1b && *(str + 1) == '[') {
-					const char *end = __ansi_skip_csi (str);
-					if ((r_end - r) > (end - str)) {
-						/* Enough space, copy the entire sequence */
-						while (str < end && (r_end - r) > 0) {
-							*r++ = *str++;
-						}
-					} else {
-						/* Buffer full, just skip the sequence */
-						str = end;
-					}
-					continue;
-				} else if (cw >= x && cw < x2) {
+			if (ansi && (*str & 0xc0) == 0x80) {
+				if (cw > x) {
 					*r++ = *str;
 				}
+				str++;
+				continue;
 			}
-			/* skip until newline */
-			if (cw >= x2) {
-				while (*str && *str != '\n') {
+			if (ansi && (*str & 0x80) && r_str_char_fullwidth (str, str_end - str)) {
+				cw++;
+				if (cw == x) {
+					*r++ = ' ';
 					str++;
+					continue;
+				}
+			}
+			if (ansi && *str == 0x1b && str[1] == '[') {
+				const size_t len = str_ansi_length (str, str_end - str);
+				memcpy (r, str, len);
+				r += len;
+				str += len;
+				continue;
+			}
+			if (cw >= x && cw < x2) {
+				*r++ = *str;
+			}
+			if (cw >= x2) {
+				str = strchr (str, '\n');
+				if (!str) {
+					break;
 				}
 			} else {
 				str++;
@@ -2339,6 +2421,10 @@ R_API char *r_str_ansi_crop(const char *str, ut32 x, ut32 y, ut32 x2, ut32 y2) {
 	}
 	*r = 0;
 	return ret;
+}
+
+R_API char *r_str_ansi_crop(const char *str, ut32 x, ut32 y, ut32 x2, ut32 y2) {
+	return str_crop (str, x, y, x2, y2, true);
 }
 
 R_API size_t r_str_utf8_codepoint(const char *s, size_t left) {
@@ -2385,8 +2471,7 @@ R_API bool r_str_char_fullwidth(const char *s, size_t left) {
 R_API size_t r_str_utf8_charsize(const char *str) {
 	R_RETURN_VAL_IF_FAIL (str, 0);
 	size_t size = 0;
-	size_t length = strlen (str);
-	while (size < length && size < 5) {
+	while (size < 5 && str[size]) {
 		size++;
 		if ((str[size] & 0xc0) != 0x80) {
 			break;
@@ -2549,6 +2634,11 @@ R_API char *r_str_arg_escape(const char *arg) {
 			str[dest_i++] = '\\';
 			str[dest_i++] = c;
 			break;
+		case '\n':
+		case '\r':
+			// a line break would end the command and start a new one
+			str[dest_i++] = '_';
+			break;
 		default:
 			str[dest_i++] = c;
 			break;
@@ -2637,7 +2727,7 @@ R_API char **r_str_argv(const char *cmdline, int *_argc) {
 		return NULL;
 	}
 
-	char **argv = malloc (argv_len * sizeof (char *));
+	char **argv = R_NEWS (char *, argv_len);
 	if (!argv) {
 		return NULL;
 	}
@@ -2724,7 +2814,7 @@ R_API char **r_str_argv(const char *cmdline, int *_argc) {
 		argv[argc++] = strdup (&args[arg_begin]);
 		if (argc >= argv_len) {
 			argv_len *= 2;
-			char **tmp = realloc (argv, argv_len * sizeof (char *));
+			char **tmp = r_array_resize (argv, argv_len, sizeof (char *));
 			if (!tmp) {
 				free (args);
 				free (argv);
@@ -2735,7 +2825,7 @@ R_API char **r_str_argv(const char *cmdline, int *_argc) {
 		arg_begin = args_current;
 	} while (cmdline[cmdline_current++] != '\0');
 	argv[argc] = NULL;
-	char **tmp = realloc (argv, (argc + 1) * sizeof (char *));
+	char **tmp = r_array_resize (argv, argc + 1, sizeof (char *));
 	if (tmp) {
 		argv = tmp;
 	} else {
@@ -2852,7 +2942,7 @@ R_API const char *r_strstr_ansi(const char *a, const char *b) {
 			if (v) {
 				return v;
 			}
-			p = ch + __str_ansi_length (ch);
+			p = ch + str_ansi_length (ch, SIZE_MAX);
 		}
 	} while (ch);
 	return strstr (p, b);
@@ -2983,7 +3073,7 @@ R_API char *r_str_uri_encode(const char *s) {
 		return NULL;
 	}
 	for (; *s; s++) {
-		if ((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z')) {
+		if (isalnum ((ut8)*s) || strchr ("-._~", *s)) {
 			*d++ = *s;
 		} else {
 			*d++ = '%';
@@ -3241,62 +3331,9 @@ R_API int r_str_bounds(const char *_str, int *h) {
 /* crop a string like it is in a rectangle with the upper-left corner at (x, y)
  * coordinates and the bottom-right corner at (x2, y2) coordinates. The result
  * is a newly allocated string, that should be deallocated by the user */
-R_API char *r_str_crop(const char *str, unsigned int x, unsigned int y,
-	unsigned int x2, unsigned int y2) {
+R_API char *r_str_crop(const char *str, unsigned int x, unsigned int y, unsigned int x2, unsigned int y2) {
 	R_RETURN_VAL_IF_FAIL (str, NULL);
-	char *r, *ret;
-	unsigned int ch = 0, cw = 0;
-	if (x2 < 1 || y2 < 1 || !str) {
-		return strdup ("");
-	}
-	size_t str_len = strlen (str);
-	r = ret = malloc (str_len + 1);
-	if (!r) {
-		return NULL;
-	}
-	while (*str) {
-		/* crop height */
-		if (ch >= y2) {
-			if (r > ret) {
-				r--;
-			}
-			break;
-		}
-
-		if (*str == '\n') {
-			if (ch >= y && ch < y2) {
-				*r++ = *str;
-			}
-			str++;
-			ch++;
-			cw = 0;
-		} else {
-			if (ch >= y && ch < y2 && cw >= x && cw < x2) {
-				*r++ = *str;
-			}
-			/* crop width */
-			/* skip until newline */
-			if (cw >= x2) {
-				while (*str && *str != '\n') {
-					str++;
-				}
-			} else {
-				str++;
-			}
-			cw++;
-		}
-	}
-	*r = 0;
-	return ret;
-}
-
-static int wrap_width(const char *str, size_t len) {
-	if (*str == 0x1b) {
-		return 0;
-	}
-	RRune ch;
-	int ulen = r_utf8_decode ((const ut8 *)str, len, &ch);
-	return ulen > 0? rune_display_width (ch): 1;
+	return str_crop (str, x, y, x2, y2, false);
 }
 
 R_API char *r_str_wrap(const char *str, int w) {
@@ -3316,10 +3353,12 @@ R_API char *r_str_wrap(const char *str, int w) {
 	char *line = r;
 	char *last = NULL;
 	char *end = r + r_size;
+	const char *send = str + str_len;
 	int cw = 0;
 	int lastw = 0;
 	while (*str && r + 1 < end) {
-		size_t len = __str_ansi_length (str);
+		int dw = 0;
+		size_t len = *str == 0x1b? str_ansi_length (str, send - str): display_cluster (str, send - str, true, &dw);
 		if (*str == '\t') {
 			str++;
 			continue;
@@ -3335,7 +3374,6 @@ R_API char *r_str_wrap(const char *str, int w) {
 			cw = 0;
 			continue;
 		}
-		int dw = wrap_width (str, len);
 		if (dw > 0 && cw + dw > w && r > line) {
 			if (last) {
 				int tail = cw - lastw;
@@ -3437,8 +3475,8 @@ R_API bool r_str_endswith(const char *str, const char *needle) {
 	if (!*needle) {
 		return true;
 	}
-	int slen = strlen (str);
-	int nlen = strlen (needle);
+	size_t slen = strlen (str);
+	size_t nlen = strlen (needle);
 	if (!slen || !nlen || slen < nlen) {
 		return false;
 	}
@@ -3466,8 +3504,19 @@ R_API char *r_str_slice(const char *str, RStringSlice s) {
 R_API RVecStringSlice *r_str_split_vec(const char *str, const char *c, int n) {
 	R_RETURN_VAL_IF_FAIL (str && c, NULL);
 	size_t b = 0;
-	// TODO honor 'c' and 'n'. not just split by ' '
 	RVecStringSlice *vs = RVecStringSlice_new ();
+	if (*c) {
+		const size_t clen = strlen (c);
+		const char *p;
+		while ((n <= 0 || RVecStringSlice_length (vs) + 1 < (size_t)n) && (p = strstr (str + b, c))) {
+			RStringSlice slice = { b, p - str };
+			RVecStringSlice_push_back (vs, &slice);
+			b = slice.to + clen;
+		}
+		RStringSlice slice = { b, strlen (str) };
+		RVecStringSlice_push_back (vs, &slice);
+		return vs;
+	}
 	while (str[b]) {
 		const char ch = str[b];
 		if (isspace (ch)) {
@@ -3489,6 +3538,11 @@ R_API RVecStringSlice *r_str_split_vec(const char *str, const char *c, int n) {
 	return vs;
 }
 
+// Avoid ASan's full suffix scan in strstr for single-character delimiters.
+static inline char *split_next(char *s, const char *c, size_t clen) {
+	return clen == 1? strchr (s, *c): strstr (s, c);
+}
+
 R_API RList *r_str_split_list_dup(char *str, const char *c, int n) {
 	R_RETURN_VAL_IF_FAIL (str && c, NULL);
 	RList *lst = r_list_newf (NULL);
@@ -3497,7 +3551,7 @@ R_API RList *r_str_split_list_dup(char *str, const char *c, int n) {
 	char *e = aux;
 	const size_t clen = strlen (c);
 	for (; e;) {
-		e = strstr (aux, c);
+		e = split_next (aux, c, clen);
 #if 0
 		if (e == aux) {
 			aux++;
@@ -3533,7 +3587,7 @@ R_API RList *r_str_split_list(char *str, const char *c, int n) {
 	char *e = aux;
 	const size_t clen = strlen (c);
 	for (; e;) {
-		e = strstr (aux, c);
+		e = split_next (aux, c, clen);
 #if 0
 		if (e == aux) {
 			aux++;
@@ -3565,7 +3619,7 @@ R_API RList *r_str_split_duplist(const char *_str, const char *c, bool trim) {
 	char *aux = str;
 	size_t clen = strlen (c);
 	while (aux) {
-		char *next = strstr (aux, c);
+		char *next = split_next (aux, c, clen);
 		if (next) {
 			*next = '\0';
 			next += clen;
@@ -3719,9 +3773,9 @@ R_API char *r_str_highlight(char *str, const char *word, const char *color, cons
 	if (!*str) {
 		return NULL;
 	}
-	ut32 i = 0, j = 0, to_copy;
+	size_t i = 0, j = 0, to_copy;
 	char *start = str;
-	ut32 l_str = strlen (str);
+	size_t l_str = strlen (str);
 	ut32 l_reset = strlen (color_reset);
 	ut32 l_color = color? strlen (color): 0;
 	if (!color) {
@@ -4045,7 +4099,7 @@ R_API char *r_str_list_join(RList *str, const char *sep) {
 	RListIter *iter;
 	RStrBuf *sb = r_strbuf_new ("");
 	r_list_foreach_iter (str, iter) {
-		if (r_strbuf_length (sb) != 0) {
+		if (iter != str->head) {
 			r_strbuf_append (sb, sep);
 		}
 		r_strbuf_append (sb, iter->data);
@@ -4205,6 +4259,10 @@ R_API char *r_str_version(const char *program) {
 #ifdef __OPTIMIZE__
 	// gcc
 	optistr[3] = '0' + __OPTIMIZE__;
+#endif
+#ifdef __OPTIMIZE_SIZE__
+	// -Os and -Oz builds
+	optistr[3] = 's';
 #endif
 #if WITH_GPL
 	gplstr = " gpl";

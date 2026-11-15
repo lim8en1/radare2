@@ -3,14 +3,55 @@
 #include <r_socket.h>
 #include <r_util.h>
 
+#define SOCKET_HTTP_MAX_HEADERS 128
+#define SOCKET_HTTP_BODY_CHUNK 0x10000
+#define SOCKET_HTTP_BODY_MAX (128 * 1024 * 1024)
+
 static R_TH_LOCAL bool *breaked = NULL;
 
 R_API void r_socket_http_server_set_breaked(bool *b) {
 	breaked = b;
 }
 
+static void http_read_body(RSocketHTTPRequest *hr, size_t content_length) {
+	ut8 first;
+	// one missing byte: either the leftover newline or the first body byte
+	if (r_socket_read_block (hr->s, &first, 1) != 1) {
+		return;
+	}
+	// grow as data arrives instead of trusting the declared length
+	size_t cap = R_MIN (content_length, SOCKET_HTTP_BODY_CHUNK);
+	ut8 *data = malloc (cap + 1);
+	if (!data) {
+		return;
+	}
+	size_t have = 0;
+	if (first != '\r' && first != '\n') {
+		data[have++] = first;
+	}
+	while (have < content_length) {
+		if (have == cap) {
+			cap = (cap > content_length / 2)? content_length: cap * 2;
+			ut8 *bigger = realloc (data, cap + 1);
+			if (!bigger) {
+				break;
+			}
+			data = bigger;
+		}
+		int r = r_socket_read_block (hr->s, data + have, cap - have);
+		if (r < 1) {
+			break;
+		}
+		have += r;
+	}
+	data[have] = 0;
+	hr->data = data;
+	hr->data_length = (int)have;
+}
+
 R_API RSocketHTTPRequest *r_socket_http_accept(RSocket *s, RSocketHTTPOptions *so) {
-	int content_length = 0, xx, yy;
+	ut64 content_length = 0;
+	int xx, yy;
 	int pxx = 1, first = 0;
 	char buf[1500], *p, *q;
 	RSocketHTTPRequest *hr = R_NEW0 (RSocketHTTPRequest);
@@ -38,6 +79,12 @@ R_API RSocketHTTPRequest *r_socket_http_accept(RSocket *s, RSocketHTTPOptions *s
 #endif
 		memset (buf, 0, sizeof (buf));
 		xx = r_socket_gets (hr->s, buf, sizeof (buf));
+		if (xx < 0) {
+			// peer closed or receive timeout before the end of the headers
+			r_socket_http_close (hr);
+			r_socket_http_free (hr);
+			return NULL;
+		}
 		yy = r_socket_ready (hr->s, 0, 20 * 1000); // this function uses usecs as argument
 		if (!yy || (!xx && !pxx)) {
 			break;
@@ -64,6 +111,12 @@ R_API RSocketHTTPRequest *r_socket_http_accept(RSocket *s, RSocketHTTPOptions *s
 				hr->path = r_str_trim_dup (p + 1);
 			}
 		} else {
+			if (r_list_length (hr->headers) >= SOCKET_HTTP_MAX_HEADERS) {
+				R_LOG_WARN ("Too many HTTP headers");
+				r_socket_http_close (hr);
+				r_socket_http_free (hr);
+				return NULL;
+			}
 			if (buf[0] && buf[0] != '\r' && buf[0] != '\n') {
 				char *line = strdup (buf);
 				r_str_trim (line);
@@ -79,11 +132,11 @@ R_API RSocketHTTPRequest *r_socket_http_accept(RSocket *s, RSocketHTTPOptions *s
 				hr->agent = strdup (buf + 12);
 			} else if (!hr->host && r_str_startswith (buf, "Host: ")) {
 				hr->host = strdup (buf + 6);
-			} else if (r_str_startswith (buf, "Content-Length: ")) {
-				content_length = atoi (buf + 16);
+			} else if (r_str_ncasecmp (buf, "Content-Length: ", 16) == 0) {
+				content_length = strtoull (buf + 16, NULL, 10);
 			} else if (so->httpauth && r_str_startswith (buf, "Authorization: Basic ")) {
 				int declen;
-				char *dec = (char *)r_base64_decode_dyn (buf + 21, -1, &declen);
+				char *dec = (char *)r_base64_decode_dyn (buf + 21, -1, &declen, false);
 				/* only non-empty user:password credentials can match */
 				if (R_STR_ISNOTEMPTY (dec) && strchr (dec, ':')) {
 					RListIter *iter;
@@ -102,29 +155,15 @@ R_API RSocketHTTPRequest *r_socket_http_accept(RSocket *s, RSocketHTTPOptions *s
 			}
 		}
 	}
-	if (content_length > 0) {
-		r_socket_read_block (hr->s, (ut8 *)buf, 1); // one missing byte wtf
-		if (content_length >= ST32_MAX) {
+	if (content_length > 0 && hr->auth) {
+		if (content_length > SOCKET_HTTP_BODY_MAX) {
+			R_LOG_WARN ("HTTP request body too large (%" PFMT64u " bytes)", content_length);
+			r_socket_http_response (hr, 413, "413 Payload Too Large\n", 0, NULL);
 			r_socket_http_close (hr);
 			r_socket_http_free (hr);
-			R_LOG_ERROR ("Could not allocate hr data");
 			return NULL;
 		}
-		hr->data = malloc (content_length + 1);
-		if (hr->data) {
-			hr->data_length = content_length;
-			if (buf[0] == '\r' || buf[0] == '\n') {
-				/* discarded leftover newline; now read the body */
-				r_socket_read_block (hr->s, hr->data, hr->data_length);
-			} else {
-				/* first byte belongs to body */
-				hr->data[0] = buf[0];
-				if (hr->data_length > 1) {
-					r_socket_read_block (hr->s, (ut8 *) (hr->data + 1), hr->data_length - 1);
-				}
-			}
-			hr->data[content_length] = 0;
-		}
+		http_read_body (hr, (size_t)content_length);
 	}
 	return hr;
 }
@@ -202,7 +241,7 @@ R_API ut8 *r_socket_http_handle_upload(const ut8 *str, int len, int *retlen) {
 	if (retlen) {
 		*retlen = 0;
 	}
-	if (r_str_startswith ((const char *)str, "----------")) {
+	if (len >= 40 && r_str_startswith ((const char *)str, "----------")) {
 		int datalen;
 		char *ret;
 		const char *data, *token = (const char *)str + 10;
@@ -222,11 +261,14 @@ R_API ut8 *r_socket_http_handle_upload(const ut8 *str, int len, int *retlen) {
 				data++;
 			}
 			end = (const char *)str + len - 40;
-			while (*end == '-') {
+			while (end > data && *end == '-') {
 				end--;
 			}
-			if (*end == 10 || *end == 13) {
+			if (end > data && (*end == 10 || *end == 13)) {
 				end--;
+			}
+			if (end < data) {
+				return NULL;
 			}
 			datalen = (size_t) (end - data);
 			ret = malloc (datalen + 1);

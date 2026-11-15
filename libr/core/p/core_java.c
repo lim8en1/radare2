@@ -2,9 +2,7 @@
 
 #include <r_core.h>
 
-#include "../../../shlr/java/ops.h"
-#include "../../../shlr/java/class.h"
-#include "../../../shlr/java/code.h"
+#include <r_java/class.h>
 
 typedef struct found_idx_t {
 	ut16 idx;
@@ -566,7 +564,7 @@ static bool r_cmd_java_get_cp_bytes_and_write(RCore *core, RBinJavaObj *obj, ut1
 		bin_buffer = n_file_sz > 0? malloc (n_file_sz): NULL;
 		if (bin_buffer) {
 			memset (bin_buffer, 0, n_file_sz);
-			res = (n_file_sz == r_io_read_at (core->io, obj->loadaddr, bin_buffer, n_file_sz))? true: false;
+			res = r_io_nread_at (core->io, obj->loadaddr, bin_buffer, n_file_sz) == n_file_sz;
 			if (res == true) {
 				res = r_cmd_java_reload_bin_from_buf (
 					core, obj, bin_buffer, n_file_sz);
@@ -902,7 +900,7 @@ static bool r_cmd_java_handle_reload_bin(RCore *core, const char *cmd) {
 		buf_size = r_io_size (core->io);
 		buf = calloc (1, buf_size);
 		if (!buf) {
-			R_LOG_ERROR ("Cannot allocate %d", buf_size);
+			R_LOG_ERROR ("Cannot allocate %" PFMT64u, buf_size);
 			return false;
 		}
 		r_io_read_at (core->io, addr, buf, buf_size);
@@ -919,7 +917,8 @@ static bool r_cmd_java_handle_find_cp_const(RCore *core, const char *cmd) {
 	RBinJavaObj *obj = (RBinJavaObj *)r_cmd_java_get_bin_obj (get_anal (core));
 	RAnalFunction *fcn = NULL;
 	RAnalBlock *bb = NULL;
-	RListIter *bb_iter, *fn_iter, *iter;
+	RListIter *fn_iter, *iter;
+	RAnalBlock **bb_iter;
 	RCmdJavaCPResult *cp_res = NULL;
 	ut16 idx = -1;
 	RList *find_list;
@@ -949,7 +948,8 @@ static bool r_cmd_java_handle_find_cp_const(RCore *core, const char *cmd) {
 	find_list->free = free;
 	// XXX - this will break once RAnal moves to sdb
 	r_list_foreach (core->anal->fcns, fn_iter, fcn) {
-		r_list_foreach (fcn->bbs, bb_iter, bb) {
+		R_VEC_FOREACH (&fcn->bbs, bb_iter) {
+			bb = *bb_iter;
 			char op = bb->op_bytes[0];
 			cp_res = NULL;
 			switch (op) {
@@ -1314,8 +1314,8 @@ static bool r_cmd_java_handle_flags_str(RCore *core, const char *cmd) {
 	const char *p = cmd? cmd + 2: NULL;
 	char *flags_str = NULL;
 
-	R_LOG_DEBUG ("r_cmd_java_handle_flags_str: ftype = %c, idx = %s", f_type, p);
 	if (p) {
+		R_LOG_DEBUG ("r_cmd_java_handle_flags_str: ftype = %c, idx = %s", f_type, p);
 		flag_value = r_cmd_java_is_valid_input_num_value (core, p)? r_cmd_java_get_input_num_value (core, p): (ut32)-1;
 	}
 
@@ -1353,8 +1353,8 @@ static bool r_cmd_java_handle_flags_str_at(RCore *core, const char *cmd) {
 	const char *p = cmd? cmd + 2: NULL;
 	char *flags_str = NULL;
 
-	R_LOG_DEBUG ("r_cmd_java_handle_flags_str_at: ftype = 0x%02x, idx = %s", f_type, p);
 	if (p) {
+		R_LOG_DEBUG ("r_cmd_java_handle_flags_str_at: ftype = 0x%02x, idx = %s", f_type, p);
 		flag_value = 0;
 		ut64 cur_offset = core->addr;
 		ut64 flag_value_addr = r_cmd_java_is_valid_input_num_value (core, p)

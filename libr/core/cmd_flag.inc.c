@@ -2,20 +2,24 @@
 
 #if R_INCLUDE_BEGIN
 
-// R2R  db/cmd/cmd_flags_graph
+// R2R db/cmd/cmd_flags_graph
 
 static RCoreHelpMessage help_msg_fR = {
-	"Usage: fR", " [from] [to] ([mask])", " # Relocate flags matching a mask asuming old and new base addresses",
+	"Usage: fR", " [from] [to] ([mask])", " # Move flags by mask between bases",
 	"fR", " entry0 `dm~:1[1]`", "rebase entrypoint",
 	NULL
 };
 
-static RCoreHelpMessage help_msg_fV = {
-	"Usage: fV", "[*-] [nkey] [offset]", " # dump/restore visual marks (mK/'K)",
-	"fV", " a 33", "set visual mark 'a' to the offset 33",
-	"fV", "-", "delete all visual marks",
-	"fV", "*", "dump visual marks as r2 commands",
-	"fV", "", "list visual marks",
+static RCoreHelpMessage help_msg_fv = {
+	"Usage: fv", "[?jv*-] [key] [addr]", " # visual marks (mK/'K); fV is a compatibility alias",
+	"fv", "", "list visual marks",
+	"fv", " a", "get the address of visual mark 'a'",
+	"fv", " a 33", "set mark 'a' (or 0x61) to address 33; keys are characters or byte values",
+	"fv", "-[key]", "delete a visual mark",
+	"fv", "-*", "delete all visual marks",
+	"fv", "*", "dump visual marks as r2 commands",
+	"fv", "j", "list visual marks as JSON",
+	"fv", "v", "list visual marks with flags and comments",
 	NULL
 };
 
@@ -50,24 +54,27 @@ static RCoreHelpMessage help_msg_f = {
 	"ff", " ([glob])", "distance in bytes to reach the next flag (see sn/sp)",
 	"fi", " [size] | [from] [to]", "show flags in current block or range",
 	"fg", "", "bring coretasks jobs to the foreground (see '&' command)",
-	"fh", "[*] ([prefix])", "construct a graph hirearchy with the flag names",
+	"fh", " [prefix]", "show the flag name hierarchy with addresses",
+	"fhq", " [prefix]", "show only the names in the flag hierarchy",
+	"fhj", " [prefix]", "show the flag hierarchy as a JSON tree",
+	"fh*", " [prefix]", "show the flag hierarchy as graph commands",
 	"fj", "", "list flags in JSON format",
-	"fq", "", "list flags in quiet mode",
 	"fl", " (@[flag]) [size]", "show or set flag length (size)",
 	"fla", " [glob]", "automatically compute the size of all flags matching glob",
 	"fm", " addr", "move flag at current offset to new address",
 	"fn", "", "list flags displaying the real name (demangled)",
 	"fnj", "", "list flags displaying the real name (demangled) in JSON format",
 	"fN", "", "show real name of flag at current address",
-	"fN", " [[name]] [realname]", "set flag real name (if no flag name current seek one is used)",
+	"fN", " [[name]] [realname]", "set flag real name (seek if none given)",
 	"fo", "", "show fortunes",
 	"fO", " [glob]", "flag as ordinals (sym.* func.* method.*)",
+	"fq", "", "list flags in quiet mode",
 	//" fc [name] [cmt]  ; set execution command for a specific flag"
-	"fr", " [[old]] [new]", "rename flag (if no new flag current seek one is used)",
+	"fr", " [[old]] [new]", "rename flag (if no new flag current seek is used)",
 	"fR", "[?] [from] [to] [mask]", "relocate all flags matching from&~m",
 	"fs", "[?]+-*", "manage flagspaces",
 	"ft", "[?]*", "flag tags, useful to find all flags matching some words",
-	"fV", "[*-] [nkey] [offset]", "dump/restore visual marks (mK/'K)",
+	"fv", "[?jv*-] [key] [addr]", "list, get or set visual marks (mK/'K)",
 	"fx", "[d]", "show hexdump (or disasm) of flag:flagsize",
 	"fu", " [name]", "show unreal flag information (yeah that names is pretty bad)",
 	"fz", "[?][name]", "show info about named flag zone. see fz?[name]",
@@ -108,7 +115,7 @@ static RCoreHelpMessage help_msg_ft = {
 
 static RCoreHelpMessage help_msg_fD = {
 	"Usage: fD[*.j]", " [rawname]", " # filter/mangle raw symbol name to be valid flag name",
-	"fD", " rawname" , "print the mangled flag name using the raw name, see the ' command prefix",
+	"fD", " rawname" , "print mangled flag name from raw name (see ' prefix)",
  	"fD.", " rawname", "set a flag using the orig raw name in the current offset",
 	"fDj", " rawname", "same as fD but output is in json",
 	"fD*", " rawname", "filter raw name to be a valid flag and output in r2 commands",
@@ -183,7 +190,35 @@ static size_t common_prefix_len(const char *a, const char *b, size_t start) {
 	return k;
 }
 
-static void __printRecursive(RCore *core, RList *flags, const char *prefix, int mode) {
+static void print_flag_hierarchy_node(RCore *core, PJ *pj, const char *name, size_t parent_len, RFlagItem *flag, bool group, int mode) {
+	if (mode == '*') {
+		r_cons_printf (core->cons, "'agn %s %s\n", name, name + parent_len);
+		return;
+	}
+	if (pj) {
+		pj_o (pj);
+		pj_ks (pj, "name", name + parent_len);
+		pj_ks (pj, "full_name", name);
+		if (flag) {
+			pj_kn (pj, "offset", flag->addr);
+		}
+		if (group) {
+			pj_ka (pj, "children");
+		} else {
+			pj_end (pj);
+		}
+		return;
+	}
+	if (mode == 'q') {
+		r_cons_printf (core->cons, "%*s %s\n", (int)parent_len, "", name + parent_len);
+	} else if (flag) {
+		r_cons_printf (core->cons, "0x%08"PFMT64x" %*s %s\n", flag->addr, (int)parent_len, "", name + parent_len);
+	} else {
+		r_cons_printf (core->cons, "          %*s %s\n", (int)parent_len, "", name + parent_len);
+	}
+}
+
+static void __printRecursive(RCore *core, RList *flags, const char *prefix, int mode, PJ *pj) {
 	/* Context structure for iterative traversal */
 	typedef struct {
 		char *prefix;
@@ -192,6 +227,7 @@ static void __printRecursive(RCore *core, RList *flags, const char *prefix, int 
 		size_t end;
 		size_t index;
 		HtPP *processed;
+		bool json_open;
 	} FlagContext;
 
 	size_t prefix_len = strlen (prefix);
@@ -270,7 +306,6 @@ static void __printRecursive(RCore *core, RList *flags, const char *prefix, int 
 		const char *parent_prefix = ctx->prefix;
 		size_t parent_len = ctx->prefix_len;
 		bool resume = false;
-		char padstr[128];
 		/* Iterate over children in this context */
 		while (i < ctx->end && !r_cons_is_breaked (core->cons)) {
 			const char *name = flag_array[i]->name;
@@ -281,14 +316,37 @@ static void __printRecursive(RCore *core, RList *flags, const char *prefix, int 
 			}
 			/* Case 1: current name is prefix of next name -> output current and skip grouping */
 			if (i + 1 < ctx->end && strncmp (flag_array[i+1]->name, name, strlen (name)) == 0) {
+				if (pj) {
+					size_t j = i + 2;
+					while (j < ctx->end && r_str_startswith (flag_array[j]->name, name)) {
+						j++;
+					}
+					FlagContext *child_ctx = R_NEW0 (FlagContext);
+					child_ctx->prefix = strdup (name);
+					child_ctx->prefix_len = strlen (name);
+					child_ctx->start = i + 1;
+					child_ctx->end = j;
+					child_ctx->index = i + 1;
+					child_ctx->processed = ht_pp_new0 ();
+					if (!child_ctx->processed) {
+						free (child_ctx->prefix);
+						free (child_ctx);
+						aborted = true;
+						break;
+					}
+					print_flag_hierarchy_node (core, pj, name, parent_len, flag_array[i], true, mode);
+					child_ctx->json_open = true;
+					ctx->index = j;
+					r_list_append (stack, ctx);
+					r_list_append (stack, child_ctx);
+					resume = true;
+					break;
+				}
 				if (!ht_pp_find (ctx->processed, name, NULL) && strcmp (name, parent_prefix) != 0) {
 					ht_pp_insert (ctx->processed, name, (void *)1);
+					print_flag_hierarchy_node (core, pj, name, parent_len, flag_array[i], false, mode);
 					if (mode == '*') {
-						r_cons_printf (core->cons, "'agn %s %s\n", name, name + parent_len);
 						r_cons_printf (core->cons, "'age %s %s\n", *parent_prefix ? parent_prefix : "root", name);
-					} else {
-						r_str_pad (padstr, sizeof (padstr), ' ', parent_len);
-						r_cons_printf (core->cons, "%s %s\n", padstr, name + parent_len);
 					}
 				}
 				/* No recursive push for actual flag (leaf) */
@@ -299,12 +357,9 @@ static void __printRecursive(RCore *core, RList *flags, const char *prefix, int 
 			if (i + 1 >= ctx->end) {
 				if (!ht_pp_find (ctx->processed, name, NULL) && strcmp (name, parent_prefix) != 0) {
 					ht_pp_insert (ctx->processed, name, (void *)1);
+					print_flag_hierarchy_node (core, pj, name, parent_len, flag_array[i], false, mode);
 					if (mode == '*') {
-						r_cons_printf (core->cons, "'agn %s %s\n", name, name + parent_len);
 						r_cons_printf (core->cons, "'age %s %s\n", *parent_prefix ? parent_prefix : "root", name);
-					} else {
-						r_str_pad (padstr, sizeof (padstr), ' ', parent_len);
-						r_cons_printf (core->cons, "%s %s\n", padstr, name + parent_len);
 					}
 				}
 				i++;
@@ -317,13 +372,9 @@ static void __printRecursive(RCore *core, RList *flags, const char *prefix, int 
 				/* No additional common prefix beyond parent -> current is a standalone leaf */
 				if (!ht_pp_find (ctx->processed, name, NULL) && strcmp (name, parent_prefix) != 0) {
 					ht_pp_insert (ctx->processed, name, (void *)1);
+					print_flag_hierarchy_node (core, pj, name, parent_len, flag_array[i], false, mode);
 					if (mode == '*') {
-						r_cons_printf (core->cons, "'agn %s %s\n", name, name + parent_len);
 						r_cons_printf (core->cons, "'age %s %s\n", *parent_prefix ? parent_prefix : "root", name);
-					} else {
-						char *pad = r_str_pad (NULL, 0, ' ', parent_len);
-						r_cons_printf (core->cons, "%s %s\n", pad, name + parent_len);
-						free (pad);
 					}
 				}
 				i++;
@@ -333,7 +384,7 @@ static void __printRecursive(RCore *core, RList *flags, const char *prefix, int 
 			size_t j = i + 2;
 			size_t cluster_prefix_len = common_len;
 			while (j < ctx->end && strncmp (flag_array[j]->name, name, cluster_prefix_len) == 0) {
-				size_t new_common = common_prefix_len(name, flag_array[j]->name, parent_len);
+				size_t new_common = common_prefix_len (name, flag_array[j]->name, parent_len);
 				if (new_common < cluster_prefix_len) {
 					cluster_prefix_len = new_common;
 				}
@@ -351,15 +402,6 @@ static void __printRecursive(RCore *core, RList *flags, const char *prefix, int 
 					break;
 				}
 				if (!ht_pp_find (ctx->processed, group, NULL) && strcmp (group, parent_prefix) != 0) {
-					ht_pp_insert (ctx->processed, group, (void *)1);
-					/* Print the group prefix */
-					if (mode == '*') {
-						r_cons_printf (core->cons, "'agn %s %s\n", group, group + parent_len);
-						r_cons_printf (core->cons, "'age %s %s\n", *parent_prefix ? parent_prefix : "root", group);
-					} else {
-						r_str_pad (padstr, sizeof (padstr), ' ', parent_len);
-						r_cons_printf (core->cons, "%s %s\n", padstr, group + parent_len);
-					}
 					/* Prepare new context for this group */
 					FlagContext *child_ctx = R_NEW0 (FlagContext);
 					child_ctx->prefix = group;
@@ -367,13 +409,19 @@ static void __printRecursive(RCore *core, RList *flags, const char *prefix, int 
 					child_ctx->start = i;
 					child_ctx->end = j;
 					child_ctx->index = i;
-					child_ctx->processed = ht_pp_new0();
+					child_ctx->processed = ht_pp_new0 ();
 					if (!child_ctx->processed) {
 						free (child_ctx->prefix);
 						free (child_ctx);
 						aborted = true;
 						break;
 					}
+					ht_pp_insert (ctx->processed, group, (void *)1);
+					print_flag_hierarchy_node (core, pj, group, parent_len, NULL, true, mode);
+					if (mode == '*') {
+						r_cons_printf (core->cons, "'age %s %s\n", *parent_prefix ? parent_prefix : "root", group);
+					}
+					child_ctx->json_open = pj != NULL;
 					/* Update current context to resume after this cluster */
 					ctx->index = j;
 					/* Push current context back and push the new child context */
@@ -395,12 +443,9 @@ static void __printRecursive(RCore *core, RList *flags, const char *prefix, int 
 					const char *fname = flag_array[k]->name;
 					if (!ht_pp_find (ctx->processed, fname, NULL) && strcmp (fname, parent_prefix) != 0) {
 						ht_pp_insert (ctx->processed, fname, (void *)1);
+						print_flag_hierarchy_node (core, pj, fname, parent_len, flag_array[k], false, mode);
 						if (mode == '*') {
-							r_cons_printf (core->cons, "'agn %s %s\n", fname, fname + parent_len);
 							r_cons_printf (core->cons, "'age %s %s\n", *parent_prefix ? parent_prefix : "root", fname);
-						} else {
-							r_str_pad (padstr, sizeof (padstr), ' ', parent_len);
-							r_cons_printf (core->cons, "%s %s\n", padstr, fname + parent_len);
 						}
 					}
 				}
@@ -418,6 +463,10 @@ static void __printRecursive(RCore *core, RList *flags, const char *prefix, int 
 		}
 		if (!resume) {
 			/* Context finished processing all children (or aborted), free it */
+			if (ctx->json_open) {
+				pj_end (pj);
+				pj_end (pj);
+			}
 			ht_pp_free (ctx->processed);
 			free (ctx->prefix);
 			free (ctx);
@@ -429,15 +478,13 @@ static void __printRecursive(RCore *core, RList *flags, const char *prefix, int 
 
 	/* If aborted, clear any remaining stack entries without processing */
 	if (aborted) {
-		RListIter *iter;
 		FlagContext *ctx;
-		r_list_foreach (stack, iter, ctx) {
-			if (!ctx) {
-				continue;
+		while ((ctx = r_list_pop (stack))) {
+			if (ctx->json_open) {
+				pj_end (pj);
+				pj_end (pj);
 			}
-			if (ctx->processed) {
-				ht_pp_free (ctx->processed);
-			}
+			ht_pp_free (ctx->processed);
 			free (ctx->prefix);
 			free (ctx);
 		}
@@ -449,9 +496,18 @@ static void __printRecursive(RCore *core, RList *flags, const char *prefix, int 
 static void __flag_graph(RCore *core, const char *input, int mode) {
 	RList *flags = r_list_newf (NULL);
 	r_flag_foreach_space (core->flags, r_flag_space_cur (core->flags), listFlag, flags);
+	PJ *pj = mode == 'j' ? r_core_pj_new (core) : NULL;
+	if (pj) {
+		pj_a (pj);
+	}
 	r_cons_break_push (core->cons, NULL, NULL);
-	__printRecursive (core, flags, input, mode);
+	__printRecursive (core, flags, input, mode, pj);
 	r_cons_break_pop (core->cons);
+	if (pj) {
+		pj_end (pj);
+		r_cons_println (core->cons, pj_string (pj));
+		pj_free (pj);
+	}
 	r_list_free (flags);
 }
 
@@ -616,9 +672,8 @@ static void cmd_fz(RCore *core, const char *input) {
 		{
 			PJ *pj = r_core_pj_new (core);
 			pj_a (pj);
-			RListIter *iter;
 			RFlagZoneItem *zone;
-			r_list_foreach (core->flags->zones, iter, zone) {
+			R_VEC_FOREACH (&core->flags->zones, zone) {
 				pj_o (pj);
 				pj_kn (pj, "from", zone->from);
 				pj_kn (pj, "to", zone->to);
@@ -894,9 +949,15 @@ static void flag_ordinals(RCore *core, const char *str) {
 	free (pfx);
 }
 
-static int cmpflag(const void *_a, const void *_b) {
-	const RFlagItem *flag1 = _a , *flag2 = _b;
-	return (flag1->addr - flag2->addr);
+static int cmpflag(RFlagItem * const *a, RFlagItem * const *b) {
+	const RFlagItem *flag1 = *a, *flag2 = *b;
+	if (flag1->addr < flag2->addr) {
+		return -1;
+	}
+	if (flag1->addr > flag2->addr) {
+		return 1;
+	}
+	return 0;
 }
 
 static bool adjust_offset(RFlagItem *flag, void *user) {
@@ -955,6 +1016,17 @@ static int flag_space_stack_list(RCore *core, int mode) {
 	return i;
 }
 
+static char *flag_name_filter_dup(RCore *core, const char *name) {
+	char *filtered = strdup (name);
+	if (filtered) {
+		r_flag_name_filter (core->flags, filtered);
+		if (!*filtered) {
+			R_FREE (filtered);
+		}
+	}
+	return filtered;
+}
+
 typedef struct {
 	RCore *core;
 	int rad;
@@ -970,7 +1042,7 @@ static bool print_function_labels_cb(void *user, const ut64 addr, const void *v)
 	case '*':
 	case 1:
 		{
-			char *fname = r_name_filter_dup (name);
+			char *fname = flag_name_filter_dup (ctx->core, name);
 			if (fname) {
 				r_cons_printf (cons, "'@0x%08"PFMT64x"'f.%s\n", addr, fname);
 				free (fname);
@@ -990,21 +1062,39 @@ static bool print_function_labels_cb(void *user, const ut64 addr, const void *v)
 	return true;
 }
 
+static void print_flag_color(RCore *core, RFlagItem *fi, bool rad) {
+	RFlagItemMeta *fim = r_flag_get_meta (core->flags, fi->id);
+	if (!fim || !fim->color) {
+		return;
+	}
+	if (rad) {
+		char *fname = strdup (fi->name);
+		if (fname) {
+			r_cons_printf (core->cons, "'fc %s=%s\n", fname, fim->color);
+			free (fname);
+		}
+		return;
+	}
+	char padstr[16];
+	r_str_pad (padstr, sizeof (padstr), ' ', 10 - strlen (fi->name));
+	r_cons_printf (core->cons, "0x%08"PFMT64x"  %s%s%s\n", fi->addr, fi->name, padstr, fim->color);
+}
+
 static void cmd_fd_dot(RCore *core, const char *input) {
 	RFlagItem *flag;
-	RListIter *iter;
+	RFlagItem **iter;
 	const char *arg = strchr (input, ' ');
 	ut64 addr = core->addr;
 	if (arg) {
 		addr = r_num_math (core->num, arg + 1);
 	}
-	const RList *flaglist = r_flag_get_list (core->flags, addr);
+	const RVecFlagItemPtr *flaglist = r_flag_get_vec (core->flags, addr);
 	bool isJson = strchr (input, 'j') != NULL;
 	PJ *pj = isJson? r_core_pj_new (core): NULL;
 	if (pj) {
 		pj_a (pj);
 	}
-	r_list_foreach (flaglist, iter, flag) {
+	r_flag_item_vec_foreach (flaglist, iter, flag) {
 		if (isJson) {
 			pj_o (pj);
 			pj_ks (pj, "name", flag->name);
@@ -1031,7 +1121,9 @@ static void print_function_labels_for(RCore *core, RAnalFunction *fcn, int rad, 
 		pj_o (pj);
 	}
 	PrintFcnLabelsCtx ctx = { core, rad, pj, fcn };
-	ht_up_foreach (fcn->labels, print_function_labels_cb, &ctx);
+	if (fcn->labels) {
+		ht_up_foreach (fcn->labels, print_function_labels_cb, &ctx);
+	}
 	if (json) {
 		pj_end (pj);
 	}
@@ -1053,7 +1145,7 @@ static void print_function_labels(RCore *core, RAnalFunction *fcn, int rad) {
 		RAnalFunction *f;
 		RListIter *iter;
 		r_list_foreach (anal->fcns, iter, f) {
-			if (!f->labels->count) {
+			if (!f->labels || !f->labels->count) {
 				continue;
 			}
 			if (json) {
@@ -1073,7 +1165,7 @@ static void print_function_labels(RCore *core, RAnalFunction *fcn, int rad) {
 
 static void cmd_fd(RCore *core, const char *input) {
 	ut64 addr = core->addr;
-	char *arg = NULL;
+	const char *arg = NULL;
 	RFlagItem *f = NULL;
 	bool strict_offset = false;
 	switch (input[1]) {
@@ -1102,15 +1194,15 @@ static void cmd_fd(RCore *core, const char *input) {
 				  return;
 			  }
 
-			  RList *temp = r_flag_all_list (core->flags, true);
+			  RVecFlagItemPtr *temp = r_flag_all_list (core->flags, true);
 			  ut64 loff = 0;
 			  ut64 uoff = 0;
 			  ut64 curseek = core->addr;
 			  char *lmatch = NULL , *umatch = NULL;
 			  RFlagItem *flag;
-			  RListIter *iter;
-			  r_list_sort (temp, &cmpflag);
-			  r_list_foreach (temp, iter, flag) {
+			  RFlagItem **iter;
+			  RVecFlagItemPtr_sort (temp, &cmpflag);
+			  r_flag_item_vec_foreach (temp, iter, flag) {
 				  if (strstr (flag->name , arg)) {
 					  if (flag->addr < core->addr) {
 						  loff = flag->addr;
@@ -1128,7 +1220,7 @@ static void cmd_fd(RCore *core, const char *input) {
 					  r_cons_println (core->cons, match);
 				  }
 			  }
-			  r_list_free (temp);
+			  RVecFlagItemPtr_free (temp);
 			  return;
 		  }
 		  break;
@@ -1189,21 +1281,19 @@ static void cmd_fd(RCore *core, const char *input) {
 
 static int cmd_flag(void *data, const char *input);
 
-static bool cmd_flag_add(RCore * R_NONNULL core, const char *str, bool addsign) {
-	const char *cstr = r_str_trim_head_ro (str);
-	char* eq = strchr (cstr, '=');
-	char* b64 = strstr (cstr, "base64:");
-	char* s = strchr (cstr, ' ');
-	char* s2 = NULL, *s3 = NULL;
-	char* comment = NULL;
+static bool cmd_flag_add(RCore * R_NONNULL core, char *str, bool addsign) {
+	r_str_trim_head (str);
+	if (*str == '.') {
+		return cmd_flag (core, str);
+	}
+	char *eq = strchr (str, '=');
+	const char *b64 = strstr (str, "base64:");
+	char *s = strchr (str, ' ');
+	char *s2 = NULL, *s3 = NULL;
+	char *comment = NULL;
 	bool comment_needs_free = false;
 	RFlagItem *item;
 	ut32 bsze = 1;
-	// Get outta here as fast as we can so we can make sure that the comment
-	// buffer used on later code can be freed properly if necessary.
-	if (*cstr == '.') {
-		return cmd_flag (core, str);
-	}
 	ut64 off = core->addr;
 	// Check base64 padding
 	if (eq && !(b64 && eq > b64 && (eq[1] == '\0' || (eq[1] == '=' && eq[2] == '\0')))) {
@@ -1232,7 +1322,7 @@ static bool cmd_flag_add(RCore * R_NONNULL core, const char *str, bool addsign) 
 			if (s3) {
 				*s3 = '\0';
 				if (r_str_startswith (s3 + 1, "base64:")) {
-					comment = (char *) r_base64_decode_dyn (s3 + 8, -1, NULL);
+					comment = (char *) r_base64_decode_dyn (s3 + 8, -1, NULL, false);
 					comment_needs_free = true;
 				} else if (s3[1]) {
 					comment = s3 + 1;
@@ -1257,11 +1347,11 @@ static bool cmd_flag_add(RCore * R_NONNULL core, const char *str, bool addsign) 
 		}
 	}
 	if (addFlag) {
-		if (!r_name_check (cstr)) {
-			R_LOG_ERROR ("Invalid flag name '%s'", cstr);
+		if (!r_name_check_utf8 (str, core->flags->utf8)) {
+			R_LOG_ERROR ("Invalid flag name '%s'", str);
 			return false;
 		}
-		item = r_flag_set (core->flags, cstr, off, bsze);
+		item = r_flag_set (core->flags, str, off, bsze);
 	}
 	if (item && comment) {
 		r_flag_item_set_comment (core->flags, item, comment);
@@ -1272,7 +1362,7 @@ static bool cmd_flag_add(RCore * R_NONNULL core, const char *str, bool addsign) 
 	return true;
 }
 
-static void cmd_fR(RCore *core, const char *str) {
+static void cmd_fR(RCore *core, char *str) {
 	switch (*str) {
 	case '\0':
 		r_cons_cmd_help_match (core->cons, help_msg_f, "fR", 0, true);
@@ -1461,12 +1551,12 @@ static void cmd_fu(RCore *core, const char *input) {
 			}
 		}
 		if (rawb64 && *rawb64) {
-			char *rawdec = (char *)r_base64_decode_dyn (rawb64, -1, NULL);
+			char *rawdec = (char *)r_base64_decode_dyn (rawb64, -1, NULL, false);
 			r_flag_item_set_rawname (core->flags, item, rawdec);
 			free (rawdec);
 		}
 		if (realb64 && *realb64) {
-			char *realdec = (char *)r_base64_decode_dyn (realb64, -1, NULL);
+			char *realdec = (char *)r_base64_decode_dyn (realb64, -1, NULL, false);
 			if (realdec) {
 				(void)r_flag_item_set_realname (core->flags, item, realdec);
 				free (realdec);
@@ -1516,6 +1606,78 @@ static void cmd_fu(RCore *core, const char *input) {
 	} else {
 		r_core_return_invalid_command (core, "fu", input[1]);
 	}
+}
+
+static bool cmd_fv(RCore *core, const char *input) {
+	switch (input[1]) {
+	case '*':
+	case 'j':
+	case 'v':
+	case '?':
+		if (input[2]) {
+			R_LOG_ERROR ("Unexpected argument, see fv?");
+			return false;
+		}
+		if (input[1] == '?') {
+			r_cons_cmd_help (core->cons, help_msg_fv);
+		} else {
+			r_core_vmark_dump (core, input[1]);
+		}
+		return true;
+	case 0:
+		r_core_vmark_dump (core, 0);
+		return true;
+	case '-':
+		if (!strcmp (r_str_trim_head_ro (input + 2), "*")) {
+			r_core_vmark_reset (core);
+			return true;
+		}
+		break;
+	case ' ':
+	case '\t':
+		break;
+	default:
+		r_core_return_invalid_command (core, "fv", input[1]);
+		return false;
+	}
+	char *key = r_str_trim_dup (input + 2);
+	if (!key) {
+		return false;
+	}
+	r_str_replace_char (key, '\t', ' ');
+	char *arg = key + strcspn (key, " \t");
+	if (*arg) {
+		*arg++ = 0;
+	}
+	arg = (char *)r_str_trim_head_ro (arg);
+	const char *err = NULL;
+	core->num->dbz = 0;
+	ut64 ch = strlen (key) == 1? (ut8)*key: r_num_math_err (core->num, key, &err);
+	bool ok = false;
+	if (!*key || err || core->num->dbz || ch > UT8_MAX) {
+		R_LOG_ERROR ("Invalid visual mark key");
+	} else if (input[1] == '-') {
+		if (*arg) {
+			R_LOG_ERROR ("Usage: fv-[key]");
+		} else {
+			r_core_vmark_del (core, ch);
+			ok = true;
+		}
+	} else {
+		ut64 addr = *arg? r_num_math_err (core->num, arg, &err): r_core_vmark_get (core, ch);
+		if (err || core->num->dbz || addr == UT64_MAX || *r_str_trim_head_ro (arg + r_num_str_len (arg))) {
+			R_LOG_ERROR ("%s", *arg? "Invalid visual mark address": "No mark for this key");
+		} else {
+			if (*arg) {
+				r_core_vmark_set (core, ch, addr, 0, 0);
+			} else {
+				r_cons_printf (core->cons, "0x%08"PFMT64x"\n", addr);
+			}
+			ok = true;
+		}
+	}
+	free (key);
+	return ok;
 }
 
 static int cmd_flag(void *data, const char *input) {
@@ -1648,52 +1810,12 @@ static int cmd_flag(void *data, const char *input) {
 			break;
 		}
 		break;
-	case 'V': // "fV" visual marks
-		switch (input[1]) {
-		case '*':
-			r_core_vmark_dump (core, '*');
-			break;
-		case '-': // "fV-"
-			if (input[2] == '*') {
-				r_core_vmark_reset (core);
-			} else if (input[2]) {
-				r_core_vmark_del (core, input[2]);
-			} else {
-				R_LOG_ERROR ("Give me a name or delete them all with fV-*");
-			}
-			break;
-		case ' ': // "fV "
-			if (input[2] && input[3]) {
-				const char *arg = r_str_trim_head_ro (input + 1);
-				if (isdigit (*arg)) {
-					int n = atoi (arg);
-					if (n > 0 && n < UT8_MAX) {
-						while (*arg && *arg != ' ') {
-							arg++;
-						}
-						arg = r_str_trim_head_ro (arg);
-						ut64 addr = arg? r_num_math (core->num, arg): core->addr;
-						r_core_vmark_set (core, n, addr, 0, 0);
-					} else {
-						R_LOG_ERROR ("invalid argument for fV");
-					}
-				} else {
-					const char *arg = r_str_trim_head_ro (input + 3);
-					ut64 addr = arg? r_num_math (core->num, arg): core->addr;
-					r_core_vmark_set (core, input[2], addr, 0, 0);
-				}
-			} else {
-				// uh
-			}
-			break;
-		case '?':
-			r_cons_cmd_help (core->cons, help_msg_fV);
-			break;
-		default:
-			r_core_vmark_dump (core, 0);
-			break;
-		}
-		break;
+	case 'V': // Compatibility with old project scripts
+	case 'v': // "fv" visual marks
+		r_core_return_value (core, cmd_fv (core, input)? 0: 1);
+		r_core_return_code (core, core->num->value);
+		free (str);
+		return core->rc;
 	case 'm': // "fm"
 		if (input[1] == '?') {
 			r_cons_cmd_help_match (core->cons, help_msg_f, "fm", 0, false);
@@ -1836,32 +1958,30 @@ static int cmd_flag(void *data, const char *input) {
 				r_cons_cmd_help_match (core->cons, help_msg_f, "fla", 0, true);
 				break;
 			}
-			char *glob = strchr (input, ' ');
+			const char *glob = strchr (input, ' ');
 			if (glob) {
 				glob++;
 			}
-			// collect all flags sorted by addr (skip list order), then single O(n) pass
-			RList *all_flags = r_list_newf (NULL);
-			r_flag_foreach (core->flags, listFlag, all_flags);
-			RListIter *iter;
-			RFlagItem *fi;
-			r_list_foreach (all_flags, iter, fi) {
+			RVecFlagItemPtr *all_flags = r_flag_all_list (core->flags, false);
+			size_t i;
+			for (i = 0; i < r_flag_item_vec_length (all_flags); i++) {
+				RFlagItem *fi = *RVecFlagItemPtr_at (all_flags, i);
 				if (fi->size != 0) {
 					continue;
 				}
 				if (glob && !r_str_glob (fi->name, glob)) {
 					continue;
 				}
-				RListIter *ni;
-				for (ni = iter->n; ni; ni = ni->n) {
-					RFlagItem *nf = ni->data;
+				size_t n;
+				for (n = i + 1; n < r_flag_item_vec_length (all_flags); n++) {
+					RFlagItem *nf = *RVecFlagItemPtr_at (all_flags, n);
 					if (nf->addr > fi->addr) {
 						fi->size = nf->addr - fi->addr;
 						break;
 					}
 				}
 			}
-			r_list_free (all_flags);
+			RVecFlagItemPtr_free (all_flags);
 		} else if (input[1] == ' ') { // "fl ..."
 			char *p, *arg = strdup (input + 2);
 			r_str_trim (arg);
@@ -1947,6 +2067,14 @@ static int cmd_flag(void *data, const char *input) {
 		case '*':
 			__flag_graph (core, r_str_trim_head_ro (input + 2), '*');
 			break;
+		case 'q':
+		case 'j':
+			if (input[2] && input[2] != ' ') {
+				r_cons_cmd_help_match (core->cons, help_msg_f, "fh", 0, false);
+			} else {
+				__flag_graph (core, r_str_trim_head_ro (input + 2), input[1]);
+			}
+			break;
 		case ' ':
 			__flag_graph (core, r_str_trim_head_ro (input + 2), ' ');
 			break;
@@ -1960,53 +2088,53 @@ static int cmd_flag(void *data, const char *input) {
 		break;
 	case 'c': // "fc"
 		if (input[1] == 0 || input[1] == '.') {
-			RList *list_to_free = input[1]? NULL: r_flag_all_list (core->flags, false);
-			const RList *list = input[1]? r_flag_get_list (core->flags, core->addr): list_to_free;
-			RListIter *iter;
 			RFlagItem *fi;
-			r_list_foreach (list, iter, fi) {
-				RFlagItemMeta *fim = r_flag_get_meta (core->flags, fi->id);
-				if (fim && fim->color) {
-					if (input[1] && input[2] == '*') {
-						char *fname = r_name_filter_dup (fi->name);
-						if (fname) {
-							r_cons_printf (core->cons, "'fc %s=%s\n", fname, fim->color);
-							free (fname);
-						}
-					} else {
-						char padstr[16];
-						r_str_pad (padstr, sizeof (padstr), ' ', 10 - strlen (fi->name));
-						r_cons_printf (core->cons, "0x%08"PFMT64x"  %s%s%s\n", fi->addr, fi->name, padstr, fim->color);
-					}
+			RVecFlagItemPtr *list_to_free = input[1]? NULL: r_flag_all_list (core->flags, false);
+			bool rad = input[1] && input[2] == '*';
+			RFlagItem **viter;
+			if (input[1]) {
+				const RVecFlagItemPtr *list = r_flag_get_vec (core->flags, core->addr);
+				r_flag_item_vec_foreach (list, viter, fi) {
+					print_flag_color (core, fi, rad);
+				}
+			} else {
+				r_flag_item_vec_foreach (list_to_free, viter, fi) {
+					print_flag_color (core, fi, rad);
 				}
 			}
-			r_list_free (list_to_free);
+			RVecFlagItemPtr_free (list_to_free);
 		} else if (input[1] == '-') {
-			RListIter *iter;
 			RFlagItem *fi;
 			ut64 addr = (input[1] && input[2] != '*' && input[2]) ? r_num_math (core->num, input + 2): core->addr;
-			RList *list_to_free = (input[1] && input[2] == '*')? r_flag_all_list (core->flags, false): NULL;
-			const RList *list = (input[1] && input[2] == '*')?
-				list_to_free: r_flag_get_list (core->flags, addr);
-			r_list_foreach (list, iter, fi) {
-				r_flag_item_set_color (core->flags, fi, "");
+			if (input[1] && input[2] == '*') {
+				RFlagItem **iter;
+				RVecFlagItemPtr *list = r_flag_all_list (core->flags, false);
+				r_flag_item_vec_foreach (list, iter, fi) {
+					r_flag_item_set_color (core->flags, fi, "");
+				}
+				RVecFlagItemPtr_free (list);
+			} else {
+				RFlagItem **iter;
+				const RVecFlagItemPtr *list = r_flag_get_vec (core->flags, addr);
+				r_flag_item_vec_foreach (list, iter, fi) {
+					r_flag_item_set_color (core->flags, fi, "");
+				}
 			}
-			r_list_free (list_to_free);
 		} else if (input[1] == '*') {
-			RListIter *iter;
+			RFlagItem **iter;
 			RFlagItem *fi;
-			RList *list = r_flag_all_list (core->flags, false);
-			r_list_foreach (list, iter, fi) {
+			RVecFlagItemPtr *list = r_flag_all_list (core->flags, false);
+			r_flag_item_vec_foreach (list, iter, fi) {
 				RFlagItemMeta *fim = r_flag_get_meta (core->flags, fi->id);
 				if (fim && fim->color) {
-					char *fname = r_name_filter_dup (fi->name);
+					char *fname = strdup (fi->name);
 					if (fname) {
 						r_cons_printf (core->cons, "'fc %s=%s\n", fname, fim->color);
 						free (fname);
 					}
 				}
 			}
-			r_list_free (list);
+			RVecFlagItemPtr_free (list);
 		} else if (input[1] == ' ') {
 			const char *ret;
 			char *arg = r_str_trim_dup (input + 2);
@@ -2027,11 +2155,11 @@ static int cmd_flag(void *data, const char *input) {
 					R_LOG_ERROR ("Unknown flag '%s'", arg);
 				}
 			} else {
-				const RList *list = r_flag_get_list (core->flags, core->addr);
+				const RVecFlagItemPtr *list = r_flag_get_vec (core->flags, core->addr);
 				char *color = r_str_trim_dup (input + 2);
-				RListIter *iter;
+				RFlagItem **iter;
 				RFlagItem *fi;
-				r_list_foreach (list, iter, fi) {
+				r_flag_item_vec_foreach (list, iter, fi) {
 					r_flag_item_set_color (core->flags, fi, color);
 				}
 				free (color);
@@ -2051,7 +2179,7 @@ static int cmd_flag(void *data, const char *input) {
 				item = r_flag_get (core->flags, p);
 				if (item) {
 					if (!strncmp (q + 1, "base64:", 7)) {
-						dec = (char *) r_base64_decode_dyn (q + 8, -1, NULL);
+						dec = (char *) r_base64_decode_dyn (q + 8, -1, NULL, false);
 						if (dec) {
 							r_flag_item_set_comment (core->flags, item, dec);
 							free (dec);
@@ -2146,7 +2274,7 @@ static int cmd_flag(void *data, const char *input) {
 			}
 			if (item) {
 				if (r_str_startswith (realname, "base64:")) {
-					char *dec = (char *)r_base64_decode_dyn (realname + 7, -1, NULL);
+					char *dec = (char *)r_base64_decode_dyn (realname + 7, -1, NULL, false);
 					if (dec) {
 						r_flag_item_set_realname (core->flags, item, dec);
 						free (dec);
@@ -2184,19 +2312,19 @@ static int cmd_flag(void *data, const char *input) {
 		}
 		if (input[0] && input[1] == '.') {
 			const int mode = input[2];
-			const RList *list = r_flag_get_list (core->flags, core->addr);
+			const RVecFlagItemPtr *list = r_flag_get_vec (core->flags, core->addr);
 			PJ *pj = NULL;
 			if (mode == 'j') {
 				pj = r_core_pj_new (core);
 				pj_a (pj);
 			}
-			RListIter *iter;
+			RFlagItem **iter;
 			RFlagItem *item;
-			r_list_foreach (list, iter, item) {
+			r_flag_item_vec_foreach (list, iter, item) {
 				switch (mode) {
 				case '*':
 					{
-					char *fname = r_name_filter_dup (item->name);
+					char *fname = strdup (item->name);
 					if (fname) {
 						r_cons_printf (core->cons, "'f %s = 0x%08"PFMT64x"\n", fname, item->addr);
 						free (fname);
@@ -2275,7 +2403,7 @@ static int cmd_flag(void *data, const char *input) {
 		case ' ':
 			{
 				char *orig = r_str_trim_dup (input + 2);
-				char *nfn = r_name_filter_dup (orig);
+				char *nfn = flag_name_filter_dup (core, orig);
 				r_cons_printf (core->cons, "%s\n", nfn);
 				free (nfn);
 				free (orig);
@@ -2284,7 +2412,7 @@ static int cmd_flag(void *data, const char *input) {
 		case '*':
 			if (input[2] == ' ') {
 				char *orig = r_str_trim_dup (input + 3);
-				char *nfn = r_name_filter_dup (orig);
+				char *nfn = flag_name_filter_dup (core, orig);
 				r_cons_printf (core->cons, "f %s\n", nfn);
 				free (nfn);
 				free (orig);
@@ -2295,7 +2423,7 @@ static int cmd_flag(void *data, const char *input) {
 		case '.':
 			if (input[2] == ' ') {
 				char *orig = r_str_trim_dup (input + 3);
-				char *nfn = r_name_filter_dup (orig);
+				char *nfn = flag_name_filter_dup (core, orig);
 				r_flag_set (core->flags, nfn, core->addr, 1);
 				free (nfn);
 				free (orig);
@@ -2306,7 +2434,7 @@ static int cmd_flag(void *data, const char *input) {
 		case 'j':
 			if (input[2] == ' ') {
 				char *orig = r_str_trim_dup (input + 2);
-				char *nfn = r_name_filter_dup (orig);
+				char *nfn = flag_name_filter_dup (core, orig);
 				PJ *pj = r_core_pj_new (core);
 				pj_o (pj);
 				pj_ks (pj, "orig", orig);

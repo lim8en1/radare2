@@ -29,6 +29,20 @@ omu 3 0x0000c000 0x00000100 0x00000300 r--
 EOF
 RUN
 
+NAME=P* without an open file
+FILE=malloc://64
+CMDS=<<EOF
+P*~^o=
+o--
+P*~^o=
+?e alive
+EOF
+EXPECT=<<EOF
+o=3
+alive
+EOF
+RUN
+
 NAME=Reloading a project twice fails
 FILE=bins/mach0/ls-m1
 ARGS=-a x86 -b 64
@@ -77,6 +91,7 @@ EXPECT=<<EOF
             0x100003c23      4189fe         mov r14d, edi
 0x100003c0c
  3 * r-x 0x0002daa0 bins/mach0/ls-m1
+ 4 - r-- 0x000023a0 null://9120
 0x100003c0c
             ;-- main:
             ;-- entry0:
@@ -91,12 +106,14 @@ EXPECT=<<EOF
             0x100003c19      4881ec3806..   sub rsp, 0x638
             0x100003c20      4989f7         mov r15, rsi
             0x100003c23      4189fe         mov r14d, edi
- 3 fd: 3 +0x00004000 0x100000000 - 0x100007fff r-x r-x fmap.__TEXT
+ 4 fd: 3 +0x00004000 0x100000000 - 0x100007fff r-x r-x fmap.__TEXT
 554889e54157415641554154534881ec
  3 * r-x 0x0002daa0 bins/mach0/ls-m1
-* 3 fd: 3 +0x00004000 0x100000000 - 0x100007fff r-x r-x fmap.__TEXT
-- 2 fd: 3 +0x0000c000 0x100008000 - 0x10000bfff r-- rw- fmap.__DATA
-- 1 fd: 3 +0x00010000 0x10000c000 - 0x100013fff r-- r-- fmap.__LINKEDIT
+ 4 - r-- 0x000023a0 null://9120
+* 4 fd: 3 +0x00004000 0x100000000 - 0x100007fff r-x r-x fmap.__TEXT
+- 3 fd: 3 +0x0000c000 0x100008000 - 0x10000bfff r-- rw- fmap.__DATA
+- 2 fd: 3 +0x00010000 0x10000c000 - 0x100011c5f r-- r-- fmap.__LINKEDIT
+- 1 fd: 4 +0x00000000 0x100011c60 - 0x100013fff r-- r-- mmap.__LINKEDIT
 EOF
 RUN
 
@@ -301,14 +318,14 @@ RUN
 
 NAME=Breakpoints in project file
 FILE=bins/elf/analysis/main
-BROKEN=1
 CMDS=<<EOF
 e prj.vc=false
 e dbg.bpinmaps = false
 e dir.projects = .tmp/
-db 0x1234567
+db 0x400410
 P+ breakpoints > /dev/null
-Pc breakpoints~?0x1234567
+PS* breakpoints~?db 0x00400410
+P- breakpoints > /dev/null
 EOF
 EXPECT=<<EOF
 1
@@ -322,12 +339,12 @@ e prj.vc=false
 fV 49 0x400410
 fV 50 0x400412
 P+ vmarks > /dev/null
-PS*vmarks~fV
+PS*vmarks~fv
 P- vmarks > /dev/null
 EOF
 EXPECT=<<EOF
-fV 49 0x400410
-fV 50 0x400412
+fv 0x31 0x400410
+fv 0x32 0x400412
 EOF
 RUN
 
@@ -347,22 +364,23 @@ PS* ctypes~?Foo
 P- ctypes > /dev/null
 EOF
 EXPECT=<<EOF
-12
-12
+14
+14
 5
 EOF
 RUN
 
 NAME=Export custom types and import again
 FILE=bins/elf/analysis/main
-BROKEN=1
 CMDS=<<EOF
 e prj.vc=false
+P- costom_types > /dev/null
 tk char **=type
 tk type.char **=**z
 tk type.char **.size=64
 "td struct Foo { int bar; int x; int y; };"
 P+ costom_types > /dev/null
+Pc
 t- char **
 t- Foo
 tk~?char **
@@ -373,9 +391,9 @@ tk~?Foo
 P- costom_types > /dev/null
 EOF
 EXPECT=<<EOF
-5
+11
 0
-7
+14
 5
 EOF
 RUN
@@ -405,8 +423,7 @@ EXPECT=<<EOF
  4 - rw- 0x00000008 null://8
 --
 o "bins/elf/analysis/main" 0x00400000 r-x
-om $d 0x00600dc0 0x00000230 0x00000000 r-- fmap.LOAD1
-onnu null://8 rw-
+onnu "null://8" rw-
 omu 4 0x00600910 0x00000008 0x00000000 rw- mmap.LOAD1
 omu 3 0x006006e0 0x00000230 0x000006e0 r-- fmap.LOAD1
 omu 3 0x00400000 0x000006dc 0x00000000 r-x fmap.LOAD0
@@ -415,23 +432,28 @@ files:
  3 * r-x 0x000021da bins/elf/analysis/main
  4 - rw- 0x00000008 null://8
 count:
-4
+2
 EOF
 RUN
 
 NAME=Save project for a binary without saving its info
-BROKEN=1
 FILE=bins/elf/analysis/main
 ARGS=-n
 CMDS=<<EOF
 e prj.vc=false
 e dir.projects = .tmp/
-# Ps blub > /dev/null
-P blub > /dev/null
-i~format
+P- raw_bin_info
+P+ raw_bin_info > /dev/null
+Pc
+o--
+P raw_bin_info > /dev/null
+i~?format
+p8 4
+P- raw_bin_info
 EOF
 EXPECT=<<EOF
-format   elf64
+0
+7f454c46
 EOF
 RUN
 
@@ -739,7 +761,6 @@ RUN
 NAME=Delete a saved project and used directory (with P-)
 FILE=bins/elf/analysis/main
 ARGS=-n
-BROKEN=1
 CMDS=<<EOF
 e prj.vc=false
 e dir.projects = .tmp/
@@ -749,7 +770,6 @@ Pl~lightbulb
 ls -l `e dir.projects`~lightbulb
 EOF
 EXPECT=<<EOF
--drwxr-xr-x  1  501:20    96          .tmp/lightbulb/
 EOF
 RUN
 
@@ -824,18 +844,20 @@ RUN
 
 NAME=Reopening projects bin info loading
 FILE=bins/elf/analysis/main
-BROKEN=1
 CMDS=<<EOF
 e prj.vc=false
 e dir.projects = .tmp/
+P- bininfo > /dev/null
 P+ bininfo > /dev/null
+Pc
 P bininfo
 i~?
 ie~?
 ii~?
+P- bininfo > /dev/null
 EOF
 EXPECT=<<EOF
-37
+39
 3
 5
 EOF
@@ -923,9 +945,7 @@ e prj.vc = false
 Ps hello
 Ps world
 EOF
-EXPECT_ERR=<<EOF
-WARN: Relocs has not been applied. Please use `-e bin.relocs.apply=true` or `-e bin.cache=true` next time
-EOF
+EXPECT_ERR=
 EXPECT=
 RUN
 

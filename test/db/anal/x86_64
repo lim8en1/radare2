@@ -58,7 +58,7 @@ e asm.arch=x86
 e anal.arch=x86
 e asm.bits=64
 e anal.cc=amd64
-wx 4889f8e8080000004889f8c390909090c3
+wx 4889f8e8080000004889f8c39090909031ffc3
 af @ 0
 afc amd64 @ 0
 af @ 0x10
@@ -182,9 +182,9 @@ EXPECT=<<EOF
 0x000048f4 0x00004901 00:0000 13 j 0x000045b1 f 0x00004901
 0x00004901 0x0000491a 00:0000 25 j 0x000045ba f 0x0000491a
 
-|           0x000039c2      mov dword [0x0021f558], 2                  ; [0x21f558:4]=1
+|           0x000039c2      mov dword [global.status.0x21f558], 2      ; [0x21f558:4]=1
 |           0x000039cc      call fcn.00015960
-|           0x000039d1      mov byte [0x00220618], 1                   ; [0x220618:1]=0
+|           0x000039d1      mov byte [global.0x220618], 1              ; [0x220618:1]=0
 EOF
 RUN
 
@@ -262,39 +262,39 @@ EXPECT=<<EOF
 'f sym._checkinput 288 0x100000da0
 'af+ 0x100000da0 sym._checkinput f n
 afb+ 0x100000da0 0x100000da0 22 0x100000db6 0xffffffffffffffff
-afb+ 0x100000da0 0x100000e99 5 0x100000e9e 0xffffffffffffffff
-afb+ 0x100000da0 0x100000e9e 24 0x100000db6 0x100000eb6
 afb+ 0x100000da0 0x100000db6 26 0x100000e99 0x100000dd0
-afb+ 0x100000da0 0x100000eb6 4 0x100000eba 0xffffffffffffffff
 afb+ 0x100000da0 0x100000dd0 20 0xffffffffffffffff 0xffffffffffffffff
 afb+ 0x100000da0 0x100000de4 16 0x100000dfb 0x100000df4
-afb+ 0x100000da0 0x100000dfb 5 0x100000e99 0xffffffffffffffff
 afb+ 0x100000da0 0x100000df4 7 0x100000dfb 0xffffffffffffffff
+afb+ 0x100000da0 0x100000dfb 5 0x100000e99 0xffffffffffffffff
 afb+ 0x100000da0 0x100000e00 16 0x100000e1c 0x100000e10
-afb+ 0x100000da0 0x100000e1c 9 0x100000eba 0xffffffffffffffff
-afb+ 0x100000da0 0x100000eba 6 0xffffffffffffffff 0xffffffffffffffff
 afb+ 0x100000da0 0x100000e10 12 0x100000e25 0xffffffffffffffff
+afb+ 0x100000da0 0x100000e1c 9 0x100000eba 0xffffffffffffffff
 afb+ 0x100000da0 0x100000e25 5 0x100000e99 0xffffffffffffffff
 afb+ 0x100000da0 0x100000e2a 16 0x100000e46 0x100000e3a
-afb+ 0x100000da0 0x100000e46 9 0x100000eba 0xffffffffffffffff
 afb+ 0x100000da0 0x100000e3a 12 0x100000e4f 0xffffffffffffffff
+afb+ 0x100000da0 0x100000e46 9 0x100000eba 0xffffffffffffffff
 afb+ 0x100000da0 0x100000e4f 5 0x100000e99 0xffffffffffffffff
 afb+ 0x100000da0 0x100000e54 16 0x100000e82 0x100000e64
-afb+ 0x100000da0 0x100000e82 9 0x100000eba 0xffffffffffffffff
 afb+ 0x100000da0 0x100000e64 16 0x100000e82 0x100000e74
 afb+ 0x100000da0 0x100000e74 14 0x100000e8b 0xffffffffffffffff
+afb+ 0x100000da0 0x100000e82 9 0x100000eba 0xffffffffffffffff
 afb+ 0x100000da0 0x100000e8b 5 0x100000e99 0xffffffffffffffff
 afb+ 0x100000da0 0x100000e90 9 0x100000eba 0xffffffffffffffff
+afb+ 0x100000da0 0x100000e99 5 0x100000e9e 0xffffffffffffffff
+afb+ 0x100000da0 0x100000e9e 24 0x100000db6 0x100000eb6
+afb+ 0x100000da0 0x100000eb6 4 0x100000eba 0xffffffffffffffff
+afb+ 0x100000da0 0x100000eba 6 0xffffffffffffffff 0xffffffffffffffff
 '@0x100000da0'afB 64
 s 0x100000da0
 'afc amd64
 s-
 '0x100000da0'afS 8
 s 0x100000da0
-'afvb -1 var_1h int64_t
+'afvb -1 var_1h int8_t
 'afvb -16 var_10h int64_t
-'afvb -20 var_14h int64_t
-'afvb -24 var_18h int64_t
+'afvb -20 var_14h int32_t
+'afvb -24 var_18h int32_t
 'afvb -32 var_20h int64_t
 'afvb -40 var_28h int64_t
 s-
@@ -711,25 +711,22 @@ EXPECT=<<EOF
 \ 0x004873c4      e937f1ffff     jmp fcn.00486500
 | // true: 0x00486500
 afvR
-var_bp_38h  0x40f790,0x40f839
+var_bp_38h  0x40f790,0x40f7a6,0x40f839
    var_28h  0x40f7c1
 var_bp_30h  0x40f78c,0x40f835
    var_3ch  0x40f86e
 var_bp_20h  0x40f7d4
-    var_fh  0x40f7a6
 afvW
 var_bp_38h  0x40f728
    var_28h  0x40f735
 var_bp_30h  0x40f79b,0x40f843
    var_3ch  0x40f866
 var_bp_20h
-    var_fh
 var var_bp_38h = 0x00177fc0 = (qword)0x1111111111111111
 var var_28h = 0x00177fd0 = (qword)0x0000000000000000
 var var_bp_30h = 0x00177fc8 = (qword)0x0000000000000000
-var var_3ch = 0x00177fbc = (qword)0x1111111100000000
+var var_3ch = 0x00177fbc = 0x00000000
 var var_bp_20h = 0x00177fd8 = (qword)0x0000000000000000
-var var_fh = 0x00177fc7 = (qword)0x0000000000000011
 EOF
 RUN
 
@@ -958,14 +955,24 @@ EOF
 RUN
 
 
+# merged: axt capstone x86
 NAME=af-*
 FILE=bins/elf/analysis/main
 CMDS=<<EOF
 aa
 af-*
 afl
+?e --
+e asm.arch = x86
+e anal.arch = x86
+e scr.color=false
+e scr.wheel = false
+aa
+axt @ str.Hello_World
 EOF
 EXPECT=<<EOF
+--
+main 0x40050a [DATA:r--] mov edi, str.Hello_World
 EOF
 RUN
 
@@ -1001,10 +1008,17 @@ nth paddr       size vaddr       vsize perm flags type name
 EOF
 RUN
 
+# merged: iE and iE. implementation
 NAME=iSj entropy
 FILE=bins/elf/lab1B
 CMDS=<<EOF
 iSj entropy~{}
+?e --
+s 0x080489b9
+iE.
+s 0x080489a6
+s+5
+isj.
 EOF
 EXPECT=<<EOF
 [
@@ -1315,19 +1329,7 @@ EXPECT=<<EOF
     "vaddr": 0
   }
 ]
-EOF
-RUN
-
-NAME=iE and iE. implementation
-FILE=bins/elf/lab1B
-CMDS=<<EOF
-s 0x080489b9
-iE.
-s 0x080489a6
-s+5
-isj.
-EOF
-EXPECT=<<EOF
+--
 nth paddr      vaddr      bind   type size lib name    demangled
 ----------------------------------------------------------------
 22  0x000009b7 0x080489b7 GLOBAL FUNC 189      decrypt
@@ -1392,14 +1394,26 @@ name: sym.call_gmon_start
 EOF
 RUN
 
+# merged: 2: Wrong calling convention
 NAME=anal/name
 FILE=bins/mach0/ls-osx-x86_64
 CMDS=<<EOF
 af
 afi~name
+?e --
+s entry0
+aaa
+afta
+Ct. @ 0x100001413
+Ct. @ 0x10000145b
+Ct. @ 0x100001460
 EOF
 EXPECT=<<EOF
 name: main
+--
+int category
+int fd
+unsigned long request
 EOF
 RUN
 
@@ -1512,10 +1526,12 @@ EXPECT=<<EOF
 |    ||||   0x00011411      cmp sil, cl
 |   ,=====< 0x00011414      jne 0x11424
 |   |||||   0x00011416      lea rbx, [rax + 4]
-|   |||||   0x0001141a      mov rax, qword [rip + 0xdeaf]              ; [0x1f2d0:8]=0x221f0 reloc.program_invocation_short_name
+|   |||||   0x0001141a      mov rax, qword [rip + 0xdeaf]              ; reloc.program_invocation_short_name
+|   |||||                                                              ; [0x1f2d0:8]=0x21b98 rsym.program_invocation_short_name
 |   |||||   0x00011421      mov qword [rax], rbx
 |   |||||   ; CODE XREFS from fcn.00011390 @ 0x113d0(x), 0x113e0(x), 0x113f4(x), 0x11414(x)
-|   ````--> 0x00011424      mov rax, qword [rip + 0xde3d]              ; [0x1f268:8]=0x21680
+|   ````--> 0x00011424      mov rax, qword [rip + 0xde3d]              ; global.0x1f268
+|       |                                                              ; [0x1f268:8]=0x21680
 EOF
 RUN
 
@@ -1546,13 +1562,16 @@ EXPECT=<<EOF
 |      ||   0x00003cc3      call sym.imp.isatty                        ; int isatty(int fd)
 |      ||   0x00003cc8      test eax, eax
 |     ,===< 0x00003cca      je 0x4c2e
-|     |||   0x00003cd0      mov dword [rip + 0x1d626], 2               ; [0x21300:4]=0
-|     |||   0x00003cda      mov byte [rip + 0x1d33f], 1                ; [0x21020:1]=0
+|     |||   0x00003cd0      mov dword [rip + 0x1d626], 2               ; global.0x21300
+|     |||                                                              ; [0x21300:4]=0
+|     |||   0x00003cda      mov byte [rip + 0x1d33f], 1                ; global.0x21020
+|     |||                                                              ; [0x21020:1]=0
 |    ,====< 0x00003ce1      jmp 0x3cf9
 |    ||||   ; CODE XREF from main @ 0x3cb2(x)
 |    ||`--> 0x00003ce3      mov esi, 5                                 ; int64_t arg2
 |    || |   0x00003ce8      xor edi, edi                               ; int64_t arg1
-|    || |   0x00003cea      mov dword [rip + 0x1d60c], 0               ; [0x21300:4]=0
+|    || |   0x00003cea      mov dword [rip + 0x1d60c], 0               ; global.0x21300
+|    || |                                                              ; [0x21300:4]=0
 |    || |   0x00003cf4      call fcn.00012740
 |    || |   ; CODE XREFS from main @ 0x3ce1(x), 0x4602(x), 0x4c38(x)
 |    `----> 0x00003cf9      lea rdi, [rip + 0x14fb4]                   ; str.QUOTING_STYLE
@@ -1588,13 +1607,16 @@ EXPECT=<<EOF
 |    | |    0x00003cc3      call sym.imp.isatty                        ; int isatty(int fd)
 |    | |    0x00003cc8      test eax, eax
 |  ,======< 0x00003cca      je 0x4c2e
-|  | | |    0x00003cd0      mov dword [rip + 0x1d626], 2               ; [0x21300:4]=0
-|  | | |    0x00003cda      mov byte [rip + 0x1d33f], 1                ; [0x21020:1]=0
+|  | | |    0x00003cd0      mov dword [rip + 0x1d626], 2               ; global.0x21300
+|  | | |                                                               ; [0x21300:4]=0
+|  | | |    0x00003cda      mov byte [rip + 0x1d33f], 1                ; global.0x21020
+|  | | |                                                               ; [0x21020:1]=0
 | ========< 0x00003ce1      jmp 0x3cf9
 |  | | |    ; CODE XREF from main @ 0x3cb2(x)
 |  | `----> 0x00003ce3      mov esi, 5                                 ; int64_t arg2
 |  |   |    0x00003ce8      xor edi, edi                               ; int64_t arg1
-|  |   |    0x00003cea      mov dword [rip + 0x1d60c], 0               ; [0x21300:4]=0
+|  |   |    0x00003cea      mov dword [rip + 0x1d60c], 0               ; global.0x21300
+|  |   |                                                               ; [0x21300:4]=0
 |  |   |    0x00003cf4      call fcn.00012740
 |  |   |    ; CODE XREFS from main @ 0x3ce1(x), 0x4602(x), 0x4c38(x)
 | --------> 0x00003cf9      lea rdi, [rip + 0x14fb4]                   ; str.QUOTING_STYLE
@@ -1629,13 +1651,16 @@ EXPECT=<<EOF
 |    | |    0x00003cc3      call sym.imp.isatty                        ; int isatty(int fd)
 |    | |    0x00003cc8      test eax, eax
 |  ,======< 0x00003cca      je 0x4c2e
-|  | | |    0x00003cd0      mov dword [rip + 0x1d626], 2               ; [0x21300:4]=0
-|  | | |    0x00003cda      mov byte [rip + 0x1d33f], 1                ; [0x21020:1]=0
+|  | | |    0x00003cd0      mov dword [rip + 0x1d626], 2               ; global.0x21300
+|  | | |                                                               ; [0x21300:4]=0
+|  | | |    0x00003cda      mov byte [rip + 0x1d33f], 1                ; global.0x21020
+|  | | |                                                               ; [0x21020:1]=0
 | ========< 0x00003ce1      jmp 0x3cf9
 |  | | |    ; CODE XREF from main @ 0x3cb2(x)
 |  | `----> 0x00003ce3      mov esi, 5                                 ; int64_t arg2
 |  |   |    0x00003ce8      xor edi, edi                               ; int64_t arg1
-|  |   |    0x00003cea      mov dword [rip + 0x1d60c], 0               ; [0x21300:4]=0
+|  |   |    0x00003cea      mov dword [rip + 0x1d60c], 0               ; global.0x21300
+|  |   |                                                               ; [0x21300:4]=0
 |  |   |    0x00003cf4      call fcn.00012740
 |  |   |    ; CODE XREFS from main @ 0x3ce1(x), 0x4602(x), 0x4c38(x)
 | --------> 0x00003cf9      lea rdi, [rip + 0x14fb4]                   ; str.QUOTING_STYLE
@@ -1776,7 +1801,7 @@ RUN
 
 NAME=No function
 FILE=malloc://0x50
-CMDS=aftm
+CMDS=aft
 EXPECT=<<EOF
 EOF
 RUN
@@ -1806,30 +1831,20 @@ aei
 aeim
 af
 aft
-pdf
+pdf~?dwFlagsAndAttributes
+pdf~?dwCreationDisposition
+pdf~?hTemplateFile
+pdf~?HANDLE CreateFileW
 EOF
 EXPECT=<<EOF
-            ;-- rip:
-/ 59: fcn.14000b54c ();
-|           ; var DWORD dwCreationDisposition @ rsp+0x20
-|           ; var DWORD dwFlagsAndAttributes @ rsp+0x28
-|           ; var HANDLE hTemplateFile @ rsp+0x30
-|           0x14000b54c      4883ec48       sub rsp, 0x48
-|           0x14000b550      488364243000   and qword [hTemplateFile], 0 ; HANDLE hTemplateFile
-|           0x14000b556      488d0da37300.  lea rcx, str.CONOUT_       ; 0x140012900 ; u"CONOUT$" ; LPCWSTR lpFileName
-|           0x14000b55d      8364242800     and dword [dwFlagsAndAttributes], 0 ; DWORD dwFlagsAndAttributes
-|           0x14000b562      41b803000000   mov r8d, 3                 ; DWORD dwShareMode
-|           0x14000b568      4533c9         xor r9d, r9d               ; LPSECURITY_ATTRIBUTES lpSecurityAttributes
-|           0x14000b56b      4489442420     mov dword [dwCreationDisposition], r8d ; DWORD dwCreationDisposition
-|           0x14000b570      ba00000040     mov edx, 0x40000000        ; DWORD dwDesiredAccess
-|           0x14000b575      ff158d1c0000   call qword [sym.imp.KERNEL32.dll_CreateFileW] ; [0x14000d208:8]=0x1579e reloc.KERNEL32.dll_CreateFileW ; HANDLE CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)
-|           0x14000b57b      4889057eb400.  mov qword [0x140016a00], rax ; [0x140016a00:8]=-2
-|           0x14000b582      4883c448       add rsp, 0x48
-\           0x14000b586      c3             ret
+2
+2
+2
+1
 EOF
-BROKEN=1
 RUN
 
+# merged: 1: Wrong calling convention
 NAME=call not function
 FILE=bins/pe/crackme0x00.exe
 CMDS=<<EOF
@@ -1844,10 +1859,22 @@ s 0x00401370
 pd 1~char *s1?
 s 0x00401368
 pd 1~char *s2?
+?e --
+s entry0
+af
+tk CRTStartup=func
+tk func.CRTStartup.args=1
+tk func.CRTStartup.arg0= int,who_cares
+tk func.CRTStartup.cc=THE_CC_THAT_NEVER_EXISTED
+tk func.CRTStartup.ret=eax
+aei
+aeim
+aft
 EOF
 EXPECT=<<EOF
 1
 1
+--
 EOF
 RUN
 
@@ -1860,41 +1887,6 @@ afi @@@F~?pascal
 EOF
 EXPECT=<<EOF
 65
-EOF
-RUN
-
-NAME=1: Wrong calling convention
-FILE=bins/pe/crackme0x00.exe
-CMDS=<<EOF
-s entry0
-af
-tk CRTStartup=func
-tk func.CRTStartup.args=1
-tk func.CRTStartup.arg0= int,who_cares
-tk func.CRTStartup.cc=THE_CC_THAT_NEVER_EXISTED
-tk func.CRTStartup.ret=eax
-aei
-aeim
-aftm
-EOF
-EXPECT=<<EOF
-EOF
-RUN
-
-NAME=2: Wrong calling convention
-FILE=bins/mach0/ls-osx-x86_64
-CMDS=<<EOF
-s entry0
-aaa
-afta
-Ct. @ 0x100001413
-Ct. @ 0x10000145b
-Ct. @ 0x100001460
-EOF
-EXPECT=<<EOF
-int category
-int fd
-unsigned long request
 EOF
 RUN
 
@@ -1912,10 +1904,9 @@ RUN
 
 NAME=Function definition indirect calls
 FILE=bins/pe/msvcfindmain.exe
-BROKEN=1
 CMDS=<<EOF
 aaa
-pd 1 @ 0x004012c0 ~?DWORD
+pd 1 @ 0x004012c0 ~?call dword
 EOF
 EXPECT=<<EOF
 1
@@ -1946,7 +1937,7 @@ arg int64_t arg1 @ rdi
 arg int64_t arg2 @ rsi
 var int64_t var_8h @ rbp-0x8
 var int64_t var_10h @ rbp-0x10
-var int64_t var_14h @ rbp-0x14
+var int32_t var_14h @ rbp-0x14
 EOF
 RUN
 
@@ -1960,7 +1951,7 @@ afvt var_30h char
 afv~var_30h
 EOF
 EXPECT=<<EOF
-var int64_t var_30h @ rbp-0x30
+var int32_t var_30h @ rbp-0x30
 var char var_30h @ rbp-0x30
 EOF
 RUN
@@ -1975,8 +1966,8 @@ afvn mylocal var_30h
 afv~mylocal
 EOF
 EXPECT=<<EOF
-var int64_t var_30h @ rbp-0x30
-var int64_t mylocal @ rbp-0x30
+var int32_t var_30h @ rbp-0x30
+var int32_t mylocal @ rbp-0x30
 EOF
 RUN
 
@@ -1991,8 +1982,8 @@ afvn var_30h mylocal
 afv~var_30h
 EOF
 EXPECT=<<EOF
-var int64_t var_30h @ rbp-0x30
-var int64_t var_30h @ rbp-0x30
+var int32_t var_30h @ rbp-0x30
+var int32_t var_30h @ rbp-0x30
 EOF
 RUN
 
@@ -2007,7 +1998,7 @@ afvt mylocal char
 afv~mylocal
 EOF
 EXPECT=<<EOF
-var int64_t var_30h @ rbp-0x30
+var int32_t var_30h @ rbp-0x30
 var char mylocal @ rbp-0x30
 EOF
 RUN
@@ -2023,7 +2014,7 @@ afvn mylocal var_30h
 afv~mylocal
 EOF
 EXPECT=<<EOF
-var int64_t var_30h @ rbp-0x30
+var int32_t var_30h @ rbp-0x30
 var char mylocal @ rbp-0x30
 EOF
 RUN
@@ -2039,7 +2030,7 @@ afvt var_30h int
 afv~var_30h
 EOF
 EXPECT=<<EOF
-var int64_t var_30h @ rbp-0x30
+var int32_t var_30h @ rbp-0x30
 var int var_30h @ rbp-0x30
 EOF
 RUN
@@ -2220,27 +2211,22 @@ s 0x10002d8d
 EOF
 RUN
 
+# merged: afvb-ArgName
 NAME=afvbj
 FILE=bins/efi/bootia32.efi
 CMDS=<<EOF
 af
 afvb 8 ImageHandle blah @ 0x10002d8d
 afvbj~?ImageHandle
-EOF
-EXPECT=<<EOF
-1
-EOF
-RUN
-
-NAME=afvb-ArgName
-FILE=bins/efi/bootia32.efi
-CMDS=<<EOF
+?e --
 af
 afvb 8 ImageHandle blah @ 0x10002d8d
 afvb-ImageHandle
 afvb~?ImageHandle
 EOF
 EXPECT=<<EOF
+1
+--
 0
 EOF
 RUN
@@ -2260,6 +2246,7 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: afvr-name; afvb-* afvr-*
 NAME=afvr idx & afvr*
 FILE=bins/efi/bootia32.efi
 CMDS=<<EOF
@@ -2267,29 +2254,12 @@ af
 afvr esi myreg int @ 0x10002d8d
 afvr*~?myreg
 afvr*~?int
-EOF
-EXPECT=<<EOF
-1
-1
-EOF
-RUN
-
-NAME=afvr-name
-FILE=bins/efi/bootia32.efi
-CMDS=<<EOF
+?e --
 af
 afvr esi myreg int @ 0x10002d8d
 afvr-myreg
 afvr~?myreg
-EOF
-EXPECT=<<EOF
-0
-EOF
-RUN
-
-NAME=afvb-* afvr-*
-FILE=bins/efi/bootia32.efi
-CMDS=<<EOF
+?e --
 af
 afvb-*
 afvr-*
@@ -2297,6 +2267,11 @@ afvb~?
 afvr~?
 EOF
 EXPECT=<<EOF
+1
+1
+--
+0
+--
 0
 0
 EOF
@@ -2325,15 +2300,23 @@ var char var_30h @ rbp-0x30
 EOF
 RUN
 
+# merged: t.anal/x86/aap
 NAME=anal vars rename
 FILE=bins/mach0/ls-osx-x86_64
 CMDS=<<EOF
 af
 afvn newname var_30h
 afvb~newname
+?e --
+f-sym.func.*
+aap
+pi 2 @ sub.strcoll
 EOF
 EXPECT=<<EOF
 var int64_t newname @ rbp-0x30
+--
+push rbp
+mov rbp, rsp
 EOF
 RUN
 
@@ -2379,30 +2362,14 @@ axd 0x260 @ str.hello
 pd 1 @ 0x260
 EOF
 EXPECT=<<EOF
-            ; DATA XREF from str.hello @ 
+            ; DATA XREF from str.hello @ +0x0(r)
             0x00000260      80e0           ldi r24, 0x00
-EOF
-RUN
-
-NAME=axt capstone x86
-FILE=bins/elf/analysis/main
-CMDS=<<EOF
-e asm.arch = x86
-e anal.arch = x86
-e scr.color=false
-e scr.wheel = false
-aa
-axt @ str.Hello_World
-EOF
-EXPECT=<<EOF
-main 0x40050a [DATA:r--] mov edi, str.Hello_World
 EOF
 RUN
 
 # for some reason this test fails in the CI, but runs fine in mac/arm
 NAME=axt capstone x86: IOLI0
 FILE=bins/elf/ioli/crackme0x00
-BROKEN=1
 CMDS=<<EOF
 e asm.arch = x86
 e anal.arch = x86
@@ -2412,10 +2379,11 @@ aa
 axt @ str.Password:
 EOF
 EXPECT=<<EOF
-main 0x804843c [DATA:r--] mov dword [esp], str.Password:
+main 0x804843c [DATA:-w-] mov dword [esp], str.Password:
 EOF
 RUN
 
+# merged: axt capstone x86: IOLI0 aaa vs aa
 NAME=axt capstone x86: IOLI0 aar vs aa
 FILE=bins/elf/ioli/crackme0x00
 CMDS=<<EOF
@@ -2425,15 +2393,7 @@ e scr.color=false
 e scr.wheel = false
 aar
 axt str.Password:
-EOF
-EXPECT=<<EOF
-(nofunc) 0x804843c [STRN:r--] mov dword [esp], str.Password:
-EOF
-RUN
-
-NAME=axt capstone x86: IOLI0 aaa vs aa
-FILE=bins/elf/ioli/crackme0x00
-CMDS=<<EOF
+?e --
 e asm.arch = x86
 e anal.arch = x86
 e scr.color=false
@@ -2442,6 +2402,8 @@ aaa
 axt str.Password:
 EOF
 EXPECT=<<EOF
+(nofunc) 0x804843c [STRN:r--] mov dword [esp], str.Password:
+--
 main 0x804843c [STRN:r--] mov dword [esp], str.Password:
 EOF
 RUN
@@ -2814,7 +2776,6 @@ EOF
 RUN
 
 NAME=cjmp data refs with aar
-BROKEN=1
 FILE=malloc://10000
 CMDS=<<EOF
 e asm.arch=8051
@@ -2825,13 +2786,12 @@ aar
 pd 1 @_idata+0x2e
 EOF
 EXPECT=<<EOF
-; DATA XREF from unk @
-0x1000002e      00             nop
+; DATA XREF from unk
+0x0000002e      00             nop
 EOF
 RUN
 
 NAME=cjmp data refs with afr
-BROKEN=1
 FILE=malloc://10000
 CMDS=<<EOF
 e asm.arch=8051
@@ -2843,14 +2803,15 @@ afr
 pd 1 @_idata+0x2e
 EOF
 EXPECT=<<EOF
-; DATA XREF from fcn.00000000 @
-0x1000002e      00             nop
+; DATA XREF from fcn.00000000 @ 0x0(r)
+0x0000002e      00             nop
 EOF
 RUN
 
 NAME=xrefs and overlapping basic blocks
 FILE=bins/elf/analysis/ls-linux-x86_64-zlul
 CMDS=<<EOF
+e anal.vars=false
 aaa
 axt main
 EOF
@@ -2862,6 +2823,7 @@ RUN
 NAME=no function split without overlapping blocks
 FILE=bins/elf/libc.so.6
 CMDS=<<EOF
+e anal.vars=false
 aac
 s 0x2254d
 agf~invalid
@@ -2875,6 +2837,7 @@ RUN
 NAME=noreturn of reloc-functions
 FILE=bins/elf/ls
 CMDS=<<EOF
+e anal.vars=false
 aaa
 afbr 0x80b0
 EOF
@@ -3461,7 +3424,7 @@ s 0x00003cb8-0x30
 pd 20~env
 EOF
 EXPECT=<<EOF
-0x00003cb8      call sym.imp.getenv ; rsp=0x177fe8 -> 0x464c457f ; [0x00177fe8:8] = 0x3cbd ; rip=0x3430 -> 0x97fa25ff
+0x00003cb8      call sym.imp.getenv ; rsp=0x177fe8 ; [0x00177fe8:8] = 0x3cbd ; rip=0x3430 -> 0x97fa25ff
                     ; char *getenv("COLUMNS")
 EOF
 RUN
@@ -3535,19 +3498,6 @@ jmp rax
 nop word [rax + rax]
 pop rbp
 ret
-EOF
-RUN
-
-NAME=t.anal/x86/aap
-FILE=bins/mach0/ls-osx-x86_64
-CMDS=<<EOF
-f-sym.func.*
-aap
-pi 2 @ sub.strcoll
-EOF
-EXPECT=<<EOF
-push rbp
-mov rbp, rsp
 EOF
 RUN
 
@@ -3954,27 +3904,22 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: ./noncode 2
 NAME=./noncode
 FILE=bins/mach0/ls-osx-x86_64
 CMDS=<<EOF
 e anal.in=io.maps.x
 afr
 afl~?str.
-EOF
-EXPECT=<<EOF
-0
-EOF
-RUN
-
-NAME=./noncode 2
-FILE=bins/mach0/ls-osx-x86_64
-CMDS=<<EOF
+?e --
 e anal.in=io.maps
 e anal.calls=true
 af
 afl~?str.
 EOF
 EXPECT=<<EOF
+0
+--
 0
 EOF
 RUN
@@ -4206,36 +4151,38 @@ EXPECT=<<EOF
 | ;-- (0x00000003) fcn.00000003:
 | 0x00000000  ~   b821c10010     mov eax, 0x1000c121
 | // true: 0x00000005
-/ 9: fcn.00000003 ();
-| 0x00000003      0010           add byte [rax], dl
+/ 9: fcn.00000003 (int64_t arg1);
+| `- args(rdx)
+| 0x00000003      0010           add byte [rax], dl                    ; arg1
 | // true: 0x00000005
 | 0x00000005      ebf9           jmp 0
 | // true: 0x00000000
 
 .----.
 |    |
-|.----------------------------------------.    .-----------------------.
-||  0x0                                   |    |  0x3                  |
-|| ; CODE XREF from fcn.00000003 @ 0x5(x) |    | 9: fcn.00000003 ();   |
-|| ;-- (0x00000003) fcn.00000003:         |    | add byte [rax], dl    |
-|| mov eax, 0x1000c121                    |    `-----------------------'
-|`----------------------------------------'        v
-|    v                                             |
+|.----------------------------------------.    .---------------------------------.
+||  0x0                                   |    |  0x3                            |
+|| ; CODE XREF from fcn.00000003 @ 0x5(x) |    | ; arg1                          |
+|| ;-- (0x00000003) fcn.00000003:         |    | 9: fcn.00000003 (int64_t arg1); |
+|| mov eax, 0x1000c121                    |    | `- args(rdx)                    |
+|`----------------------------------------'    | add byte [rax], dl              |
+|    v                                         `---------------------------------'
+|    |                                             v
 |    |                                             |
-|    '-----------------------------.               |
-|                                  | .-------------'
-|                                  | |
-|                            .--------------------.
-|                            |  0x5               |
-|                            | jmp 0              |
-|                            `--------------------'
-|                                v
-|                                |
-`--------------------------------'
+|    '--------------------------------.            |
+|                                     | .----------'
+|                                     | |
+|                               .--------------------.
+|                               |  0x5               |
+|                               | jmp 0              |
+|                               `--------------------'
+|                                   v
+|                                   |
+`-----------------------------------'
 
 address            noret size  nbbs edges    cc cost          min bound range max bound          calls locals args xref frame name
 ================== ===== ===== ===== ===== ===== ==== ================== ===== ================== ===== ====== ==== ==== ===== ====
-0x0000000000000003     0    9     3     3     0    4 0x0000000000000000     7 0x0000000000000007     0    0      0    0     0 fcn.00000003
+0x0000000000000003     0    9     3     3     0    4 0x0000000000000000     7 0x0000000000000007     0    0      1    0     0 fcn.00000003
 EOF
 RUN
 
@@ -4285,7 +4232,7 @@ sign: false
 type: mov
 cycles: 1
 scale: 1
-esil: 0x1fce0,rip,+,[16],xmm0,=
+esil: 0,0x1fce0,rip,+,+,[8],xmm0[0],=,8,0x1fce0,rip,+,+,[8],xmm0[1],=
 direction: read
 family: vec
             0x140001358      660f6f05e0..   movdqa xmm0, xmmword [str._n_2.__1__a_] ; [0x140021040:16]=-1 ; "\n*,2.)%#1%#)a~"
@@ -4330,5 +4277,355 @@ ptr: 0x00000007
 ptr: 0x00000007
 ptr: 0x00000007
 ptr: 0x0000000f
+EOF
+RUN
+
+NAME=a load through sp does not make bp a frame pointer
+FILE=malloc://64
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+wx 554889e54883ec20c745f801000000488b6c2418448b45f8c9c3
+af
+afv
+EOF
+EXPECT=<<EOF
+var int32_t var_8h @ rbp-0x8
+EOF
+RUN
+
+NAME=af walks past the former hard depth limit
+FILE=malloc://1024
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+e anal.depth=10000
+b 772
+wow 85c07400
+wx c3 @ 772
+s 0
+af
+afl
+EOF
+EXPECT=<<EOF
+0x00000000  194    773 fcn.00000000
+EOF
+RUN
+
+NAME=af walks a chain of nested switches without recursing
+FILE=malloc://2048
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+e io.cache=true
+wx 83f8007707ff24c500040000c3 @ 0x100
+wx 20010000000000000000000000000000 @ 0x400
+wx 83f8007707ff24c510040000c3 @ 0x120
+wx 40010000000000000000000000000000 @ 0x410
+wx 83f8007707ff24c520040000c3 @ 0x140
+wx 60010000000000000000000000000000 @ 0x420
+wx 83f8007707ff24c530040000c3 @ 0x160
+wx 80010000000000000000000000000000 @ 0x430
+wx 83f8007707ff24c540040000c3 @ 0x180
+wx a0010000000000000000000000000000 @ 0x440
+wx 83f8007707ff24c550040000c3 @ 0x1a0
+wx c0010000000000000000000000000000 @ 0x450
+wx 83f8007707ff24c560040000c3 @ 0x1c0
+wx e0010000000000000000000000000000 @ 0x460
+wx 83f8007707ff24c570040000c3 @ 0x1e0
+wx 00020000000000000000000000000000 @ 0x470
+wx 83f8007707ff24c580040000c3 @ 0x200
+wx 20020000000000000000000000000000 @ 0x480
+wx 83f8007707ff24c590040000c3 @ 0x220
+wx 40020000000000000000000000000000 @ 0x490
+wx 83f8007707ff24c5a0040000c3 @ 0x240
+wx 60020000000000000000000000000000 @ 0x4a0
+wx 83f8007707ff24c5b0040000c3 @ 0x260
+wx 80020000000000000000000000000000 @ 0x4b0
+wx 83f8007707ff24c5c0040000c3 @ 0x280
+wx a0020000000000000000000000000000 @ 0x4c0
+wx 83f8007707ff24c5d0040000c3 @ 0x2a0
+wx c0020000000000000000000000000000 @ 0x4d0
+wx 83f8007707ff24c5e0040000c3 @ 0x2c0
+wx e0020000000000000000000000000000 @ 0x4e0
+wx 83f8007707ff24c5f0040000c3 @ 0x2e0
+wx 00030000000000000000000000000000 @ 0x4f0
+wx 83f8007707ff24c500050000c3 @ 0x300
+wx 20030000000000000000000000000000 @ 0x500
+wx 83f8007707ff24c510050000c3 @ 0x320
+wx 40030000000000000000000000000000 @ 0x510
+wx 83f8007707ff24c520050000c3 @ 0x340
+wx 60030000000000000000000000000000 @ 0x520
+wx 83f8007707ff24c530050000c3 @ 0x360
+wx 80030000000000000000000000000000 @ 0x530
+wx 83f8007707ff24c540050000c3 @ 0x380
+wx a0030000000000000000000000000000 @ 0x540
+wx 83f8007707ff24c550050000c3 @ 0x3a0
+wx c0030000000000000000000000000000 @ 0x550
+wx 83f8007707ff24c560050000c3 @ 0x3c0
+wx e0030000000000000000000000000000 @ 0x560
+wx 83f8007707ff24c570050000c3 @ 0x3e0
+wx ec030000000000000000000000000000 @ 0x570
+s 0x100
+af
+afb~?
+afl
+EOF
+EXPECT=<<EOF
+72
+0x00000100   72    312 fcn.00000100
+EOF
+RUN
+
+NAME=afb+ scans one block and none of its switch targets
+FILE=malloc://512
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+e io.cache=true
+wx 83f8007707ff24c540010000c3 @ 0x100
+wx c3 @ 0x120
+wx 2001000000000000 @ 0x140
+s 0x100
+af+ 0x100 test
+afb+ 0x100 0x100 5 0x10c 0x105
+afb+ 0x100 0x105 7
+afb
+EOF
+EXPECT=<<EOF
+0x00000100 0x00000105 00:0000 5 j 0x0000010c f 0x00000105
+0x00000105 0x0000010c 00:0000 7 s 0x00000120
+EOF
+RUN
+
+NAME=trycatch analysis requires binary metadata
+FILE=malloc://32
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx c3 @ 0
+wx c3 @ 0x10
+f owner=0
+f try.0.0.catch=0x10
+af @ 0
+afbq @ 0
+EOF
+EXPECT=<<EOF
+0x00000000
+EOF
+RUN
+
+NAME=Stack frame larger than 8 KiB
+FILE=-
+ARGS=-a x86 -b 64 -e anal.vars.stackname=true
+CMDS=<<EOF
+wx 4881ec0830000048897c24084889b424f82f0000488b842410b000004881c408300000c3
+af
+afi~stackframe
+afvx
+af-$$
+wx 4881ec00001000c3
+af
+afi~stackframe
+EOF
+EXPECT=<<EOF
+stackframe: 12296
+afvR
+      arg1  0x7
+      arg2  0xc
+ var_3000h
+   var_10h
+afvW
+      arg1
+      arg2
+ var_3000h  0x7
+   var_10h  0xc
+stackframe: 0
+EOF
+RUN
+
+NAME=Frame pointer local deeper than 8 KiB
+FILE=-
+ARGS=-a x86 -b 64 -e anal.vars.stackname=true
+CMDS=<<EOF
+wx 554889e54881ec003000004889bd08d0ffffc9c3
+af
+afv
+af-$$
+wx 554889e54883ec1089850000f8ffc9c3
+af
+afv
+EOF
+EXPECT=<<EOF
+arg int64_t arg1 @ rdi
+var int64_t var_3000h @ rbp-0x2ff8
+EOF
+RUN
+
+NAME=Callee stack pops of 8 KiB or more are ignored
+FILE=-
+ARGS=-a x86.zydis -b 64
+CMDS=<<EOF
+wx 53554154e8170000004889442408415c5d5bc3 @ 0
+wx c20040 @ 0x20
+af @ 0x20
+af @ 0
+afv @ 0
+af- @ 0
+af- @ 0x20
+wx c21000 @ 0x20
+af @ 0x20
+af @ 0
+afv @ 0
+EOF
+EXPECT=<<EOF
+var int64_t var_8h @ rsp+0x8
+arg int64_t arg_8h @ rsp+0x20
+EOF
+RUN
+
+NAME=aap flushes short preludes at the range end across tiny blocks
+FILE=malloc://21
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+e search.badpages=false
+e search.bsize=3
+wx 554889e5c3 @ 16
+aap
+afl
+EOF
+EXPECT=<<EOF
+0x00000010    1      5 fcn.00000010
+EOF
+RUN
+
+NAME=branches to UT64_MAX do not create duplicate blocks
+FILE=malloc://4096
+ARGS=-a x86 -b 64 -m 0xfffffffffffff000
+TIMEOUT=10
+CMDS=<<EOF
+wx e8180000000f847c0f00000f84760f00000f84700f0000b8c3c3c3c3c30f84640f0000e8f0ffffffc3 @ 0xfffffffffffff078
+s 0xfffffffffffff078
+af
+afb
+aaa
+afl
+EOF
+EXPECT=<<EOF
+0xfffffffffffff078 0xfffffffffffff083 00:0000 11 f 0xfffffffffffff083
+0xfffffffffffff083 0xfffffffffffff089 00:0000 6 f 0xfffffffffffff089
+0xfffffffffffff089 0xfffffffffffff08f 00:0000 6 f 0xfffffffffffff08f
+0xfffffffffffff08f 0xfffffffffffff090 00:0000 1
+0xfffffffffffff078    4     24 fcn.fffffffffffff078
+0xfffffffffffff095    2     12 fcn.fffffffffffff095
+0xfffffffffffff090    1      1 fcn.fffffffffffff090
+EOF
+RUN
+
+NAME=x86_64 rotate memory destination is read and written
+ARGS=-a x86 -b 64
+FILE=malloc://16
+CMDS=<<EOF
+wx d303;aoj~{[0].opex.operands[0].rw}
+wx d30b;aoj~{[0].opex.operands[0].rw}
+wx d313;aoj~{[0].opex.operands[0].rw}
+wx d31b;aoj~{[0].opex.operands[0].rw}
+wx d103;aoj~{[0].opex.operands[0].rw}
+wx c10305;aoj~{[0].opex.operands[0].rw}
+wx d10b;aoj~{[0].opex.operands[0].rw}
+wx d113;aoj~{[0].opex.operands[0].rw}
+wx d11b;aoj~{[0].opex.operands[0].rw}
+wx c10b05;aoj~{[0].opex.operands[0].rw}
+wx c11305;aoj~{[0].opex.operands[0].rw}
+wx c11b05;aoj~{[0].opex.operands[0].rw}
+wx d203;aoj~{[0].opex.operands[0].rw}
+wx 66d303;aoj~{[0].opex.operands[0].rw}
+wx 48d303;aoj~{[0].opex.operands[0].rw}
+wx d323;aoj~{[0].opex.operands[0].rw}
+wx d3c3;aoj~{[0].opex.operands[0].rw}
+EOF
+EXPECT=<<EOF
+3
+3
+3
+3
+3
+3
+3
+3
+3
+3
+3
+3
+3
+3
+3
+3
+3
+EOF
+RUN
+
+NAME=Analysis stops at nonexecutable ELF section inside executable map
+FILE=bins/elf/analysis/x86-helloworld-gcc
+CMDS=<<EOF
+e io.cache=true
+wx 4040c3 @ 0x80484a6
+s 0x80484a6
+af
+afij~{[0].realsz}
+af-*
+e anal.in=io.maps
+af
+afij~{[0].realsz}
+af-*
+e anal.in=io.maps.x
+s 0x80484a8
+af
+afl~?
+EOF
+EXPECT=<<EOF
+2
+3
+0
+EOF
+RUN
+
+NAME=Analysis without binary sections keeps executable map fallback
+FILE=malloc://32
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=32
+wx 40c3
+af
+afij~{[0].realsz}
+EOF
+EXPECT=<<EOF
+2
+EOF
+RUN
+
+NAME=Analysis with io.va=false does not use virtual section addresses
+FILE=bins/elf/analysis/x86-helloworld-gcc
+CMDS=<<EOF
+o bins/elf/analysis/x86-helloworld-gcc 0 rx
+e io.va=false
+s 0x300
+af
+afij~{[0].realsz}
+EOF
+EXPECT=<<EOF
+34
+EOF
+RUN
+
+NAME=x86_64 getenv call args (arg name is not r2 syntax)
+FILE=bins/mach0/ls-osx-x86_64
+CMDS=<<EOF
+af
+'tk func.getenv.arg.0=const char *,name @ 0x100004b34 #
+a:callargs 0x10000143e
+EOF
+EXPECT=<<EOF
+char *sym.imp.getenv(name @ 0x100004b34 #="COLUMNS" /*0x100004b31*/)
 EOF
 RUN

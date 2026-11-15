@@ -23,7 +23,7 @@ static int bflt_init_hdr(struct r_bin_bflt_obj *bin) {
 
 	int len = r_buf_read_at (bin->b, 0, bhdr, BFLT_HDR_SIZE);
 	if (len < BFLT_HDR_SIZE) {
-		R_LOG_WARN ("read bFLT hdr failed: expected %d bytes, got %d", BFLT_HDR_SIZE, len);
+		R_LOG_WARN ("read bFLT hdr failed: expected %" PFMTSZu " bytes, got %d", BFLT_HDR_SIZE, len);
 		goto fail;
 	}
 
@@ -78,10 +78,6 @@ static bool r_bin_bflt_init(RBinBfltObj *obj, RBuffer *buf) {
 
 R_IPI void r_bin_bflt_free(RBinBfltObj *o) {
 	if (o) {
-		if (o->relocs_list) {
-			o->relocs_list->free = NULL;
-			r_list_free (o->relocs_list);
-		}
 		R_FREE (o->reloc_table);
 		R_FREE (o->got_table);
 		R_FREE (o->hdr);

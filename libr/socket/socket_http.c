@@ -3,31 +3,50 @@
 #include <r_socket.h>
 #include <r_util.h>
 
+#if !R2_NETWORK
+R_API char *r_socket_http_post(const char *url, const char **headers, const char *data, int *code, int *rlen) {
+	if (code) {
+		*code = 0;
+	}
+	if (rlen) {
+		*rlen = 0;
+	}
+	return NULL;
+}
+
+R_API char *r_socket_http_get(const char *url, const char **headers, int *code, int *rlen) {
+	return r_socket_http_post (url, headers, NULL, code, rlen);
+}
+
+R_API bool r_socket_http_download(const char *url, const char **headers, const char *filepath) {
+	return false;
+}
+#else
 #if R2__WINDOWS__
 #include <wininet.h>
 #endif
 
-#if R2_WASM_BROWSER
-extern char* r2_js_http_get(const char *url, const char *headers_str, int *code, int *rlen) __attribute__((import_module("r2"), import_name("http_get")));
-extern char* r2_js_http_post(const char *url, const char *headers_str, const char *data, int *code, int *rlen) __attribute__((import_module("r2"), import_name("http_post")));
+#if R2_WASM_BROWSER || R2_WASM_HTTP
+extern char *r2_js_http_request(int post, const char *url, const char *headers, const char *data, int *code, int *rlen) __attribute__((import_module("r2"), import_name("http_request")));
+
+static char *socket_http_request(int post, const char *url, const char **headers, const char *data, int *code, int *rlen) {
+	size_t count = 0;
+	if (headers) {
+		while (headers[count]) {
+			count++;
+		}
+	}
+	char *fields = r_str_array_join (headers, count, "\n");
+	char *res = r2_js_http_request (post, url, fields, data, code, rlen);
+	free (fields);
+	return res;
+}
 #endif
+
+#include "socket_http_fscmd.inc.c"
 
 #define SOCKET_HTTP_MAX_HEADER_LENGTH 0x2000
 #define SOCKET_HTTP_MAX_REDIRECTS 5
-
-/* Check sandbox network permission for URL or host */
-static bool socket_http_sandbox_check(const char *url_or_host) {
-	if (r_sandbox_check (R_SANDBOX_GRAIN_NETWORK)) {
-		/* NETWORK grain is set, allow all */
-		return true;
-	}
-	/* Check if host is localhost (function handles URL parsing internally) */
-	if (!r_sandbox_check_localhost (url_or_host)) {
-		R_LOG_ERROR ("sandbox: network access denied for '%s'", url_or_host);
-		return false;
-	}
-	return true;
-}
 
 static bool socket_http_requires_curl(const char *url) {
 #if !HAVE_LIB_SSL && !R2__WINDOWS__
@@ -37,8 +56,107 @@ static bool socket_http_requires_curl(const char *url) {
 #endif
 }
 
+/* Check sandbox network permission for URL or host */
+static bool socket_http_sandbox_check(const char *url_or_host) {
+#if R2_WASM_BROWSER || R2_WASM_HTTP
+	// Host HTTP clients may follow redirects beyond the initial host.
+	return r_sandbox_check (R_SANDBOX_GRAIN_SOCKET) && r_sandbox_check (R_SANDBOX_GRAIN_NETWORK);
+#else
+	if (r_sandbox_check (R_SANDBOX_GRAIN_NETWORK)) {
+		return true;
+	}
+	if (socket_http_requires_curl (url_or_host) || !r_sandbox_check_connect (url_or_host)) {
+		R_LOG_ERROR ("sandbox: network access denied for '%s'", url_or_host);
+		return false;
+	}
+	return true;
+#endif
+}
+
 static bool socket_http_use_curl(const char *url) {
-	return r_sys_getenv_asbool ("R2_CURL") || socket_http_requires_curl (url);
+	return r_sandbox_check (R_SANDBOX_GRAIN_NETWORK)
+		&& (r_sys_getenv_asbool ("R2_CURL") || socket_http_requires_curl (url));
+}
+
+typedef struct {
+	char *host;
+	char *port;
+	char *path;
+} SocketHttpUrl;
+
+static void socket_http_url_fini(SocketHttpUrl *u) {
+	free (u->host);
+	free (u->port);
+	free (u->path);
+}
+
+// split the authority like r_sandbox_check_localhost does, so the checked host is the connected one
+static bool socket_http_url_parse(SocketHttpUrl *u, const char *url, bool ssl) {
+	const char *authority = strstr (url, "://");
+	if (!authority) {
+		R_LOG_ERROR ("Invalid URI");
+		return false;
+	}
+	authority += 3;
+	const size_t authority_len = strcspn (authority, "/?#");
+	char *hostport = r_str_ndup (authority, authority_len);
+	char *at = strrchr (hostport, '@');
+	char *host = at? at + 1: hostport;
+	char *port = NULL;
+	if (*host == '[') {
+		char *end = strchr (++host, ']');
+		port = end? end + 1: NULL;
+		if (!end || (*port && *port != ':')) {
+			R_LOG_ERROR ("Invalid IPv6 host in URI");
+			free (hostport);
+			return false;
+		}
+		*end = 0;
+	} else {
+		port = strchr (host, ':');
+	}
+	if (port && *port == ':') {
+		*port++ = 0;
+	}
+	const char *path = authority + authority_len;
+	if (*path == '/') {
+		path++;
+	}
+	u->host = strdup (host);
+	u->port = strdup (R_STR_ISNOTEMPTY (port)? port: ssl? "443": "80");
+	u->path = r_str_ndup (path, strcspn (path, "#"));
+	free (hostport);
+	if (!*u->host) {
+		R_LOG_ERROR ("Missing host in URI");
+		socket_http_url_fini (u);
+		return false;
+	}
+	return true;
+}
+
+static void socket_http_send_host(RSocket *s, SocketHttpUrl *u) {
+	const bool ipv6 = strchr (u->host, ':');
+	r_socket_printf (s, "Host: %s%s%s:%s\r\n", ipv6? "[": "", u->host, ipv6? "]": "", u->port);
+}
+
+static void socket_http_send_headers(RSocket *s, const char **headers, bool post) {
+	bool content_type = false;
+	if (headers) {
+		const char **header;
+		for (header = headers; *header; header++) {
+			if (!**header) {
+				continue;
+			}
+			if (!r_str_ncasecmp (*header, "Content-Type:", 13)) {
+				content_type = true;
+			}
+			r_socket_printf (s, "%s\r\n", *header);
+		}
+	}
+	if (post && !content_type) {
+		r_socket_printf (s, "Content-Type: application/x-www-form-urlencoded\r\n");
+	}
+	r_socket_printf (s, "\r\n");
 }
 
 static size_t socket_slurp(RSocket *s, RBuffer *buf) {
@@ -98,6 +216,12 @@ static char *socket_http_answer(RSocket *s, const char *headers[], int *code, in
 
 	olen -= delta;
 	*dn = 0; // chop headers
+	if (code) {
+		int status;
+		if (sscanf (buf, "HTTP/%*s %3d", &status) == 1 && status >= 100 && status <= 599) {
+			*code = status;
+		}
+	}
 
 	/* Follow redirects */
 	p = r_str_casestr (buf, "Location:");
@@ -107,52 +231,39 @@ static char *socket_http_answer(RSocket *s, const char *headers[], int *code, in
 			goto exit;
 		}
 		p += strlen ("Location:");
+		// the headers are chopped, so the last one has no newline
 		const char *end_url = strchr (p, '\n');
-		if (end_url) {
-			int url_len = end_url - p;
-			char *url = r_str_ndup (p, url_len);
-			r_str_trim (url);
-			res = socket_http_get_recursive (url, headers, code, rlen, --redirections);
-			free (url);
-			len = *rlen;
-		}
+		char *url = end_url? r_str_ndup (p, end_url - p): strdup (p);
+		r_str_trim (url);
+		res = socket_http_get_recursive (url, headers, code, &len, --redirections);
+		free (url);
 		goto exit;
 	}
 
 	/* Parse Len */
+	const int body_len = olen - (dn - buf);
 	p = r_str_casestr (buf, "Content-Length: ");
-	if (p) {
-		len = atoi (p + 16);
-	} else {
-		len = olen - (dn - buf);
-	}
-	if (len == 0) {
-		R_LOG_DEBUG ("LEN = 0");
-	}
+	len = p? atoi (p + 16): body_len;
 	if (len > 0) {
-		if (len > olen) {
-			res = malloc (len + 2);
-			if (!res) {
-				goto exit;
-			}
-			olen -= (dn - buf);
-			memcpy (res, dn + delta, olen);
-			do {
-				ret = r_socket_read_block (s, (ut8 *)res + olen, len - olen);
-				if (ret < 1) {
-					break;
-				}
-				olen += ret;
-			} while (olen < len);
-			res[len] = 0;
-		} else {
-			res = malloc (len + 1);
-			if (res) {
-				memcpy (res, dn + delta, len);
-				res[len] = 0;
-			}
+		res = malloc ((size_t)len + 1);
+		if (!res) {
+			len = 0;
+			goto exit;
 		}
+		int have = R_MIN (body_len, len);
+		memcpy (res, dn + delta, have);
+		while (have < len) {
+			ret = r_socket_read_block (s, (ut8 *)res + have, len - have);
+			if (ret < 1) {
+				break;
+			}
+			have += ret;
+		}
+		len = have;
+		res[len] = 0;
 	} else {
+		R_LOG_DEBUG ("LEN = 0");
+		len = 0;
 		res = strdup ("");
 	}
 exit:
@@ -232,24 +343,15 @@ static char *socket_http_get_recursive(const char *url, const char **headers, in
 	if (!socket_http_sandbox_check (url)) {
 		return NULL;
 	}
-#if R2_WASM_BROWSER
-	if ((void*)r2_js_http_get != NULL) {
-		char *headers_str = NULL;
-		if (headers) {
-			RStrBuf *sb = r_strbuf_new ("");
-			const char **h = headers;
-			while (*h) {
-				r_strbuf_append (sb, *h);
-				r_strbuf_append (sb, "\n");
-				h++;
-			}
-			headers_str = r_strbuf_drain (sb);
-		}
-		char *res = r2_js_http_get (url, headers_str, code, rlen);
-		free (headers_str);
-		return res;
-	}
+#if R2_WASM_BROWSER || R2_WASM_HTTP
+	return socket_http_request (false, url, headers, NULL, code, rlen);
+#elif __wasi__
+	return NULL;
 #endif
+	char *relay_response = NULL;
+	if (socket_http_fscmd (false, url, headers, NULL, code, rlen, &relay_response)) {
+		return relay_response;
+	}
 	const bool use_curl = socket_http_use_curl (url);
 	const bool requires_curl = socket_http_requires_curl (url);
 	if (use_curl) {
@@ -285,7 +387,7 @@ static char *socket_http_get_recursive(const char *url, const char **headers, in
 			free (escaped_body_file);
 			return NULL;
 		}
-		RStrBuf *sb = r_strbuf_new ("curl -s -D ");
+		RStrBuf *sb = r_strbuf_new ("curl -s -g -D ");
 		r_strbuf_appendf (sb, "\"%s\" -o \"%s\" -L --max-redirs %u", escaped_header_file, escaped_body_file, redirections);
 		if (headers) {
 			const char **header = headers;
@@ -366,63 +468,37 @@ static char *socket_http_get_recursive(const char *url, const char **headers, in
 		return res;
 	}
 #if R2__WINDOWS__
-	return http_get_w32 (url, code, rlen);
-#else
-	RSocket *s;
-	bool ssl = r_str_startswith (url, "https://");
-	char *response, *host, *path, *port = "80";
-	char *uri = strdup (url);
-	if (!uri) {
-		return NULL;
+	if (r_sandbox_check (R_SANDBOX_GRAIN_NETWORK)) {
+		return http_get_w32 (url, code, rlen);
 	}
-	host = strstr (uri, "://");
-	if (!host) {
-		free (uri);
-		R_LOG_ERROR ("r_socket_http_get: Invalid URI");
-		return NULL;
-	}
-	host += 3;
-	port = strchr (host, ':');
-	if (!port) {
-#if HAVE_LIB_SSL
-		port = ssl? "443": "80";
-#else
-		port = "80";
 #endif
-		path = host;
-	} else {
-		*port++ = 0;
-		path = port;
+	const bool ssl = r_str_startswith (url, "https://");
+	SocketHttpUrl u = {0};
+	if (!socket_http_url_parse (&u, url, ssl)) {
+		return NULL;
 	}
-	path = strchr (path, '/');
-	if (!path) {
-		path = "";
-	} else {
-		*path++ = 0;
-	}
-	s = r_socket_new (ssl);
+	RSocket *s = r_socket_new (ssl);
 	if (!s) {
 		R_LOG_ERROR ("Cannot create socket");
-		free (uri);
+		socket_http_url_fini (&u);
 		return NULL;
 	}
-	if (r_socket_connect_tcp (s, host, port, 0)) {
+	char *response = NULL;
+	if (r_socket_connect_tcp (s, u.host, u.port, 0)) {
 		r_socket_printf (s,
 			"GET /%s HTTP/1.1\r\n"
 			"User-Agent: radare2 " R2_VERSION "\r\n"
-			"Accept: */*\r\n"
-			"Host: %s:%s\r\n"
-			"\r\n",
-			path, host, port);
+			"Accept: */*\r\n",
+			u.path);
+		socket_http_send_host (s, &u);
+		socket_http_send_headers (s, headers, false);
 		response = socket_http_answer (s, NULL, code, rlen, redirections);
 	} else {
-		R_LOG_ERROR ("Cannot connect to %s:%s", host, port);
-		response = NULL;
+		R_LOG_ERROR ("Cannot connect to %s:%s", u.host, u.port);
 	}
-	free (uri);
+	socket_http_url_fini (&u);
 	r_socket_free (s);
 	return response;
-#endif
 }
 
 R_API char *r_socket_http_get(const char *url, const char **headers, int *code, int *rlen) {
@@ -445,28 +521,25 @@ R_API bool r_socket_http_download(const char *url, const char **headers, const c
 }
 
 R_API char *r_socket_http_post(const char *url, const char *headers[], const char *data, int *code, int *rlen) {
+	if (code) {
+		*code = 0;
+	}
+	if (rlen) {
+		*rlen = 0;
+	}
 	/* Check sandbox network permission */
 	if (!socket_http_sandbox_check (url)) {
 		return NULL;
 	}
-#if R2_WASM_BROWSER
-	if ((void*)r2_js_http_post != NULL) {
-		char *headers_str = NULL;
-		if (headers) {
-			RStrBuf *sb = r_strbuf_new ("");
-			const char **h = headers;
-			while (*h) {
-				r_strbuf_append (sb, *h);
-				r_strbuf_append (sb, "\n");
-				h++;
-			}
-			headers_str = r_strbuf_drain (sb);
-		}
-		char *res = r2_js_http_post (url, headers_str, data, code, rlen);
-		free (headers_str);
-		return res;
-	}
+#if R2_WASM_BROWSER || R2_WASM_HTTP
+	return socket_http_request (true, url, headers, data, code, rlen);
+#elif __wasi__
+	return NULL;
 #endif
+	char *relay_response = NULL;
+	if (socket_http_fscmd (true, url, headers, data, code, rlen, &relay_response)) {
+		return relay_response;
+	}
 	const bool use_curl = socket_http_use_curl (url);
 	const bool requires_curl = socket_http_requires_curl (url);
 	if (use_curl) {
@@ -483,7 +556,7 @@ R_API char *r_socket_http_post(const char *url, const char *headers[], const cha
 		if (!escaped_url) {
 			return NULL;
 		}
-		RStrBuf *sb = r_strbuf_new ("curl -s -D - -L");
+		RStrBuf *sb = r_strbuf_new ("curl -s -g -D - -L");
 		if (headers) {
 			const char **header = headers;
 			while (*header) {
@@ -493,13 +566,13 @@ R_API char *r_socket_http_post(const char *url, const char *headers[], const cha
 					free (escaped_url);
 					return NULL;
 				}
-				r_strbuf_appendf (sb, " -H '%s'", escaped_header);
+				r_strbuf_appendf (sb, " -H \"%s\"", escaped_header);
 				free (escaped_header);
 				header++;
 			}
 		}
 		char *escaped_data = r_str_escape_sh (data);
-		r_strbuf_appendf (sb, " -d \"%s\"", escaped_data);
+		r_strbuf_appendf (sb, " --data-raw \"%s\"", escaped_data);
 		free (escaped_data);
 		r_strbuf_appendf (sb, " \"%s\"", escaped_url);
 		char *command = r_strbuf_drain (sb);
@@ -532,85 +605,64 @@ R_API char *r_socket_http_post(const char *url, const char *headers[], const cha
 			}
 		}
 
-		// Parse the response
-		if (res) {
-			// Parse HTTP status code from header
-			if (code) {
-				char *status_line = strstr (res, "HTTP/");
-				if (status_line) {
-					char *space = strchr (status_line, ' ');
-					if (space) {
-						*code = atoi (space + 1);
-					} else {
-						*code = 200; // Default success
-					}
-				} else {
-					*code = 200; // Default success
-				}
+		// with -L curl dumps one header block per response, the body follows the last one
+		char *body = res;
+		int status = 200;
+		while (r_str_startswith (body, "HTTP/")) {
+			char *end = strstr (body, "\r\n\r\n");
+			if (!end) {
+				break;
 			}
-
-			// Separate headers from body
-			char *body = strstr (res, "\r\n\r\n");
-			if (body) {
-				body += 4;
-				// Move the body to the beginning of the string
-				char *new_res = strdup (body);
-				free (res);
-				res = new_res;
+			const char *space = strchr (body, ' ');
+			status = space? atoi (space + 1): 200;
+			body = end + 4;
+			if (status >= 200 && (status < 300 || status >= 400)) {
+				break;
 			}
-
-			free (error);
-			if (rlen) {
-				*rlen = strlen (res);
-			}
+		}
+		if (code) {
+			*code = status;
+		}
+		const size_t skip = body - res;
+		const size_t body_len = ((size_t)len >= skip)? len - skip: strlen (body);
+		memmove (res, body, body_len + 1);
+		free (error);
+		if (rlen) {
+			*rlen = body_len;
 		}
 
 		return res;
 	}
-	bool ssl = r_str_startswith (url, "https://");
-	char *uri = strdup (url);
-	char *host = strstr (uri, "://");
-	if (!host) {
-		free (uri);
-		R_LOG_ERROR ("Invalid URI");
+	const bool ssl = r_str_startswith (url, "https://");
+	SocketHttpUrl u = {0};
+	if (!socket_http_url_parse (&u, url, ssl)) {
 		return NULL;
-	}
-	host += 3;
-	char *port = strchr (host, ':');
-	char *path = strchr (host, '/');
-	if (port && (!path || (path && port < path))) {
-		*port++ = 0;
-	} else {
-		port = ssl? "443": "80";
-	}
-	if (path) {
-		*path++ = 0;
-	} else {
-		path = "";
 	}
 	RSocket *s = r_socket_new (ssl);
 	if (!s) {
 		R_LOG_ERROR ("Cannot create socket");
-		free (uri);
+		socket_http_url_fini (&u);
 		return NULL;
 	}
-	if (!r_socket_connect_tcp (s, host, port, 0)) {
-		R_LOG_ERROR ("Cannot connect to %s:%s", host, port);
-		free (uri);
+	if (!r_socket_connect_tcp (s, u.host, u.port, 0)) {
+		R_LOG_ERROR ("Cannot connect to %s:%s", u.host, u.port);
+		socket_http_url_fini (&u);
 		r_socket_free (s);
 		return NULL;
 	}
-	/* Send */
 	r_socket_printf (s,
 		"POST /%s HTTP/1.0\r\n"
 		"User-Agent: radare2 " R2_VERSION "\r\n"
 		"Accept: */*\r\n"
-		"Host: %s:%d\r\n"
-		"Content-Length: %i\r\n"
-		"Content-Type: application/x-www-form-urlencoded\r\n"
-		"\r\n",
-		path, host, atoi (port), (int)strlen (data));
-	free (uri);
+		"Content-Length: %i\r\n",
+		u.path, (int)strlen (data));
+	socket_http_send_host (s, &u);
+	socket_http_send_headers (s, headers, true);
+	socket_http_url_fini (&u);
 	r_socket_write (s, (void *)data, strlen (data));
-	return socket_http_answer (s, NULL, code, rlen, 0);
+	char *response = socket_http_answer (s, NULL, code, rlen, 0);
+	r_socket_free (s);
+	return response;
 }
+
+#endif

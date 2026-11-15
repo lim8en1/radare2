@@ -3,6 +3,8 @@
 #include <r_util.h>
 #include "axml_resources.h"
 
+// R2R db/formats/axml
+
 enum {
 	TYPE_STRING_POOL = 0x0001,
 	TYPE_XML = 0x0003,
@@ -39,12 +41,12 @@ chunk_header_t;
 // String pool referenced throughout the Binary XML, there must only be ONE
 R_PACKED(
 	typedef struct {
+		chunk_header_t header;
 		ut32 string_count;
 		ut32 style_count;
 		ut32 flags;
 		ut32 strings_offset;
 		ut32 styles_offset;
-		ut32 offsets[];
 	})
 string_pool_t;
 
@@ -71,23 +73,19 @@ attribute_t;
 
 R_PACKED(
 	typedef struct {
-		ut32 line;
-		ut32 comment;
 		ut32 namespace;
 		ut32 name;
-		ut32 flags;
+		ut16 attribute_start;
+		ut16 attribute_size;
 		ut16 attribute_count;
 		ut16 unused0;
 		ut16 unused1;
 		ut16 unused2;
-		attribute_t attributes[];
 	})
 start_element_t;
 
 R_PACKED(
 	typedef struct {
-		ut32 line;
-		ut32 comment;
 		ut32 namespace;
 		ut32 name;
 	})
@@ -95,395 +93,330 @@ end_element_t;
 
 R_PACKED(
 	typedef struct {
-		ut32 line;
-		ut32 comment;
 		ut32 prefix;
 		ut32 uri;
 	})
 namespace_t;
 
-static char *string_lookup(string_pool_t *pool, const ut8 *data, ut64 data_size, ut32 i, size_t *length) {
-	if (i > r_read_le32 (&pool->string_count)) {
+// Borrow validated UTF-8 strings; convert UTF-16 into the caller's buffer.
+static const char *string_lookup(const string_pool_t *pool, ut32 i, RStrBuf *sb) {
+	if (i >= r_read_le32 (&pool->string_count)) {
 		return NULL;
 	}
-
-	ut32 offset = r_read_le32 (&pool->offsets[i]);
-	ut8 *start = (ut8 *) ((uintptr_t)data + r_read_le32 (&pool->strings_offset) + 8 + offset);
-
-	char *name = NULL;
-	if (pool->flags & FLAG_UTF8) {
-		if (start > data + data_size - sizeof (ut16)) {
-			return NULL;
-		}
-
-		// Ignore UTF-16LE encoded length
-		ut32 n = *start++;
-		if (n & 0x80) {
-			n = ((n & 0x7f) << 8) | *start++;
-		}
-		(void)n;
-
-		if (start > data + data_size - sizeof (ut16)) {
-			return NULL;
-		}
-
-		// UTF-8 encoded length
-		n = *start++;
-		if (n & 0x80) {
-			n = ((n & 0x7f) << 8) | *start++;
-		}
-
-		if (n > data_size) {
-			return NULL;
-		}
-
-		name = calloc (n + 1, 1);
-
-		if (n == 0) {
-			if (length) {
-				*length = 0;
-			}
-
-			return name;
-		}
-
-		if (start > data + data_size - sizeof (ut32) - n - 1) {
-			free (name);
-			return NULL;
-		}
-
-		memcpy (name, start, n);
-
-		if (length) {
-			*length = n;
-		}
-	} else {
-		if (start > data + data_size - sizeof (ut32)) {
-			return NULL;
-		}
-
-		ut16 *start16 = (ut16 *)start;
-
-		// If >0x7fff, stored as a big-endian ut32
-		ut32 n = r_read_le16 (start16++);
-		if (n & 0x8000) {
-			n |= ((n & 0x7fff) << 16) | r_read_le16 (start16++);
-		}
-
-		// Size of UTF-16LE without NULL
-		n *= 2;
-
-		if (n * 2 > data_size) {
-			return NULL;
-		}
-
-		name = calloc (n + 1, 2);
-
-		if ((const ut8 *)start16 > data + data_size - sizeof (ut32) - n - 1) {
-			free (name);
-			return NULL;
-		}
-
-		// If UTF-16LE, decode to UTF-8 so we can print it to the screen
-		if (r_str_utf16_to_utf8 ((ut8 *)name, n * 2, (const ut8 *)start16, n, false) < 0) {
-			free (name);
-			R_LOG_ERROR ("Failed to decode UTF16-LE");
-			return NULL;
-		}
-
-		if (length) {
-			*length = n;
-		}
+	const ut8 *data = (const ut8 *)pool;
+	ut32 strings_offset = r_read_le32 (&pool->strings_offset);
+	ut32 end = r_read_le32 (&pool->styles_offset);
+	if (!end) {
+		end = r_read_le32 (&pool->header.size);
 	}
-
+	ut32 offset = r_read_le32 (data + r_read_le16 (&pool->header.header_size) + (size_t)i * sizeof (ut32));
+	if (offset >= end - strings_offset) {
+		return NULL;
+	}
+	RStrs string = r_strs_new ((const char *)data + strings_offset + offset, (const char *)data + end);
+	ut32 n;
+	if (r_read_le32 (&pool->flags) & FLAG_UTF8) {
+		// The UTF-16 length precedes the UTF-8 byte length.
+		int j;
+		for (j = 0; j < 2; j++) {
+			if (!r_strs_advance (&string, 1)) {
+				return NULL;
+			}
+			n = (ut8)string.a[-1];
+			if (n & 0x80) {
+				if (!r_strs_advance (&string, 1)) {
+					return NULL;
+				}
+				n = ((n & 0x7f) << 8) | (ut8)string.a[-1];
+			}
+		}
+		if (n >= r_strs_len (string) || string.a[n]) {
+			return NULL;
+		}
+		return string.a;
+	}
+	if (!r_strs_advance (&string, sizeof (ut16))) {
+		return NULL;
+	}
+	n = r_read_le16 (string.a - sizeof (ut16));
+	if (n & 0x8000) {
+		if (!r_strs_advance (&string, sizeof (ut16))) {
+			return NULL;
+		}
+		n = ((n & 0x7fff) << 16) | r_read_le16 (string.a - sizeof (ut16));
+	}
+	size_t remaining = r_strs_len (string);
+	if (remaining < sizeof (ut16) || n > (remaining - sizeof (ut16)) / sizeof (ut16)) {
+		return NULL;
+	}
+	size_t bytes = (size_t)n * sizeof (ut16);
+	size_t capacity;
+	if (r_read_le16 (string.a + bytes) || r_mul_overflow_size_t (n, 3, &capacity)
+		|| r_add_overflow_size_t (capacity, 1, &capacity) || capacity > INT_MAX || bytes > INT_MAX
+		|| !r_strbuf_reserve (sb, capacity - 1)) {
+		return NULL;
+	}
+	char *name = r_strbuf_get (sb);
+	int length = r_str_utf16_to_utf8 ((ut8 *)name, capacity, (const ut8 *)string.a, bytes, false);
+	if (length < 0) {
+		return NULL;
+	}
+	sb->len = length;
 	return name;
 }
 
-static char *resource_value(string_pool_t *pool, const ut8 *data, ut64 data_size,
-	resource_value_t *value) {
+static const char *resource_value(const string_pool_t *pool, const resource_value_t *value, RStrBuf *sb) {
 	switch (value->type) {
 	case RESOURCE_NULL:
-		return strdup ("");
+		return "";
 	case RESOURCE_REFERENCE:
-		return r_str_newf ("@0x%x", value->data.d);
+		return r_strbuf_setf (sb, "@0x%x", value->data.d);
 	case RESOURCE_STRING:
-		return string_lookup (pool, data, data_size, r_read_le32 (&value->data.d), NULL);
+		return string_lookup (pool, r_read_le32 (&value->data.d), sb);
 	case RESOURCE_FLOAT:
-		return r_str_newf ("%f", value->data.f);
+		return r_strbuf_setf (sb, "%f", value->data.f);
 	case RESOURCE_INT_DEC:
-		return r_str_newf ("%d", value->data.d);
+		return r_strbuf_setf (sb, "%d", value->data.d);
 	case RESOURCE_INT_HEX:
-		return r_str_newf ("0x%x", value->data.d);
+		return r_strbuf_setf (sb, "0x%x", value->data.d);
 	case RESOURCE_BOOL:
-		return r_str_newf (value->data.d? "true": "false");
+		return value->data.d? "true": "false";
 	default:
 		R_LOG_WARN ("Resource type is not recognized: %#x", value->type);
 		break;
 	}
-	return strdup ("null");
+	return "null";
 }
 
-static bool dump_element(PJ *pj, RStrBuf *sb, string_pool_t *pool, namespace_t *namespace,
-	const ut8 *data, ut64 data_size, void *element, size_t element_size,
-	const ut32 *resource_map, ut32 resource_map_length, st32 *depth, bool start) {
+// pool strings are untrusted, keep markup and control characters out of the xml text
+static void append_xml(RStrBuf *sb, const char *s, bool name) {
+	while (*s) {
+		RRune ch = 0;
+		int n = r_utf8_decode ((const ut8 *)s, -1, &ch);
+		if (n < 1) {
+			ch = *(const ut8 *)s;
+			n = 1;
+		} else if (ch > 0x9f || (ch >= 0x20 && ch < 0x7f && (name? isalnum (ch) || strchr ("_-.:", ch): !strchr ("&<>\"'", ch)))) {
+			r_strbuf_append_n (sb, s, n);
+			s += n;
+			continue;
+		}
+		r_strbuf_appendf (sb, "&#x%x;", ch);
+		s += n;
+	}
+}
+
+static bool dump_element(PJ *pj, RStrBuf *sb, const string_pool_t *pool, const namespace_t *namespace, const void *element, size_t element_size, const ut8 *resource_map, ut32 resource_map_length, st32 depth, bool start) {
 	ut32 i;
 
-	end_element_t *common = element;
-	char *name = string_lookup (pool, data, data_size, r_read_le32 (&common->name), NULL);
-	for (i = 0; i < *depth; i++) {
-		r_strbuf_append (sb, "\t");
+	if (element_size < (start? sizeof (start_element_t): sizeof (end_element_t))) {
+		R_LOG_ERROR ("Truncated element");
+		return false;
 	}
 
+	RStrBuf keybuf = {0}, valuebuf = {0}, nsbuf = {0}, qualified = {0};
+	bool ok = false;
+	const end_element_t *common = element;
+	const char *name = string_lookup (pool, r_read_le32 (&common->name), &keybuf);
+	const char *ns = NULL;
+	if (!name) {
+		goto done;
+	}
+	r_strbuf_pad (sb, '\t', depth);
+	r_strbuf_append (sb, start? "<": "</");
+	append_xml (sb, name, true);
+
 	if (start) {
-		start_element_t *e = element;
+		const start_element_t *e = element;
+		ut16 count = r_read_le16 (&e->attribute_count);
+		ut16 attribute_start = r_read_le16 (&e->attribute_start);
+		ut16 attribute_size = r_read_le16 (&e->attribute_size);
+		if (attribute_start < sizeof (*e) || attribute_start > element_size || attribute_size < sizeof (attribute_t)
+			|| count > (element_size - attribute_start) / attribute_size) {
+			R_LOG_ERROR ("Invalid element count");
+			goto done;
+		}
 		if (pj) {
 			pj_o (pj);
-		}
-		r_strbuf_appendf (sb, "<%s", name);
-		if (pj) {
 			pj_ko (pj, name);
 		}
-		ut16 count = r_read_le16 (&e->attribute_count);
-		if (*depth == 0 && namespace) {
-			char *key = string_lookup (pool, data, data_size, namespace->prefix, NULL);
-			char *value = string_lookup (pool, data, data_size, namespace->uri, NULL);
+		if (depth == 0 && namespace) {
+			ns = string_lookup (pool, r_read_le32 (&namespace->prefix), &nsbuf);
+			const char *uri = string_lookup (pool, r_read_le32 (&namespace->uri), &valuebuf);
+			if (!ns || !uri) {
+				goto done;
+			}
 			if (pj) {
 				pj_ko (pj, "xmlns");
-				pj_ks (pj, key, value);
+				pj_ks (pj, ns, uri);
 				pj_end (pj);
 			}
-			r_strbuf_appendf (sb, " xmlns:%s=\"%s\"", key, value);
-			free (key);
-			free (value);
+			r_strbuf_append (sb, " xmlns:");
+			append_xml (sb, ns, true);
+			r_strbuf_append (sb, "=\"");
+			append_xml (sb, uri, false);
+			r_strbuf_append (sb, "\"");
 		}
 
-		if (count * sizeof (attribute_t) > element_size) {
-			r_strbuf_append (sb, " />");
-			if (pj) {
-				pj_end (pj);
-			}
-			R_LOG_ERROR ("Invalid element count");
-			free (name);
-			return false;
-		}
-
-		if (count != 0) {
-			r_strbuf_append (sb, " ");
-		}
 		for (i = 0; i < count; i++) {
-			attribute_t a = e->attributes[i];
-			ut32 key_index = r_read_le32 (&a.name);
-			char *key = string_lookup (pool, data, data_size, key_index, NULL);
+			const attribute_t *a = (const attribute_t *)((const ut8 *)e + attribute_start + (size_t)i * attribute_size);
+			ut32 key_index = r_read_le32 (&a->name);
+			const char *key = string_lookup (pool, key_index, &keybuf);
+			if (!key) {
+				goto done;
+			}
 			// If the key is empty, it is a cached resource name
-			if (R_STR_ISEMPTY (key)) {
-				R_FREE (key);
-				if (resource_map && key_index < resource_map_length) {
-					ut32 resource = r_read_le32 (&resource_map[key_index]);
-					if (resource >= 0x1010000) {
-						resource -= 0x1010000;
-						if (resource < ANDROID_ATTRIBUTE_NAMES_SIZE) {
-							key = strdup (ANDROID_ATTRIBUTE_NAMES[resource]);
-						}
-					}
+			if (!*key && resource_map && key_index < resource_map_length) {
+				ut32 resource = r_read_le32 (resource_map + (size_t)key_index * sizeof (ut32));
+				if (resource >= 0x1010000 && resource - 0x1010000 < ANDROID_ATTRIBUTE_NAMES_SIZE) {
+					key = ANDROID_ATTRIBUTE_NAMES[resource - 0x1010000];
 				}
+			}
+			if (!*key) {
+				key = "null";
+			}
+			const char *value = resource_value (pool, &a->value, &valuebuf);
+			if (!value) {
+				goto done;
+			}
+			// Assume the active namespace also applies to this attribute.
+			if (r_read_le32 (&a->namespace) != UT32_MAX && namespace && r_read_le32 (&namespace->prefix) != UT32_MAX) {
+				if (!ns) {
+					ns = string_lookup (pool, r_read_le32 (&namespace->prefix), &nsbuf);
+				}
+				if (!ns) {
+					goto done;
+				}
+				key = r_strbuf_setf (&qualified, "%s:%s", ns, key);
 				if (!key) {
-					key = strdup ("null");
+					goto done;
 				}
 			}
-			char *value = resource_value (pool, data, data_size, &a.value);
-			// If there is a namespace on the value, and there is an active
-			// namespace, assume it is the same
-			if (r_read_le32 (&a.namespace) != -1 && namespace && namespace->prefix != -1) {
-				char *ns = string_lookup (pool, data, data_size, namespace->prefix, NULL);
-				r_strbuf_appendf (sb, "%s:%s=\"%s\"", ns, key, value);
-				if (pj) {
-					char *k = r_str_newf ("%s:%s", ns, key);
-					pj_ks (pj, k, value);
-					free (k);
-				}
-				free (ns);
-			} else {
-				r_strbuf_appendf (sb, "%s=\"%s\"", key, value);
-				if (pj) {
-					pj_ks (pj, key, value);
-				}
+			r_strbuf_append (sb, " ");
+			append_xml (sb, key, true);
+			r_strbuf_append (sb, "=\"");
+			append_xml (sb, value, false);
+			r_strbuf_append (sb, "\"");
+			if (pj) {
+				pj_ks (pj, key, value);
 			}
-			if (i != count - 1) {
-				r_strbuf_append (sb, " ");
-			}
-			free (value);
 		}
-	} else {
-		r_strbuf_appendf (sb, "</%s", name);
 	}
 
 	r_strbuf_append (sb, ">\n");
 	if (pj) {
 		pj_end (pj);
 	}
-	free (name);
-	return true;
+	ok = true;
+done:
+	r_strbuf_fini (&keybuf);
+	r_strbuf_fini (&valuebuf);
+	r_strbuf_fini (&nsbuf);
+	r_strbuf_fini (&qualified);
+	return ok;
 }
 
 R_API char *r_axml_decode(const ut8 *data, const ut64 data_size, PJ *pj) {
 	R_RETURN_VAL_IF_FAIL (data, NULL);
-	string_pool_t *pool = NULL;
-	namespace_t *namespace = NULL;
-	const ut32 *resource_map = NULL;
-	ut32 resource_map_length = 0;
-	st32 depth = 0;
-
-	if (!data_size) {
+	if (data_size < sizeof (chunk_header_t)) {
 		return NULL;
 	}
+	const string_pool_t *pool = NULL;
+	const namespace_t *namespace = NULL;
+	const ut8 *resource_map = NULL;
+	ut32 resource_map_length = 0;
+	st32 depth = 0;
 	RStrBuf *sb = r_strbuf_new ("");
 
-	RBuffer *buffer = r_buf_new_with_pointers (data, data_size, false);
-	if (!buffer) {
-		R_LOG_ERROR ("RBuffer allocation");
-		goto error;
-	}
-
-	ut64 offset = 0;
-
-	chunk_header_t header = { 0 };
-	if (r_buf_fread_at (buffer, offset, (ut8 *)&header, "ssi", 1) != sizeof (header)) {
+	const chunk_header_t *header = (const chunk_header_t *)data;
+	ut32 binary_size = r_read_le32 (&header->size);
+	ut32 offset = r_read_le16 (&header->header_size);
+	if (r_read_le16 (&header->type) != TYPE_XML || offset < sizeof (*header)
+		|| offset > binary_size || binary_size > data_size) {
 		goto bad;
 	}
-
-	if (header.type != TYPE_XML) {
-		goto bad;
-	}
-
-	ut64 binary_size = header.size;
-	if (binary_size > data_size) {
-		goto bad;
-	}
-	offset += sizeof (header);
-
 	while (offset < binary_size) {
-		if (r_buf_fread_at (buffer, offset, (ut8 *)&header, "ssi", 1) != sizeof (header)) {
+		if (binary_size - offset < sizeof (*header)) {
 			goto bad;
 		}
-
-		ut16 type = header.type;
-
-		// After reading the original chunk header, read the type-specific
-		// header
-		offset += sizeof (header);
-
+		header = (const chunk_header_t *)(data + offset);
+		ut32 chunk_size = r_read_le32 (&header->size);
+		ut16 header_size = r_read_le16 (&header->header_size);
+		ut16 type = r_read_le16 (&header->type);
+		if (header_size < sizeof (*header) || header_size > chunk_size || chunk_size > binary_size - offset) {
+			goto bad;
+		}
+		const ut8 *payload = data + offset + header_size;
+		ut32 payload_size = chunk_size - header_size;
+		if (type >= TYPE_START_NAMESPACE && type <= TYPE_END_ELEMENT && header_size < sizeof (*header) + 2 * sizeof (ut32)) {
+			goto bad;
+		}
 		switch (type) {
 		case TYPE_STRING_POOL:
 			{
-				ut16 header_size = header.size;
-			if (header_size == 0 || header_size > data_size) {
+				if (pool || header_size < sizeof (*pool)) {
 					goto bad;
 				}
-				pool = malloc (header_size);
-				if (!pool) {
-					goto bad;
-				}
-
-				if (r_buf_read_at (buffer, offset, (void *)pool, header_size) != header_size) {
+				pool = (const string_pool_t *)header;
+				ut32 strings_offset = r_read_le32 (&pool->strings_offset);
+				ut32 styles_offset = r_read_le32 (&pool->styles_offset);
+				ut64 count = (ut64)r_read_le32 (&pool->string_count) + r_read_le32 (&pool->style_count);
+				if (strings_offset < header_size || strings_offset > chunk_size
+					|| count > (strings_offset - header_size) / sizeof (ut32)
+					|| (styles_offset && (styles_offset < strings_offset || styles_offset > chunk_size))) {
 					goto bad;
 				}
 			}
 			break;
 		case TYPE_START_ELEMENT:
-			{
-				// The string pool must be the first header
-				if (!pool) {
-					goto bad;
-				}
-				ut16 header_size = header.size;
-			if (header_size == 0 || header_size > data_size) {
-					goto bad;
-				}
-				start_element_t *element = malloc (header_size);
-				if (!element) {
-					goto bad;
-				}
-				if (r_buf_read_at (buffer, offset, (void *)element, header_size) != header_size) {
-					free (element);
-					goto bad;
-				}
-				if (!dump_element (pj, sb, pool, namespace, data, data_size, element, header_size,
-					resource_map, resource_map_length, &depth, true)) {
-					free (element);
-					goto bad;
-				}
-				if (pj) {
-					pj_ka (pj, "child");
-				}
-				depth++;
-				free (element);
+			if (!pool || !dump_element (pj, sb, pool, namespace, payload, payload_size,
+				resource_map, resource_map_length, depth, true)) {
+				goto bad;
 			}
+			if (pj) {
+				pj_ka (pj, "child");
+			}
+			depth++;
 			break;
 		case TYPE_END_ELEMENT:
-			{
-				depth--;
-				if (depth < 0) {
-					goto bad;
-				}
-				end_element_t end;
-				if (r_buf_read_at (buffer, offset, (void *)&end, sizeof (end)) != sizeof (end)) {
-					goto bad;
-				}
-				if (!dump_element (pj, sb, pool, namespace, data, data_size, &end, sizeof (end),
-					resource_map, resource_map_length, &depth, false)) {
-					goto bad;
-				}
-				if (pj) {
-					pj_end (pj);
-				}
+			if (!pool || depth <= 0 || !dump_element (pj, sb, pool, namespace, payload, payload_size,
+				resource_map, resource_map_length, --depth, false)) {
+				goto bad;
+			}
+			if (pj) {
+				pj_end (pj);
 			}
 			break;
 		case TYPE_START_NAMESPACE:
-			{
-				// If there is already a start namespace, override it
-				free (namespace);
-				namespace = malloc (sizeof (*namespace));
-				if (!namespace) {
-					goto bad;
-				}
-				if (r_buf_fread_at (buffer, offset, (ut8 *)namespace, "iiii", 1) != sizeof (*namespace)) {
-					goto bad;
-				}
-			}
-			break;
 		case TYPE_END_NAMESPACE:
-			break;
-		case TYPE_RESOURCE_MAP:
-			resource_map = (ut32 *) (data + offset);
-			resource_map_length = header.size;
-			if (resource_map_length > data_size - offset) {
+			if (payload_size < sizeof (*namespace)) {
 				goto bad;
 			}
-			resource_map_length /= sizeof (ut32);
+			if (type == TYPE_START_NAMESPACE) {
+				namespace = (const namespace_t *)payload;
+			}
+			break;
+		case TYPE_RESOURCE_MAP:
+			if (payload_size % sizeof (ut32)) {
+				goto bad;
+			}
+			resource_map = payload;
+			resource_map_length = payload_size / sizeof (ut32);
 			break;
 		default:
 			R_LOG_WARN ("Type is not recognized: %#x", type);
 		}
-		int delta = header.size - sizeof (header);
-		if (delta < 1) {
-			R_LOG_WARN ("Truncated header size");
-			break;
-		}
-		offset += delta;
+		offset += chunk_size;
+	}
+	if (depth) {
+		goto bad;
 	}
 	if (pj) {
 		pj_end (pj);
 	}
-
-	r_unref (buffer);
-	free (pool);
-	free (namespace);
 	return r_strbuf_drain (sb);
 bad:
 	R_LOG_ERROR ("Invalid Android Binary XML");
-error:
-	r_unref (buffer);
-	free (pool);
 	r_strbuf_free (sb);
 	return NULL;
 }

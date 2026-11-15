@@ -2,17 +2,18 @@ NAME=omb banks
 FILE=malloc://1024
 CMDS=<<EOF
 om
-omb+ map 1
+omb+ map
 omb+ nomap
-omb nomap
+omb=map
+ombg
+omb=nomap
 om
-omb map
+omb=map
 om
 omb-*
 omb -1
 EOF
 EXPECT=<<EOF
-* 1 fd: 3 +0x00000000 0x00000000 - 0x000003ff rwx rwx
 * 1 fd: 3 +0x00000000 0x00000000 - 0x000003ff rwx rwx
 * 1 fd: 3 +0x00000000 0x00000000 - 0x000003ff rwx rwx
 EOF
@@ -35,20 +36,24 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=omb name deletes them all (BUG)
-BROKEN=1
+NAME=omb rejects names as ids without changing banks
 FILE=malloc://1024
 CMDS=<<EOF
 omb+ one
-omb
+omb=one
+ombq
 omb one
+ombq
 omb
 EOF
 EXPECT=<<EOF
-1: one 
-
-1: one 
-
+1
+1
+- 0 default [ 1 ]
+* 1 one [ ]
+EOF
+EXPECT_ERR=<<EOF
+ERROR: omb expects a number, not a string
 EOF
 RUN
 
@@ -71,5 +76,38 @@ EOF
 EXPECT_ERR=<<EOF
 ERROR: Expect a mapid number
 ERROR: Expect a mapid number
+EOF
+RUN
+
+NAME=omb+ ombg omba on a map the bank already holds keep a single mapref
+FILE=malloc://1024
+CMDS=<<EOF
+omb+ 1
+ombg
+omba 1
+om
+om-1
+om
+?e done
+EOF
+EXPECT=<<EOF
+* 1 fd: 3 +0x00000000 0x00000000 - 0x000003ff rwx rwx
+done
+EOF
+RUN
+
+NAME=io map locate does not loop when maps reach the top of the address space
+FILE=--
+TIMEOUT=10
+CMDS=<<EOF
+o null://0xfffffffffffff000 0
+aeim
+?e ok
+EOF
+EXPECT=<<EOF
+ok
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Couldn't locate suitable address for aeim stack
 EOF
 RUN

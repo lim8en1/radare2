@@ -65,6 +65,7 @@
 
 // Maximum number of B-tree keys to prevent DoS
 #define APFS_MAX_BTREE_KEYS 4096
+#define APFS_MAX_BTREE_DEPTH 32
 #define APFS_BTREE_FOOTER_SIZE 40
 
 // Volume flags
@@ -411,15 +412,20 @@ typedef struct ApfsFS {
 	ApfsOmapPhys *omap;
 	ut64 omap_tree_oid;
 	HtUP *inodes; // Hash table: inode_num -> ApfsInodeCache
+	SetU *visited; // catalog B-tree nodes already walked, by image offset
 	bool mounted;
 	bool is_le;
 } ApfsFS;
 
-static inline bool apfs_read_at(ApfsFS *ctx, ut64 offset, ut8 *buf, int len) {
-	if (!ctx || !ctx->iob || !ctx->iob->read_at) {
+static inline bool apfs_read_at(ApfsFS *ctx, ut64 offset, ut8 *buf, ut64 len) {
+	if (!ctx || !ctx->iob || !ctx->iob->read_at || len > INT_MAX) {
 		return false;
 	}
-	return ctx->iob->read_at (ctx->iob->io, ctx->delta + offset, buf, len);
+	ut64 addr;
+	if (r_add_overflow_ut64 (ctx->delta, offset, &addr)) {
+		return false;
+	}
+	return ctx->iob->read_at (ctx->iob->io, addr, buf, (int)len) == len;
 }
 
 static inline ut32 apfs_read32(ApfsFS *ctx, ut8 *buf) {

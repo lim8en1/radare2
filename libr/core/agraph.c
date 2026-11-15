@@ -1,6 +1,26 @@
 /* Copyright radare2 - 2014-2026 - pancake, ret2libc */
 
-#include <r_core.h>
+#include <r_core_priv.h>
+#include "visual_modes.h"
+
+enum {
+	// Printable palette fields before rainbow are all color strings.
+	GRAPH_PALETTE_COLORS = r_offsetof (RConsPrintablePalette, rainbow) / sizeof (char *)
+};
+
+#define GRAPH_COLOR_TAG "\x1b[777;"
+
+typedef struct {
+	RANode node;
+	char *color_body;
+	bool body_needs_crop;
+} RANodePrivate;
+
+typedef struct {
+	RConsContext *context;
+	RConsPrintablePalette saved;
+	char tags[GRAPH_PALETTE_COLORS][24];
+} RAGraphPalette;
 
 R_IPI void visual_refresh(RCore *core);
 
@@ -38,7 +58,7 @@ static RCoreHelpMessage help_msg_visual_graph = {
 	"F", "enter flag selector",
 	"g", "go/seek to given offset",
 	"G", "debug trace callgraph (generated with dtc)",
-	"hjkl/HJKL", "scroll canvas or node depending on graph cursor (uppercase for faster)",
+	"hjkl/HJKL", "scroll canvas or node depending on graph cursor (uppercase scales with screen size)",
 	"i/I", "select input / output nodes by index",
 	"mK/'K", "mark/go to given key (same as in vim or r2 visual)",
 	"M", "change mouse mode (scroll vertical/horizontal)",
@@ -48,7 +68,7 @@ static RCoreHelpMessage help_msg_visual_graph = {
 	"p/P", "rotate graph modes (normal, display offsets, minigraph, summary)",
 	"q", "back to Visual mode",
 	"r", "toggle jmphints/leahints",
-	"R", "randomize colors",
+	"R", "change color theme or randomize colors (scr.randpal)",
 	"s/S", "step / step over",
 	"tab", "select next node",
 	"TAB", "select previous node",
@@ -270,6 +290,25 @@ static char *agraph_font_render_cfg(RCore *core, const char *key, const char *s)
 
 static int agraph_refresh(struct agraph_refresh_data *grd);
 
+static bool node_body_needs_crop(const char *body) {
+	if (!r_str_is_ascii (body) || !r_str_endswith (body, "\n")) {
+		return true;
+	}
+	if (!strchr (body, 0x1b)) {
+		return false;
+	}
+	const size_t reset_len = sizeof (Color_RESET) - 1;
+	const char *line = body, *end;
+	while ((end = strchr (line, '\n'))) {
+		// Canvas newlines otherwise overwrite the first color attribute of the row.
+		if (end - line < reset_len || memcmp (end - reset_len, Color_RESET, reset_len)) {
+			return true;
+		}
+		line = end + 1;
+	}
+	return false;
+}
+
 static void update_node_dimension(const RGraph *g, int is_mini, int zoom, int edgemode, bool callgraph, int layout) {
 	const RList *nodes = r_graph_get_nodes (g);
 	RGraphNode *gn;
@@ -284,6 +323,7 @@ static void update_node_dimension(const RGraph *g, int is_mini, int zoom, int ed
 			n->w = MININODE_MIN_WIDTH;
 		} else {
 			n->w = r_str_bounds (n->body, (int *)&n->h);
+			((RANodePrivate *)n)->body_needs_crop = node_body_needs_crop (n->body);
 			ut32 len = strlen (n->title) + MARGIN_TEXT_X;
 			if (len > INT_MAX) {
 				len = INT_MAX;
@@ -423,7 +463,6 @@ static void normal_RANode_print(const RAGraph *g, const RANode *n, int cur) {
 	ut32 delta_x = 0, delta_txt_x = 0;
 	ut32 delta_y = 0, delta_txt_y = 0;
 	char title[TITLE_LEN];
-	char *body;
 	int color = n->difftype;
 	const bool showTitle = g->show_node_titles;
 	const bool showBody = g->show_node_body;
@@ -431,11 +470,6 @@ static void normal_RANode_print(const RAGraph *g, const RANode *n, int cur) {
 	RPrint p = { .flags = R_PRINT_FLAGS_USEUTF8 };
 	int dots_width = 0, dots_bytes = 0;
 	const char *dots = r_print_ellipsis (&p, &dots_width, &dots_bytes);
-	if (n->color) {
-		// r_cons_canvas_bgfill (g->can, n->x-1, n->y-1, n->w+2, n->h+2, n->color);
-		r_cons_canvas_box (g->can, n->x - 1, n->y, n->w + 2, n->h, n->color);
-	}
-
 	int x = n->x + g->can->sx;
 	int y = n->y + g->can->sy;
 	if (x + MARGIN_TEXT_X < 0) {
@@ -446,9 +480,6 @@ static void normal_RANode_print(const RAGraph *g, const RANode *n, int cur) {
 	}
 	if (y < -1) {
 		delta_y = R_MIN (n->h - BORDER_HEIGHT - 1, -y - MARGIN_TEXT_Y);
-	}
-	if (g->show_node_bubble) {
-		r_cons_canvas_bgfill (g->can, n->x, n->y, n->w, n->h, get_node_bgcolor (cons, color, cur));
 	}
 	/* print the title */
 	if (showTitle) {
@@ -491,19 +522,14 @@ static void normal_RANode_print(const RAGraph *g, const RANode *n, int cur) {
 				body_h--;
 			}
 			if (body_y + 1 <= body_h) {
-				body = r_str_ansi_crop (n->body,
-					body_x, body_y,
-					n->w - BORDER_WIDTH,
-					body_h);
-				if (body) {
-					W (body);
-					if (g->zoom < ZOOM_DEFAULT) {
-						W ("\n");
-					}
-					free (body);
-				} else {
-					W (n->body);
+				char *body = body_x || body_y || g->zoom < ZOOM_DEFAULT || ((RANodePrivate *)n)->body_needs_crop
+					? r_str_ansi_crop (n->body, body_x, body_y, n->w - BORDER_WIDTH, body_h)
+					: NULL;
+				W (body? body: n->body);
+				if (body && g->zoom < ZOOM_DEFAULT) {
+					W ("\n");
 				}
+				free (body);
 			}
 			/* print some dots when the body is cropped because of zoom */
 			if (R_STR_ISNOTEMPTY (n->body)) {
@@ -526,7 +552,6 @@ static void normal_RANode_print(const RAGraph *g, const RANode *n, int cur) {
 	const char *nc = get_node_color (cons, color, cur);
 	if (g->show_node_bubble) {
 		r_cons_canvas_bgfill (g->can, n->x, n->y, n->w, n->h, get_node_bgcolor (cons, color, cur));
-		// r_cons_canvas_circle (g->can, n->x, n->y, n->w, n->h, get_node_color (color, cur));
 	} else {
 		r_cons_canvas_box (g->can, n->x, n->y, n->w, n->h, nc);
 	}
@@ -536,113 +561,37 @@ static void normal_RANode_print(const RAGraph *g, const RANode *n, int cur) {
 #endif
 }
 
-static int **get_crossing_matrix(RCons *cons, const RGraph *g, const struct layer_t layers[], int maxlayer, int i, int from_up, int *n_rows) {
-	int j, len = layers[i].n_nodes;
-	int **m = R_NEWS0 (int *, len);
-	if (!m) {
-		return NULL;
+static bool get_crossing_order(RCons *cons, const RGraph *g, const RGraphNode *u, const RGraphNode *v, int layer, bool from_up, bool *swap) {
+	if (r_cons_is_breaked (cons)) {
+		return false;
 	}
-	int *cells = R_NEWS0 (int, len * len);
-	if (!cells) {
-		free (m);
-		return NULL;
-	}
-	for (j = 0; j < len; j++) {
-		m[j] = cells + (j * len);
-	}
-	/* calculate crossings between layer i and layer i-1 */
-	/* consider the crossings generated by each pair of edges */
-	if (i > 0 && from_up) {
-		if (r_cons_is_breaked (cons)) {
-			goto err_row;
+	const RVecGraphNodePtr *u_neighbours = from_up? r_graph_innodes (g, u): r_graph_get_neighbours (g, u);
+	const RVecGraphNodePtr *v_neighbours = from_up? r_graph_innodes (g, v): r_graph_get_neighbours (g, v);
+	RGraphNode *u_neighbour, *v_neighbour;
+	RGraphNode **u_it, **v_it;
+	const RANode *u_node, *v_node;
+	ut64 u_crossings = 0, v_crossings = 0;
+	graph_foreach_anode_vec (u_neighbours, u_it, u_neighbour, u_node) {
+		if (from_up && u_node->layer != layer - 1) {
+			continue;
 		}
-		for (j = 0; j < layers[i - 1].n_nodes; j++) {
-			const RGraphNode *gj = layers[i - 1].nodes[j];
-			const RVecGraphNodePtr *neigh = r_graph_get_neighbours (g, gj);
-			RGraphNode *gk;
-			RGraphNode **itk;
-			const RANode *ak;
-
-			graph_foreach_anode_vec (neigh, itk, gk, ak) {
-				int s;
-				// skip self-loop
-				if (gj == gk) {
-					continue;
-				}
-				for (s = 0; s < j; s++) {
-					const RGraphNode *gs = layers[i - 1].nodes[s];
-					const RVecGraphNodePtr *neigh_s = r_graph_get_neighbours (g, gs);
-					RGraphNode *gt;
-					RGraphNode **itt;
-					const RANode *at;
-
-					graph_foreach_anode_vec (neigh_s, itt, gt, at) {
-						if (gt == gk || gt == gs) {
-							continue;
-						}
-						if (ak->layer != i || at->layer != i) {
-							// this should never happen
-							// but it happens if we do graph.dummy = false, so better hide it for now
-							continue;
-						}
-						m[ak->pos_in_layer][at->pos_in_layer]++;
-					}
-				}
+		graph_foreach_anode_vec (v_neighbours, v_it, v_neighbour, v_node) {
+			if (from_up && v_node->layer != layer - 1) {
+				continue;
+			}
+			if (u_node->pos_in_layer > v_node->pos_in_layer) {
+				u_crossings++;
+			} else if (u_node->pos_in_layer < v_node->pos_in_layer) {
+				v_crossings++;
 			}
 		}
 	}
-
-	/* calculate crossings between layer i and layer i+1 */
-	if (i < maxlayer - 1 && !from_up) {
-		if (r_cons_is_breaked (cons)) {
-			goto err_row;
-		}
-		for (j = 0; j < layers[i].n_nodes; j++) {
-			const RGraphNode *gj = layers[i].nodes[j];
-			const RVecGraphNodePtr *neigh = r_graph_get_neighbours (g, gj);
-			const RANode *ak, *aj = get_anode (gj);
-			RGraphNode *gk;
-			RGraphNode **itk;
-
-			if (r_cons_is_breaked (cons)) {
-				goto err_row;
-			}
-			graph_foreach_anode_vec (neigh, itk, gk, ak) {
-				int s;
-				for (s = 0; s < layers[i].n_nodes; s++) {
-					const RGraphNode *gs = layers[i].nodes[s];
-					const RVecGraphNodePtr *neigh_s;
-					RGraphNode *gt;
-					RGraphNode **itt;
-					const RANode *at, *as = get_anode (gs);
-
-					if (gs == gj) {
-						continue;
-					}
-					neigh_s = r_graph_get_neighbours (g, gs);
-					graph_foreach_anode_vec (neigh_s, itt, gt, at) {
-						if (at->pos_in_layer < ak->pos_in_layer) {
-							m[aj->pos_in_layer][as->pos_in_layer]++;
-						}
-					}
-				}
-			}
-		}
-	}
-
-	if (n_rows) {
-		*n_rows = len;
-	}
-	return m;
-
-err_row:
-	free (cells);
-	free (m);
-	return NULL;
+	*swap = u_crossings > v_crossings;
+	return true;
 }
 
 static int layer_sweep(RCons *cons, const RGraph *g, const struct layer_t layers[], int maxlayer, int i, int from_up) {
-	int n_rows, j, changed = false;
+	int j, changed = false;
 	int len = layers[i].n_nodes;
 
 	if (len < 2) {
@@ -651,20 +600,19 @@ static int layer_sweep(RCons *cons, const RGraph *g, const struct layer_t layers
 	if ((ut64)len * (ut64)len > CROSSING_MATRIX_MAX_CELLS) {
 		return false;
 	}
-	int **cross_matrix = get_crossing_matrix (cons, g, layers, maxlayer, i, from_up, &n_rows);
-	if (!cross_matrix) {
-		return -1; // ERROR HAPPENS
+	if ((from_up && i == 0) || (!from_up && i == maxlayer - 1)) {
+		return false;
 	}
 
 	for (j = 0; j < len - 1; j++) {
 		RGraphNode *u = layers[i].nodes[j];
 		RGraphNode *v = layers[i].nodes[j + 1];
-		RANode *au = get_anode (u);
-		RANode *av = get_anode (v);
-		int auidx = au->pos_in_layer;
-		int avidx = av->pos_in_layer;
-
-		if (cross_matrix[auidx][avidx] > cross_matrix[avidx][auidx]) {
+		bool swap;
+		if (!get_crossing_order (cons, g, u, v, i, from_up, &swap)) {
+			changed = -1;
+			break;
+		}
+		if (swap) {
 			/* swap elements */
 			layers[i].nodes[j] = v;
 			layers[i].nodes[j + 1] = u;
@@ -672,9 +620,7 @@ static int layer_sweep(RCons *cons, const RGraph *g, const struct layer_t layers
 		}
 	}
 
-	/* update position in the layer of each node. During the swap of some
-	 * elements we didn't swap also the pos_in_layer because the cross_matrix
-	 * is indexed by it, so do it now! */
+	// Keep neighbour positions stable until all comparisons have finished.
 	for (j = 0; j < layers[i].n_nodes; j++) {
 		RANode *n = get_anode (layers[i].nodes[j]);
 		if (n) {
@@ -682,8 +628,6 @@ static int layer_sweep(RCons *cons, const RGraph *g, const struct layer_t layers
 		}
 	}
 
-	free (cross_matrix[0]);
-	free (cross_matrix);
 	return changed;
 }
 
@@ -782,12 +726,8 @@ static void assign_layers(const RAGraph *g) {
 	r_list_free (topological_sort);
 }
 
-static int find_edge(const RGraphEdge *a, const RGraphEdge *b) {
-	return a->from == b->to && a->to == b->from? 0: 1;
-}
-
-static bool is_reversed(const RAGraph *g, const RGraphEdge *e) {
-	return (bool)r_list_find (g->back_edges, e, (RListComparator)find_edge);
+static ut64 graph_edge_key(const RGraphNode *from, const RGraphNode *to) {
+	return ((ut64)from->idx << 32) | to->idx;
 }
 
 /* add dummy nodes when there are edges that span multiple layers */
@@ -807,22 +747,30 @@ static void create_dummy_nodes(RAGraph *g) {
 	dummy_vis.fcross_edge = (RGraphEdgeCallback)view_dummy;
 	r_graph_dfs (g->graph, &dummy_vis);
 
+	SetU *back_edges = set_u_new ();
+	r_list_foreach (g->back_edges, it, e) {
+		if (e->from && e->to) {
+			set_u_add (back_edges, graph_edge_key (e->from, e->to));
+		}
+	}
 	r_list_foreach (g->long_edges, it, e) {
 		RANode *from = get_anode (e->from);
 		RANode *to = get_anode (e->to);
 		int diff_layer = R_ABS (from->layer - to->layer);
 		RANode *prev = get_anode (e->from);
+		const bool reversed = set_u_contains (back_edges, graph_edge_key (e->to, e->from));
 		int i, nth = e->nth;
 
 		r_agraph_del_edge (g, from, to);
 		for (i = 1; i < diff_layer; i++) {
 			RANode *dummy = r_agraph_add_node (g, NULL, NULL, NULL);
 			if (!dummy) {
+				set_u_free (back_edges);
 				return;
 			}
 			dummy->is_dummy = true;
 			dummy->layer = from->layer + i;
-			dummy->is_reversed = is_reversed (g, e);
+			dummy->is_reversed = reversed;
 			dummy->w = 1;
 			r_agraph_add_edge_at (g, prev, dummy, nth);
 
@@ -831,6 +779,7 @@ static void create_dummy_nodes(RAGraph *g) {
 		}
 		r_graph_add_edge (g->graph, prev->gnode, e->to);
 	}
+	set_u_free (back_edges);
 }
 
 /* create layers and assign an initial ordering of the nodes into them */
@@ -910,39 +859,16 @@ static void minimize_crossings(const RAGraph *g) {
 	} while (cross_changed && max_changes);
 }
 
-static int cmp_graph_node_ptr(const RGraphNode *a, const RGraphNode *b) {
-	const size_t aa = (size_t)a;
-	const size_t bb = (size_t)b;
-	return (aa > bb)? 1: (aa < bb)? -1: 0;
+static ut64 dist_key(const RGraphNode *from, const RGraphNode *to) {
+	return ((ut64)(from? from->idx: UT32_MAX) << 32) | (to? to->idx: UT32_MAX);
 }
 
-static int cmp_agraph_dist(const RAGraphDist *a, const RAGraphDist *b) {
-	int cmp = cmp_graph_node_ptr (a->from, b->from);
-	return cmp? cmp: cmp_graph_node_ptr (a->to, b->to);
-}
-
-static int find_dist(const RAGraphDist *a, const void *b) {
-	return cmp_agraph_dist (a, (const RAGraphDist *)b);
-}
-
-static RAGraphDist *dist_find(const RAGraph *g, const RGraphNode *from, const RGraphNode *to) {
-	if (!g->dists) {
-		return NULL;
+static bool dist_find(const RAGraph *g, const RGraphNode *from, const RGraphNode *to, int *dist) {
+	bool found = false;
+	if (g->dists) {
+		*dist = (int)ht_uu_find (g->dists, dist_key (from, to), &found);
 	}
-	RAGraphDist d = {
-		.from = from,
-		.to = to
-	};
-	return RVecAGraphDist_find_sorted (g->dists, &d, find_dist);
-}
-
-static RAGraphDist *dist_insert_sorted(RVecAGraphDist *dists, const RAGraphDist *dist) {
-	size_t index = RVecAGraphDist_lower_bound (dists, (RAGraphDist *)dist, cmp_agraph_dist);
-	RAGraphDist *slot = RVecAGraphDist_emplace_back (dists);
-	RAGraphDist *dst = R_VEC_START_ITER (dists) + index;
-	memmove (dst + 1, dst, (slot - dst) * sizeof (RAGraphDist));
-	*dst = *dist;
-	return dst;
+	return found;
 }
 
 /* returns the distance between two nodes */
@@ -950,11 +876,10 @@ static RAGraphDist *dist_insert_sorted(RVecAGraphDist *dists, const RAGraphDist 
  * otherwise calculate the distance of two nodes on the same layer */
 static int dist_nodes(const RAGraph *g, const RGraphNode *a, const RGraphNode *b) {
 	const RANode *aa, *ab;
-	int res = 0;
+	int res = 0, dist;
 
-	RAGraphDist *old = dist_find (g, a, b);
-	if (old) {
-		return old->dist;
+	if (dist_find (g, a, b, &dist)) {
+		return dist;
 	}
 
 	aa = get_anode (a);
@@ -968,12 +893,9 @@ static int dist_nodes(const RAGraph *g, const RGraphNode *a, const RGraphNode *b
 			const RGraphNode *next = g->layers[aa->layer].nodes[i + 1];
 			const RANode *anext = get_anode (next);
 			const RANode *acur = get_anode (cur);
-			bool found = false;
-
-			old = dist_find (g, cur, next);
-			if (old) {
-				res += old->dist;
-				found = true;
+			const bool found = dist_find (g, cur, next, &dist);
+			if (found) {
+				res += dist;
 			}
 
 			if (acur && anext && !found) {
@@ -1008,18 +930,8 @@ static void set_dist_nodes(const RAGraph *g, int l, int cur, int next) {
 	avi = get_anode (vi);
 	avip = get_anode (vip);
 
-	RAGraphDist *d = dist_find (g, vi, vip);
-	RAGraphDist new_dist = {
-		.from = vi,
-		.to = vip,
-		.dist = (avip && avi)? avip->x - avi->x: 0
-	};
-	if (!d) {
-		d = dist_insert_sorted (g->dists, &new_dist);
-	}
-	if (d) {
-		d->dist = new_dist.dist;
-	}
+	const int dist = (avip && avi)? avip->x - avi->x: 0;
+	ht_uu_update (g->dists, dist_key (vi, vip), (ut32)dist);
 }
 
 static inline int is_valid_pos(const RAGraph *g, int l, int pos) {
@@ -1703,10 +1615,7 @@ static void place_original(RAGraph *g) {
 		ht_uu_free (D);
 		return;
 	}
-	RVecAGraphDist dists;
-	RVecAGraphDist_init (&dists);
-	RVecAGraphDist_reserve (&dists, g->graph->n_nodes);
-	g->dists = &dists;
+	g->dists = ht_uu_new0 ();
 
 	graph_foreach_anode (nodes, itn, gn, an) {
 		if (!an->is_dummy) {
@@ -1724,7 +1633,7 @@ static void place_original(RAGraph *g) {
 	original_traverse_l (g, D, P, true);
 	original_traverse_l (g, D, P, false);
 
-	RVecAGraphDist_fini (&dists);
+	ht_uu_free (g->dists);
 	g->dists = NULL;
 	ht_uu_free (P);
 	ht_uu_free (D);
@@ -1740,6 +1649,7 @@ static void aedge_free(AEdge *e) {
 
 static void ranode_free(RANode *n) {
 	if (n) {
+		free (((RANodePrivate *)n)->color_body);
 		free (n->title);
 		free (n->body);
 		free (n->color);
@@ -1778,25 +1688,25 @@ static void set_layer_gap(RAGraph *g) {
 			if (!outnodes || !a) {
 				continue;
 			}
+			int edge_count = RVecGraphNodePtr_length (outnodes);
+			bool fanout = !g->layout && !g->is_callgraph && edge_count > 2;
+			if (fanout) {
+				gap += edge_count + 1;
+			}
 			graph_foreach_anode_vec (outnodes, itn, gb, b) {
-				if (g->layout == 0) { // vertical layout
-					if ((b->x != a->x) || b->layer <= a->layer) {
-						gap += 1;
-						if (b->layer <= a->layer) {
-							g->layers[b->layer].gap += 1;
-						}
-					} else if ((!a->is_dummy && b->is_dummy) || (a->is_dummy && !b->is_dummy)) {
-						gap += 1;
-					}
+				bool backedge = b->layer <= a->layer;
+				bool needs_gap = backedge || a->is_dummy != b->is_dummy || edge_count > 1
+					|| RVecGraphNodePtr_length (&gb->in_nodes) > 1;
+				if (g->layout == 0) {
+					needs_gap |= b->x != a->x;
 				} else {
-					if ((b->y == a->y && b->h != a->h) || b->y != a->y || b->layer <= a->layer) {
-						gap += 1;
-						if (b->layer <= a->layer) {
-							g->layers[b->layer].gap += 1;
-						}
-					} else if ((!a->is_dummy && b->is_dummy) || (a->is_dummy && !b->is_dummy)) {
-						gap += 1;
-					}
+					needs_gap |= b->y != a->y || b->h != a->h;
+				}
+				if (needs_gap && !fanout) {
+					gap++;
+				}
+				if (backedge) {
+					g->layers[b->layer].gap++;
 				}
 			}
 		}
@@ -1806,7 +1716,7 @@ static void set_layer_gap(RAGraph *g) {
 	}
 }
 
-static void fix_back_edge_dummy_nodes(RAGraph *g, RANode *from, RANode *to) {
+static void fix_back_edge_dummy_nodes(RAGraph *g, RANode *from, RANode *to, RVecGraphNodePtr *dead) {
 	RANode *v, *tmp = NULL;
 	RGraphNode *gv = NULL;
 	RGraphNode **it;
@@ -1842,7 +1752,10 @@ static void fix_back_edge_dummy_nodes(RAGraph *g, RANode *from, RANode *to) {
 			g->layers[v->layer].nodes[g->layers[v->layer].n_nodes - 1] = 0;
 			g->layers[v->layer].n_nodes -= 1;
 
-			r_graph_del_node (g->graph, v->gnode);
+			// the node list is swept once by the caller
+			r_graph_node_unlink (g->graph, v->gnode);
+			v->gnode->data = NULL;
+			RVecGraphNodePtr_push_back (dead, &v->gnode);
 			ranode_free (v);
 		}
 	}
@@ -2075,13 +1988,67 @@ err:
  * 4) reorder nodes in each layer to reduce the number of edge crossing
  * 5) assign x and y coordinates to each node
  * 6) restore the original graph, with long edges and cycles */
+// turn the dummy chains left by a previous layout back into plain edges
+static void remove_dummy_nodes(RAGraph *g) {
+	const RListIter *it;
+	RGraphNode *gn;
+	RANode *a;
+	RVecGraphNodePtr dummies;
+	RVecGraphNodePtr_init (&dummies);
+	graph_foreach_anode (r_graph_get_nodes (g->graph), it, gn, a) {
+		if (a->is_dummy) {
+			RVecGraphNodePtr_push_back (&dummies, &gn);
+			continue;
+		}
+		int nth = 0;
+		RGraphNode *gd;
+		while ((gd = r_graph_nth_neighbour (g->graph, gn, nth))) {
+			RANode *d = get_anode (gd);
+			if (!d || !d->is_dummy) {
+				nth++;
+				continue;
+			}
+			RANode *b = d;
+			int steps = g->graph->n_nodes;
+			while (b && b->is_dummy && steps-- > 0) {
+				b = get_anode (r_graph_nth_neighbour (g->graph, b->gnode, 0));
+			}
+			r_agraph_del_edge (g, a, d);
+			if (b && !b->is_dummy) {
+				r_agraph_add_edge_at (g, a, b, nth++);
+			}
+		}
+	}
+	RGraphNode **dn;
+	R_VEC_FOREACH (&dummies, dn) {
+		ranode_free (get_anode (*dn));
+		(*dn)->data = NULL;
+	}
+	r_graph_del_nodes (g->graph, &dummies);
+	RVecGraphNodePtr_fini (&dummies);
+}
+
+static void separate_layer_nodes(const RAGraph *g) {
+	int i, j;
+	for (i = 0; i < g->n_layers; i++) {
+		for (j = 1; j < g->layers[i].n_nodes; j++) {
+			const RANode *previous = get_anode (g->layers[i].nodes[j - 1]);
+			RANode *node = get_anode (g->layers[i].nodes[j]);
+			// Keep dummy edge corridors clear as well as visible node rectangles.
+			int distance = previous->w - previous->w / 2 + node->w / 2 + HORIZONTAL_NODE_SPACING;
+			node->x = R_MAX (node->x, previous->x + distance);
+		}
+	}
+}
+
 static void set_layout(RAGraph *g) {
 	RCons *cons = g->can->cons;
-	int i, j, k;
+	int i, j;
 
 	r_list_free (g->edges);
 	g->edges = r_list_newf ((RListFree)aedge_free);
 
+	remove_dummy_nodes (g);
 	remove_cycles (g);
 	assign_layers (g);
 	create_dummy_nodes (g);
@@ -2135,17 +2102,24 @@ static void set_layout(RAGraph *g) {
 	 * converting them to longedges and adding dummy nodes. */
 	const RListIter *it;
 	const RGraphEdge *e;
+	RVecGraphNodePtr dead;
+	RVecGraphNodePtr_init (&dead);
 	r_list_foreach (g->back_edges, it, e) {
 		RANode *from = e->from? get_anode (e->from): NULL;
 		RANode *to = e->to? get_anode (e->to): NULL;
-		fix_back_edge_dummy_nodes (g, from, to);
+		fix_back_edge_dummy_nodes (g, from, to, &dead);
 		r_agraph_del_edge (g, to, from);
 		r_agraph_add_edge_at (g, from, to, e->nth);
 	}
+	r_graph_del_nodes (g->graph, &dead);
+	RVecGraphNodePtr_fini (&dead);
 
 	switch (g->layout) {
 	default:
 	case 0: // vertical layout
+		if (!g->is_tiny) {
+			separate_layer_nodes (g);
+		}
 		/* horizontal finalize x coordinate */
 		for (i = 0; i < g->n_layers; i++) {
 			for (j = 0; j < g->layers[i].n_nodes; j++) {
@@ -2162,20 +2136,17 @@ static void set_layout(RAGraph *g) {
 		set_layer_gap (g);
 
 		/* vertical align */
+		int layer_y = g->layers[0].gap;
 		for (i = 0; i < g->n_layers; i++) {
-			int tmp_y = 0;
-			tmp_y = g->layers[0].gap; // TODO: XXX: set properly
-			for (k = 1; k <= i; k++) {
-				tmp_y += g->layers[k - 1].height + g->layers[k].gap + 3; // XXX: should be 4?
-			}
-			if (g->is_tiny) {
-				tmp_y = i;
-			}
+			int tmp_y = g->is_tiny? i: layer_y;
 			for (j = 0; j < g->layers[i].n_nodes; j++) {
 				RANode *n = get_anode (g->layers[i].nodes[j]);
 				if (n) {
 					n->y = tmp_y;
 				}
+			}
+			if (i + 1 < g->n_layers) {
+				layer_y += g->layers[i].height + g->layers[i + 1].gap + 3;
 			}
 		}
 		break;
@@ -2183,27 +2154,27 @@ static void set_layout(RAGraph *g) {
 	case 1: // horizontal layout
 		/* vertical y coordinate */
 		for (i = 0; i < g->n_layers; i++) {
+			int next_y = 1;
 			for (j = 0; j < g->layers[i].n_nodes; j++) {
 				RANode *n = get_anode (g->layers[i].nodes[j]);
-				n->y = 1;
-				for (k = 0; k < j; k++) {
-					RANode *m = get_anode (g->layers[i].nodes[k]);
-					n->y -= (m->h + VERTICAL_NODE_SPACING);
+				if (j) {
+					next_y -= n->h + VERTICAL_NODE_SPACING;
 				}
+				n->y = next_y;
 			}
 		}
 
 		set_layer_gap (g);
 
 		/* horizontal align */
+		int xval = g->layers[0].gap + 2;
 		for (i = 0; i < g->n_layers; i++) {
-			int xval = 1 + g->layers[0].gap + 1;
-			for (k = 1; k <= i; k++) {
-				xval += g->layers[k - 1].width + g->layers[k].gap + 3;
-			}
 			for (j = 0; j < g->layers[i].n_nodes; j++) {
 				RANode *n = get_anode (g->layers[i].nodes[j]);
 				n->x = xval;
+			}
+			if (i + 1 < g->n_layers) {
+				xval += g->layers[i].width + g->layers[i + 1].gap + 3;
 			}
 		}
 		break;
@@ -2220,6 +2191,107 @@ static void set_layout(RAGraph *g) {
 	r_list_free (g->long_edges);
 	r_list_free (g->back_edges);
 	r_cons_break_pop (cons);
+}
+
+static void graph_palette_begin(RCore *core, RAGraph *g, RAGraphPalette *palette) {
+	palette->context = NULL;
+	if (!g->is_interactive || !r_config_get_i (core->config, "scr.color")
+			|| R_STR_ISNOTEMPTY (r_config_get (core->config, "cmd.bbgraph"))
+			|| r_config_get_b (core->config, "graph.aeab")) {
+		return;
+	}
+	RConsContext *context = core->cons->context;
+	palette->saved = context->pal;
+	palette->context = context;
+	// Distinct tags retain separate roles even when theme colors are identical.
+	size_t i;
+	for (i = 0; i < GRAPH_PALETTE_COLORS; i++) {
+		char **color = (char **)((ut8 *)&context->pal + i * sizeof (char *));
+		if (*color && i != r_offsetof (RConsPrintablePalette, reset) / sizeof (char *)) {
+			snprintf (palette->tags[i], sizeof (palette->tags[i]), GRAPH_COLOR_TAG "%um", (unsigned int)i);
+			*color = palette->tags[i];
+		}
+	}
+}
+
+static void graph_palette_end(RAGraphPalette *palette) {
+	if (palette->context) {
+		palette->context->pal = palette->saved;
+	}
+}
+
+static char *graph_color_body(const char *body, const RConsPrintablePalette *palette) {
+	if (!body) {
+		return NULL;
+	}
+	RStrBuf *result = r_strbuf_new (NULL);
+	const char *start = body;
+	const char *tag = body;
+	while ((tag = strstr (tag, GRAPH_COLOR_TAG))) {
+		char *end;
+		unsigned long index = strtoul (tag + sizeof (GRAPH_COLOR_TAG) - 1, &end, 10);
+		if (end == tag + sizeof (GRAPH_COLOR_TAG) - 1 || *end != 'm' || index >= GRAPH_PALETTE_COLORS) {
+			tag++;
+			continue;
+		}
+		const char *color = *(char *const *)((const ut8 *)palette + index * sizeof (char *));
+		if (!r_strbuf_append_n (result, start, tag - start) || !r_strbuf_append (result, r_str_get (color))) {
+			r_strbuf_free (result);
+			return NULL;
+		}
+		start = tag = end + 1;
+	}
+	if (!r_strbuf_append (result, start)) {
+		r_strbuf_free (result);
+		return NULL;
+	}
+	return r_strbuf_drain (result);
+}
+
+static void ranode_cache_colors(RANode *node, const char *body) {
+	RANodePrivate *priv = (RANodePrivate *)node;
+	free (priv->color_body);
+	priv->color_body = body
+		? r_str_endswith (node->body, "\n") && !r_str_endswith (body, "\n")
+			? r_str_newf ("%s\n", body): strdup (body)
+		: NULL;
+}
+
+static RANode *agraph_add_colored_node(RAGraph *g, const char *title, const char *body, const char *color, RAGraphPalette *palette) {
+	char *colored = palette->context? graph_color_body (body, &palette->saved): NULL;
+	RANode *node = body && palette->context && !colored
+		? NULL: r_agraph_add_node (g, title, colored? colored: body, color);
+	if (node) {
+		ranode_cache_colors (node, palette->context? body: NULL);
+	}
+	free (colored);
+	return node;
+}
+
+static bool agraph_recolor_nodes(RAGraph *g, RCore *core) {
+	if (!r_config_get_i (core->config, "scr.color")) {
+		return true;
+	}
+	RGraphNode *gn;
+	RANode *node;
+	RListIter *iter;
+	graph_foreach_anode (r_graph_get_nodes (g->graph), iter, gn, node) {
+		if (!node->is_dummy && R_STR_ISNOTEMPTY (node->body) && !((RANodePrivate *)node)->color_body) {
+			return false;
+		}
+	}
+	graph_foreach_anode (r_graph_get_nodes (g->graph), iter, gn, node) {
+		const char *cached = ((RANodePrivate *)node)->color_body;
+		if (cached) {
+			char *body = graph_color_body (cached, &core->cons->context->pal);
+			if (!body) {
+				return false;
+			}
+			free (node->body);
+			node->body = body;
+		}
+	}
+	return true;
 }
 
 static char *get_body(RCore *core, ut64 addr, int size, int opts) {
@@ -2367,19 +2439,9 @@ static char *get_bb_body(RCore *core, RAnalBlock *b, int opts, RAnalFunction *fc
 	return body;
 }
 
-static int bbcmp(RAnalBlock *a, RAnalBlock *b) {
-	if (a->addr < b->addr) {
-		return -1;
-	}
-	if (a->addr > b->addr) {
-		return 1;
-	}
-	return 0;
-}
-
 static void get_bbupdate(RAGraph *g, RCore *core, RAnalFunction *fcn) {
 	RAnalBlock *bb;
-	RListIter *iter;
+	RAnalBlock **iter;
 	ut64 saved_gp = core->anal->gp;
 	ut8 *saved_arena = NULL;
 	int saved_arena_size = 0;
@@ -2390,12 +2452,15 @@ static void get_bbupdate(RAGraph *g, RCore *core, RAnalFunction *fcn) {
 	if (emu) {
 		saved_arena = r_reg_arena_peek (core->anal->reg, &saved_arena_size);
 	}
-	if (fcn->bbs) {
-		r_list_sort (fcn->bbs, (RListComparator)bbcmp);
+	if (!RVecAnalBlockPtr_empty (&fcn->bbs)) {
+		r_anal_function_sort_blocks (fcn);
 	}
 
 	int shortcuts = r_config_get_b (core->config, "graph.nodejmps");
-	r_list_foreach (fcn->bbs, iter, bb) {
+	RAGraphPalette palette;
+	graph_palette_begin (core, g, &palette);
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		bb = *iter;
 		if (bb->addr == UT64_MAX) {
 			continue;
 		}
@@ -2406,10 +2471,21 @@ static void get_bbupdate(RAGraph *g, RCore *core, RAnalFunction *fcn) {
 		char *shortcut = shortcuts? r_core_add_asmqjmp (core, bb->addr): NULL;
 		RANode *node = r_agraph_get_node (g, title);
 		if (node) {
+			char *colored = palette.context? graph_color_body (body, &palette.saved): body;
+			if (!colored) {
+				free (body);
+				free (shortcut);
+				free (title);
+				continue;
+			}
 			ranode_set_shortcut (node, shortcut);
 			shortcut = NULL;
 			free (node->body);
-			node->body = body;
+			node->body = colored;
+			ranode_cache_colors (node, palette.context? body: NULL);
+			if (palette.context) {
+				free (body);
+			}
 			R_FREE (node->color);
 			if (bb->color.r || bb->color.g || bb->color.b) {
 				node->color = r_cons_rgb_str (core->cons, NULL, -1, &bb->color);
@@ -2421,6 +2497,7 @@ static void get_bbupdate(RAGraph *g, RCore *core, RAnalFunction *fcn) {
 		free (title);
 		core->keep_asmqjmps = true;
 	}
+	graph_palette_end (&palette);
 
 	if (emu) {
 		core->anal->gp = saved_gp;
@@ -2529,7 +2606,7 @@ static int get_bbnodes(RAGraph *g, RCore *core, RAnalFunction *fcn) {
 		return false;
 	}
 	RAnalBlock *bb;
-	RListIter *iter;
+	RAnalBlock **iter;
 	int shortcuts = 0;
 	int ret = false;
 	ut64 saved_gp = core->anal->gp;
@@ -2543,10 +2620,11 @@ static int get_bbnodes(RAGraph *g, RCore *core, RAnalFunction *fcn) {
 	if (emu) {
 		saved_arena = r_reg_arena_peek (core->anal->reg, &saved_arena_size);
 	}
-	r_list_sort (fcn->bbs, (RListComparator)bbcmp);
+	r_anal_function_sort_blocks (fcn);
 	RAnalBlock *curbb = NULL;
 	if (few) {
-		r_list_foreach (fcn->bbs, iter, bb) {
+		R_VEC_FOREACH (&fcn->bbs, iter) {
+			bb = *iter;
 			if (!curbb) {
 				curbb = bb;
 			}
@@ -2558,12 +2636,15 @@ static int get_bbnodes(RAGraph *g, RCore *core, RAnalFunction *fcn) {
 	}
 
 	core->keep_asmqjmps = false;
-	const bool breakable = r_list_length (fcn->bbs) > 1024;
+	const bool breakable = (int)RVecAnalBlockPtr_length (&fcn->bbs) > 1024;
 	if (breakable) {
 		r_cons_set_raw (core->cons, false);
 		r_cons_break_push (core->cons, NULL, NULL);
 	}
-	r_list_foreach (fcn->bbs, iter, bb) {
+	RAGraphPalette palette;
+	graph_palette_begin (core, g, &palette);
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		bb = *iter;
 		if (breakable && r_cons_is_breaked (core->cons)) {
 			goto interrupted;
 		}
@@ -2579,7 +2660,7 @@ static int get_bbnodes(RAGraph *g, RCore *core, RAnalFunction *fcn) {
 			? r_cons_rgb_str (core->cons, NULL, -1, &bb->color)
 			: NULL;
 
-		RANode *node = r_agraph_add_node (g, title, body, color);
+		RANode *node = agraph_add_colored_node (g, title, body, color, &palette);
 		free (color);
 		free (body);
 		free (title);
@@ -2593,7 +2674,8 @@ static int get_bbnodes(RAGraph *g, RCore *core, RAnalFunction *fcn) {
 		core->keep_asmqjmps = true;
 	}
 
-	r_list_foreach (fcn->bbs, iter, bb) {
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		bb = *iter;
 		if (bb->addr == UT64_MAX) {
 			continue;
 		}
@@ -2624,6 +2706,7 @@ interrupted:
 	ret = true;
 
 cleanup:
+	graph_palette_end (&palette);
 	if (emu) {
 		core->anal->gp = saved_gp;
 		if (saved_arena) {
@@ -2660,6 +2743,8 @@ static bool get_cgnodes(RAGraph *g, RCore *core, RAnalFunction *fcn) {
 	fcn_anode->y = 3;
 
 	RVecAnalRef *refs = r_anal_function_get_refs (fcn);
+	RAGraphPalette palette;
+	graph_palette_begin (core, g, &palette);
 	if (refs) {
 		RAnalRef *ref;
 		R_VEC_FOREACH (refs, ref) {
@@ -2678,14 +2763,14 @@ static bool get_cgnodes(RAGraph *g, RCore *core, RAnalFunction *fcn) {
 			char *body = get_body (core, ref->addr, size, mode2opts (g));
 			title = get_title (ref->addr);
 
-			RANode *node = r_agraph_add_node (g, title, body, NULL);
+			RANode *node = agraph_add_colored_node (g, title, body, NULL, &palette);
+			free (title);
+			free (body);
 			if (!node) {
+				graph_palette_end (&palette);
 				RVecAnalRef_free (refs);
 				return false;
 			}
-
-			free (title);
-			free (body);
 
 			node->x = 10;
 			node->y = 10;
@@ -2694,6 +2779,7 @@ static bool get_cgnodes(RAGraph *g, RCore *core, RAnalFunction *fcn) {
 		}
 	}
 
+	graph_palette_end (&palette);
 	RVecAnalRef_free (refs);
 	return true;
 }
@@ -2977,8 +3063,198 @@ struct tmpbackedgeinfo {
 	int edgectr;
 	int fromlayer;
 	int tolayer;
+	int edge;
 	RCanvasLineStyle style;
 };
+
+typedef enum {
+	EDGE_DRAW_LINE,
+	EDGE_DRAW_SQUARE,
+	EDGE_DRAW_BACK
+} EdgeDrawKind;
+
+typedef struct {
+	EdgeDrawKind kind;
+	bool isvert;
+	int edge;
+	int x, y, x2, y2;
+	int bend, xbend, ybend;
+	int minx, miny, maxx, maxy;
+	RCanvasLineStyle style;
+} EdgeDraw;
+
+typedef struct {
+	ut64 from;
+	ut64 to;
+	bool titled;
+	const char *ansicolor;
+} EdgeHighlight;
+
+R_VEC_TYPE (RVecEdgeDraw, EdgeDraw);
+R_VEC_TYPE (RVecEdgeHighlight, EdgeHighlight);
+R_VEC_TYPE (RVecEdgeRouteKey, ut64);
+
+typedef struct r_agraph_edge_routes_t {
+	RVecEdgeRouteKey key;
+	RVecEdgeRouteKey scratch;
+	RVecEdgeHighlight edges;
+	RVecEdgeDraw draws;
+	bool valid;
+} EdgeRoutes;
+
+static void edge_routes_free(EdgeRoutes *routes) {
+	if (routes) {
+		RVecEdgeRouteKey_fini (&routes->key);
+		RVecEdgeRouteKey_fini (&routes->scratch);
+		RVecEdgeHighlight_fini (&routes->edges);
+		RVecEdgeDraw_fini (&routes->draws);
+		free (routes);
+	}
+}
+
+static inline bool edge_key_push(RVecEdgeRouteKey *key, ut64 value) {
+	ut64 *entry = RVecEdgeRouteKey_emplace_back (key);
+	if (!entry) {
+		return false;
+	}
+	*entry = value;
+	return true;
+}
+
+static inline ut64 edge_key_pair(int a, int b) {
+	return ((ut64)(ut32)a << 32) | (ut32)b;
+}
+
+// every input of the edge routing, so routes are reused only while it is unchanged
+static bool edge_routes_key(const RAGraph *g, RVecEdgeRouteKey *key) {
+	const RList *nodes = r_graph_get_nodes (g->graph);
+	RGraphNode *gn, **itn;
+	RListIter *it;
+	RANode *a;
+	RVecEdgeRouteKey_clear (key);
+	if (!edge_key_push (key, edge_key_pair (g->layout, g->zoom))
+			|| !edge_key_push (key, edge_key_pair (g->is_callgraph, g->hints))
+			|| !edge_key_push (key, edge_key_pair (g->edgemode, g->can->linemode))) {
+		return false;
+	}
+	graph_foreach_anode (nodes, it, gn, a) {
+		if (!edge_key_push (key, (ut64)(size_t)a)
+				|| !edge_key_push (key, edge_key_pair (gn->idx, a->is_dummy))
+				|| !edge_key_push (key, edge_key_pair (a->x, a->y))
+				|| !edge_key_push (key, edge_key_pair (a->w, a->h))
+				|| !edge_key_push (key, edge_key_pair (a->layer, a->layer_height))
+				|| !edge_key_push (key, edge_key_pair (a->layer_width, RVecGraphNodePtr_length (&gn->out_nodes)))) {
+			return false;
+		}
+		R_VEC_FOREACH (&gn->out_nodes, itn) {
+			if (!edge_key_push (key, (*itn)->idx)) {
+				return false;
+			}
+		}
+		if (!edge_key_push (key, RVecGraphNodePtr_length (&gn->in_nodes))) {
+			return false;
+		}
+		R_VEC_FOREACH (&gn->in_nodes, itn) {
+			if (!edge_key_push (key, (*itn)->idx)) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+static bool edge_routes_key_eq(const RVecEdgeRouteKey *a, const RVecEdgeRouteKey *b) {
+	const size_t len = RVecEdgeRouteKey_length (a);
+	return len == RVecEdgeRouteKey_length (b) && (!len || !memcmp (a->_start, b->_start, len * sizeof (ut64)));
+}
+
+static bool edge_routes_add(EdgeRoutes *routes, const RConsCanvas *c, EdgeDrawKind kind, int edge, int x, int y, int x2, int y2, RCanvasLineStyle *style, int bend, int xbend, int ybend, bool isvert) {
+	EdgeDraw *d = RVecEdgeDraw_emplace_back (&routes->draws);
+	if (!d) {
+		return false;
+	}
+	// conservative bounds of every cell the canvas line functions can touch
+	int xs[] = { x, x2, x, x, x2 };
+	int ys[] = { y, y2, y, y, y2, y2 + 2 };
+	// unused bends must not extend the bounds back to the origin
+	if (c->linemode && kind != EDGE_DRAW_LINE) {
+		if (isvert) {
+			ys[3] = y + bend + 2;
+			if (kind == EDGE_DRAW_BACK) {
+				xs[2] = xbend;
+				ys[4] = y2 - ybend - 1;
+			}
+		} else {
+			xs[3] = x + bend + 3;
+			if (kind == EDGE_DRAW_BACK) {
+				ys[2] = xbend;
+				xs[4] = x2 - ybend - 1;
+			}
+		}
+	}
+	int i;
+	*d = (EdgeDraw){ kind, isvert, edge, x, y, x2, y2, bend, xbend, ybend, INT_MAX, INT_MAX, INT_MIN, INT_MIN, *style };
+	for (i = 0; i < R_ARRAY_SIZE (xs); i++) {
+		d->minx = R_MIN (d->minx, xs[i]);
+		d->maxx = R_MAX (d->maxx, xs[i]);
+	}
+	for (i = 0; i < R_ARRAY_SIZE (ys); i++) {
+		d->miny = R_MIN (d->miny, ys[i]);
+		d->maxy = R_MAX (d->maxy, ys[i]);
+	}
+	d->minx -= 2;
+	d->miny -= 2;
+	d->maxx += 2;
+	d->maxy += 2;
+	// diagonal lines reset the shared style of the following segments
+	if (!c->linemode && (x == x2 || y == y2)) {
+		style->dot_style = DOT_STYLE_NORMAL;
+	}
+	return true;
+}
+
+static bool edge_draw_visible(const RConsCanvas *c, const EdgeDraw *d) {
+	return d->maxx >= -c->sx && d->minx < c->w - c->sx
+		&& d->maxy >= -c->sy && d->miny < c->h - c->sy;
+}
+
+static void edge_routes_draw(RAGraph *g, EdgeRoutes *routes) {
+	RConsCanvas *c = g->can;
+	RCons *cons = c->cons;
+	const char *ansicolor = NULL;
+	EdgeHighlight *eh;
+	R_VEC_FOREACH (&routes->edges, eh) {
+		if (eh->titled) {
+			r_strf_var (k, 64, "agraph.edge.0x%" PFMT64x "_0x%" PFMT64x ".highlight", eh->from, eh->to);
+			ansicolor = sdb_exists (g->db, k)? Color_BYELLOW: NULL; // it's CYAN for graphviz
+		}
+		eh->ansicolor = ansicolor;
+	}
+	const EdgeDraw *last = RVecEdgeDraw_last (&routes->draws);
+	EdgeDraw *d;
+	R_VEC_FOREACH (&routes->draws, d) {
+		if (r_cons_is_breaked (cons)) {
+			break;
+		}
+		// the last draw leaves its color in the canvas attribute
+		if (d != last && !edge_draw_visible (c, d)) {
+			continue;
+		}
+		RCanvasLineStyle style = d->style;
+		style.ansicolor = RVecEdgeHighlight_at (&routes->edges, d->edge)->ansicolor;
+		switch (d->kind) {
+		case EDGE_DRAW_LINE:
+			r_cons_canvas_line (c, d->x, d->y, d->x2, d->y2, &style);
+			break;
+		case EDGE_DRAW_SQUARE:
+			r_cons_canvas_line_square_defined (c, d->x, d->y, d->x2, d->y2, &style, d->bend, d->isvert);
+			break;
+		case EDGE_DRAW_BACK:
+			r_cons_canvas_line_back_edge (c, d->x, d->y, d->x2, d->y2, &style, d->bend, d->xbend, d->ybend, d->isvert);
+			break;
+		}
+	}
+}
 
 static int tmplayercmp(const void *a, const void *b) {
 	return ((struct tmplayer *)a)->layer > ((struct tmplayer *)b)->layer;
@@ -3033,15 +3309,9 @@ static int first_x_cmp(RGraphNode *const *ga, RGraphNode *const *gb) {
 	return 0;
 }
 
-static void agraph_print_edges(RAGraph *g) {
-	if (!g->edgemode) {
-		return;
-	}
-	if (g->edgemode == 1) {
-		agraph_print_edges_simple (g);
-		return;
-	}
+static bool edge_routes_build(RAGraph *g, EdgeRoutes *routes) {
 	RCons *cons = g->can->cons;
+	bool complete = false;
 	int out_nth, in_nth, bendpoint;
 	RGraphNode **itn;
 	RListIter *itm, *ito;
@@ -3104,12 +3374,24 @@ static void agraph_print_edges(RAGraph *g) {
 		}
 
 		bool many = RVecGraphNodePtr_length (neighbours) > 2;
+		int bendpoint_base = tm->edgectr;
 
 		if (many && !g->is_callgraph) {
 			RVecGraphNodePtr_sort (neighbours, first_x_cmp);
 		}
 
 		graph_foreach_anode_vec (neighbours, itn, gb, b) {
+			const int edge = RVecEdgeHighlight_length (&routes->edges);
+			EdgeHighlight *eh = RVecEdgeHighlight_emplace_back (&routes->edges);
+			if (!eh) {
+				goto cleanup;
+			}
+			*eh = (EdgeHighlight){ 0 };
+			if (!R_STR_ISEMPTY (a->title) && !R_STR_ISEMPTY (b->title)) {
+				eh->titled = true;
+				eh->from = r_num_get (NULL, a->title);
+				eh->to = r_num_get (NULL, b->title);
+			}
 			out_nth = get_edge_number_cached (g, a, b, true, out_edge_numbers);
 			in_nth = get_edge_number_cached (g, a, b, false, in_edge_numbers);
 
@@ -3149,16 +3431,6 @@ static void agraph_print_edges(RAGraph *g) {
 					break;
 				}
 			}
-			if (!R_STR_ISEMPTY (a->title) && !R_STR_ISEMPTY (b->title)) {
-				ut64 aa = r_num_get (NULL, a->title);
-				ut64 bb = r_num_get (NULL, b->title);
-				r_strf_var (k, 64, "agraph.edge.0x%" PFMT64x "_0x%" PFMT64x ".highlight", aa, bb);
-				if (sdb_exists (g->db, k)) {
-					style.ansicolor = Color_BYELLOW; // it's CYAN for graphviz
-				} else {
-					style.ansicolor = NULL;
-				}
-			}
 			switch (g->layout) {
 			case 0:
 			default:
@@ -3177,7 +3449,7 @@ static void agraph_print_edges(RAGraph *g) {
 				if (many && !g->is_callgraph) {
 					int t = R_EDGES_X_INC + 2 *(RVecGraphNodePtr_length (neighbours) + 1);
 					ax = a->is_dummy? a->x: (a->x + a->w / 2 + (t / 2 - a_x_inc));
-					bendpoint = bx < ax? RVecGraphNodePtr_length (neighbours) - out_nth: out_nth;
+					bendpoint = bendpoint_base + (bx < ax? RVecGraphNodePtr_length (neighbours) - out_nth: out_nth);
 				} else {
 					ax = a->is_dummy? a->x: (a->x + a_x_inc);
 					bendpoint = tm->edgectr;
@@ -3187,12 +3459,16 @@ static void agraph_print_edges(RAGraph *g) {
 					ax += (many && !g->is_callgraph)? 0: 4;
 				}
 				if (a->h < a->layer_height) {
-					r_cons_canvas_line (g->can, ax, ay, ax, ay + a->layer_height - a->h, &style);
+					if (!edge_routes_add (routes, g->can, EDGE_DRAW_LINE, edge, ax, ay, ax, ay + a->layer_height - a->h, &style, 0, 0, 0, false)) {
+						goto cleanup;
+					}
 					ay = a->y + a->layer_height;
 					style.symbol = LINE_NOSYM_VERT;
 				}
 				if (by >= ay) {
-					r_cons_canvas_line_square_defined (g->can, ax, ay, bx, by, &style, bendpoint, true);
+					if (!edge_routes_add (routes, g->can, EDGE_DRAW_SQUARE, edge, ax, ay, bx, by, &style, bendpoint, 0, 0, true)) {
+						goto cleanup;
+					}
 				} else {
 					struct tmpbackedgeinfo *tmp = calloc (1, sizeof (struct tmpbackedgeinfo));
 					tmp->ax = ax;
@@ -3202,14 +3478,17 @@ static void agraph_print_edges(RAGraph *g) {
 					tmp->edgectr = bendpoint;
 					tmp->fromlayer = a->layer;
 					tmp->tolayer = b->layer;
+					tmp->edge = edge;
 					tmp->style = style;
 					r_list_append (bckedges, tmp);
 				}
 				if (b->is_dummy) {
 					style.symbol = LINE_NOSYM_VERT;
-					r_cons_canvas_line (g->can, bx, by, bx, b->y + b->h, &style);
+					if (!edge_routes_add (routes, g->can, EDGE_DRAW_LINE, edge, bx, by, bx, b->y + b->h, &style, 0, 0, 0, false)) {
+						goto cleanup;
+					}
 				}
-				if (b->x != a->x || b->layer <= a->layer || (!a->is_dummy && b->is_dummy) || (a->is_dummy && !b->is_dummy)) {
+				if (ax != bx || b->layer <= a->layer || (!a->is_dummy && b->is_dummy) || (a->is_dummy && !b->is_dummy)) {
 					if (tm) {
 						tm->edgectr++;
 					}
@@ -3234,11 +3513,13 @@ static void agraph_print_edges(RAGraph *g) {
 				bx = b->x - 1;
 				by = b->y;
 				if (!b->is_dummy && g->zoom > 0) {
-					by += R_EDGES_X_INC + out_nth;
+					by += R_EDGES_X_INC + in_nth;
 				}
 
 				if (a->w < a->layer_width) {
-					r_cons_canvas_line_square_defined (g->can, ax, ay, a->x + a->layer_width, ay, &style, 0, false);
+					if (!edge_routes_add (routes, g->can, EDGE_DRAW_SQUARE, edge, ax, ay, a->x + a->layer_width, ay, &style, 0, 0, 0, false)) {
+						goto cleanup;
+					}
 					ax = a->x;
 					if (g->zoom > 1) {
 						ax += a->layer_width;
@@ -3248,7 +3529,9 @@ static void agraph_print_edges(RAGraph *g) {
 					style.symbol = LINE_NOSYM_HORIZ;
 				}
 				if (bx >= ax) {
-					r_cons_canvas_line_square_defined (g->can, ax, ay, bx, by, &style, tm->edgectr, false);
+					if (!edge_routes_add (routes, g->can, EDGE_DRAW_SQUARE, edge, ax, ay, bx, by, &style, tm->edgectr, 0, 0, false)) {
+						goto cleanup;
+					}
 				} else {
 					struct tmpbackedgeinfo *tmp = calloc (1, sizeof (struct tmpbackedgeinfo));
 					if (tmp) {
@@ -3259,19 +3542,26 @@ static void agraph_print_edges(RAGraph *g) {
 						tmp->edgectr = tm->edgectr;
 						tmp->fromlayer = a->layer;
 						tmp->tolayer = b->layer;
+						tmp->edge = edge;
 						tmp->style = style;
 						r_list_append (bckedges, tmp);
 					}
 				}
 				if (b->is_dummy) {
 					style.symbol = LINE_NOSYM_HORIZ;
-					r_cons_canvas_line_square_defined (g->can, bx, by, bx + b->layer_width, by, &style, 0, false);
+					if (!edge_routes_add (routes, g->can, EDGE_DRAW_SQUARE, edge, bx, by, bx + b->layer_width, by, &style, 0, 0, 0, false)) {
+						goto cleanup;
+					}
 				}
-				if ((b->y == a->y && b->h != a->h) || b->y != a->y || b->layer <= a->layer || (!a->is_dummy && b->is_dummy) || (a->is_dummy && !b->is_dummy)) {
+				if (ay != by || b->layer <= a->layer || (!a->is_dummy && b->is_dummy) || (a->is_dummy && !b->is_dummy)) {
 					tm->edgectr += 1;
 				}
 				break;
 			}
+		}
+		if (!g->layout && many && !g->is_callgraph) {
+			// Reserve the whole fanout band before routing another node in this layer.
+			tm->edgectr = bendpoint_base + RVecGraphNodePtr_length (neighbours) + 1;
 		}
 	}
 
@@ -3312,8 +3602,10 @@ static void agraph_print_edges(RAGraph *g) {
 
 		if (tt) {
 			int arg = (rightlen < leftlen)? maxx + 1: minx - 1;
-			r_cons_canvas_line_back_edge (g->can, temp->ax, temp->ay, temp->bx, temp->by,
-				&(temp->style), temp->edgectr, arg, tt->revedgectr, !g->layout);
+			if (!edge_routes_add (routes, g->can, EDGE_DRAW_BACK, temp->edge, temp->ax, temp->ay, temp->bx, temp->by,
+					&temp->style, temp->edgectr, arg, tt->revedgectr, !g->layout)) {
+				goto cleanup;
+			}
 		}
 
 		r_list_foreach (lyr, ito, tl) {
@@ -3331,6 +3623,8 @@ static void agraph_print_edges(RAGraph *g) {
 		}
 	}
 
+	complete = true;
+cleanup:
 	r_list_foreach (lyr, ito, tl) {
 		free (tl);
 	}
@@ -3343,7 +3637,34 @@ static void agraph_print_edges(RAGraph *g) {
 	r_list_free (bckedges);
 	ht_uu_free (out_edge_numbers);
 	ht_uu_free (in_edge_numbers);
-	r_cons_break_pop (cons);
+	return complete && !r_cons_is_breaked (cons);
+}
+
+static void agraph_print_edges(RAGraph *g) {
+	if (!g->edgemode) {
+		return;
+	}
+	if (g->edgemode == 1) {
+		agraph_print_edges_simple (g);
+		return;
+	}
+	if (!g->edge_routes) {
+		g->edge_routes = R_NEW0 (EdgeRoutes);
+	}
+	EdgeRoutes *routes = g->edge_routes;
+	if (!edge_routes_key (g, &routes->scratch)) {
+		routes->valid = false;
+		goto beach;
+	}
+	if (!routes->valid || !edge_routes_key_eq (&routes->scratch, &routes->key)) {
+		RVecEdgeDraw_clear (&routes->draws);
+		RVecEdgeHighlight_clear (&routes->edges);
+		// building sorts the neighbours, so take the key afterwards
+		routes->valid = edge_routes_build (g, routes) && edge_routes_key (g, &routes->key);
+	}
+	edge_routes_draw (g, routes);
+beach:
+	r_cons_break_pop (g->can->cons);
 }
 
 static void agraph_toggle_callgraph(RAGraph *g) {
@@ -3611,9 +3932,10 @@ static bool check_changes(RAGraph *g, bool is_interactive, RCore *core, RAnalFun
 	return true;
 }
 
-static int agraph_print(RCore *core, RAGraph *g, bool is_interactive, RAnalFunction *fcn) {
+static int agraph_print(RCore *core, RAGraph *g, bool is_interactive, bool do_print, RAnalFunction *fcn) {
 	RCons *cons = g->can->cons;
-	int h, w = r_cons_get_size (cons, &h);
+	int h = 24;
+	int w = do_print? r_cons_get_size (cons, &h): 80;
 	if (w < 1 || h < 1) {
 		// we cannot determine terminal size, lets use some default values
 		w = 80;
@@ -3674,7 +3996,7 @@ static int agraph_print(RCore *core, RAGraph *g, bool is_interactive, RAnalFunct
 			rendered_title = agraph_font_render_cfg (core, "scr.font.prompt", g->title);
 			title = rendered_title? rendered_title: g->title;
 			int color = core? r_config_get_i (core->config, "scr.color"): 0;
-			if (color > 0) {
+			if (do_print && color > 0) {
 				const char *kolor = cons->context->pal.prompt;
 				r_cons_gotoxy (cons, 0, 0);
 				r_cons_print (cons, kolor? kolor: Color_WHITE);
@@ -3693,7 +4015,9 @@ static int agraph_print(RCore *core, RAGraph *g, bool is_interactive, RAnalFunct
 	}
 
 	g->can->flags = r_cons_canvas_flags (cons);
-	r_cons_canvas_print_region (g->can);
+	if (do_print) {
+		r_cons_canvas_print_region (g->can);
+	}
 
 	if (is_interactive) {
 		r_cons_newline (cons);
@@ -3729,10 +4053,12 @@ static int agraph_print(RCore *core, RAGraph *g, bool is_interactive, RAnalFunct
 			agraph_print_nodes (g);
 			r_cons_canvas_print_region (g->can);
 			g->can = ocan;
-			char *s = strdup (cons->context->buffer);
+			char *s = r_cons_drain (cons, NULL);
 			r_cons_pop (cons);
-			cmd_agfb3 (core, s, w - 40, 2);
-			free (s);
+			if (s) {
+				cmd_agfb3 (core, s, w - 40, 2);
+				free (s);
+			}
 			g->can->h /= 4;
 			r_cons_flush (cons);
 		}
@@ -3760,7 +4086,7 @@ static int agraph_refresh(struct agraph_refresh_data *grd) {
 	RAnalFunction *f = NULL;
 	RAnalFunction **fcn = grd->fcn;
 	if (!fcn) {
-		return agraph_print (core, g, grd->fs, NULL);
+		return agraph_print (core, g, grd->fs, true, NULL);
 	}
 	// allow to change the current function during debugging
 	if (g->is_instep && r_config_get_b (core->config, "cfg.debug")) {
@@ -3807,7 +4133,7 @@ static int agraph_refresh(struct agraph_refresh_data *grd) {
 		}
 	}
 
-	int res = agraph_print (core, g, grd->fs, *fcn);
+	int res = agraph_print (core, g, grd->fs, true, *fcn);
 
 	if (r_config_get_b (core->config, "scr.scrollbar")) {
 		r_core_print_scrollbar (core);
@@ -3827,6 +4153,14 @@ static void agraph_set_need_reload_nodes(struct agraph_refresh_data *grd) {
 static void agraph_toggle_speed(RAGraph *g, RCore *core) {
 	const int alt = r_config_get_b (core->config, "graph.scroll");
 	g->movspeed = g->movspeed == DEFAULT_SPEED? alt: DEFAULT_SPEED;
+}
+
+static int agraph_scroll_step(int size, int speed) {
+	double scale = 2.0 + log2 (R_MAX (size, 20) / 20.0);
+	if (size > 80) {
+		scale += (size - 80) / 40.0;
+	}
+	return (int)(speed * scale);
 }
 
 static void agraph_init(RAGraph *g) {
@@ -3884,6 +4218,9 @@ static void agraph_free_nodes(RAGraph *g) {
 	graph_foreach_anode (r_graph_get_nodes (g->graph), it, n, a) {
 		ranode_free (a);
 	}
+	if (g->edge_routes) {
+		g->edge_routes->valid = false;
+	}
 
 	ht_pp_free (g->nodes);
 }
@@ -3915,10 +4252,20 @@ R_API Sdb *r_agraph_get_sdb(RAGraph *g) {
 R_API void r_agraph_print(RAGraph *g, void *_core) {
 	RCore *core = (RCore *)_core;
 	g->can->flags = 0;
-	agraph_print (core, g, false, NULL);
+	agraph_print (core, g, false, true, NULL);
 	if (g->graph->n_nodes > 0) {
 		r_cons_newline (g->can->cons);
 	}
+}
+
+R_API char *r_agraph_tostring(RAGraph *g, void *_core) {
+	R_RETURN_VAL_IF_FAIL (g && g->can, NULL);
+	RCore *core = (RCore *)_core;
+	g->can->flags = 0;
+	if (!agraph_print (core, g, false, false, NULL)) {
+		return NULL;
+	}
+	return r_cons_canvas_tostring (g->can);
 }
 
 R_API void r_agraph_print_json(RAGraph *g, PJ *pj) {
@@ -3961,7 +4308,8 @@ R_API RANode *r_agraph_add_node(const RAGraph *g, const char *title, const char 
 	if (res) {
 		return res;
 	}
-	res = R_NEW0 (RANode);
+	RANodePrivate *priv = R_NEW0 (RANodePrivate);
+	res = &priv->node;
 
 	res->title = title? r_str_trunc_ellipsis (title, 255): strdup ("");
 	res->body = (body && strlen (body))? r_str_endswith (body, "\n")? strdup (body): r_str_newf ("%s\n", body): strdup (""); // XXX
@@ -4010,6 +4358,9 @@ R_API bool r_agraph_del_node(const RAGraph *g, const char *title) {
 	}
 	ht_pp_delete (g->nodes, res->title);
 	sdb_array_remove (g->db, "agraph.nodes", res->title, 0);
+	if (g->edge_routes) {
+		g->edge_routes->valid = false;
+	}
 	sdb_setf (g->db, NULL, 0, "agraph.nodes.%s", res->title);
 	sdb_setf (g->db, NULL, 0, "agraph.nodes.%s.body", res->title);
 	sdb_setf (g->db, NULL, 0, "agraph.nodes.%s.x", res->title);
@@ -4159,6 +4510,7 @@ R_API void r_agraph_free(RAGraph *g) {
 		agraph_free_nodes (g);
 		r_graph_free (g->graph);
 		r_list_free (g->edges);
+		edge_routes_free (g->edge_routes);
 		r_agraph_set_title (g, NULL);
 		sdb_free (g->db);
 		r_cons_canvas_free (g->can);
@@ -4372,7 +4724,8 @@ static void seek_to_node(RANode *n, RCore *core) {
 	if (title && strcmp (title, n->title)) {
 		const char *err = NULL;
 		ut64 addr = r_num_get_err (core->num, n->title, &err);
-		if (!err) {
+		if (!err && addr != core->addr) {
+			r_io_sundo_push (core->io, core->addr, 0);
 			r_core_seek (core, addr, true);
 		}
 	}
@@ -4420,23 +4773,6 @@ static void graph_breakpoint(RCore *core) {
 
 static void graph_continue(RCore *core) {
 	r_core_cmd (core, "dc", 0);
-}
-
-R_IPI void applyDisMode(RCore *core) {
-	switch (core->visual.disMode) {
-	case 0:
-		r_config_set_b (core->config, "asm.pseudo", false);
-		r_config_set_b (core->config, "asm.esil", false);
-		break;
-	case 1:
-		r_config_set_b (core->config, "asm.pseudo", true);
-		r_config_set_b (core->config, "asm.esil", false);
-		break;
-	case 2:
-		r_config_set_b (core->config, "asm.pseudo", false);
-		r_config_set_b (core->config, "asm.esil", true);
-		break;
-	}
 }
 
 static void rotateColor(RCore *core) {
@@ -4522,7 +4858,7 @@ static void nextword(RCore *core, RAGraph *g, const char *word) {
 }
 
 R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int mode) {
-	bool is_interactive = (mode != 0);
+	bool is_interactive = mode == 1 || mode == 3;
 	if (is_interactive && !r_cons_is_interactive (core->cons)) {
 		R_LOG_ERROR ("Interactive graph mode requires 'e scr.interactive=true'");
 		return false;
@@ -4616,14 +4952,16 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 	grd->follow_offset = _fcn == NULL;
 	grd->fcn = fcn? &fcn: NULL;
 	ret = agraph_refresh (grd);
+	RCoreGraphCapture *capture = ((RCorePriv *)core->priv)->graph_capture;
+	if (ret && !is_interactive && capture) {
+		capture->cb (g, capture->user);
+	}
 	if (!ret || is_interactive != 1) {
 		r_cons_newline (core->cons);
 		exit_graph = true;
 		is_error = !ret;
 	}
-	fcn = r_anal_get_fcn_in (core->anal, core->addr, 0);
-	if (fcn) {
-		get_bbupdate (g, core, fcn);
+	if (!exit_graph) {
 		fcn = r_anal_get_fcn_in (core->anal, core->addr, 0);
 	}
 
@@ -4731,7 +5069,7 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 				r_line_set_prompt (core->cons->line, "cmd.gprompt> ");
 				core->cons->line->state.contents = strdup (cmd);
 				const char *buf = r_line_readline (core->cons);
-				core->cons->line->state.contents = NULL;
+				R_FREE (core->cons->line->state.contents);
 				r_config_set (core->config, "cmd.gprompt", buf);
 				showcursor (core, false);
 			}
@@ -4760,10 +5098,6 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 				r_config_set_i (core->config, "graph.edges", e);
 				g->edgemode = e;
 				g->need_update_dim = true;
-				RAnalFunction *fcn = r_anal_get_fcn_in (core->anal, core->addr, 0);
-				if (fcn) {
-					get_bbupdate (g, core, fcn);
-				}
 			}
 			break;
 		case '\\':
@@ -4781,10 +5115,6 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 				}
 				r_config_set_i (core->config, "graph.linemode", e);
 				g->can->linemode = e;
-				RAnalFunction *fcn = r_anal_get_fcn_in (core->anal, core->addr, 0);
-				if (fcn) {
-					get_bbupdate (g, core, fcn);
-				}
 			}
 			break;
 		case 13:
@@ -4922,10 +5252,6 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 			core->visual.disMode = (core->visual.disMode + 1) % 3;
 			applyDisMode (core);
 			g->need_reload_nodes = true;
-			RAnalFunction *fcn = r_anal_get_fcn_in (core->anal, core->addr, 0);
-			if (fcn) {
-				get_bbupdate (g, core, fcn);
-			}
 			break;
 		case 'u':
 			{
@@ -4978,9 +5304,11 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 				r_core_call (core, "ecn");
 			}
 			g->edgemode = r_config_get_i (core->config, "graph.edges");
-			fcn = r_anal_get_fcn_in (core->anal, core->addr, 0);
-			if (fcn) {
-				get_bbupdate (g, core, fcn);
+			if (!agraph_recolor_nodes (g, core)) {
+				fcn = r_anal_get_fcn_in (core->anal, core->addr, 0);
+				if (fcn) {
+					get_bbupdate (g, core, fcn);
+				}
 			}
 			break;
 		case '$':
@@ -5059,10 +5387,8 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 		case '\'':
 			// go to given mark
 			{
-				r_cons_gotoxy (core->cons, 0, 2);
-				if (r_core_vmark_dump (core, 'v')) {
-					r_cons_flush (core->cons);
-					const int ch = r_cons_readchar (core->cons);
+				int ch = r_core_vmark_select (core, false);
+				if (ch >= 0) {
 					r_core_vmark_seek (core, ch, g);
 					core->visual.coming_from_vmark = true;
 				}
@@ -5126,7 +5452,7 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 				int speed = (okey == 27)? PAGEKEY_SPEED: movspeed;
 				graphNodeMove (g, 'j', speed * 2);
 			} else {
-				can->sy -= (5 * movspeed) *(invscroll? -1: 1);
+				can->sy -= agraph_scroll_step (h, movspeed) *(invscroll? -1: 1);
 			}
 			break;
 		case 'K':
@@ -5134,7 +5460,7 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 				int speed = (okey == 27)? PAGEKEY_SPEED: movspeed;
 				graphNodeMove (g, 'k', speed * 2);
 			} else {
-				can->sy += (5 * movspeed) *(invscroll? -1: 1);
+				can->sy += agraph_scroll_step (h, movspeed) *(invscroll? -1: 1);
 			}
 			break;
 		case 'H':
@@ -5148,7 +5474,7 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 					const RGraphNode *gn = find_near_of (g, NULL, true);
 					g->update_seek_on = get_anode (gn);
 				} else {
-					can->sx += (5 * movspeed) *(invscroll? -1: 1);
+					can->sx += agraph_scroll_step (w, movspeed) *(invscroll? -1: 1);
 				}
 			}
 			break;
@@ -5156,7 +5482,7 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 			if (core->visual.graphCursor) {
 				graphNodeMove (g, 'l', movspeed * 2);
 			} else {
-				can->sx -= (5 * movspeed) *(invscroll? -1: 1);
+				can->sx -= agraph_scroll_step (w, movspeed) *(invscroll? -1: 1);
 			}
 			break;
 		case 'c':
@@ -5258,10 +5584,6 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 			g->can->flags = r_cons_canvas_flags (core->cons);
 			r_cons_set_raw (core->cons, true);
 			core->cons->event_resize = (RConsEvent)agraph_refresh_queued;
-			if (!g) {
-				g->need_reload_nodes = true; // maybe too slow and unnecessary sometimes? better be safe and reload
-				get_bbupdate (g, core, fcn);
-			}
 			break;
 		case '&':
 			{

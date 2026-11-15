@@ -346,33 +346,40 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: pd -3 @ 0x0040050f; pdj 3 @ main; pdj -3 @ 0x0040050f
 NAME=pD -9 @ 0x0040050f
 FILE=bins/elf/analysis/main
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
 pD -9 @ 0x0040050f
-EOF
-EXPECT=<<EOF
-            ;-- main:
-            0x00400506      55             push rbp
-            0x00400507      4889e5         mov rbp, rsp
-            0x0040050a      bfc4054000     mov edi, str.Hello_World    ; 0x4005c4 ; "Hello World"
-EOF
-RUN
-
-NAME=pd -3 @ 0x0040050f
-FILE=bins/elf/analysis/main
-CMDS=<<EOF
+?e --
 e asm.arch=x86
 e asm.bits=64
 pd -3 @ 0x0040050f
+?e --
+e asm.arch=x86
+e asm.bits=64
+pdj 3 @ main
+?e --
+e asm.arch=x86
+e asm.bits=64
+pdj -3 @ 0x0040050f
 EOF
 EXPECT=<<EOF
             ;-- main:
             0x00400506      55             push rbp
             0x00400507      4889e5         mov rbp, rsp
             0x0040050a      bfc4054000     mov edi, str.Hello_World    ; 0x4005c4 ; "Hello World"
+--
+            ;-- main:
+            0x00400506      55             push rbp
+            0x00400507      4889e5         mov rbp, rsp
+            0x0040050a      bfc4054000     mov edi, str.Hello_World    ; 0x4005c4 ; "Hello World"
+--
+[{"addr":4195590,"esil":"rbp,8,rsp,-,=[8],8,rsp,-=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":1,"opcode":"push rbp","disasm":"push rbp","bytes":"55","family":"cpu","type":"rpush","reloc":false,"type_num":268435468,"type2_num":0,"flags":["main","sym.main"]},{"addr":4195591,"esil":"rsp,rbp,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":3,"opcode":"mov rbp, rsp","disasm":"mov rbp, rsp","bytes":"4889e5","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0},{"addr":4195594,"ptr":4195780,"val":4195780,"esil":"4195780,rdi,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":5,"opcode":"mov edi, 0x4005c4","disasm":"mov edi, str.Hello_World","bytes":"bfc4054000","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0}]
+--
+[{"addr":4195590,"esil":"rbp,8,rsp,-,=[8],8,rsp,-=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":1,"opcode":"push rbp","disasm":"push rbp","bytes":"55","family":"cpu","type":"rpush","reloc":false,"type_num":268435468,"type2_num":0,"flags":["main","sym.main"]},{"addr":4195591,"esil":"rsp,rbp,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":3,"opcode":"mov rbp, rsp","disasm":"mov rbp, rsp","bytes":"4889e5","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0},{"addr":4195594,"ptr":4195780,"val":4195780,"esil":"4195780,rdi,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":5,"opcode":"mov edi, 0x4005c4","disasm":"mov edi, str.Hello_World","bytes":"bfc4054000","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0}]
 EOF
 RUN
 
@@ -440,35 +447,18 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=pdj 3 @ main
-FILE=bins/elf/analysis/main
-CMDS=<<EOF
-e asm.arch=x86
-e asm.bits=64
-pdj 3 @ main
-EOF
-EXPECT=<<EOF
-[{"addr":4195590,"esil":"rbp,8,rsp,-,=[8],8,rsp,-=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":1,"opcode":"push rbp","disasm":"push rbp","bytes":"55","family":"cpu","type":"rpush","reloc":false,"type_num":268435468,"type2_num":0,"flags":["main","sym.main"]},{"addr":4195591,"esil":"rsp,rbp,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":3,"opcode":"mov rbp, rsp","disasm":"mov rbp, rsp","bytes":"4889e5","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0},{"addr":4195594,"ptr":4195780,"val":4195780,"esil":"4195780,rdi,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":5,"opcode":"mov edi, 0x4005c4","disasm":"mov edi, str.Hello_World","bytes":"bfc4054000","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0}]
-EOF
-RUN
-
-NAME=pdj -3 @ 0x0040050f
-FILE=bins/elf/analysis/main
-CMDS=<<EOF
-e asm.arch=x86
-e asm.bits=64
-pdj -3 @ 0x0040050f
-EOF
-EXPECT=<<EOF
-[{"addr":4195590,"esil":"rbp,8,rsp,-,=[8],8,rsp,-=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":1,"opcode":"push rbp","disasm":"push rbp","bytes":"55","family":"cpu","type":"rpush","reloc":false,"type_num":268435468,"type2_num":0,"flags":["main","sym.main"]},{"addr":4195591,"esil":"rsp,rbp,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":3,"opcode":"mov rbp, rsp","disasm":"mov rbp, rsp","bytes":"4889e5","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0},{"addr":4195594,"ptr":4195780,"val":4195780,"esil":"4195780,rdi,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":5,"opcode":"mov edi, 0x4005c4","disasm":"mov edi, str.Hello_World","bytes":"bfc4054000","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0}]
-EOF
-RUN
-
+# merged: pdJ str in opcode
 NAME=pdj str in opcode
 FILE=bins/java/Hello.class
-CMDS=pdj 1 @ 0x000002ae
+CMDS=<<EOF
+pdj 1 @ 0x000002ae
+?e --
+pdJ 1 @ 0x000002ae
+EOF
 EXPECT=<<EOF
 [{"addr":686,"esil":"","refptr":0,"fcn_addr":0,"fcn_last":0,"size":2,"opcode":"ldc \"World\"","disasm":"ldc \"World\"","bytes":"120b","family":"cpu","type":"push","reloc":false,"type_num":13,"type2_num":2138640}]
+--
+[{"addr":686,"text":"            0x000002ae      120b           ldc \"World\""}]
 EOF
 RUN
 
@@ -679,15 +669,41 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: ANSI and wide string flag cmts
 NAME=r_str_escape io + no 'u' prefix for single-char strings
 FILE=bins/pe/testapp-msvc64.exe
 CMDS=<<EOF
 pd 1 @ 0x140001034
 pd 1 @ 0x140001070
+?e --
+e str.escbslash=false
+e asm.cmt.right=true
+pd 1 @ 0x140001004
+pd 1 @ 0x140001010
+pd 1 @ 0x14000101c
+e asm.cmt.right=false
+pd 1 @ 0x140001004
+pd 1 @ 0x140001010
+pd 1 @ 0x14000101c
 EOF
 EXPECT=<<EOF
             0x140001034      488d054950..   lea rax, [0x140016084]     ; "\r"
             0x140001070      488d053d50..   lea rax, [0x1400160b4]     ; "a"
+--
+            0x140001004      488d05f54f..   lea rax, str._tANSIesc:_e_33m_r_n ; section..data
+                                                                       ; 0x140016000 ; "\tANSI\\esc: \e[33m\r\n"
+            0x140001010      488d050150..   lea rax, str._twideesc:_e_0m ; 0x140016018 ; "\twide\\esc: \e[0m"
+            0x14000101c      488d051d50..   lea rax, str._wide__in_Arabic: ; 0x140016040 ; ""wide" in Arabic:"
+            ; section..data
+            ; 0x140016000
+            ; "\tANSI\\esc: \e[33m\r\n"
+            0x140001004      488d05f54f..   lea rax, str._tANSIesc:_e_33m_r_n
+            ; 0x140016018
+            ; "\twide\\esc: \e[0m"
+            0x140001010      488d050150..   lea rax, str._twideesc:_e_0m
+            ; 0x140016040
+            ; ""wide" in Arabic:"
+            0x14000101c      488d051d50..   lea rax, str._wide__in_Arabic:
 EOF
 RUN
 
@@ -699,9 +715,17 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: flag in cmt with manual flag (lea)
 NAME=no rep flag in cmt with gen str flag (lea)
 FILE=bins/elf/analysis/ls-alxchk
 CMDS=<<EOF
+e asm.cmt.right=true
+pd 1 @ 0x0001145f
+e asm.cmt.right=false
+pd 1 @ 0x0001145f
+?e --
+f- @ 0x1b5d8
+f NULL_error 56 @ 0x1b5d8
 e asm.cmt.right=true
 pd 1 @ 0x0001145f
 e asm.cmt.right=false
@@ -712,20 +736,7 @@ EXPECT=<<EOF
             ; 0x1b5d8
             ; "A NULL argv[0] was passed through an exec system call.\n"
             0x0001145f      488d3d72a1..   lea rdi, str.A_NULL_argv_0__was_passed_through_an_exec_system_call._n
-EOF
-RUN
-
-NAME=flag in cmt with manual flag (lea)
-FILE=bins/elf/analysis/ls-alxchk
-CMDS=<<EOF
-f- @ 0x1b5d8
-f NULL_error 56 @ 0x1b5d8
-e asm.cmt.right=true
-pd 1 @ 0x0001145f
-e asm.cmt.right=false
-pd 1 @ 0x0001145f
-EOF
-EXPECT=<<EOF
+--
             0x0001145f      488d3d72a1..   lea rdi, [NULL_error]       ; 0x1b5d8 ; "A NULL argv[0] was passed through an exec system call.\n"
             ; 0x1b5d8
             ; "A NULL argv[0] was passed through an exec system call.\n"
@@ -733,6 +744,7 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: flag in cmt with manual flag (push); no rep flag in cmt with gen sym flag (mov); flag in cmt with manual flag (mov)
 NAME=no rep flag in cmt with gen str flag (push)
 FILE=bins/pe/ConsoleApplication1.exe
 CMDS=<<EOF
@@ -740,51 +752,19 @@ e asm.cmt.right=true
 pd 1 @ 0x004010f0
 e asm.cmt.right=false
 pd 1 @ 0x004010f0
-EOF
-EXPECT=<<EOF
-            0x004010f0      68b8214000     push str.Number_of_CPU__d_n ; 0x4021b8 ; "Number of CPU %d\n"
-            ; 0x4021b8
-            ; "Number of CPU %d\n"
-            0x004010f0      68b8214000     push str.Number_of_CPU__d_n
-EOF
-RUN
-
-NAME=flag in cmt with manual flag (push)
-FILE=bins/pe/ConsoleApplication1.exe
-CMDS=<<EOF
+?e --
 f- @ 0x4021b8
 f num_cpu 36 @ 0x4021b8
 e asm.cmt.right=true
 pd 1 @ 0x004010f0
 e asm.cmt.right=false
 pd 1 @ 0x004010f0
-EOF
-EXPECT=<<EOF
-            0x004010f0      68b8214000     push num_cpu                ; 0x4021b8 ; "Number of CPU %d\n"
-            ; 0x4021b8
-            ; "Number of CPU %d\n"
-            0x004010f0      68b8214000     push num_cpu
-EOF
-RUN
-
-NAME=no rep flag in cmt with gen sym flag (mov)
-FILE=bins/pe/ConsoleApplication1.exe
-CMDS=<<EOF
+?e --
 e asm.cmt.right=true
 pd 1 @ 0x004010fa
 e asm.cmt.right=false
 pd 1 @ 0x004010fa
-EOF
-EXPECT=<<EOF
-            0x004010fa      8b3500204000   mov esi, dword [sym.imp.KERNEL32.dll_GetLastError] ; [0x402000:4]=0x29f4 reloc.KERNEL32.dll_GetLastError
-            ; [0x402000:4]=0x29f4 reloc.KERNEL32.dll_GetLastError
-            0x004010fa      8b3500204000   mov esi, dword [sym.imp.KERNEL32.dll_GetLastError]
-EOF
-RUN
-
-NAME=flag in cmt with manual flag (mov)
-FILE=bins/pe/ConsoleApplication1.exe
-CMDS=<<EOF
+?e --
 f- @ 0x402000
 f ptr_GetLastError 0 @ 0x402000
 e asm.cmt.right=true
@@ -793,6 +773,20 @@ e asm.cmt.right=false
 pd 1 @ 0x004010fa
 EOF
 EXPECT=<<EOF
+            0x004010f0      68b8214000     push str.Number_of_CPU__d_n ; 0x4021b8 ; "Number of CPU %d\n"
+            ; 0x4021b8
+            ; "Number of CPU %d\n"
+            0x004010f0      68b8214000     push str.Number_of_CPU__d_n
+--
+            0x004010f0      68b8214000     push num_cpu                ; 0x4021b8 ; "Number of CPU %d\n"
+            ; 0x4021b8
+            ; "Number of CPU %d\n"
+            0x004010f0      68b8214000     push num_cpu
+--
+            0x004010fa      8b3500204000   mov esi, dword [sym.imp.KERNEL32.dll_GetLastError] ; [0x402000:4]=0x29f4 reloc.KERNEL32.dll_GetLastError
+            ; [0x402000:4]=0x29f4 reloc.KERNEL32.dll_GetLastError
+            0x004010fa      8b3500204000   mov esi, dword [sym.imp.KERNEL32.dll_GetLastError]
+--
             0x004010fa      8b3500204000   mov esi, dword [ptr_GetLastError] ; [0x402000:4]=0x29f4 reloc.KERNEL32.dll_GetLastError
             ; [0x402000:4]=0x29f4 reloc.KERNEL32.dll_GetLastError
             0x004010fa      8b3500204000   mov esi, dword [ptr_GetLastError]
@@ -816,42 +810,34 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=ANSI and wide string flag cmts
-FILE=bins/pe/testapp-msvc64.exe
-CMDS=<<EOF
-e str.escbslash=false
-e asm.cmt.right=true
-pd 1 @ 0x140001004
-pd 1 @ 0x140001010
-pd 1 @ 0x14000101c
-e asm.cmt.right=false
-pd 1 @ 0x140001004
-pd 1 @ 0x140001010
-pd 1 @ 0x14000101c
-EOF
-EXPECT=<<EOF
-            0x140001004      488d05f54f..   lea rax, str._tANSIesc:_e_33m_r_n ; section..data
-                                                                       ; 0x140016000 ; "\tANSI\\esc: \e[33m\r\n"
-            0x140001010      488d050150..   lea rax, str._twideesc:_e_0m ; 0x140016018 ; "\twide\\esc: \e[0m"
-            0x14000101c      488d051d50..   lea rax, str._wide__in_Arabic: ; 0x140016040 ; ""wide" in Arabic:"
-            ; section..data
-            ; 0x140016000
-            ; "\tANSI\\esc: \e[33m\r\n"
-            0x140001004      488d05f54f..   lea rax, str._tANSIesc:_e_33m_r_n
-            ; 0x140016018
-            ; "\twide\\esc: \e[0m"
-            0x140001010      488d050150..   lea rax, str._twideesc:_e_0m
-            ; 0x140016040
-            ; ""wide" in Arabic:"
-            0x14000101c      488d051d50..   lea rax, str._wide__in_Arabic:
-EOF
-RUN
-
+# merged: bin.str.enc latin1; bin.str.enc guess utf16le
 NAME=no ffffff test for issue #7755
 FILE=bins/pe/testapp-msvc64.exe
-CMDS=pd 1 @ 0x140001040
+CMDS=<<EOF
+pd 1 @ 0x140001040
+?e --
+e asm.sub.names=false
+e asm.noisy=false
+e bin.str.enc=latin1
+pd 1 @ 0x140001058
+e bin.str.enc=utf8
+pd 1 @ 0x140001058
+?e --
+e asm.sub.names=false
+e asm.noisy=false
+e bin.str.enc=guess
+pd 1 @ 0x14000104c
+e bin.str.enc=utf16le
+pd 1 @ 0x14000104c
+EOF
 EXPECT=<<EOF
             0x140001040      488d054150..   lea rax, [0x140016088]     ; u"r2 \u1308\u23f4\u23f4"
+--
+            0x140001058      488d054150..   lea rax, [0x1400160a0]     ; "latin1 gate: \xce\xbb\xab\xce"
+            0x140001058      488d054150..   lea rax, [0x1400160a0]     ; "latin1 gate: \u03bb\xab\xce"
+--
+            0x14000104c      488d054550..   lea rax, [0x140016098]     ; "@"
+            0x14000104c      488d054550..   lea rax, [0x140016098]     ; u"@\ufffd\ud801"
 EOF
 RUN
 
@@ -944,22 +930,6 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=bin.str.enc latin1
-FILE=bins/pe/testapp-msvc64.exe
-CMDS=<<EOF
-e asm.sub.names=false
-e asm.noisy=false
-e bin.str.enc=latin1
-pd 1 @ 0x140001058
-e bin.str.enc=utf8
-pd 1 @ 0x140001058
-EOF
-EXPECT=<<EOF
-            0x140001058      488d054150..   lea rax, [0x1400160a0]     ; "latin1 gate: \xce\xbb\xab\xce"
-            0x140001058      488d054150..   lea rax, [0x1400160a0]     ; "latin1 gate: \u03bb\xab\xce"
-EOF
-RUN
-
 NAME=bin.str.enc utf16le
 FILE=bins/elf/strenc
 CMDS=<<EOF
@@ -1019,22 +989,6 @@ EXPECT=<<EOF
             0x004016f7      mov edi, str.Mountain_range_with_embedded_quad_zeros:_AAA_n ; "Mountain range with embedded quad zeros: 𐌀A𐌀A𐌀A\n"
             0x00401701      mov edi, 0x402730                          ; '0\'@' ; "e%"
             0x00401701      mov edi, 0x402730                          ; '0\'@' ; U"\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u256b\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u256b\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u256b\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u256b\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u256b\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u256b\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u256b\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u256b\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u256b\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u256b\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u256b\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u2565\u256b\u2565\u2565\u2565\u2565\u2565\u2565\u2565"
-EOF
-RUN
-
-NAME=bin.str.enc guess utf16le
-FILE=bins/pe/testapp-msvc64.exe
-CMDS=<<EOF
-e asm.sub.names=false
-e asm.noisy=false
-e bin.str.enc=guess
-pd 1 @ 0x14000104c
-e bin.str.enc=utf16le
-pd 1 @ 0x14000104c
-EOF
-EXPECT=<<EOF
-            0x14000104c      488d054550..   lea rax, [0x140016098]     ; "@"
-            0x14000104c      488d054550..   lea rax, [0x140016098]     ; u"@\ufffd\ud801"
 EOF
 RUN
 
@@ -1125,10 +1079,10 @@ pd 1 @ 0x140001010
 EOF
 EXPECT=<<EOF
             0x140001010      488d050150..   lea rax, [0x140016018]     ; "\twide\\esc: \e[0m"
-            0x140001028      488d054150..   lea rax, [0x140016070]     ; str._fFormfeed_at_start
+            0x140001028      488d054150..   lea rax, [0x140016070]     ; "\fFormfeed at start"
             ; "\twide\\esc: \e[0m"
             0x140001010      488d050150..   lea rax, [0x140016018]
-            ; str._fFormfeed_at_start
+            ; "\fFormfeed at start"
             0x140001028      488d054150..   lea rax, [0x140016070]
             0x140001010      488d050150..   lea rax, [0x140016018]     ; "\twide\\esc: \e[0m"
             ; "\twide\\esc: \e[0m"
@@ -1378,14 +1332,6 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=pdJ str in opcode
-FILE=bins/java/Hello.class
-CMDS=pdJ 1 @ 0x000002ae
-EXPECT=<<EOF
-[{"addr":686,"text":"            0x000002ae      120b           ldc \"World\""}]
-EOF
-RUN
-
 NAME=pdJ asm.cmt.right=0 + html
 FILE=bins/elf/crackme0x05
 CMDS=<<EOF
@@ -1469,6 +1415,54 @@ EOF
 EXPECT=<<EOF
 [{"addr":0,"text":"            ; XREFS: CODE 0x00000001  "},{"addr":0,"text":"            0x00000000      0000           add byte [rax], al"}]
 [{"addr":0,"text":"            ; XREFS(1)"},{"addr":0,"text":"            0x00000000      0000           add byte [rax], al"}]
+EOF
+RUN
+
+NAME=pd preserves read and write xrefs from separate functions (24274)
+FILE=malloc://8192
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+omv 1 0x201000
+wx 30c0e806000000e809000000c38a042581212000c388042581212000c3 @ 0x201160
+af @ 0x201160
+axt @ 0x202181
+pd 1 @ 0x202181~XREF
+aar 64 @ 0x201160
+pd 1 @ 0x202181~XREF
+aae 29 @ 0x201160
+pd 1 @ 0x202181~XREF
+EOF
+EXPECT=<<EOF
+fcn.0020116d 0x20116d [DATA:r--] mov al, byte [0x202181]
+fcn.00201175 0x201175 [DATA:-w-] mov byte [0x202181], al
+            ; DATA XREF from fcn.0020116d @ 0x20116d(r)
+            ; DATA XREF from fcn.00201175 @ 0x201175(w)
+            ; DATA XREF from fcn.0020116d @ 0x20116d(r)
+            ; DATA XREF from fcn.00201175 @ 0x201175(w)
+            ; DATA XREF from fcn.0020116d @ 0x20116d(r)
+            ; DATA XREF from fcn.00201175 @ 0x201175(w)
+EOF
+RUN
+
+NAME=pd preserves mixed access xref groups and zero flag offsets
+FILE=malloc://8192
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+omv 1 0x201000
+wx 8a04258121200088042581212000c3880425812120008a042581212000c3 @ 0x201160
+f read_write @ 0x201160
+f write_read @ 0x20116f
+aar 64 @ 0x201160
+pd 1 @ 0x202181~XREF
+af @ 0x201160
+af @ 0x20116f
+pd 1 @ 0x202181~XREF
+EOF
+EXPECT=<<EOF
+            ; DATA XREFS from read_write @ +0x0(r), +0x7(w)
+            ; DATA XREFS from write_read @ +0x0(w), +0x7(r)
+            ; DATA XREFS from read_write @ 0x201160(r), 0x201167(w)
+            ; DATA XREFS from write_read @ 0x20116f(w), 0x201176(r)
 EOF
 RUN
 
@@ -1839,39 +1833,28 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: ahb should not be deleted with @b (#9751); ahb should not override @b
 NAME=@b and @addr should coexist
 FILE=bins/firmware/armthumb.bin
 ARGS=-aarm -b32
-CMDS=pd 1 @b:32 @0xc
-EXPECT=<<EOF
-            0x0000000c      01207047       ldrbmi r2, [r0, -r1]!
-EOF
-RUN
-
-NAME=ahb should not be deleted with @b (#9751)
-FILE=bins/firmware/armthumb.bin
-ARGS=-aarm -b32
 CMDS=<<EOF
+pd 1 @b:32 @0xc
+?e --
 ahb 16 @0xc
 ah*
 pd 1 @b:32 @0xc
 ah*
-EOF
-EXPECT=<<EOF
-'@0xc'ahb 16
-            0x0000000c      01207047       ldrbmi r2, [r0, -r1]!
-'@0xc'ahb 16
-EOF
-RUN
-
-NAME=ahb should not override @b
-FILE=bins/firmware/armthumb.bin
-ARGS=-aarm -b32
-CMDS=<<EOF
+?e --
 ahb 16 @0xc
 pd 5 @b:32
 EOF
 EXPECT=<<EOF
+            0x0000000c      01207047       ldrbmi r2, [r0, -r1]!
+--
+'@0xc'ahb 16
+            0x0000000c      01207047       ldrbmi r2, [r0, -r1]!
+'@0xc'ahb 16
+--
             0x00000000      0000a0e1       mov r0, r0
             0x00000004      010000eb       bl 0x10
         @-> 0x00000008      feffffea       b 8
@@ -2001,7 +1984,7 @@ EOF
 EXPECT=<<EOF
 |           0x0001045c      STR R0, [var_8h]
 |           0x00010460      STR R1, [var_ch]
-|           0x00010464      LDR R0, [envp]
+|           0x00010464      LDR R0, [arg_8h]
 |           0x00010468      LDR R1, [arg_ch]
 
 |           0x0001045c      str r0, [fp, -8]
@@ -2011,12 +1994,12 @@ EXPECT=<<EOF
 
 |           0x0001045c      [fp - var_8h] = r0
 |           0x00010460      [fp - var_ch] = r1
-|           0x00010464      r0 = [fp + envp]
+|           0x00010464      r0 = [fp + arg_8h]
 |           0x00010468      r1 = [fp + arg_ch]
 
 |           0x0001045c      [var_8h] = r0
 |           0x00010460      [local2] = r1
-|           0x00010464      r0 = [envp]
+|           0x00010464      r0 = [arg1]
 |           0x00010468      r1 = [arg_ch]
 EOF
 RUN
@@ -2161,7 +2144,7 @@ EXPECT=<<EOF
 | `- args(rdx)
 |           0x00005ae0      f30f1efa       endbr64
 |           0x00005ae4      31ed           xor ebp, ebp
-|           0x00005ae6      4989d1         mov r9, rdx                 ; arg3
+|           0x00005ae6      4989d1         mov r9, rdx                 ; arg1
 |           0x00005ae9      5e             pop rsi
 |           0x00005aea      4889e2         mov rdx, rsp
 |           0x00005aed      4883e4f0       and rsp, 0xfffffffffffffff0
@@ -2379,6 +2362,296 @@ EXPECT=<<EOF2
 EOF2
 RUN
 
+NAME=pdf emu resolves stack-located format strings and stack scalar args
+FILE=bins/elf/ioli/crackme0x01
+CMDS=<<EOF2
+aaa
+e asm.emu=1
+e emu.write=1
+aei
+aeim
+pdf @ main~int scanf("
+pdf @ main~int printf("IOLI
+EOF2
+EXPECT=<<EOF2
+|                                                                      ; int scanf("%d", 0x177ff8)
+|                                                                      ; int printf("IOLI Crackme Level 0x01\n")
+EOF2
+RUN
+
+NAME=pdf emu keeps unresolved stack args conservative without an emu stack
+FILE=bins/elf/ioli/crackme0x01
+CMDS=<<EOF2
+aaa
+e asm.emu=1
+pdf @ main~int scanf(-
+EOF2
+EXPECT=<<EOF2
+|                                                                      ; int scanf(-1, -1)
+EOF2
+RUN
+
+NAME=pd emu skips ms x64 shadow space and uses value width for stack varargs
+FILE=malloc://0x1000
+ARGS=-a x86 -b 64
+CMDS=<<EOF2
+e asm.emu=true
+wx b900010000 @ 0
+wx e8f6020000 @ 5
+w %d %d %d %d %d @ 0x100
+f printf @ 0x300
+tk func.printf.cc=ms
+aei
+aeim
+aer rsp=0x177f00
+wX deadbeef @ 0x177f00!32
+wx 0500000044434241 @ 0x177f20
+wx 7700000048474645 @ 0x177f28
+pd 2 @ 0~printf("
+EOF2
+EXPECT=<<EOF2
+                                                                       ; int printf("%d %d %d %d %d", 0, 0, 0, 5, 0x77)
+EOF2
+RUN
+
+NAME=pd emu does not read a null string pointer
+FILE=malloc://0x200
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+e asm.emu=true
+wx 7f454c46 @ 0
+wx b880010000 @ 0x100
+wx b9e0010000 @ 0x105
+wx ba40010000 @ 0x10a
+wx be60010000 @ 0x10f
+wx 00000000000000000020000000000000 @ 0x140
+wx 000000000000000000000000000000000000000000000001 @ 0x160
+w hello world @ 0x1c0
+wx c001000000000000 @ 0x1e0
+pd 4 @ 0x100
+EOF
+EXPECT=<<EOF
+            0x00000100      b880010000     mov eax, 0x180              ; rax=0x180
+            0x00000105      b9e0010000     mov ecx, 0x1e0              ; rcx=0x1e0 (pstr 0x000001c0) "hello world"
+            0x0000010a      ba40010000     mov edx, 0x140              ; rdx=0x140
+            0x0000010f      be60010000     mov esi, 0x160              ; rsi=0x160
+EOF
+RUN
+
+NAME=pd emu reads an applied .got.r2 slot as the slot
+FILE=bins/elf/ls
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+e asm.emu=true
+aeim
+pd 1 @ 0x5b08
+EOF
+EXPECT=<<EOF
+            0x00005b08      ff150ac30100   call qword [reloc.__libc_start_main] ; [0x21e18:8]=0x23700 rsym.__libc_start_main ; rsp=0x177ff8 ; [0x00177ff8:8] = 0x5b0e ; rip=0x23700 rsym.__libc_start_main
+                                                                       ; int __libc_start_main(0, 0, 0, 0, 0, 0, 0)
+EOF
+RUN
+
+NAME=pd emu right-justifies sub-word stack varargs on big-endian
+FILE=malloc://0x1000
+ARGS=-a ppc -b 64 -e cfg.bigendian=true
+CMDS=<<EOF2
+e asm.emu=true
+wx 38600100 @ 0
+wx 480002fd @ 4
+w %d %d %d %d %d %d %d %d @ 0x100
+f printf @ 0x300
+aei
+aeim
+aer r1=0x177f00
+wx 4142434400000009 @ 0x177f70
+pd 2 @ 0~printf("
+EOF2
+EXPECT=<<EOF2
+                                                                       ; int printf("%d %d %d %d %d %d %d %d", 0, 0, 0, 0, 0, 0, 0, 9)
+EOF2
+RUN
+
+NAME=pd emu keeps stack args conservative when the slot is not fully readable
+FILE=malloc://0x1000
+ARGS=-a x86 -b 32
+CMDS=<<EOF2
+e asm.emu=true
+wx bcfa0f0000 @ 0
+wx e8f6020000 @ 5
+w %d @ 0x100
+wx 00010000 @ 0xffa
+f printf @ 0x300
+aei
+pd 2 @ 0~printf("
+EOF2
+EXPECT=<<EOF2
+                                                                       ; int printf("%d", -1)
+EOF2
+RUN
+
+NAME=pd emu maps reverse-stack cc args to their pushed slots
+FILE=malloc://0x1000
+ARGS=-a x86 -b 32
+CMDS=<<EOF2
+e asm.emu=true
+wx bc00080000 @ 0
+wx e8f6020000 @ 5
+f padd @ 0x300
+"td int padd(char *a, char *b);"
+tk func.padd.cc=pascal
+aei
+wx 00090000 @ 0x800
+wx 10090000 @ 0x804
+w second @ 0x900
+w first @ 0x910
+pd 2 @ 0~padd(
+EOF2
+EXPECT=<<EOF2
+                                                                       ; int padd("first", "second")
+EOF2
+RUN
+
+NAME=pd emu reads wide varargs across two 32-bit stack slots
+FILE=malloc://0x1000
+ARGS=-a x86 -b 32
+CMDS=<<EOF2
+e asm.emu=true
+wx bc00080000 @ 0
+wx e8f6020000 @ 5
+w %lld %d @ 0x100
+wx 00010000 @ 0x800
+wx 8877665544332211 @ 0x804
+wx 2a000000 @ 0x80c
+f printf @ 0x300
+aei
+pd 2 @ 0~printf("
+EOF2
+EXPECT=<<EOF2
+                                                                       ; int printf("%lld %d", 0x1122334455667788, 42)
+EOF2
+RUN
+
+NAME=pd emu sign-extends stack args by type signedness
+FILE=malloc://0x1000
+ARGS=-a x86 -b 32
+CMDS=<<EOF2
+e asm.emu=true
+wx bc00080000 @ 0
+wx e8f6020000 @ 5
+f myfn @ 0x300
+"td typedef int myint_t;"
+"td int myfn(long unsigned int a, ssize_t b, volatile myint_t c);"
+aei
+wX ff @ 0x800!12
+pd 2 @ 0~myfn(
+EOF2
+EXPECT=<<EOF2
+                                                                       ; int myfn(0xffffffff, -1, -1)
+EOF2
+RUN
+
+NAME=pd emu sizes thumb pointers and vararg slots at 32 bits
+FILE=malloc://0x20000
+ARGS=-a arm -b 16
+CMDS=<<EOF2
+e asm.emu=true
+wx 00f07ef9 @ 0
+w %d %d @ 0x10000
+f printf @ 0x300
+aei
+aer r0=0x10000
+aer r1=7
+aer r2=9
+pd 1 @ 0~printf("
+EOF2
+EXPECT=<<EOF2
+                                                                       ; int printf("%d %d", 7, 9)
+EOF2
+RUN
+
+NAME=pd emu assembles arm32 doubleword varargs from an aligned register pair
+FILE=malloc://0x20000
+ARGS=-a arm -b 32
+CMDS=<<EOF2
+e asm.emu=true
+wx be0000eb @ 0
+w %lld %d @ 0x10000
+f printf @ 0x300
+aei
+aeim
+aer r0=0x10000
+aer r1=0x55555555
+aer r2=0x44332211
+aer r3=0x88776655
+aer sp=0x177f00
+wx 2a000000 @ 0x177f00
+pd 1 @ 0~printf("
+EOF2
+EXPECT=<<EOF2
+                                                                       ; int printf("%lld %d", -8613303245920329199, 42)
+EOF2
+RUN
+
+NAME=pd emu resolves fixed args after a wide stack parameter
+FILE=malloc://0x1000
+ARGS=-a x86 -b 32
+CMDS=<<EOF2
+e asm.emu=true
+wx bc00080000 @ 0
+wx e8f6020000 @ 5
+f wfn @ 0x300
+"td int wfn(long long x, int y);"
+aei
+wx 8877665544332211 @ 0x800
+wx 2a000000 @ 0x808
+pd 2 @ 0~wfn(
+EOF2
+EXPECT=<<EOF2
+                                                                       ; int wfn(0x1122334455667788, 42)
+EOF2
+RUN
+
+NAME=pd emu reads a wide reverse-stack parameter from its lowest slot
+FILE=malloc://0x1000
+ARGS=-a x86 -b 32
+CMDS=<<EOF2
+e asm.emu=true
+wx bc00080000 @ 0
+wx e8f6020000 @ 5
+f wfn @ 0x300
+"td int wfn(long long x, int y);"
+tk func.wfn.cc=pascal
+aei
+wx 2a000000 @ 0x800
+wx 8877665544332211 @ 0x804
+pd 2 @ 0~wfn(
+EOF2
+EXPECT=<<EOF2
+                                                                       ; int wfn(0x1122334455667788, 42)
+EOF2
+RUN
+
+NAME=pd emu sizes msvc long double varargs as one slot
+FILE=malloc://0x1000
+ARGS=-a x86 -b 64 -e asm.os=windows
+CMDS=<<EOF2
+e asm.emu=true
+wx b900010000 @ 0
+wx e8f6020000 @ 5
+w %Lf %d @ 0x100
+f printf @ 0x300
+tk func.printf.cc=ms
+aei
+aer rdx=0x3ff0000000000000
+aer r8=0x2a
+pd 2 @ 0~printf("
+EOF2
+EXPECT=<<EOF2
+                                                                       ; int printf("%Lf %d", 0x3ff0000000000000, 42)
+EOF2
+RUN
+
 NAME=pdp respects pointer width
 FILE=malloc://64
 CMDS=<<EOF
@@ -2404,5 +2677,201 @@ full64
 [0x00000000] 0x00000020
 full32
 [0x00000000] 0x00000020
+EOF
+RUN
+
+NAME=disassembly signature shows inline and noreturn attributes
+FILE=malloc://256
+ARGS=-a arm -b 64
+CMDS=<<EOF
+e asm.lines.fcn=false
+wx c0035fd6 @ 0x10
+af+ 0x10 fcn.attr
+afb+ 0x10 0x10 4
+s 0x10
+afia+ inline
+pdf~fcn.attr
+afia+ noreturn
+pdf~fcn.attr
+afia- inline
+pdf~fcn.attr
+afia- noreturn
+pdf~fcn.attr
+EOF
+EXPECT=<<EOF
+4: fcn.attr (); // inline
+4: fcn.attr (); // noreturn inline
+4: fcn.attr (); // noreturn
+4: fcn.attr ();
+EOF
+RUN
+
+NAME=pd strips control codes from flag real names
+FILE=malloc://16
+CMDS=<<EOF
+f foo=0
+fN foo `?e a\xc2\x9b2Jb\x07c\x1b`
+e asm.flags.real=true
+pd 1~foo,a2
+EOF
+EXPECT=<<EOF
+            ;-- a2Jbc:
+EOF
+RUN
+
+NAME=pd V850 excludes register flags from jump targets
+FILE=malloc://8192
+ARGS=-a v850 -b 32
+CMDS=<<EOF
+e asm.addr=false
+e asm.bytes=false
+e asm.lines=false
+e asm.comments=false
+e asm.flags=false
+e asm.marks=false
+wx b2fd @ 0x100a
+ar pc=0x1000
+.ar*
+pd 1 @ 0x100a
+fs+symbols
+f sym.target 1 0x1000
+fs-
+pd 1 @ 0x100a
+EOF
+EXPECT=<<EOF
+be 0x1000
+be sym.target
+EOF
+RUN
+
+NAME=pd x86-64 excludes register flags from jump targets
+FILE=malloc://8192
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+e asm.addr=false
+e asm.bytes=false
+e asm.lines=false
+e asm.comments=false
+e asm.flags=false
+e asm.marks=false
+wx ebf4 @ 0x100a
+ar rip=0x1000
+.ar*
+pd 1 @ 0x100a
+fs+symbols
+f sym.target 1 0x1000
+fs-
+pd 1 @ 0x100a
+EOF
+EXPECT=<<EOF
+jmp 0x1000
+jmp sym.target
+EOF
+RUN
+
+NAME=pd ARM32 excludes register flags from jump targets
+FILE=malloc://8192
+ARGS=-a arm -b 32
+CMDS=<<EOF
+e asm.addr=false
+e asm.bytes=false
+e asm.lines=false
+e asm.comments=false
+e asm.flags=false
+e asm.marks=false
+wx fcffffea @ 0x1008
+ar pc=0x1000
+.ar*
+pd 1 @ 0x1008
+fs+symbols
+f sym.target 1 0x1000
+fs-
+pd 1 @ 0x1008
+EOF
+EXPECT=<<EOF
+b 0x1000
+b sym.target
+EOF
+RUN
+
+NAME=pd ARM64 excludes register flags from jump targets
+FILE=malloc://8192
+ARGS=-a arm -b 64
+CMDS=<<EOF
+e asm.addr=false
+e asm.bytes=false
+e asm.lines=false
+e asm.comments=false
+e asm.flags=false
+e asm.marks=false
+wx feffff17 @ 0x1008
+ar pc=0x1000
+.ar*
+pd 1 @ 0x1008
+fs+symbols
+f sym.target 1 0x1000
+fs-
+pd 1 @ 0x1008
+EOF
+EXPECT=<<EOF
+b 0x1000
+b sym.target
+EOF
+RUN
+
+NAME=pd RISC-V excludes register flags from jump targets
+FILE=malloc://8192
+ARGS=-a riscv -b 64
+CMDS=<<EOF
+e asm.addr=false
+e asm.bytes=false
+e asm.lines=false
+e asm.comments=false
+e asm.flags=false
+e asm.marks=false
+wx 6ff09fff @ 0x1008
+ar pc=0x1000
+.ar*
+pd 1 @ 0x1008
+fs+symbols
+f sym.target 1 0x1000
+fs-
+pd 1 @ 0x1008
+EOF
+EXPECT=<<EOF
+j 0x1000
+j sym.target
+EOF
+RUN
+
+NAME=pd excludes dotted register flags from immediates
+FILE=malloc://8192
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+e asm.addr=false
+e asm.bytes=false
+e asm.lines=false
+e asm.comments=false
+e asm.flags=false
+e asm.marks=false
+wx b800100000
+fs+sections
+f section.test 1 0x1000
+fs-
+fs+registers
+f reg.pc 8 0x1000
+fs-
+pd 1
+f-section.test
+pd 1
+fs+custom
+f data.target 1 0x1000
+fs-
+pd 1
+EOF
+EXPECT=<<EOF
+mov eax, 0x1000
+mov eax, 0x1000
+mov eax, data.target
 EOF
 RUN

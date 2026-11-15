@@ -2,6 +2,9 @@
 
 #include "lua.h"
 
+// luac can not nest functions deeper than its LUAI_MAXCCALLS parser limit
+#define LUA_MAX_PROTO_DEPTH 200
+
 void lua_header_free(RLuaHeader *lhead) {
 	if (lhead) {
 		r_list_free (lhead->functionList);
@@ -11,6 +14,8 @@ void lua_header_free(RLuaHeader *lhead) {
 }
 
 static void lua_func_free(void *f) {
+	LuaFunction *func = f;
+	free (func->name_ptr);
 	free (f);
 }
 
@@ -29,23 +34,29 @@ static ut64 parseProtos(RLuaHeader *lh, const ut8 *data, ut64 offset, const ut64
 	if (!has_bytes (size, offset, lh->intSize)) {
 		return 0;
 	}
+	if (lh->depth >= LUA_MAX_PROTO_DEPTH) {
+		R_LOG_WARN ("Function prototypes nested deeper than %d levels", LUA_MAX_PROTO_DEPTH);
+		return 0;
+	}
 	ut64 length = parseInt (data + offset);
 	offset += lh->intSize;
 	R_LOG_DEBUG ("Function has %" PFMT64x " Prototypes", length);
 
 	int i;
+	lh->depth++;
 	for (i = 0; i < length; i++) {
 		offset = lua53parseFunction (lh, data, offset, size, func, parseStruct);
 		if (offset == 0) {
-			return 0;
+			break;
 		}
 	}
+	lh->depth--;
 	return offset;
 }
 
 static int storeLuaFunction(RLuaHeader *lh, LuaFunction *function) {
 	if (!lh->functionList) {
-		lh->functionList = r_list_new ();
+		lh->functionList = r_list_newf ((RListFree)lua_func_free);
 		if (!lh->functionList) {
 			return 0;
 		}
@@ -297,7 +308,7 @@ static ut64 add_symbol(RLuaHeader *lh, RBuffer *buf, char *name, ut64 start, con
 		sym->name = r_bin_name_new (name);
 		if (sym->name) {
 			sym->vaddr = sym->paddr = start;
-			sym->size = end - start;
+			sym->attr.size = end - start;
 			sym->type = type;
 			return end;
 		}
@@ -329,7 +340,7 @@ bool check_header(RBuffer *b) {
 	{ \
 		lh->x = r_buf_read8 (buf); \
 		if (!is_valid_num_size (lh->x)) { \
-			R_LOG_WARN ("Invalid size 0x%x for " #x " at offset: 0x%lx", lh->x, where); \
+			R_LOG_WARN ("Invalid size 0x%x for " #x " at offset: 0x%" PFMT64x, lh->x, where); \
 			goto bad_header_ret; \
 		} \
 		where = add_symbol (lh, buf, symname, where, "NUM"); \
@@ -340,7 +351,7 @@ RLuaHeader *r_lua_load_header(RBuffer *buf) {
 	ut64 start = r_buf_tell (buf);
 	RLuaHeader *lh = lua_header_new (); // TODO use this when removing global
 	if (!lh || !check_header (buf)) {
-		R_LOG_DEBUG ("Bad lua magic at offset 0x" PFMT64x, start);
+		R_LOG_DEBUG ("Bad lua magic at offset 0x%" PFMT64x, start);
 		goto bad_header_ret;
 	}
 	ut64 where = add_symbol (lh, buf, "lua-header", start, "NOTYPE");
@@ -488,10 +499,10 @@ ut64 lua53parseFunction(RLuaHeader *lh, const ut8 *data, ut64 offset, const ut64
 		parseStruct->onFunction (lh, function, parseStruct);
 	}
 	if (!storeLuaFunction (lh, function)) {
-		free (function);
+		lua_func_free (function);
 	}
 	return offset;
 beach:
-	free (function);
+	lua_func_free (function);
 	return 0;
 }

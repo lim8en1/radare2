@@ -30,80 +30,6 @@ static bool check(RBinFile *bf, RBuffer *b) {
 	return false;
 }
 
-/* inspired in http://www.phreedom.org/solar/code/tinype/tiny.97/tiny.asm */
-static RBuffer* create(RBin* bin, const ut8 *code, int codelen, const ut8 *data, int datalen, RBinArchOptions *opt) {
-	ut32 hdrsize, p_start, p_opthdr, p_sections, p_lsrlc, n;
-	ut32 baddr = 0x400000;
-	RBuffer *buf = r_buf_new ();
-
-#define B(x,y) r_buf_append_bytes(buf,(const ut8*)(x),y)
-#define H(x) r_buf_append_ut16(buf,x)
-#define D(x) r_buf_append_ut32(buf,x)
-#define Z(x) r_buf_append_nbytes(buf,x)
-#define W(x,y,z) r_buf_write_at(buf,x,(const ut8*)(y),z)
-#define WZ(x,y) p_tmp=r_buf_size (buf);Z(x);W(p_tmp,y,strlen(y))
-
-	B ("MZ\x00\x00", 4); // MZ Header
-	B ("PE\x00\x00", 4); // PE Signature
-	H (0x14c); // Machine
-	H (1); // Number of sections
-	D (0); // Timestamp (Unused)
-	D (0); // PointerToSymbolTable (Unused)
-	D (0); // NumberOfSymbols (Unused)
-	p_lsrlc = r_buf_size (buf);
-	H (-1); // SizeOfOptionalHeader
-	H (0x103); // Characteristics
-
-	/* Optional Header */
-	p_opthdr = r_buf_size (buf);
-	H (0x10b); // Magic
-	B ("\x08\x00", 2); // (Major/Minor)LinkerVersion (Unused)
-
-	p_sections = r_buf_size (buf);
-	n = p_sections - p_opthdr;
-	W (p_lsrlc, &n, 2); // Fix SizeOfOptionalHeader
-
-	/* Sections */
-	p_start = 0x7c; //HACK: Headersize
-	hdrsize = 0x7c;
-
-	D (R_ROUND (codelen, 4)); // SizeOfCode (Unused)
-	D (0); // SizeOfInitializedData (Unused)
-	D (codelen); // codesize
-	D (p_start);
-	D (codelen);
-	D (p_start);
-	D (baddr); // ImageBase
-	D (4); // SectionAlignment
-	D (4); // FileAlignment
-	H (4); // MajorOperatingSystemVersion (Unused)
-	H (0); // MinorOperatingSystemVersion (Unused)
-	H (0); // MajorImageVersion (Unused)
-	H (0); // MinorImageVersion (Unused)
-	H (4); // MajorSubsystemVersion
-	H (0); // MinorSubsystemVersion (Unused)
-	D (0); // Win32VersionValue (Unused)
-	D ((R_ROUND (hdrsize, 4)) + (R_ROUND (codelen, 4))); // SizeOfImage
-	D (R_ROUND (hdrsize, 4)); // SizeOfHeaders
-	D (0); // CheckSum (Unused)
-	H (2); // Subsystem (Win32 GUI)
-	H (0x400); // DllCharacteristics (Unused)
-	D (0x100000); // SizeOfStackReserve (Unused)
-	D (0x1000); // SizeOfStackCommit
-	D (0x100000); // SizeOfHeapReserve
-	D (0x1000); // SizeOfHeapCommit (Unused)
-	D (0); // LoaderFlags (Unused)
-	D (0); // NumberOfRvaAndSizes (Unused)
-	B (code, codelen);
-
-	if (data && datalen > 0) {
-		//ut32 data_section = buf->length;
-		R_LOG_WARN ("DATA section not support for PE yet");
-		B (data, datalen);
-	}
-	return buf;
-}
-
 static char *signature(RBinFile *bf, bool json) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
 	RBinPEObj *pe = PE_(get)(bf);
@@ -409,13 +335,17 @@ static char *header(RBinFile *bf, int mode) {
 		p ("Metadata Header:\n");
 		p ("  Signature: 0x%08"PFMT64x"\n", mh->Signature);
 		p ("  Version: %d.%d\n", mh->MajorVersion, mh->MinorVersion);
-		p ("  VersionString: %s\n", mh->VersionString);
+		char *version = r_str_escape_utf8 (mh->VersionString, true, false);
+		p ("  VersionString: %s\n", r_str_get (version));
+		free (version);
 		p ("  Flags: 0x%x\n", mh->Flags);
 		p ("  Streams: %d\n", mh->NumberOfStreams);
 		if (pe->streams) {
 			for (i = 0; i < mh->NumberOfStreams; i++) {
 				PE_(image_metadata_stream) * stream = pe->streams[i];
-				p ("  Stream %d: %s\n", i, stream->Name);
+				char *name = r_str_escape_utf8 (stream->Name, true, false);
+				p ("  Stream %d: %s\n", i, r_str_get (name));
+				free (name);
 				p ("    offset: 0x%08"PFMT64x" size: 0x%x\n", (ut64)stream->Offset, stream->Size);
 			}
 		}
@@ -448,6 +378,7 @@ RBinPlugin r_bin_plugin_pe = {
 	},
 	.get_sdb = &get_sdb,
 	.get_name = &getname,
+	.get_offset = &getoffset,
 	.get_cc = &get_cc,
 	.load = &load,
 	.destroy = &destroy,
@@ -465,8 +396,10 @@ RBinPlugin r_bin_plugin_pe = {
 	.fields = &fields,
 	.classes = &classes,
 	.types = &types,
+	.strings = &strings,
 	.libs = &libs,
 	.relocs = relocs,
+	.trycatch = &pe_trycatch,
 	.minstrlen = 4,
 	.create = &create,
 	.get_vaddr = &get_vaddr,

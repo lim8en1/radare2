@@ -12,7 +12,7 @@ R_API ut64 r_bin_wr_scn_resize(RBin *bin, const char *name, ut64 size) {
 	if (scn_resize) {
 		return scn_resize (bf, name, size);
 	}
-	return 0;
+	return UT64_MAX;
 }
 
 R_API bool r_bin_wr_scn_perms(RBin *bin, const char *name, int perms) {
@@ -67,7 +67,27 @@ R_API bool r_bin_wr_entry(RBin *bin, ut64 addr) {
 R_API bool r_bin_wr_addlib(RBin *bin, const char *lib) {
 	R_RETURN_VAL_IF_FAIL (bin && lib, false);
 	RBinFile *bf = r_bin_cur (bin);
+	if (bf && !r_list_empty (bf->xtr_data)) {
+		R_LOG_ERROR ("Extract the binary before adding a library");
+		return false;
+	}
 	RBinPlugin *plugin = r_bin_file_cur_plugin (bf);
 	RBinWriteAddLib addlib = R_UNWRAP3 (plugin, write, addlib);
 	return addlib? addlib (bin->cur, lib): false;
+}
+
+R_API bool r_bin_wr_lib_weak(RBin *bin, const char *lib, bool weak) {
+	R_RETURN_VAL_IF_FAIL (bin && lib, false);
+	RBinFile *bf = r_bin_cur (bin);
+	RBinPlugin *plugin = r_bin_file_cur_plugin (bf);
+	RBinWriteLibWeak lib_weak = R_UNWRAP3 (plugin, write, lib_weak);
+	return lib_weak? lib_weak (bf, lib, weak): false;
+}
+
+R_API bool r_bin_wr_symbol_weak(RBin *bin, const char *symbol, bool weak) {
+	R_RETURN_VAL_IF_FAIL (bin && symbol, false);
+	RBinFile *bf = r_bin_cur (bin);
+	RBinPlugin *plugin = r_bin_file_cur_plugin (bf);
+	RBinWriteSymbolWeak symbol_weak = R_UNWRAP3 (plugin, write, symbol_weak);
+	return symbol_weak? symbol_weak (bf, symbol, weak): false;
 }

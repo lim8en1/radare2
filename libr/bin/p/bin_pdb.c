@@ -41,7 +41,7 @@ static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
 	if (!res) {
 		return false;
 	}
-	if (!r_bin_pdb_parser (&res->pdb, bf->file)) {
+	if (!r_bin_pdb_parser_with_buf (&res->pdb, r_ref (buf))) {
 		free (res);
 		return false;
 	}
@@ -135,7 +135,7 @@ static bool symbols_vec(RBinFile *bf) {
 			continue;
 		}
 
-		sctn_header = r_list_get_n (pe_stream->sections_hdrs, (gdata->segment - 1));
+		sctn_header = pdb_pe_section (pe_stream, gdata->segment - 1);
 		if (sctn_header) {
 			RBinSymbol *sym = RVecRBinSymbol_emplace_back (ret);
 			char *demangled_name = r_bin_demangle (bf, "msvc", gdata->name.name, 0, false);
@@ -146,7 +146,7 @@ static bool symbols_vec(RBinFile *bf) {
 			sym->paddr = gdata->offset;
 			sym->type = (gdata->symtype == 2)? "FUNC": "OBJ";
 			sym->bind = "GLOBAL";
-			sym->attr = R_BIN_ATTR_GLOBAL;
+			sym->attr.flags = R_BIN_ATTR_GLOBAL;
 
 			free (demangled_name);
 		}

@@ -24,6 +24,7 @@ R_API bool r_file_is_abspath(const char *file);
 R_API bool r_file_is_c(const char *file);
 R_API bool r_file_is_directory(const char *str);
 R_API bool r_file_is_regular(const char *str);
+R_API bool r_file_is_symlink(const char *file);
 R_API bool r_file_is_executable(const char *file);
 
 R_API bool r_file_truncate(const char *filename, ut64 newsize);
@@ -61,7 +62,7 @@ R_API char *r_file_slurp_random_line(const char *file);
 R_API char *r_file_slurp_random_line_count(const char *file, int *linecount);
 R_API int r_file_slurp_mmap(const char *file, ut64 addr, ut8 *buf, int len);
 R_API ut8 *r_file_slurp_hexpairs(const char *str, int *usz);
-R_API bool r_file_dump(const char *file, const ut8 *buf, int len, bool append);
+R_API bool r_file_dump(const char *file, const ut8 *buf, st64 len, bool append);
 R_API bool r_file_dump_line(const char *file, int line, const char *msg, bool replace);
 R_API bool r_file_touch(const char *file);
 R_API bool r_file_hexdump(const char *file, const ut8 *buf, int len, int append);
@@ -83,7 +84,7 @@ R_API RList *r_file_lsrf(const char *dir);
 R_API bool r_file_is_newer(const char *f1, const char *f2);
 R_API bool r_file_rm_rf(const char *dir);
 R_API R_MUSTUSE char *r_file_home(const char *str);
-R_API R_MUSTUSE char *r_file_homef(const char *fmt, ...);
+R_API R_MUSTUSE char *r_file_homef(const char *fmt, ...) R_PRINTF_CHECK(1, 2);
 
 // XDG
 R_API char * R_NULLABLE r_xdg_configdir(const char *s);

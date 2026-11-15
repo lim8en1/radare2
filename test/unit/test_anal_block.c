@@ -147,8 +147,8 @@ bool test_r_anal_block_split_in_function(void) {
 	mu_assert_eq (r_ref_count (block), 2, "first block refs after adding to function");
 	mu_assert_eq (r_ref_count (second), 2, "second block refs after adding to function");
 
-	mu_assert ("function has first block after split", r_list_contains (fcn->bbs, block));
-	mu_assert ("function has second block after split", r_list_contains (fcn->bbs, second));
+	mu_assert ("function has first block after split", RVecAnalBlockPtr_find (&fcn->bbs, block, find_bb_cmp));
+	mu_assert ("function has second block after split", RVecAnalBlockPtr_find (&fcn->bbs, second, find_bb_cmp));
 	mu_assert ("second block is in function after split", r_list_contains (block->fcns, fcn));
 	mu_assert ("second block is in function after split", r_list_contains (second->fcns, fcn));
 
@@ -228,9 +228,9 @@ bool test_r_anal_block_merge_in_function(void) {
 	assert_invariants (anal);
 	mu_assert ("merge success", success);
 	mu_assert_eq (blocks_count (anal), 1, "count after merge");
-	mu_assert_eq (r_list_length (fcn->bbs), 1, "fcn bbs after merge");
+	mu_assert_eq ((int)RVecAnalBlockPtr_length (&fcn->bbs), 1, "fcn bbs after merge");
 	mu_assert_eq (r_list_length (first->fcns), 1, "bb functions after merge");
-	mu_assert ("function has merged block", r_list_contains (fcn->bbs, first));
+	mu_assert ("function has merged block", RVecAnalBlockPtr_find (&fcn->bbs, first, find_bb_cmp));
 	mu_assert ("merged block is in function", r_list_contains (first->fcns, fcn));
 
 	r_unref (first);
@@ -254,18 +254,92 @@ bool test_r_anal_block_delete(void) {
 	r_anal_function_add_block (fcn, block);
 	assert_invariants (anal);
 	mu_assert_eq (r_ref_count (block), 2, "refs after adding");
-	mu_assert_eq (r_list_length (fcn->bbs), 1, "fcn bbs after add");
+	mu_assert_eq ((int)RVecAnalBlockPtr_length (&fcn->bbs), 1, "fcn bbs after add");
 	mu_assert_eq (r_list_length (block->fcns), 1, "bb fcns after add");
 
 	r_anal_delete_block (block);
 	assert_invariants (anal);
 	mu_assert_eq (r_ref_count (block), 1, "refs after delete");
-	mu_assert_eq (r_list_length (fcn->bbs), 0, "fcn bbs after delete");
+	mu_assert_eq ((int)RVecAnalBlockPtr_length (&fcn->bbs), 0, "fcn bbs after delete");
 	mu_assert_eq (r_list_length (block->fcns), 0, "bb fcns after delete");
 
 	r_unref (block);
 
 	r_anal_free (anal);
+	mu_end;
+}
+
+bool test_r_anal_block_reset(void) {
+	RAnal *anal = r_anal_new ();
+	r_anal_block_reset (anal);
+	RAnalFunction *fcn = r_anal_create_function (anal, "owner", 0x100, 0, NULL);
+	RAnalFunction *shared_owner = r_anal_create_function (anal, "shared", 0x200, 0, NULL);
+	RAnalFunction *unregistered = r_anal_function_new (anal);
+	unregistered->name = strdup ("unregistered");
+	RAnalBlock *first = r_anal_create_block (anal, 0x100, 0x10);
+	RAnalBlock *second = r_anal_create_block (anal, 0x200, 0x20);
+	r_anal_create_block (anal, 0x300, 0x10);
+	r_anal_function_add_block (fcn, first);
+	r_anal_function_add_block (shared_owner, first);
+	r_anal_function_add_block (unregistered, second);
+	r_anal_function_add_block (fcn, second);
+	r_unref (first);
+	r_unref (second);
+	mu_assert_eq (r_anal_function_linear_size (fcn), 0x120, "cached range before reset");
+	fcn->meta.numcallrefs = 3;
+	assert_invariants (anal);
+
+	r_anal_block_reset (anal);
+	mu_assert_null (anal->bb_tree, "reset clears tree");
+	mu_assert_eq (r_list_length (anal->fcns), 2, "reset keeps functions");
+	mu_assert_eq ((int)RVecAnalBlockPtr_length (&fcn->bbs), 0, "reset clears function blocks");
+	mu_assert_eq ((int)RVecAnalBlockPtr_length (&shared_owner->bbs), 0, "reset clears shared blocks");
+	mu_assert_eq ((int)RVecAnalBlockPtr_length (&unregistered->bbs), 0, "reset follows unregistered owners");
+	mu_assert_eq (r_anal_function_linear_size (fcn), 0, "reset invalidates cached range");
+	mu_assert_eq (fcn->meta.numcallrefs, -1, "reset invalidates cached call count");
+	assert_invariants (anal);
+	r_anal_function_free (unregistered);
+
+	r_anal_block_reset (anal);
+	RAnalBlock *replacement = r_anal_create_block (anal, 0x100, 0x30);
+	r_anal_function_add_block (fcn, replacement);
+	r_unref (replacement);
+	mu_assert_eq (r_anal_function_linear_size (fcn), 0x30, "function reusable after reset");
+	assert_invariants (anal);
+	assert_leaks (anal);
+	r_anal_free (anal);
+	mu_end;
+}
+
+bool test_r_anal_block_reset_refs(void) {
+	RAnal *anal = r_anal_new ();
+	RAnalFunction *fcn = r_anal_create_function (anal, "owner", 0x100, 0, NULL);
+	RAnalFunction *shared_owner = r_anal_create_function (anal, "shared", 0x200, 0, NULL);
+	RAnalBlock *block = r_anal_create_block (anal, 0x100, 0x10);
+	r_anal_function_add_block (fcn, block);
+	r_anal_function_add_block (shared_owner, block);
+	RList *retained = r_anal_get_blocks_in (anal, 0x100);
+	r_unref (block);
+	block = r_list_first (retained);
+	RAnalBlock *orphan = r_anal_create_block (anal, 0x300, 0x10);
+	(void)r_ref (orphan);
+
+	r_anal_block_reset (anal);
+	mu_assert_eq (r_ref_count (block), 1, "reset preserves query reference");
+	mu_assert_eq (r_list_length (block->fcns), 0, "retained block has no owners");
+	mu_assert_null (block->anal, "retained block detached from analysis");
+	mu_assert_eq (r_ref_count (orphan), 1, "reset releases orphan creation reference");
+	mu_assert_null (orphan->anal, "retained orphan detached from analysis");
+
+	RAnalBlock *replacement = r_anal_create_block (anal, 0x100, 0x20);
+	r_anal_function_add_block (fcn, replacement);
+	r_unref (replacement);
+	r_list_free (retained);
+	mu_assert_eq (blocks_count (anal), 1, "releasing old block keeps replacement");
+	assert_invariants (anal);
+	assert_leaks (anal);
+	r_anal_free (anal);
+	r_unref (orphan);
 	mu_end;
 }
 
@@ -503,6 +577,34 @@ static bool addr_list_cb(ut64 addr, void *user) {
 	return true;
 }
 
+static bool block_addr_list_cb(RAnalBlock *block, void *user) {
+	return addr_list_cb (block->addr, user);
+}
+
+bool test_r_anal_block_recurse_missing_successors(void) {
+	RAnal *anal = r_anal_new ();
+	RAnalBlock *a = r_anal_create_block (anal, 0x100, 0x10);
+	RAnalBlock *b = r_anal_create_block (anal, 0x110, 0x10);
+	RAnalBlock *c = r_anal_create_block (anal, 0x120, 0x10);
+	a->jump = 0;
+	a->fail = b->addr;
+	b->fail = 0xdead;
+	r_anal_block_add_switch_case (b, b->addr, 1, c->addr);
+	RList *visited = r_list_newf (free);
+	r_anal_block_recurse_depth_first (a, block_addr_list_cb, block_addr_list_cb, visited);
+	mu_assert_eq (r_list_length (visited), 6, "enter and exit all reachable blocks");
+	mu_assert_eq (*(ut64 *)r_list_get_n (visited, 1), b->addr, "missing jump keeps fallthrough");
+	mu_assert_eq (*(ut64 *)r_list_get_n (visited, 2), c->addr, "missing fail keeps switch cases");
+	mu_assert_eq (*(ut64 *)r_list_get_n (visited, 5), a->addr, "root exits last");
+	r_list_free (visited);
+	r_unref (a);
+	r_unref (b);
+	r_unref (c);
+	assert_leaks (anal);
+	r_anal_free (anal);
+	mu_end;
+}
+
 bool test_r_anal_block_successors(void) {
 	RAnal *anal = r_anal_new ();
 	assert_invariants (anal);
@@ -546,13 +648,30 @@ bool test_r_anal_block_successors(void) {
 	r_list_purge (result);
 
 	r_anal_block_successor_addrs_foreach (blocks[2], addr_list_cb, result);
-	mu_assert_eq (r_list_length (result), 6, "switch successors count");
+	mu_assert_eq (r_list_length (result), 7, "switch successors count");
 	mu_assert ("jmp successor", addr_list_contains (result, 0x10));
 	mu_assert ("case successor", addr_list_contains (result, 0x100));
 	mu_assert ("case successor", addr_list_contains (result, 0x110));
 	mu_assert ("case successor", addr_list_contains (result, 0x120));
 	mu_assert ("case successor", addr_list_contains (result, 0x130));
 	mu_assert ("case successor", addr_list_contains (result, 0x140));
+	mu_assert ("default successor", addr_list_contains (result, 0x42));
+	r_list_purge (result);
+
+	// a default already reachable as the jump or a case is not repeated, and 0
+	// is the unset value both r_anal_switch_op_new call sites leave behind
+	sop->def_val = 0x120;
+	r_anal_block_successor_addrs_foreach (blocks[2], addr_list_cb, result);
+	mu_assert_eq (r_list_length (result), 6, "default duplicating a case");
+	r_list_purge (result);
+	sop->def_val = 0x10;
+	r_anal_block_successor_addrs_foreach (blocks[2], addr_list_cb, result);
+	mu_assert_eq (r_list_length (result), 6, "default duplicating the jump");
+	r_list_purge (result);
+	sop->def_val = 0;
+	r_anal_block_successor_addrs_foreach (blocks[2], addr_list_cb, result);
+	mu_assert_eq (r_list_length (result), 6, "unset default is no successor");
+	sop->def_val = 0x42;
 	r_list_free (result);
 
 	result = r_anal_block_recurse_list (blocks[0]);
@@ -695,8 +814,88 @@ bool test_r_anal_block_chop_noreturn(void) {
 	mu_end;
 }
 
+bool test_r_anal_block_chop_noreturn_shared_roots(void) {
+	RAnal *anal = r_anal_new ();
+	RAnalFunction *with_pads = r_anal_create_function (anal, "with_pads", 0x100, R_ANAL_FCN_TYPE_FCN, NULL);
+	RAnalFunction *without_pads = r_anal_create_function (anal, "without_pads", 0x700, R_ANAL_FCN_TYPE_FCN, NULL);
+	RAnalBlock *entry = r_anal_create_block (anal, 0x100, 0x10);
+	RAnalBlock *chopped = r_anal_create_block (anal, 0x200, 0x10);
+	RAnalBlock *branch = r_anal_create_block (anal, 0x300, 0x10);
+	RAnalBlock *join = r_anal_create_block (anal, 0x350, 0x10);
+	RAnalBlock *tail = r_anal_create_block (anal, 0x380, 0x10);
+	RAnalBlock *dead = r_anal_create_block (anal, 0x400, 0x10);
+	RAnalBlock *pad = r_anal_create_block (anal, 0x500, 0x10);
+	RAnalBlock *other_pad = r_anal_create_block (anal, 0x600, 0x10);
+	RAnalBlock *other_entry = r_anal_create_block (anal, 0x700, 0x10);
+	entry->jump = chopped->addr;
+	other_entry->jump = chopped->addr;
+	chopped->jump = branch->addr;
+	chopped->fail = dead->addr;
+	branch->jump = join->addr;
+	branch->fail = tail->addr;
+	join->jump = branch->addr;
+	pad->jump = branch->addr;
+	other_pad->jump = join->addr;
+
+	r_anal_function_add_block (with_pads, entry);
+	r_anal_function_add_block (with_pads, pad);
+	r_anal_function_add_block (with_pads, other_pad);
+	r_anal_function_add_block (without_pads, other_entry);
+	RAnalBlock *shared[] = { chopped, branch, join, tail, dead };
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (shared); i++) {
+		r_anal_function_add_block (with_pads, shared[i]);
+		r_anal_function_add_block (without_pads, shared[i]);
+	}
+
+	mu_assert_ptreq (r_anal_block_chop_noreturn (chopped, 0x201), chopped, "chopped block survives");
+	mu_assert_eq ((int)RVecAnalBlockPtr_length (&with_pads->bbs), 7, "landing pads keep their shared suffix");
+	mu_assert ("cycle remains reachable", RVecAnalBlockPtr_find (&with_pads->bbs, join, find_bb_cmp));
+	mu_assert ("other branch remains reachable", RVecAnalBlockPtr_find (&with_pads->bbs, tail, find_bb_cmp));
+	mu_assert ("unreachable successor removed", !RVecAnalBlockPtr_find (&with_pads->bbs, dead, find_bb_cmp));
+	mu_assert_eq ((int)RVecAnalBlockPtr_length (&without_pads->bbs), 2, "reachability resets for each function");
+	mu_assert ("second function keeps chopped block", RVecAnalBlockPtr_find (&without_pads->bbs, chopped, find_bb_cmp));
+	mu_assert_ptreq (r_anal_block_chop_noreturn (chopped, 0x201), chopped, "repeated chop survives");
+	mu_assert_eq ((int)RVecAnalBlockPtr_length (&with_pads->bbs), 7, "repeated chop keeps landing pads");
+	mu_assert_eq ((int)RVecAnalBlockPtr_length (&without_pads->bbs), 2, "repeated chop keeps second function");
+
+	r_unref (entry);
+	r_unref (pad);
+	r_unref (other_pad);
+	r_unref (other_entry);
+	for (i = 0; i < R_ARRAY_SIZE (shared); i++) {
+		r_unref (shared[i]);
+	}
+	assert_invariants (anal);
+	assert_leaks (anal);
+	r_anal_free (anal);
+	mu_end;
+}
+
+bool test_r_anal_block_chop_noreturn_contiguous(void) {
+	RAnal *anal = r_anal_new ();
+	RAnalFunction *fcn = r_anal_create_function (anal, "contiguous", 0x100, R_ANAL_FCN_TYPE_FCN, NULL);
+	RAnalBlock *entry = r_anal_create_block (anal, 0x100, 0x10);
+	RAnalBlock *chopped = r_anal_create_block (anal, 0x110, 0x10);
+	entry->jump = chopped->addr;
+	r_anal_function_add_block (fcn, entry);
+	r_anal_function_add_block (fcn, chopped);
+
+	mu_assert_null (r_anal_block_chop_noreturn (chopped, 0x111), "chopped block merged into entry");
+	mu_assert_eq (entry->size, 0x11, "entry includes shortened block");
+	mu_assert_eq (entry->jump, UT64_MAX, "merged block has no successor");
+	mu_assert_eq ((int)RVecAnalBlockPtr_length (&fcn->bbs), 1, "contiguous predecessor still merges");
+	r_unref (entry);
+	assert_invariants (anal);
+	assert_leaks (anal);
+	r_anal_free (anal);
+	mu_end;
+}
+
 int all_tests(void) {
 	mu_run_test (test_r_anal_block_chop_noreturn);
+	mu_run_test (test_r_anal_block_chop_noreturn_shared_roots);
+	mu_run_test (test_r_anal_block_chop_noreturn_contiguous);
 	mu_run_test (test_r_anal_block_create);
 	mu_run_test (test_r_anal_block_contains);
 	mu_run_test (test_r_anal_block_split);
@@ -704,10 +903,13 @@ int all_tests(void) {
 	mu_run_test (test_r_anal_block_merge);
 	mu_run_test (test_r_anal_block_merge_in_function);
 	mu_run_test (test_r_anal_block_delete);
+	mu_run_test (test_r_anal_block_reset);
+	mu_run_test (test_r_anal_block_reset_refs);
 	mu_run_test (test_r_anal_block_set_size);
 	mu_run_test (test_r_anal_block_relocate);
 	mu_run_test (test_r_anal_block_query);
 	mu_run_test (test_r_anal_block_successors);
+	mu_run_test (test_r_anal_block_recurse_missing_successors);
 	mu_run_test (test_r_anal_switch_spec_limits_ncases);
 	mu_run_test (test_r_anal_block_automerge);
 	return tests_passed != tests_run;

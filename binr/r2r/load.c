@@ -329,6 +329,7 @@ R_API RVecR2RAsmTestPtr *r2r_load_asm_test_file(RStrConstPool *strpool, const ch
 	}
 
 	ut64 linenum = 0;
+	const char *require = NULL;
 	char *line = contents;
 	size_t linesz;
 	char *nextline;
@@ -339,6 +340,11 @@ R_API RVecR2RAsmTestPtr *r2r_load_asm_test_file(RStrConstPool *strpool, const ch
 			continue;
 		}
 		if (*line == '#') {
+			continue;
+		}
+
+		if (r_str_startswith (line, "REQUIRE=")) {
+			require = r_str_constpool_get (strpool, line + strlen ("REQUIRE="));
 			continue;
 		}
 
@@ -415,6 +421,7 @@ R_API RVecR2RAsmTestPtr *r2r_load_asm_test_file(RStrConstPool *strpool, const ch
 		test->bits = bits;
 		test->arch = arch;
 		test->cpu = cpu;
+		test->require = require;
 		test->mode = mode;
 		test->offset = offset? (ut64)strtoull (offset, NULL, 0): 0;
 		test->disasm = strdup (disasm);
@@ -577,7 +584,8 @@ static R2RTestFrom test_type_for_path(const char *path) {
 	}
 	res.archos = false;
 	if (strstr (path, R_SYS_DIR "archos" R_SYS_DIR) || !strcmp (path, "archos")) {
-		res.archos = !r_str_endswith (path, R_SYS_ARCHOSBITS);
+		res.archos = !r_str_endswith (path, R_SYS_ARCHOSBITS)
+			&& !strstr (path, R_SYS_DIR R_SYS_ARCHOSBITS R_SYS_DIR);
 	}
 	return res;
 }
@@ -607,8 +615,8 @@ static bool database_load(R2RTestDatabase *db, const char *path, int depth, bool
 				R_LOG_WARN ("Skipping %s" R_SYS_DIR "%s because it requires additional dependencies", shortpath (path), subname);
 				continue;
 			}
-			if (skip_asm && test_from.type == R2R_TEST_TYPE_ASM) {
-				R_LOG_INFO ("R2R_SKIP_ASM: Skipping %s", shortpath (path));
+			if (skip_asm && (test_from.type == R2R_TEST_TYPE_ASM || !strcmp (subname, "asm"))) {
+				R_LOG_INFO ("R2R_SKIP_ASM: Skipping %s" R_SYS_DIR "%s", shortpath (path), subname);
 				continue;
 			}
 			if (test_from.archos && (skip_archos || strcmp (subname, R_SYS_ARCHOSBITS))) {
@@ -638,6 +646,9 @@ static bool database_load(R2RTestDatabase *db, const char *path, int depth, bool
 		return true;
 	}
 	if (skip_leak_tests && tff.type == R2R_TEST_TYPE_LEAK) {
+		return true;
+	}
+	if (tff.type == R2R_TEST_TYPE_ASM && r_sys_getenv_asbool ("R2R_SKIP_ASM")) {
 		return true;
 	}
 	if (strstr (path, R_SYS_DIR "archos" R_SYS_DIR) && (r_sys_getenv_asbool ("R2R_SKIP_ARCHOS") || tff.archos)) {

@@ -45,6 +45,9 @@ SUSP, Rock Ridge.  */
 #define GRUB_ISO9660_VOLDESC_PART 3
 #define GRUB_ISO9660_VOLDESC_END 255
 
+/* How many continuation areas the entries of one record may span.  */
+#define GRUB_ISO9660_MAX_CE_HOPS 32
+
 /* The head of a volume descriptor.  */
 R_PACKED(
 	struct grub_iso9660_voldesc {
@@ -183,11 +186,17 @@ grub_iso9660_susp_iterate(struct grub_iso9660_data *data,
 	if (!sua) {
 		return grub_errno;
 	}
-	struct grub_iso9660_susp_entry *entry = (struct grub_iso9660_susp_entry *)sua;
+	int ce_hops = 0;
+	int off = 0;
 
 	if (hook) {
-		for (; (char *)entry < (char *)sua + sua_size - 1;
-			entry = (struct grub_iso9660_susp_entry *) ((char *)entry + entry->len)) {
+		while (sua_size - off >= 4) {
+			struct grub_iso9660_susp_entry *entry = (struct grub_iso9660_susp_entry *) (sua + off);
+			/* Reject entries whose header or body runs past the loaded area.  */
+			if (entry->len < 4 || entry->len > sua_size - off) {
+				break;
+			}
+
 			/* The last entry.  */
 			if (strncmp ((char *)entry->sig, "ST", 2) == 0) {
 				break;
@@ -197,6 +206,15 @@ grub_iso9660_susp_iterate(struct grub_iso9660_data *data,
 			if (strncmp ((char *)entry->sig, "CE", 2) == 0) {
 				struct grub_iso9660_susp_ce *ce;
 
+				/* A chain of continuation areas can lead back to itself.  */
+				if (++ce_hops > GRUB_ISO9660_MAX_CE_HOPS) {
+					grub_free (sua);
+					return grub_error (GRUB_ERR_BAD_FS, "too many CE entries");
+				}
+
+				if (entry->len < sizeof (struct grub_iso9660_susp_ce)) {
+					break;
+				}
 				ce = (struct grub_iso9660_susp_ce *)entry;
 				sua_size = grub_le_to_cpu32 (ce->len);
 				sua_pos = grub_le_to_cpu32 (ce->off);
@@ -207,16 +225,15 @@ grub_iso9660_susp_iterate(struct grub_iso9660_data *data,
 				if (!sua) {
 					return grub_errno;
 				}
-				entry = (struct grub_iso9660_susp_entry *)sua;
+				off = 0;
+				continue;
 			}
 
 			if (hook (entry, closure)) {
 				grub_free (sua);
 				return 0;
 			}
-			if (entry->len == 0) {
-				break;
-			}
+			off += entry->len;
 		}
 	}
 
@@ -262,7 +279,7 @@ grub_iso9660_mount(grub_disk_t disk) {
 	struct grub_iso9660_dir rootdir;
 	int sua_pos;
 	int sua_size;
-	char *sua;
+	char *sua = NULL;
 	struct grub_iso9660_susp_entry *entry;
 	struct grub_iso9660_primary_voldesc voldesc;
 	int block;
@@ -322,6 +339,10 @@ grub_iso9660_mount(grub_disk_t disk) {
 
 	sua_pos = (sizeof (rootdir) + rootdir.namelen + (rootdir.namelen % 2) - 1);
 	sua_size = rootdir.len - sua_pos;
+	/* SUSP starts with a 7-byte SP entry, a shorter root SUA cannot hold it.  */
+	if (sua_size < 7) {
+		return data;
+	}
 
 	// sua = grub_malloc (sua_size + 2);
 	sua = calloc (1, sua_size + 1024);
@@ -360,9 +381,11 @@ grub_iso9660_mount(grub_disk_t disk) {
 	}
 #endif
 
+	free (sua);
 	return data;
 
 fail:
+	free (sua);
 	grub_free (data);
 	return 0;
 }
@@ -373,16 +396,16 @@ struct grub_iso9660_read_symlink_closure {
 };
 
 /* Extend the symlink.  */
-static void
+static grub_err_t
 add_part(const char *part, int len, struct grub_iso9660_read_symlink_closure *c) {
 	int size = grub_strlen (c->symlink);
-
-	c->symlink = grub_realloc (c->symlink, size + len + 1);
-	if (!c->symlink) {
-		return;
+	char *symlink = grub_realloc (c->symlink, size + len + 1);
+	if (!symlink) {
+		return grub_error (GRUB_ERR_OUT_OF_MEMORY, "out of memory");
 	}
-
+	c->symlink = symlink;
 	grub_strncat (c->symlink, part, len);
+	return GRUB_ERR_NONE;
 }
 
 /* Read in a symlink.  */
@@ -391,16 +414,20 @@ susp_iterate_sl(struct grub_iso9660_susp_entry *entry, void *closure) {
 	struct grub_iso9660_read_symlink_closure *c = closure;
 
 	if (strncmp ("SL", (char *)entry->sig, 2) == 0) {
-		unsigned int pos = 1;
+		unsigned char *data = ENTRY_DATA (entry);
+		/* Component records live in the entry->len - 4 bytes after the header.  */
+		int avail = (int)entry->len - 4;
+		int pos = 1;
 
 		/* The symlink is not stored as a POSIX symlink, translate it.  */
-		while (pos < grub_le_to_cpu32 (entry->len)) {
-			if (c->addslash) {
-				add_part ("/", 1, c);
-				c->addslash = 0;
+		while (pos + 1 < avail) {
+			int complen = data[pos + 1];
+			if (c->addslash && add_part ("/", 1, c)) {
+				goto fail;
 			}
+			c->addslash = 0;
 
-			unsigned char *data = ENTRY_DATA (entry);
+			grub_err_t err = GRUB_ERR_NONE;
 			/* The current position is the `Component Flag'.  */
 			switch (data[pos] & 30) {
 			case 0:
@@ -408,8 +435,11 @@ susp_iterate_sl(struct grub_iso9660_susp_entry *entry, void *closure) {
 					/* The data on pos + 2 is the actual data, pos + 1
 					is the length.  Both are part of the `Component
 					Record'.  */
-					add_part ((char *)&data[pos + 2],
-						data[pos + 1],
+					if (pos + 2 + complen > avail) {
+						return 0;
+					}
+					err = add_part ((char *)&data[pos + 2],
+						complen,
 						c);
 					if ((data[pos] & 1)) {
 						c->addslash = 1;
@@ -419,29 +449,32 @@ susp_iterate_sl(struct grub_iso9660_susp_entry *entry, void *closure) {
 				}
 
 			case 2:
-				add_part ("./", 2, c);
+				err = add_part ("./", 2, c);
 				break;
 
 			case 4:
-				add_part ("../", 3, c);
+				err = add_part ("../", 3, c);
 				break;
 
 			case 8:
-				add_part ("/", 1, c);
+				err = add_part ("/", 1, c);
 				break;
+			}
+			if (err) {
+				goto fail;
 			}
 			/* In pos + 1 the length of the `Component Record' is
 			stored.  */
-			pos += data[pos + 1] + 2;
-		}
-
-		/* Check if `grub_realloc' failed.  */
-		if (grub_errno) {
-			return grub_errno;
+			pos += complen + 2;
 		}
 	}
 
 	return 0;
+fail:
+	/* Drop the partial path so grub_iso9660_read_symlink reports the error.  */
+	grub_free (c->symlink);
+	c->symlink = NULL;
+	return grub_errno;
 }
 
 static char *
@@ -490,27 +523,32 @@ susp_iterate_dir(struct grub_iso9660_susp_entry *entry, void *closure) {
 		/* The flags are stored at the data position 0, here the
 		filename type is stored.  */
 		grub_uint8_t *data = ENTRY_DATA (entry);
+		/* NM holds the 4-byte header, a flags byte and the name.  */
+		if (entry->len < 5) {
+			*(c->filename) = filename;
+			return 0;
+		}
 		if (data[0] & GRUB_ISO9660_RR_DOT) {
 			filename = strdup (".");
 		} else if (data[0] & GRUB_ISO9660_RR_DOTDOT) {
 			filename = strdup ("..");
 		} else {
-			int size = 1;
-			if (filename) {
-				size += grub_strlen (filename);
-				grub_realloc (filename,
-					grub_strlen (filename) + entry->len);
-			} else {
-				size = entry->len - 5;
-				filename = grub_zalloc (size + 1);
+			/* The name is the entry->len - 5 bytes after the flags.  */
+			int csize = entry->len - 5;
+			int off = filename? grub_strlen (filename): 0;
+			char *tmp = grub_realloc (filename, off + csize + 1);
+			if (!tmp) {
+				*(c->filename) = filename;
+				return 0;
 			}
+			filename = tmp;
 			c->filename_alloc = 1;
-			grub_strncpy (filename, (char *)data + 1, size);
-			filename[size] = '\0';
+			grub_memcpy (filename + off, (char *)data + 1, csize);
+			filename[off + csize] = '\0';
 		}
 	}
 	/* The mode information (st_mode).  */
-	else if (strncmp ((char *)entry->sig, "PX", 2) == 0) {
+	else if (strncmp ((char *)entry->sig, "PX", 2) == 0 && entry->len >= 6) {
 		/* At position 0 of the PX record the st_mode information is
 		stored (little-endian).  */
 		grub_uint8_t *data = ENTRY_DATA (entry);
@@ -618,36 +656,27 @@ grub_iso9660_iterate_dir(grub_fshelp_node_t dir,
 			from the iso9660 filesystem.  */
 			if (!filename) {
 				name[dirent.namelen] = '\0';
-				filename = grub_strrchr (name, ';');
-				if (filename) {
-					*filename = '\0';
-				}
-
 				if (dirent.namelen == 1 && name[0] == 0) {
 					filename = ".";
 				} else if (dirent.namelen == 1 && name[0] == 1) {
 					filename = "..";
 				} else {
-					filename = name;
+					/* Only the iso9660 name is UCS-2 on joliet, rock ridge names are plain strings.  */
+					if (dir->data->joliet) {
+						filename = grub_iso9660_convert_string ((grub_uint16_t *)name, dirent.namelen >> 1);
+						if (!filename) {
+							free (node);
+							goto err;
+						}
+						c.filename_alloc = 1;
+					} else {
+						filename = name;
+					}
+					char *semicolon = grub_strrchr (filename, ';');
+					if (semicolon) {
+						*semicolon = '\0';
+					}
 				}
-			}
-
-			if (dir->data->joliet) {
-				char *oldname, *semicolon;
-
-				oldname = filename;
-				filename = grub_iso9660_convert_string ((grub_uint16_t *)oldname, dirent.namelen >> 1);
-
-				semicolon = grub_strrchr (filename, ';');
-				if (semicolon) {
-					*semicolon = '\0';
-				}
-
-				if (c.filename_alloc) {
-					grub_free (oldname);
-				}
-
-				c.filename_alloc = 1;
 			}
 
 			if (hook (filename, c.type, node, closure)) {

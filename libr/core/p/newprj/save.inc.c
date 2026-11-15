@@ -108,6 +108,78 @@ static void rprj_vart_write(RPrjCursor *cur) {
 	rprj_meta_write (cur, R_META_TYPE_VARTYPE);
 }
 
+static void rprj_fmt_write(RPrjCursor *cur) {
+	rprj_meta_write (cur, R_META_TYPE_FORMAT);
+}
+
+static const char *rprj_sdb_addr(const char *key, ut64 *addr, const char **suffix) {
+	const char *number = NULL;
+	if (r_str_startswith (key, "global.inferred.0x") || r_str_startswith (key, "global.semantic.0x")
+		|| r_str_startswith (key, "global.layout.0x") || r_str_startswith (key, "global.field.conflict.0x")) {
+		number = strstr (key, ".0x");
+		if (number) {
+			number += 3;
+		}
+	} else if (r_str_startswith (key, "link.") || r_str_startswith (key, "offset.")
+		|| r_str_startswith (key, "calllink.")) {
+		number = strchr (key, '.') + 1;
+	}
+	if (!number || !isxdigit ((ut8)*number)) {
+		return NULL;
+	}
+	char *end;
+	errno = 0;
+	*addr = strtoull (number, &end, 16);
+	if (errno == ERANGE || (*end && *end != '.')) {
+		return NULL;
+	}
+	*suffix = end;
+	return number;
+}
+
+static bool rprj_type_write_cb(void *user, const char *key, const char *value) {
+	RPrjCursor *cur = user;
+	ut64 addr;
+	const char *suffix;
+	if (r_str_startswith (key, "range.") || rprj_sdb_addr (key, &addr, &suffix)) {
+		return true;
+	}
+	rprj_write_le32 (cur->b, rprj_st_append (cur->st, key));
+	rprj_write_le32 (cur->b, rprj_st_append (cur->st, value));
+	return true;
+}
+
+static bool rprj_sdb_addr_write_cb(void *user, const char *key, const char *value) {
+	RPrjCursor *cur = user;
+	ut64 addr;
+	const char *suffix;
+	if (rprj_sdb_addr (key, &addr, &suffix)) {
+		rprj_write_le32 (cur->b, rprj_st_append (cur->st, key));
+		rprj_write_le32 (cur->b, rprj_st_append (cur->st, value));
+		rprj_write_project_addr (cur->b, rprj_mod_addr (cur, addr));
+	}
+	return true;
+}
+
+static void rprj_type_write(RPrjCursor *cur) {
+	sdb_foreach (cur->core->anal->sdb_types, rprj_type_write_cb, cur);
+}
+
+static void rprj_tlnk_write(RPrjCursor *cur) {
+	sdb_foreach (cur->core->anal->sdb_types, rprj_sdb_addr_write_cb, cur);
+}
+
+static bool rprj_global_write_cb(void *user, const char *key, const char *value) {
+	if (r_str_startswith (key, "global.")) {
+		return rprj_sdb_addr_write_cb (user, key, value);
+	}
+	return true;
+}
+
+static void rprj_global_write(RPrjCursor *cur) {
+	sdb_foreach (cur->core->anal->sdb, rprj_global_write_cb, cur);
+}
+
 static void rprj_xref_write_one(RPrjCursor *cur, RAnalRef *ref) {
 	R2ProjectAddr from = rprj_mod_addr (cur, ref->at);
 	R2ProjectAddr to = rprj_mod_addr (cur, ref->addr);
@@ -152,7 +224,8 @@ static ut32 rprj_color_index(RVecPrjColor *colors, RColor *color) {
 static ut32 rprj_fcn_attr_intern(RPrjCursor *cur, RVecPrjFunctionAttr *attrs, RAnalFunction *fcn) {
 	const ut32 type = (ut32)fcn->type;
 	const ut32 bits = (ut32)fcn->bits;
-	const ut32 flags = fcn->is_noreturn? RPRJ_FUNC_ATTR_NORETURN: 0;
+	const ut32 flags = (fcn->is_noreturn? RPRJ_FUNC_ATTR_NORETURN: 0)
+		| (fcn->is_inline? RPRJ_FUNC_ATTR_INLINE: 0);
 	const ut64 stack = (ut64)fcn->maxstack;
 	const char *cc = R_STR_ISNOTEMPTY (fcn->callconv)? fcn->callconv: NULL;
 	ut32 idx = 0;
@@ -176,9 +249,10 @@ static ut32 rprj_fcn_attr_intern(RPrjCursor *cur, RVecPrjFunctionAttr *attrs, RA
 }
 
 static void rprj_function_collect_colors(RVecPrjColor *colors, RAnalFunction *fcn) {
-	RListIter *iter;
+	RAnalBlock **iter;
 	RAnalBlock *bb;
-	r_list_foreach (fcn->bbs, iter, bb) {
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		bb = *iter;
 		rprj_color_index (colors, &bb->color);
 	}
 }
@@ -194,10 +268,11 @@ static void rprj_var_write_one(RPrjCursor *cur, RAnalVar *var) {
 }
 
 static void rprj_function_write_one(RPrjCursor *cur, RAnalFunction *fcn, ut32 attr_idx, RVecPrjColor *colors) {
-	RListIter *iter;
+	RAnalBlock **iter;
 	RAnalBlock *bb;
 	ut32 nbbs = 0;
-	r_list_foreach (fcn->bbs, iter, bb) {
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		bb = *iter;
 		nbbs++;
 	}
 	const ut32 nvars = (ut32)RVecAnalVarPtr_length (&fcn->vars);
@@ -206,7 +281,8 @@ static void rprj_function_write_one(RPrjCursor *cur, RAnalFunction *fcn, ut32 at
 	rprj_write_le32 (cur->b, attr_idx);
 	rprj_write_le32 (cur->b, nbbs);
 	rprj_write_le32 (cur->b, nvars);
-	r_list_foreach (fcn->bbs, iter, bb) {
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		bb = *iter;
 		rprj_write_project_addr (cur->b, rprj_mod_addr (cur, bb->addr));
 		rprj_write_le64 (cur->b, bb->size);
 		rprj_write_project_addr (cur->b, rprj_mod_addr (cur, bb->jump));
@@ -315,6 +391,70 @@ static void rprj_hints_write(RPrjCursor *cur) {
 	r_anal_addr_hints_foreach (cur->core->anal, rprj_hints_collect_cb, &ctx);
 }
 
+static ut32 rprj_st_append_opt(R2ProjectStringTable *st, const char *s) {
+	return R_STR_ISNOTEMPTY (s)? rprj_st_append (st, s): UT32_MAX;
+}
+
+static ut32 rprj_breakpoint_flags(const RBreakpointItem *bp) {
+	return (bp->trace? RPRJ_BREAKPOINT_TRACE: 0)
+		| (bp->enabled? RPRJ_BREAKPOINT_ENABLED: 0);
+}
+
+static void rprj_breakpoint_write_one(RPrjCursor *cur, RBreakpointItem *bp) {
+	if (bp->internal || bp->swstep) {
+		return;
+	}
+	R2ProjectBreakpoint pbp = {
+		.addr = rprj_mod_addr (cur, bp->addr),
+		.name = rprj_st_append_opt (cur->st, bp->name),
+		.data = rprj_st_append_opt (cur->st, bp->data),
+		.cond = rprj_st_append_opt (cur->st, bp->cond),
+		.expr = rprj_st_append_opt (cur->st, bp->expr),
+		.size = (ut32)bp->size,
+		.perm = (ut32)bp->perm,
+		.hw = (ut32)bp->hw,
+		.flags = rprj_breakpoint_flags (bp),
+		.togglehits = (ut32)bp->togglehits,
+		.hits = (ut32)bp->hits,
+	};
+	rprj_breakpoint_write_record (cur->b, &pbp);
+}
+
+static void rprj_breakpoint_write(RPrjCursor *cur) {
+	if (!cur->core->dbg || !cur->core->dbg->bp) {
+		return;
+	}
+	RBreakpointItem *bp;
+	RListIter *iter;
+	r_list_foreach (cur->core->dbg->bp->bps, iter, bp) {
+		rprj_breakpoint_write_one (cur, bp);
+	}
+}
+
+static bool rprj_signal_write_cb(void *user, const char *k, const char *v) {
+	RPrjCursor *cur = (RPrjCursor *)user;
+	if (!r_str_startswith (k, "cfg.")) {
+		return true;
+	}
+	const int signum = atoi (k + 4);
+	if (signum < 1) {
+		return true;
+	}
+	const int option = atoi (v);
+	R2ProjectSignal sig = {
+		.signum = (ut32)signum,
+		.option = (ut32)option,
+	};
+	rprj_signal_write_record (cur->b, &sig);
+	return true;
+}
+
+static void rprj_signal_write(RPrjCursor *cur) {
+	if (cur->core->dbg && cur->core->dbg->sgnls) {
+		sdb_foreach (cur->core->dbg->sgnls, rprj_signal_write_cb, cur);
+	}
+}
+
 static bool evalkey_is_saveable(RConfigNode *node) {
 	if (r_config_node_is_ro (node)) {
 		return false;
@@ -416,12 +556,18 @@ static bool r_core_newprj_save(RCore *core, const char *file) {
 	rprj_write_entry (&cur, RPRJ_MAPS, rprj_maps_write);
 	rprj_write_entry (&cur, RPRJ_MODS, rprj_mods_write);
 	rprj_write_entry (&cur, RPRJ_EVAL, rprj_eval_write);
+	rprj_write_entry (&cur, RPRJ_TYPE, rprj_type_write);
 	rprj_write_entry (&cur, RPRJ_FLAG, rprj_flag_write);
+	rprj_write_entry (&cur, RPRJ_TLNK, rprj_tlnk_write);
+	rprj_write_entry (&cur, RPRJ_GLOB, rprj_global_write);
 	rprj_write_entry (&cur, RPRJ_CMNT, rprj_cmnt_write);
 	rprj_write_entry (&cur, RPRJ_VART, rprj_vart_write);
+	rprj_write_entry (&cur, RPRJ_FMT, rprj_fmt_write);
 	rprj_write_entry (&cur, RPRJ_HINT, rprj_hints_write);
 	rprj_write_entry (&cur, RPRJ_FUNC, rprj_function_write);
 	rprj_write_entry (&cur, RPRJ_XREF, rprj_xref_write);
+	rprj_write_entry (&cur, RPRJ_BRKP, rprj_breakpoint_write);
+	rprj_write_entry (&cur, RPRJ_SIGS, rprj_signal_write);
 	rprj_write_entry (&cur, RPRJ_STRS, rprj_strs_write_entry);
 	RVecPrjMap_free (cur.maps);
 	ut64 size;

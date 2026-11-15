@@ -1,6 +1,6 @@
 /* radare - LGPL - Copyright 2009-2026 - pancake */
 
-#include <r_core.h>
+#include <r_core_priv.h>
 
 #define MAX_FORMAT 3
 
@@ -206,8 +206,7 @@ static REsil *visual_esil_new(RCore *core, unsigned int addrsize) {
 
 static void visual_esil_seek(RCore *core, REsil *esil, const char *cmd) {
 	r_core_cmd0 (core, cmd);
-	esil->trap = 0;
-	esil->trap_code = 0;
+	r_esil_set_trap (esil, R_ANAL_TRAP_NONE, 0);
 	r_esil_stack_free (esil);
 	r_esil_set_pc (esil, core->addr);
 }
@@ -361,7 +360,7 @@ R_API bool r_core_visual_esil(RCore *core, const char *input) {
 			r_line_set_prompt (core->cons->line, "cmd.vprompt> ");
 			I->line->state.contents = strdup (cmd);
 			buf = r_line_readline (core->cons);
-			I->line->state.contents = NULL;
+			R_FREE (I->line->state.contents);
 			(void)r_config_set (core->config, "cmd.vprompt", buf);
 			r_core_visual_showcursor (core, false);
 		}
@@ -827,7 +826,7 @@ R_API bool r_core_visual_bit_editor(RCore *core) {
 			r_line_set_prompt (core->cons->line, "cmd.vprompt> ");
 			I->line->state.contents = strdup (cmd);
 			buf = r_line_readline (core->cons);
-			I->line->state.contents = NULL;
+			R_FREE (I->line->state.contents);
 			(void)r_config_set (core->config, "cmd.vprompt", buf);
 			r_core_visual_showcursor (core, false);
 		}
@@ -1465,7 +1464,7 @@ static void *show_class(RCore *core, int mode, int *idx, RBinClass *_c, const ch
 				}
 			}
 
-			char *mflags = r_core_bin_attr_tostring (core, m->attr, false);
+			char *mflags = r_core_bin_attr_tostring (core, m->attr.flags, false);
 			if (show_color) {
 				if (r_str_startswith (name, _cname)) {
 					name += strlen (_cname);
@@ -1887,15 +1886,15 @@ cleanup:
 	return true;
 }
 
-static int flag_name_sort(const void *a, const void *b) {
-	const RFlagItem *fa = (const RFlagItem *)a;
-	const RFlagItem *fb = (const RFlagItem *)b;
+static int flag_name_sort(RFlagItem * const *a, RFlagItem * const *b) {
+	const RFlagItem *fa = *a;
+	const RFlagItem *fb = *b;
 	return strcmp (fa->name, fb->name);
 }
 
-static int flag_offset_sort(const void *a, const void *b) {
-	const RFlagItem *fa = (const RFlagItem *)a;
-	const RFlagItem *fb = (const RFlagItem *)b;
+static int flag_offset_sort(RFlagItem * const *a, RFlagItem * const *b) {
+	const RFlagItem *fa = *a;
+	const RFlagItem *fb = *b;
 	if (fa->addr < fb->addr) {
 		return -1;
 	}
@@ -1905,13 +1904,13 @@ static int flag_offset_sort(const void *a, const void *b) {
 	return 0;
 }
 
-static void sort_flags(RList *l, int sort) {
+static void sort_flags(RVecFlagItemPtr *l, int sort) {
 	switch (sort) {
 	case SORT_NAME:
-		r_list_sort (l, flag_name_sort);
+		RVecFlagItemPtr_sort (l, flag_name_sort);
 		break;
 	case SORT_ADDR:
-		r_list_sort (l, flag_offset_sort);
+		RVecFlagItemPtr_sort (l, flag_offset_sort);
 		break;
 	case SORT_NONE:
 	default:
@@ -2213,11 +2212,11 @@ R_API int r_core_visual_trackflags(RCore *core) { // "vbf"
 				r_flag_space_cur_name (core->flags));
 			hit = 0;
 			i = j = 0;
-			RList *l = r_flag_all_list (core->flags, true);
-			RListIter *iter;
+			RVecFlagItemPtr *l = r_flag_all_list (core->flags, true);
+			RFlagItem **iter;
 			RFlagItem *fi;
 			sort_flags (l, sort);
-			r_list_foreach (l, iter, fi) {
+			r_flag_item_vec_foreach (l, iter, fi) {
 				if (option == i) {
 					fs2 = fi->name;
 					hit = 1;
@@ -2236,7 +2235,7 @@ R_API int r_core_visual_trackflags(RCore *core) { // "vbf"
 				}
 				i++;
 			}
-			r_list_free (l);
+			RVecFlagItemPtr_free (l);
 
 			if (!hit && i > 0) {
 				option = i - 1;
@@ -3204,39 +3203,18 @@ R_API void r_core_visual_mounts(RCore *core) {
 }
 
 // helper
-static void function_rename(RCore *core, ut64 addr, const char *name) {
-	RListIter *iter;
-	RAnalFunction *fcn;
-
-	r_list_foreach (core->anal->fcns, iter, fcn) {
-		if (fcn->addr == addr) {
-			r_flag_unset_name (core->flags, fcn->name);
-			free (fcn->name);
-			fcn->name = strdup (name);
-			r_flag_set (core->flags, name, addr, r_anal_function_size_from_entry (fcn));
-			break;
-		}
-	}
-}
-
 static void variable_rename(RCore *core, ut64 addr, int vindex, const char *name) {
 	RAnalFunction* fcn = r_anal_get_fcn_in (core->anal, addr, R_ANAL_FCN_TYPE_NULL);
 	if (!fcn) {
 		return;
 	}
-	ut64 a_tmp = core->addr;
 	int i = 0;
 
 	RVecAnalVarPtr *vars = r_anal_function_vars (core->anal, fcn);
 	RAnalVar **it;
 	R_VEC_FOREACH (vars, it) {
-		RAnalVar *var = *it;
 		if (i == vindex) {
-			r_core_seek (core, addr, false);
-			char *safe_name = r_str_sanitize_r2 (var->name);
-			free (r_core_cmd_strf (core, "afvn %s %s", name, safe_name));
-			free (safe_name);
-			r_core_seek (core, a_tmp, false);
+			r_anal_var_rename (core->anal, *it, name);
 			break;
 		}
 		i++;
@@ -3781,7 +3759,7 @@ R_API void r_core_visual_anal(RCore *core, const char *input) {
 					{
 					const char *newname = r_cons_visual_readln (core->cons, "New name: ", NULL);
 					if (*newname) {
-						function_rename (core, addr, newname);
+						r_anal_function_rename (f, newname);
 					}
 					}
 					break;
@@ -4104,6 +4082,10 @@ static void handleHints(RCore *core) {
 }
 
 R_API void r_core_visual_define(RCore *core, const char *args, int distance) {
+	r_core_visual_define_input (core, args, distance, NULL);
+}
+
+R_IPI void r_core_visual_define_input(RCore *core, const char *args, int distance, RCoreVisualDefineReadCallback readchar) {
 	int plen = core->blocksize;
 	ut64 off = core->addr;
 	int i, h = 0, n, ch, ntotal = 0;
@@ -4133,13 +4115,15 @@ R_API void r_core_visual_define(RCore *core, const char *args, int distance) {
 		off += cur;
 		p += cur;
 	}
-	(void) r_cons_get_size (core->cons, &h);
-	h -= 19;
-	if (h < 0) {
-		h = 0;
-		r_cons_clear00 (core->cons);
-	} else {
-		r_cons_gotoxy (core->cons, 0, 3);
+	if (!readchar) {
+		(void) r_cons_get_size (core->cons, &h);
+		h -= 19;
+		if (h < 0) {
+			h = 0;
+			r_cons_clear00 (core->cons);
+		} else {
+			r_cons_gotoxy (core->cons, 0, 3);
+		}
 	}
 	const char *lines[] = { ""
 		,"[Vd]- Define current block as:"
@@ -4179,17 +4163,21 @@ R_API void r_core_visual_define(RCore *core, const char *args, int distance) {
 		," q    quit menu"
 		," z    zone flag"
 		, NULL};
-	for (i = 0; lines[i]; i++) {
-		r_cons_fill_line (core->cons);
-		r_cons_printf (core->cons, "\r%s\n", lines[i]);
+	if (!readchar) {
+		for (i = 0; lines[i]; i++) {
+			r_cons_fill_line (core->cons);
+			r_cons_printf (core->cons, "\r%s\n", lines[i]);
+		}
+		r_cons_flush (core->cons);
 	}
-	r_cons_flush (core->cons);
 	int wordsize = 0;
 	// get ESC+char, return 'hjkl' char
 repeat:
 	if (*args) {
 		ch = *args;
 		args++;
+	} else if (readchar) {
+		ch = readchar (core, lines + 2);
 	} else {
 		ch = r_cons_arrow_to_hjkl (core->cons, r_cons_readchar (core->cons));
 	}
@@ -4297,6 +4285,7 @@ onemoretime:
 				r_cons_clear (core->cons);
 				r_cons_flush (core->cons);
 				char *eman = r_str_escape_sh (man);
+				r_cons_set_raw (core->cons, false);
 				r_sys_cmdf ("man \"%s\"", eman);
 				free (eman);
 				free (man);
@@ -4308,6 +4297,7 @@ onemoretime:
 	{
 		RAnalOp op;
 		char *q = NULL;
+		bool found = false;
 		ut64 tgt_addr = UT64_MAX;
 		if (!isVisualDisasm (core)) {
 			break;
@@ -4320,34 +4310,36 @@ onemoretime:
 		} else {
 			tgt_addr = op.jump != UT64_MAX ? op.jump : op.ptr;
 			RAnalVar *var = r_anal_get_used_function_var (core->anal, op.addr);
+			const bool lookup = !var && tgt_addr != UT64_MAX;
+			RAnalFunction *fcn = lookup? r_anal_get_function_at (core->anal, tgt_addr): NULL;
+			RFlagItem *f = (lookup && !fcn)? r_flag_get_in (core->flags, tgt_addr): NULL;
+			// names come from the binary, keep them and the answer out of the command parser
 			if (var) {
-	//			q = r_str_newf ("?i Rename variable %s to;afvn %s `yp`", op.var->name, op.var->name);
-				r_strf_var (prompt, 128, "New variable name for '%s': ", var->name);
-				char *newname = r_cons_input (core->cons, prompt);
-				if (newname && *newname) {
+				q = r_str_newf ("New variable name for '%s': ", var->name);
+			} else if (fcn) {
+				q = r_str_newf ("Rename function %s to: ", fcn->name);
+			} else if (f) {
+				q = r_str_newf ("Rename flag %s to: ", f->name);
+			} else if (lookup) {
+				q = r_str_newf ("Create flag at 0x%" PFMT64x " named: ", tgt_addr);
+			}
+			char *newname = q? r_cons_input (core->cons, q): NULL;
+			found = q != NULL;
+			if (R_STR_ISNOTEMPTY (newname)) {
+				if (var) {
 					r_anal_var_rename (core->anal, var, newname);
-					free (newname);
-				}
-			} else if (tgt_addr != UT64_MAX) {
-				RAnalFunction *fcn = r_anal_get_function_at (core->anal, tgt_addr);
-				RFlagItem *f = r_flag_get_in (core->flags, tgt_addr);
-				if (fcn) {
-					q = r_str_newf ("?i Rename function %s to;afn `yp` 0x%"PFMT64x,
-						fcn->name, tgt_addr);
+				} else if (fcn) {
+					r_core_callf_at (core, tgt_addr, "afn %s", newname);
 				} else if (f) {
-					q = r_str_newf ("?i Rename flag %s to;fr %s `yp`",
-						f->name, f->name);
+					r_flag_rename (core->flags, f, newname);
 				} else {
-					q = r_str_newf ("?i Create flag at 0x%"PFMT64x" named;f `yp` @ 0x%"PFMT64x,
-						tgt_addr, tgt_addr);
+					r_flag_set (core->flags, newname, tgt_addr, 1);
 				}
 			}
-		}
-
-		if (q) {
-			r_core_cmd0 (core, q);
+			free (newname);
 			free (q);
-		} else {
+		}
+		if (!found) {
 			R_LOG_INFO ("Sorry. No flags or variables referenced here");
 			r_cons_any_key (core->cons, NULL);
 		}

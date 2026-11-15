@@ -1,8 +1,5 @@
 include ../global.mk
 include config.mk
-include ../config-user.mk
-include ../mk/platform.mk
-include ../mk/${COMPILER}.mk
 
 DESTDIR:=$(DESTDIR)
 PREFIX?=${PWD}/../prefix
@@ -16,7 +13,20 @@ include libs.mk
 
 .PHONY: $(LIBS)
 
-all:
+all: sublibs
+ifeq ($(WITH_LIBR),1)
+	$(MAKE) libr.${EXT_AR}
+	$(MAKE) libr.${EXT_SO}
+endif
+
+# same as all, but without the merged libr.${EXT_SO}
+static: sublibs
+ifeq ($(WITH_LIBR),1)
+	$(MAKE) libr.${EXT_AR}
+endif
+
+# only the per-directory libr_*.a / libr_*.so, no merged libr.a or libr.so
+sublibs:
 	$(MAKE) -C xps
 	$(MAKE) $(LIBS0)
 	$(MAKE) $(LIBS1)
@@ -28,10 +38,6 @@ all:
 	$(MAKE) $(LIBS7)
 ifneq ($(LIBS8),)
 	$(MAKE) $(LIBS8)
-endif
-ifeq ($(WITH_LIBR),1)
-	$(MAKE) libr.${EXT_AR}
-	$(MAKE) libr.${EXT_SO}
 endif
 
 include ${SHLR}/zip/deps.mk
@@ -86,7 +92,7 @@ libr.o: ../shlr/libr_shlr.${EXT_AR}
 	$(CC) -r -nostdlib $(CFLAGS) $(WHOLEFLAG) -o libr.o $(wildcard */libr_*.${EXT_AR}) ../shlr/libr_shlr.${EXT_AR}
 
 libr.${EXT_AR}: libr.o
-	$(AR) -rs $@ libr.o
+	$(AR) -rcs $@ libr.o
 	$(RANLIB) $@
 
 libr.${EXT_SO}: libr.${EXT_AR}
@@ -250,4 +256,4 @@ mrproper:
 	for LIB in ${LIBS}; do ( cd $${LIB} && $(MAKE) mrproper ); done
 
 .PHONY: sloc mrproper clean pkgcfg install deinstall uninstall libr
-.PHONY: install-includes install-pkgconfig install-symlink all
+.PHONY: install-includes install-pkgconfig install-symlink all static sublibs

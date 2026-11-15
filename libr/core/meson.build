@@ -48,6 +48,7 @@ r_core_sources += [
   'p/core_agD.c',
   'p/pseudo/plugin.c',
   'p/pseudo/pdc_ast.c',
+  'p/pseudo/pdc_opt.c',
   'p/pseudo/pseudo.c',
   'p/core_writedwarf.c',
   'p/core_prj.c',
@@ -55,6 +56,13 @@ r_core_sources += [
 ]
 
 r_core_sources += r_core_additional_sources
+
+if get_option('want_panels')
+  r_core_sources += [ 'p/panels/plugin.c' ]
+endif
+if get_option('want_mmc')
+  r_core_sources += [ 'p/mmc/plugin.c' ]
+endif
 
 r_core_inc = [
   'i/heap/jemalloc',
@@ -94,6 +102,7 @@ r_core_deps = [
 if use_libuv
   r_core_deps += libuv_dep
 endif
+r_core_deps += r_core_additional_deps
 
 r_core = library('r_core', r_core_sources,
   include_directories: r_core_inc,
@@ -135,6 +144,7 @@ r_core_static_deps = [
   r_socket_static_dep,
   r_syscall_static_dep,
   r_util_static_dep,
+  r_core_additional_deps,
 ]
 r_core_static = static_library('r_core_static', r_core_sources,
   include_directories: r_core_inc,

@@ -35,6 +35,7 @@
 #define GRUB_UFS_FILETYPE_DIR 4
 #define GRUB_UFS_FILETYPE_LNK 10
 #define GRUB_UFS_MAX_SYMLNK_CNT 8
+#define GRUB_UFS_MAX_SYMLNK_LEN 4096
 
 #define GRUB_UFS_DIRBLKS 12
 #define GRUB_UFS_INDIRBLKS 3
@@ -311,9 +312,14 @@ grub_ufs_read_file(struct grub_ufs_data *data,
 	int i;
 	int blockcnt;
 
+	const grub_off_t size = INODE_SIZE (data);
+	if (pos < 0 || (grub_off_t)pos > size) {
+		grub_error (GRUB_ERR_OUT_OF_RANGE, "attempt to read past the end of file");
+		return -1;
+	}
 	/* Adjust len so it we can't read past the end of the file.  */
-	if (len + pos > INODE_SIZE (data)) {
-		len = INODE_SIZE (data) - pos;
+	if (len > size - pos) {
+		len = size - pos;
 	}
 
 	blockcnt = (len + pos + blksz - 1) / blksz;
@@ -409,27 +415,30 @@ grub_ufs_read_inode(struct grub_ufs_data *data, int ino, char *inode) {
 number of the directory the symlink is relative to.  */
 static grub_err_t
 grub_ufs_lookup_symlink(struct grub_ufs_data *data, int ino) {
-#ifndef _MSC_VER
-	char symlink[INODE_SIZE (data) + 1];
-#else
-	char *symlink = grub_malloc (INODE_SIZE (data) + 1);
-#endif
+	grub_uint64_t size = INODE_SIZE (data);
 	if (++data->linknest > GRUB_UFS_MAX_SYMLNK_CNT) {
 		return grub_error (GRUB_ERR_SYMLINK_LOOP, "too deep nesting of symlinks");
 	}
-
-	if (INODE_NBLOCKS (data) == 0) {
-		grub_strcpy (symlink, (char *)INODE (data, symlink));
-	} else {
-		grub_disk_read (data->disk,
-			(INODE_DIRBLOCKS (data, 0)
-				<< grub_num_to_cpu32 (data->sblock.log2_blksz,
-					data->be)),
-			0,
-			INODE_SIZE (data),
-			symlink);
-		symlink[INODE_SIZE (data)] = '\0';
+	if (size < 1 || size > GRUB_UFS_MAX_SYMLNK_LEN) {
+		return grub_error (GRUB_ERR_BAD_FS, "invalid symlink size");
 	}
+	if (INODE_NBLOCKS (data) == 0 && size > sizeof (INODE (data, symlink))) {
+		return grub_error (GRUB_ERR_BAD_FS, "invalid inline symlink size");
+	}
+	char *symlink = grub_malloc (size + 1);
+	if (!symlink) {
+		return grub_errno;
+	}
+	if (INODE_NBLOCKS (data) == 0) {
+		grub_memcpy (symlink, INODE (data, symlink), size);
+	} else if (grub_disk_read (data->disk,
+			(INODE_DIRBLOCKS (data, 0)
+				<< grub_num_to_cpu32 (data->sblock.log2_blksz, data->be)),
+			0, size, symlink)) {
+		grub_free (symlink);
+		return grub_errno;
+	}
+	symlink[size] = '\0';
 
 	/* The symlink is an absolute path, go back to the root inode.  */
 	if (symlink[0] == '/') {
@@ -437,15 +446,13 @@ grub_ufs_lookup_symlink(struct grub_ufs_data *data, int ino) {
 	}
 
 	/* Now load in the old inode.  */
-	if (grub_ufs_read_inode (data, ino, 0)) {
-		return grub_errno;
+	if (!grub_ufs_read_inode (data, ino, 0)) {
+		grub_ufs_find_file (data, symlink);
+		if (grub_errno) {
+			grub_error (grub_errno, "cannot follow symlink `%s'", symlink);
+		}
 	}
-
-	grub_ufs_find_file (data, symlink);
-	if (grub_errno) {
-		grub_error (grub_errno, "cannot follow symlink `%s'", symlink);
-	}
-
+	grub_free (symlink);
 	return grub_errno;
 }
 
@@ -496,8 +503,16 @@ grub_ufs_find_file(struct grub_ufs_data *data, const char *path) {
 #else
 		namelen = grub_num_to_cpu16 (dirent.namelen, data->be);
 #endif
+		const grub_uint16_t direntlen = grub_num_to_cpu16 (dirent.direntlen, data->be);
+		if (direntlen < sizeof (dirent) + namelen) {
+			break;
+		}
 		{
 			char *filename = grub_malloc (namelen + 1);
+			if (!filename) {
+				grub_free (fpath);
+				return grub_errno;
+			}
 			if (grub_ufs_read_file (data, 0, 0, pos + sizeof (dirent), namelen, filename) < 0) {
 				grub_free (fpath);
 				grub_free (filename);
@@ -546,12 +561,22 @@ grub_ufs_find_file(struct grub_ufs_data *data, const char *path) {
 			grub_free (filename);
 		}
 
-		pos += grub_num_to_cpu16 (dirent.direntlen, data->be);
+		pos += direntlen;
 	} while (pos < INODE_SIZE (data));
 
 	grub_free (fpath);
 	grub_error (GRUB_ERR_FILE_NOT_FOUND, "file not found");
 	return grub_errno;
+}
+
+static int
+grub_ufs_sblock_valid(struct grub_ufs_data *data) {
+	grub_int32_t bsize = UFS_BLKSZ (data);
+	if (bsize < 4096 || bsize > 65536 || (bsize & (bsize - 1))) {
+		return 0;
+	}
+	return grub_num_to_cpu32 (data->sblock.ino_per_group, data->be) != 0
+		&& grub_num_to_cpu32 (data->sblock.log2_blksz, data->be) < 32;
 }
 
 /* Mount the filesystem on the disk DISK.  */
@@ -576,10 +601,14 @@ grub_ufs_mount(grub_disk_t disk) {
 
 		if (grub_le_to_cpu32 (data->sblock.magic) == GRUB_UFS_MAGIC) {
 			data->be = 0;
-			return data;
+			if (grub_ufs_sblock_valid (data)) {
+				return data;
+			}
 		} else if (grub_be_to_cpu32 (data->sblock.magic) == GRUB_UFS_MAGIC) {
 			data->be = 1;
-			return data;
+			if (grub_ufs_sblock_valid (data)) {
+				return data;
+			}
 		}
 		sblklist++;
 	}
@@ -643,19 +672,20 @@ grub_ufs_dir(grub_device_t device, const char *path, int(*hook)(const char *file
 #else
 			namelen = grub_num_to_cpu16 (dirent.namelen, data->be);
 #endif
+			const grub_uint16_t direntlen = grub_num_to_cpu16 (dirent.direntlen, data->be);
+			if (direntlen < sizeof (dirent) + namelen) {
+				break;
+			}
 
 			{
-#ifndef _MSC_VER
-				char filename[namelen + 1];
-#else
 				char *filename = grub_malloc (namelen + 1);
-#endif
 				struct grub_dirhook_info info;
 				struct grub_ufs_inode inode;
 
 				grub_memset (&info, 0, sizeof (info));
 
-				if (grub_ufs_read_file (data, 0, 0, pos + sizeof (dirent), namelen, filename) < 0) {
+				if (!filename || grub_ufs_read_file (data, 0, 0, pos + sizeof (dirent), namelen, filename) < 0) {
+					grub_free (filename);
 					break;
 				}
 
@@ -667,12 +697,14 @@ grub_ufs_dir(grub_device_t device, const char *path, int(*hook)(const char *file
 				info.mtime = grub_num_to_cpu64 (inode.mtime, data->be);
 				info.mtimeset = 1;
 
-				if (hook (filename, &info, closure)) {
+				const int stop = hook (filename, &info, closure);
+				grub_free (filename);
+				if (stop) {
 					break;
 				}
 			}
 
-			pos += grub_num_to_cpu16 (dirent.direntlen, data->be);
+			pos += direntlen;
 		}
 	}
 

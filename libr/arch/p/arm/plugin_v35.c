@@ -886,9 +886,6 @@ static void anop64(RArchSession *as, RAnalOp *op, Instruction *insn) {
 				op->stackptr = GETIMM64 (2);
 			}
 			op->val = op->stackptr;
-		} else {
-			op->stackop = R_ANAL_STACK_RESET;
-			op->stackptr = 0;
 		}
 		op->cycles = 1;
 		/* fallthru */
@@ -922,9 +919,6 @@ static void anop64(RArchSession *as, RAnalOp *op, Instruction *insn) {
 				op->stackptr = -GETIMM64 (2);
 			}
 			op->val = op->stackptr;
-		} else {
-			op->stackop = R_ANAL_STACK_RESET;
-			op->stackptr = 0;
 		}
 		op->cycles = 1;
 		/* fallthru */
@@ -1163,6 +1157,7 @@ static void anop64(RArchSession *as, RAnalOp *op, Instruction *insn) {
 	case ARM64_BLRABZ:
 		op->family = R_ANAL_OP_FAMILY_SECURITY;
 		op->type = R_ANAL_OP_TYPE_RCALL;
+		op->reg = REG64 (0);
 		break;
 	case ARM64_BRAA:
 	case ARM64_BRAAZ:
@@ -1199,7 +1194,7 @@ static void anop64(RArchSession *as, RAnalOp *op, Instruction *insn) {
 	case ARM64_BLR: // blr x0
 		op->type = R_ANAL_OP_TYPE_RCALL;
 		op->fail = addr + 4;
-		//op->jump = IMM64(0);
+		op->reg = REG64 (0);
 		break;
 	case ARM64_CBZ:
 	case ARM64_CBNZ:
@@ -1491,8 +1486,11 @@ static int analop_esil(RArchSession *a, RAnalOp *op, const ut8 *buf, int len, In
 	case ARM64_FCMPE:
 	case ARM64_FCCMP:
 	case ARM64_FCCMPE:
+		if (ISCOND64 (3)) {
+			postfix = v35arm_prefix_cond (op, insn->operands[3].cond);
+		}
 		if (ISREG64 (1)) {
-			r_strbuf_setf (&op->esil,
+			r_strbuf_appendf (&op->esil,
 				"%d,%s,F2D,NAN,%d,%s,F2D,NAN,|,vf,:="
 				",%d,%s,F2D,%d,%s,F2D,F==,vf,|,zf,:="
 				",%d,%s,F2D,%d,%s,F2D,F<,vf,|,nf,:=",
@@ -1501,7 +1499,7 @@ static int analop_esil(RArchSession *a, RAnalOp *op, const ut8 *buf, int len, In
 				REGBITS64 (1), REG64 (1), REGBITS64 (1), REG64 (0)
 			);
 		} else {
-			r_strbuf_setf (&op->esil,
+			r_strbuf_appendf (&op->esil,
 				"%d,%s,F2D,NAN,vf,:="
 				",0,I2D,%d,%s,F2D,F==,vf,|,zf,:="
 				",0,I2D,%d,%s,F2D,F<,vf,|,nf,:=",
@@ -1511,10 +1509,8 @@ static int analop_esil(RArchSession *a, RAnalOp *op, const ut8 *buf, int len, In
 			);
 		}
 
-		if (insn->operation == ARM64_FCCMP || insn->operation == ARM64_FCCMPE) {
-			r_strbuf_append (&op->esil, ",");
-			//arm_prefix_cond(op, insn->operands[1].cond);
-			r_strbuf_appendf (&op->esil, "}{,pstate,1,28,1,<<,-,&,0x%"PFMT64x",|,pstate,:=",
+		if (*postfix) {
+			r_strbuf_appendf (&op->esil, ",}{,pstate,1,28,1,<<,-,&,0x%"PFMT64x",|,pstate,:=",
 				GETIMM64 (2) << 28);
 		}
 		break;
@@ -1523,17 +1519,20 @@ static int analop_esil(RArchSession *a, RAnalOp *op, const ut8 *buf, int len, In
 			REGBITS64 (0), REGBITS64 (1), REG64 (1), REG64 (0));
 		break;
 	case ARM64_SCVTF:
-		r_strbuf_setf (&op->esil, "%d,", REGBITS64 (0));
-		ARG64_SIGN_APPEND(&op->esil, 1, REGBITS64 (1));
-		r_strbuf_append (&op->esil, ",I2D,D2F,");
-		VEC64_DST_APPEND(&op->esil, 0, -1);
-		r_strbuf_append (&op->esil, ",=");
-		break;
 	case ARM64_UCVTF:
 		r_strbuf_setf (&op->esil, "%d,", REGBITS64 (0));
-		ARG64_APPEND(&op->esil, 1);
-		r_strbuf_append (&op->esil, ",U2D,D2F,");
-		VEC64_DST_APPEND(&op->esil, 0, -1);
+		if (insn->operation == ARM64_SCVTF) {
+			ARG64_SIGN_APPEND (&op->esil, 1, REGBITS64 (1));
+			r_strbuf_append (&op->esil, ",I2D");
+		} else {
+			ARG64_APPEND (&op->esil, 1);
+			r_strbuf_append (&op->esil, ",U2D");
+		}
+		if (OPCOUNT64 () > 2 && ISIMM64 (2)) {
+			r_strbuf_appendf (&op->esil, ",0x%"PFMT64x",SWAP,F/", ((ut64)1023 + GETIMM64 (2)) << 52);
+		}
+		r_strbuf_append (&op->esil, ",D2F,");
+		VEC64_DST_APPEND (&op->esil, 0, -1);
 		r_strbuf_append (&op->esil, ",=");
 		break;
 	case ARM64_FCVTAU:
@@ -1545,15 +1544,30 @@ static int analop_esil(RArchSession *a, RAnalOp *op, const ut8 *buf, int len, In
 	case ARM64_FCVTPU:
 	case ARM64_FCVTPS:
 	case ARM64_FCVTZU:
-	case ARM64_FCVTZS:
-		// TODO: unsigned int won't be right, idk entirely what it even means
-		// also the rounding mode... idk i hate floats
+	case ARM64_FCVTZS: {
+		// TODO: Handle the remaining rounding modes and unsigned conversions.
+		const Operation operation = insn->operation;
+		const char sign = operation == ARM64_FCVTZU? 'U': operation == ARM64_FCVTZS? 'I': 0;
 		r_strbuf_setf (&op->esil, "%d,", REGBITS64 (1));
 		ARG64_APPEND (&op->esil, 1);
-		r_strbuf_append (&op->esil, ",F2D,D2I,");
-		VEC64_DST_APPEND (&op->esil, 0, -1);
+		r_strbuf_append (&op->esil, ",F2D");
+		if (OPCOUNT64 () > 2 && ISIMM64 (2)) {
+			r_strbuf_appendf (&op->esil, ",0x%"PFMT64x",F*", ((ut64)1023 + GETIMM64 (2)) << 52);
+		}
+		if (sign) {
+			r_strbuf_appendf (&op->esil, ",%d,D2%cS,", REGBITS64 (0), sign);
+		} else {
+			r_strbuf_append (&op->esil, ",D2I,");
+		}
+		const Register dst = REGID64 (0);
+		if (dst >= REG_W0 && dst <= REG_W30) {
+			r_strbuf_appendf (&op->esil, "0xffffffff,&,%s", get_register_name (REG_X0 + (dst - REG_W0)));
+		} else {
+			VEC64_DST_APPEND (&op->esil, 0, -1);
+		}
 		r_strbuf_append (&op->esil, ",=");
 		break;
+	}
 	case ARM64_FRINTA:
 	case ARM64_FRINTI:
 	case ARM64_FRINTN:
@@ -1616,28 +1630,28 @@ static int analop_esil(RArchSession *a, RAnalOp *op, const ut8 *buf, int len, In
 		FPOPCALL_NEGATE("*");
 		break;
 	case ARM64_FMADD:
-		r_strbuf_setf (&op->esil, "%d,DUP,%s,F2D,%d,%s,F2D,F*,%d,%s,F2D,F+,D2F,%s,=",
-			REGBITS64 (1), REG64 (1),
+		r_strbuf_setf (&op->esil, "%d,DUP,%s,F2D,%d,%s,F2D,%d,%s,F2D,F*+,D2F,%s,=",
+			REGBITS64 (3), REG64 (3),
 			REGBITS64 (2), REG64 (2),
-			REGBITS64 (3), REG64 (3), REG64 (0));
+			REGBITS64 (1), REG64 (1), REG64 (0));
 		break;
 	case ARM64_FNMADD:
-		r_strbuf_setf (&op->esil, "%d,DUP,%s,F2D,%d,%s,F2D,F*,-F,%d,%s,F2D,F+,-F,D2F,%s,=",
-			REGBITS64 (1), REG64 (1),
+		r_strbuf_setf (&op->esil, "%d,DUP,%s,F2D,-F,%d,%s,F2D,%d,%s,F2D,-F,F*+,D2F,%s,=",
+			REGBITS64 (3), REG64 (3),
 			REGBITS64 (2), REG64 (2),
-			REGBITS64 (3), REG64 (3), REG64 (0));
+			REGBITS64 (1), REG64 (1), REG64 (0));
 		break;
 	case ARM64_FMSUB:
-		r_strbuf_setf (&op->esil, "%d,DUP,%s,F2D,%d,%s,F2D,F*,%d,%s,F2D,F-,D2F,%s,=",
-			REGBITS64 (1), REG64 (1),
+		r_strbuf_setf (&op->esil, "%d,DUP,%s,F2D,%d,%s,F2D,%d,%s,F2D,-F,F*+,D2F,%s,=",
+			REGBITS64 (3), REG64 (3),
 			REGBITS64 (2), REG64 (2),
-			REGBITS64 (3), REG64 (3), REG64 (0));
+			REGBITS64 (1), REG64 (1), REG64 (0));
 		break;
 	case ARM64_FNMSUB:
-		r_strbuf_setf (&op->esil, "%d,DUP,%s,F2D,%d,%s,F2D,F*,-F,%d,%s,F2D,F-,-F,D2F,%s,=",
-			REGBITS64 (1), REG64 (1),
+		r_strbuf_setf (&op->esil, "%d,DUP,%s,F2D,-F,%d,%s,F2D,%d,%s,F2D,F*+,D2F,%s,=",
+			REGBITS64 (3), REG64 (3),
 			REGBITS64 (2), REG64 (2),
-			REGBITS64 (3), REG64 (3), REG64 (0));
+			REGBITS64 (1), REG64 (1), REG64 (0));
 		break;
 	case ARM64_FDIV:
 		FPOPCALL("/");
@@ -1998,30 +2012,32 @@ static int analop_esil(RArchSession *a, RAnalOp *op, const ut8 *buf, int len, In
 	}
 	case ARM64_CCMP:
 	case ARM64_CMP: // cmp w8, 0xd
+		if (insn->operation == ARM64_CCMP && ISCOND64 (3)) {
+			postfix = v35arm_prefix_cond (op, insn->operands[3].cond);
+		}
 		ARG64_APPEND (&op->esil, 1);
 		COMMA (&op->esil);
 		ARG64_APPEND (&op->esil, 0);
 		r_strbuf_appendf (&op->esil, ",==,$z,zf,:=,%d,$s,nf,:=,%d,$b,!,cf,:=,%d,$o,vf,:=",
 			REGBITS64 (0) - 1, REGBITS64 (0), REGBITS64 (0) -1);
 
-		if (insn->operation == ARM64_CCMP || insn->operation == ARM64_CCMN) {
-			r_strbuf_append (&op->esil, ",");
-			v35arm_prefix_cond (op, insn->operands[3].cond);
-			r_strbuf_appendf (&op->esil, "}{,pstate,1,28,1,<<,-,&,28,%"PFMT64u",<<,|,pstate,:=", GETIMM64 (2));
+		if (*postfix) {
+			r_strbuf_appendf (&op->esil, ",}{,pstate,1,28,1,<<,-,&,28,%"PFMT64u",<<,|,pstate,:=", GETIMM64 (2));
 		}
 		break;
 	case ARM64_CCMN:
 	case ARM64_CMN:
+		if (insn->operation == ARM64_CCMN && ISCOND64 (3)) {
+			postfix = v35arm_prefix_cond (op, insn->operands[3].cond);
+		}
 		ARG64_APPEND (&op->esil, 1);
 		COMMA (&op->esil);
 		ARG64_APPEND (&op->esil, 0);
 		r_strbuf_appendf (&op->esil, ",-1,*,==,$z,zf,:=,%d,$s,nf,:=,%d,$b,!,cf,:=,%d,$o,vf,:=",
 			REGBITS64 (0) - 1, REGBITS64 (0), REGBITS64 (0) -1);
 
-		if (insn->operation == ARM64_CCMN) {
-			r_strbuf_append (&op->esil, ",");
-			v35arm_prefix_cond (op, insn->operands[3].cond);
-			r_strbuf_appendf (&op->esil, "}{,pstate,1,28,1,<<,-,&,28,%"PFMT64u",<<,|,pstate,:=", GETIMM64 (2));
+		if (*postfix) {
+			r_strbuf_appendf (&op->esil, ",}{,pstate,1,28,1,<<,-,&,28,%"PFMT64u",<<,|,pstate,:=", GETIMM64 (2));
 		}
 		break;
 	case ARM64_TST: // tst w8, 0xd

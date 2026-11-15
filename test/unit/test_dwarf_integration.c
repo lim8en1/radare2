@@ -42,7 +42,8 @@ static bool teardown(void) {
 	} while (0)
 
 static bool test_parse_dwarf_types(void) {
-	RBinFileOptions opt = { 0 };
+	RBinFileOptions opt;
+	r_bin_file_options_init (&opt, -1, UT64_MAX, 0, 0);
 	bool res = r_bin_open (bin, "bins/pe/vista-glass.exe", &opt);
 	// TODO fix, how to correctly promote binary info to the RAnal in unit tests?
 	r_str_ncpy (anal->config->arch, "x86", sizeof (anal->config->arch));
@@ -51,12 +52,12 @@ static bool test_parse_dwarf_types(void) {
 	mu_assert_notnull (anal->sdb_types, "Couldn't create new RAnal.sdb_types");
 	RBinFile *bf = r_bin_cur (bin);
 	mu_assert_notnull (bf, "Couldn't get current bin file");
-	RVecDwarfAbbrevDecl *abbrevs = r_bin_dwarf_parse_abbrev (bf, MODE);
+	RVecDwarfAbbrevDecl *abbrevs = r_bin_dwarf_parse_abbrev (bf);
 	if (!abbrevs) {
 		mu_assert ("Couldn't parse Abbreviations", false);
 		return MU_ERR;
 	}
-	RBinDwarfDebugInfo *info = r_bin_dwarf_parse_info (bf, abbrevs, MODE);
+	RBinDwarfDebugInfo *info = r_bin_dwarf_parse_info (bf, abbrevs);
 	if (!info) {
 		RVecDwarfAbbrevDecl_free (abbrevs);
 		mu_assert ("Couldn't parse debug_info section", false);
@@ -111,18 +112,19 @@ static bool test_dwarf_function_parsing_cpp(void) {
 	r_str_ncpy (anal->config->arch, "x86", sizeof (anal->config->arch));
 	anal->config->bits = 64;
 
-	RBinFileOptions opt = { 0 };
+	RBinFileOptions opt;
+	r_bin_file_options_init (&opt, -1, UT64_MAX, 0, 0);
 	bool res = r_bin_open (bin, "bins/elf/dwarf4_many_comp_units.elf", &opt);
 	mu_assert ("elf/dwarf4_many_comp_units.elf binary could not be opened", res);
 	mu_assert_notnull (anal->sdb_types, "Couldn't create new RAnal.sdb_types");
 	RBinFile *bf = r_bin_cur (bin);
 	mu_assert_notnull (bf, "Couldn't get current bin file");
-	RVecDwarfAbbrevDecl *abbrevs = r_bin_dwarf_parse_abbrev (bf, MODE);
+	RVecDwarfAbbrevDecl *abbrevs = r_bin_dwarf_parse_abbrev (bf);
 	if (!abbrevs) {
 		mu_assert ("Couldn't parse Abbreviations", false);
 		return MU_ERR;
 	}
-	RBinDwarfDebugInfo *info = r_bin_dwarf_parse_info (bf, abbrevs, MODE);
+	RBinDwarfDebugInfo *info = r_bin_dwarf_parse_info (bf, abbrevs);
 	if (!info) {
 		RVecDwarfAbbrevDecl_free (abbrevs);
 		mu_assert ("Couldn't parse debug_info section", false);
@@ -188,18 +190,19 @@ static bool test_dwarf_function_parsing_go(void) {
 	r_str_ncpy (anal->config->arch, "x86", sizeof (anal->config->arch));
 	anal->config->bits = 64;
 
-	RBinFileOptions opt = { 0 };
+	RBinFileOptions opt;
+	r_bin_file_options_init (&opt, -1, UT64_MAX, 0, 0);
 	bool res = r_bin_open (bin, "bins/elf/dwarf_go_tree", &opt);
 	mu_assert ("bins/elf/dwarf_go_tree", res);
 	mu_assert_notnull (anal->sdb_types, "Couldn't create new RAnal.sdb_types");
 	RBinFile *bf = r_bin_cur (bin);
 	mu_assert_notnull (bf, "Couldn't get current bin file");
-	RVecDwarfAbbrevDecl *abbrevs = r_bin_dwarf_parse_abbrev (bf, MODE);
+	RVecDwarfAbbrevDecl *abbrevs = r_bin_dwarf_parse_abbrev (bf);
 	if (!abbrevs) {
 		mu_assert ("Couldn't parse Abbreviations", false);
 		return MU_ERR;
 	}
-	RBinDwarfDebugInfo *info = r_bin_dwarf_parse_info (bf, abbrevs, MODE);
+	RBinDwarfDebugInfo *info = r_bin_dwarf_parse_info (bf, abbrevs);
 	if (!info) {
 		RVecDwarfAbbrevDecl_free (abbrevs);
 		mu_assert ("Couldn't parse debug_info section", false);
@@ -245,7 +248,8 @@ static bool test_dwarf_function_parsing_rust(void) {
 	r_str_ncpy (anal->config->arch, "x86", sizeof (anal->config->arch));
 	anal->config->bits = 64;
 
-	RBinFileOptions opt = { 0 };
+	RBinFileOptions opt;
+	r_bin_file_options_init (&opt, -1, UT64_MAX, 0, 0);
 	bool res = r_bin_open (bin, "bins/elf/dwarf_rust_bubble", &opt);
 	// TODO fix, how to correctly promote binary info to the RAnal in unit tests?
 	free (anal->config->cpu);
@@ -253,12 +257,12 @@ static bool test_dwarf_function_parsing_rust(void) {
 	mu_assert_notnull (anal->sdb_types, "Couldn't create new RAnal.sdb_types");
 	RBinFile *bf = r_bin_cur (bin);
 	mu_assert_notnull (bf, "Couldn't get current bin file");
-	RVecDwarfAbbrevDecl *abbrevs = r_bin_dwarf_parse_abbrev (bf, MODE);
+	RVecDwarfAbbrevDecl *abbrevs = r_bin_dwarf_parse_abbrev (bf);
 	if (!abbrevs) {
 		mu_assert ("Couldn't parse Abbreviations", false);
 		return MU_ERR;
 	}
-	RBinDwarfDebugInfo *info = r_bin_dwarf_parse_info (bf, abbrevs, MODE);
+	RBinDwarfDebugInfo *info = r_bin_dwarf_parse_info (bf, abbrevs);
 	if (!info) {
 		RVecDwarfAbbrevDecl_free (abbrevs);
 		mu_assert ("Couldn't parse debug_info section", false);
@@ -276,23 +280,23 @@ static bool test_dwarf_function_parsing_rust(void) {
 	mu_assert_notnull (sdb, "No dwarf function information in db");
 	const char *value = NULL;
 
-	check_kv ("fcn.main.addr", "0x5750");
-	check_kv ("fcn.main.name", "main");
-	check_kv ("fcn.main.var.numbers", "s,128,i32[11]");
-	check_kv ("fcn.main.var.strings", "s,312,&str[6]");
-	// check_kv ("fcn.main.vars", "numbers,arg0,arg0,strings,arg0,arg0"); Fix these collision by unique renaming in future
-	check_kv ("fcn.lang_start_internal.sig", "isize lang_start_internal(&Fn<()> main,isize argc,u8 ** argv);");
+	check_kv ("fcn.rust::main::h523dcf5432fcfd88.addr", "0x5750");
+	check_kv ("fcn.rust::main::h523dcf5432fcfd88.name", "rust::main::h523dcf5432fcfd88");
+	check_kv ("fcn.rust::main::h523dcf5432fcfd88.var.numbers", "s,128,i32[10]");
+	check_kv ("fcn.rust::main::h523dcf5432fcfd88.var.strings", "s,312,&str[5]");
+	// check_kv ("fcn.rust::main::h523dcf5432fcfd88.vars", "numbers,arg0,arg0,strings,arg0,arg0"); Fix these collision by unique renaming in future
+	check_kv ("fcn.std::rt::lang_start_internal::h58283c2b5ed737c9.sig", "isize std::rt::lang_start_internal::h58283c2b5ed737c9(&Fn<()> main,isize argc,u8 ** argv);");
 
-	check_kv ("bubble_sort__str_", "fcn");
-	check_kv ("bubble_sort_i32_", "fcn");
-	check_kv ("fcn.bubble_sort_i32_.args", "values");
-	check_kv ("fcn.bubble_sort_i32_.vars", "n,swapped,iter,__next,val,i");
-	check_kv ("fcn.bubble_sort_i32_.var.iter", "s,112,Range<usize>");
-	check_kv ("fcn.bubble_sort_i32_.var.i", "s,176,usize");
-	check_kv ("fcn.bubble_sort_i32_.name", "bubble_sort<i32>");
-	check_kv ("fcn.bubble_sort_i32_.addr", "0x5270");
-	const char *typed_bubble = sdb_const_get (sdb, "fcn.bubble_sort_i32_.typed_name", NULL);
-	mu_assert_notnull ("Missing typed name for bubble_sort_i32_", typed_bubble);
+	check_kv ("rust::bubble_sort::h7ea83ee077a91c25", "fcn");
+	check_kv ("rust::bubble_sort::h0777bc845caabc60", "fcn");
+	check_kv ("fcn.rust::bubble_sort::h0777bc845caabc60.args", "values");
+	check_kv ("fcn.rust::bubble_sort::h0777bc845caabc60.vars", "n,swapped,iter,__next,val,i");
+	check_kv ("fcn.rust::bubble_sort::h0777bc845caabc60.var.iter", "s,112,Range<usize>");
+	check_kv ("fcn.rust::bubble_sort::h0777bc845caabc60.var.i", "s,176,usize");
+	check_kv ("fcn.rust::bubble_sort::h0777bc845caabc60.name", "rust::bubble_sort::h0777bc845caabc60");
+	check_kv ("fcn.rust::bubble_sort::h0777bc845caabc60.addr", "0x5270");
+	const char *typed_bubble = sdb_const_get (sdb, "fcn.rust::bubble_sort::h0777bc845caabc60.typed_name", NULL);
+	mu_assert_notnull ("Missing typed name for rust::bubble_sort::h0777bc845caabc60", typed_bubble);
 	sdb = anal->sdb_types;
 	char *typed_bubble_kind = strdup (typed_bubble);
 	check_kv (typed_bubble_kind, "func");
@@ -307,6 +311,82 @@ static bool test_dwarf_function_parsing_rust(void) {
 	r_bin_dwarf_free_debug_info (info);
 	RVecDwarfAbbrevDecl_free (abbrevs);
 	r_bin_dwarf_free_loc (loc_table);
+	mu_end;
+}
+
+// offsets are the position in the unit, starting at 1
+#define NESTED_INT_OFFSET 2
+
+static void push_nested_die(RBinDwarfCompUnit *unit, ut16 tag, bool has_children, const char *name, ut64 addr) {
+	static const ut8 reg0[] = { DW_OP_reg0 };
+	RBinDwarfDie die = {
+		.tag = tag,
+		.abbrev_code = tag? 1: 0,
+		.offset = RVecDwarfDie_length (unit->dies) + 1,
+		.attr_idx = RVecDwarfAttrValue_length (unit->attrs),
+		.has_children = has_children
+	};
+	if (tag) {
+		RBinDwarfAttrValue av = { .attr_name = DW_AT_name, .kind = DW_AT_KIND_STRING, .string = { .content = name } };
+		RVecDwarfAttrValue_push_back (unit->attrs, &av);
+	}
+	if (tag == DW_TAG_subprogram) {
+		RBinDwarfAttrValue av = { .attr_name = DW_AT_low_pc, .kind = DW_AT_KIND_ADDRESS, .address = addr };
+		RVecDwarfAttrValue_push_back (unit->attrs, &av);
+	} else if (tag == DW_TAG_variable || tag == DW_TAG_member) {
+		RBinDwarfAttrValue type = { .attr_name = DW_AT_type, .kind = DW_AT_KIND_REFERENCE, .reference = NESTED_INT_OFFSET };
+		RVecDwarfAttrValue_push_back (unit->attrs, &type);
+		RBinDwarfAttrValue loc = { .attr_name = DW_AT_location, .kind = DW_AT_KIND_BLOCK, .block = { sizeof (reg0), reg0 } };
+		RVecDwarfAttrValue_push_back (unit->attrs, &loc);
+	}
+	die.attr_count = RVecDwarfAttrValue_length (unit->attrs) - die.attr_idx;
+	RVecDwarfDie_push_back (unit->dies, &die);
+}
+
+static bool test_dwarf_nested_scopes(void) {
+	r_str_ncpy (anal->config->arch, "x86", sizeof (anal->config->arch));
+	anal->config->bits = 64;
+
+	RBinDwarfCompUnit unit = { .dies = RVecDwarfDie_new (), .attrs = RVecDwarfAttrValue_new () };
+	push_nested_die (&unit, DW_TAG_compile_unit, true, "nested.c", 0);
+	push_nested_die (&unit, DW_TAG_base_type, false, "int", 0);
+	push_nested_die (&unit, DW_TAG_subprogram, true, "outer", 0x1000);
+	push_nested_die (&unit, DW_TAG_variable, false, "ov", 0);
+	push_nested_die (&unit, DW_TAG_subprogram, true, "inner", 0x2000);
+	push_nested_die (&unit, DW_TAG_variable, false, "iv", 0);
+	push_nested_die (&unit, 0, false, NULL, 0);
+	push_nested_die (&unit, DW_TAG_lexical_block, true, "block", 0);
+	push_nested_die (&unit, DW_TAG_variable, false, "bv", 0);
+	push_nested_die (&unit, 0, false, NULL, 0);
+	push_nested_die (&unit, DW_TAG_variable, false, "after", 0);
+	push_nested_die (&unit, 0, false, NULL, 0);
+	push_nested_die (&unit, DW_TAG_structure_type, true, "Outer", 0);
+	push_nested_die (&unit, DW_TAG_member, false, "a", 0);
+	push_nested_die (&unit, DW_TAG_structure_type, true, "Inner", 0);
+	push_nested_die (&unit, DW_TAG_member, false, "x", 0);
+	push_nested_die (&unit, 0, false, NULL, 0);
+	push_nested_die (&unit, DW_TAG_member, false, "z", 0);
+	push_nested_die (&unit, 0, false, NULL, 0);
+	push_nested_die (&unit, 0, false, NULL, 0);
+
+	RBinDwarfDebugInfo info = { .comp_units = RVecDwarfCompUnit_new () };
+	RVecDwarfCompUnit_push_back (info.comp_units, &unit);
+	RAnalDwarfContext ctx = { .info = &info };
+	r_anal_dwarf_process_info (anal, &ctx);
+
+	const char *value = NULL;
+	Sdb *sdb = sdb_ns (anal->sdb, "dwarf", 0);
+	mu_assert_notnull (sdb, "No dwarf function information in db");
+	// a nested function owns its variables, the blocks of a function do not
+	check_kv ("fcn.outer.vars", "ov,bv,after");
+	check_kv ("fcn.inner.vars", "iv");
+	sdb = anal->sdb_types;
+	check_kv ("struct.Outer", "a,z");
+	check_kv ("struct.Inner", "x");
+
+	RVecDwarfDie_free (unit.dies);
+	RVecDwarfAttrValue_free (unit.attrs);
+	RVecDwarfCompUnit_free (info.comp_units);
 	mu_end;
 }
 
@@ -325,6 +405,7 @@ int all_tests(void) {
 	run_test_with_setup (test_dwarf_function_parsing_cpp);
 	run_test_with_setup (test_dwarf_function_parsing_rust);
 	run_test_with_setup (test_dwarf_function_parsing_go);
+	run_test_with_setup (test_dwarf_nested_scopes);
 	return tests_passed != tests_run;
 }
 

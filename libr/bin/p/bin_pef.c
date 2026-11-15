@@ -32,6 +32,7 @@ typedef struct {
 
 #define PEF_MAX_RELOC_INSTRUCTIONS 0x100000
 #define PEF_MAX_RELOCATIONS 0x100000
+#define PEF_MAX_PIDATA_SIZE 0x4000000
 
 static const char *class2string(ut8 class) {
 	switch (class & 0xf) {
@@ -99,7 +100,9 @@ static int unpack_pidata(char *dest, size_t dlen, const char *src, size_t slen) 
 			if (pidata_getcount (&src, slim, &repeatCountMin1)) {
 				return 4;
 			}
-
+			if (!blockSize) {
+				continue;
+			}
 			do {
 				for (i = 0; i < blockSize; i++) {
 					if (src + i >= slim || dest >= dlim) {
@@ -117,6 +120,9 @@ static int unpack_pidata(char *dest, size_t dlen, const char *src, size_t slen) 
 			}
 			if (pidata_getcount (&src, slim, &repeatCount)) {
 				return 7;
+			}
+			if (!commonSize && !customSize) {
+				continue;
 			}
 
 			const char *common = src;
@@ -150,6 +156,9 @@ static int unpack_pidata(char *dest, size_t dlen, const char *src, size_t slen) 
 			}
 			if (pidata_getcount (&src, slim, &repeatCount)) {
 				return 12;
+			}
+			if (!commonSize && !customSize) {
+				continue;
 			}
 
 			for (i = 0; i < commonSize; i++) {
@@ -490,6 +499,7 @@ static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
 	}
 	pef->nsec = nsec;
 	ut64 climb = loadaddr;
+	ut64 pidata_size = 0;
 	int i;
 	for (i = 0; i < nsec; i++) {
 		PEFSection *sec = &pef->sec[i];
@@ -521,6 +531,11 @@ static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
 			if (sec->lenDisk > fsize || sec->lenUnpack > 0x10000000) {
 				return false;
 			}
+			if (sec->lenUnpack > PEF_MAX_PIDATA_SIZE - pidata_size) {
+				R_LOG_WARN ("Not expanding pidata section %d: %" PFMT32u " bytes exceed the remaining budget", i, sec->lenUnpack);
+				continue;
+			}
+			pidata_size += sec->lenUnpack;
 			size_t paclen = sec->lenDisk;
 			void *pac = malloc (paclen);
 			sec->unpack = sec->lenUnpack > 0 ? malloc (sec->lenUnpack) : NULL;
@@ -785,6 +800,7 @@ static bool imports_vec(RBinFile *bf) {
 			r_buf_read_at (bf->buf, at, &kind, 1);
 			ut32 symNamePtr = r_buf_read_be32_at (bf->buf, at) & 0xffffff;
 
+			r_bin_import_fini (ary[j]);
 			ary[j]->name = r_bin_name_new_from (r_buf_get_string (bf->buf, pef->ldrsec + loaderStringsOffset + symNamePtr));
 			ary[j]->libname = r_buf_get_string (bf->buf, pef->ldrsec + loaderStringsOffset + libNamePtr);
 			ary[j]->ordinal = j;
@@ -862,10 +878,10 @@ static void pef_decode_reloc_blocks(RBinFile *bf) {
 	}
 }
 
-static RList *relocs(RBinFile *bf) {
+static RVecRBinReloc *relocs(RBinFile *bf) {
 	RBinPEFObj *pef = bf->bo->bin_obj;
 	pef_decode_reloc_blocks (bf);
-	RList *ret = r_list_newf ((RListFree)r_bin_reloc_free);
+	RVecRBinReloc *ret = RVecRBinReloc_new ();
 	/* ensure imports vec is populated; safe even if already filled */
 	if (RVecRBinImport_empty (&bf->bo->imports_vec)) {
 		imports_vec (bf);
@@ -878,40 +894,35 @@ static RList *relocs(RBinFile *bf) {
 
 	for (i = 0; i < pef->nsec; i++) {
 		r_list_foreach (pef->sec[i].relocs, iter, r) {
-			RBinReloc *ptr = R_NEW0 (RBinReloc);
+			if (r->target >= (r->isimport? importCount: pef->nsec)) {
+				continue;
+			}
+			RBinReloc *ptr = RVecRBinReloc_emplace_back (ret);
 			ptr->type = R_BIN_RELOC_32;
 			ptr->additive = 1;
 			ptr->vaddr = pef->sec[i].addr + r->offset;
 			if (r->isimport) {
-				if (r->target >= importCount) {
-					free (ptr);
-					continue;
-				}
 				ptr->import = r_bin_import_clone (RVecRBinImport_at (importVec, r->target));
 			} else {
-				if (r->target >= pef->nsec) {
-					free (ptr);
-					continue;
-				}
 				ptr->addend = pef->sec[r->target].addr;
 			}
-			r_list_append (ret, ptr);
 		}
 	}
 	return ret;
 }
 
-static RList *patch_relocs(RBinFile *bf) {
-	RList *list = relocs (bf);
-	RListIter *iter;
+static RVecRBinReloc *patch_relocs(RBinFile *bf) {
+	RVecRBinReloc *list = relocs (bf);
 	RBinReloc *reloc;
-	r_list_foreach (list, iter, reloc) {
+	R_VEC_FOREACH (list, reloc) {
 		if (reloc->import) {
 			continue;
 		}
 		RIOBind *b = &bf->rbin->iob;
 		ut8 buf[4] = {};
-		b->read_at (b->io, reloc->vaddr, buf, 4);
+		if (b->read_at (b->io, reloc->vaddr, buf, 4) != 4) {
+			continue;
+		}
 		r_write_be32 (buf, r_read_be32 (buf) + reloc->addend);
 		b->overlay_write_at (b->io, reloc->vaddr, buf, 4);
 	}
@@ -928,9 +939,7 @@ static bool symbols_vec(RBinFile *bf) {
 	if (exportHashTablePower >= 30) {
 		return true;
 	}
-	// guard against a hostile exportedSymbolCount that would overflow
-	// the ut32 arithmetic below (stringLenTable + 4 * exportedSymbolCount)
-	// and against using it as a loop boundary
+	// guard against a hostile exportedSymbolCount before using it as a loop boundary
 	if (exportedSymbolCount > 0x10000000) {
 		return true;
 	}
@@ -939,18 +948,22 @@ static bool symbols_vec(RBinFile *bf) {
 		return true;
 	}
 	const ut64 bsize = r_buf_size (bf->buf);
-	ut32 stringLenTable = pef->ldrsec + exportHashOffset + (ut32)hashTableSize;
-	ut32 exportTable = stringLenTable + 4 * exportedSymbolCount;
-	int i;
+	const ut64 stringLenTable = (ut64)pef->ldrsec + exportHashOffset + hashTableSize;
+	const ut64 exportTable = stringLenTable + 4ULL * exportedSymbolCount;
+	// the key table (4 bytes per symbol) and the export table (10 bytes per symbol) must fit in the file
+	if (exportTable > bsize || exportedSymbolCount > (bsize - exportTable) / 10) {
+		return true;
+	}
+	ut32 i;
 
 	for (i = 0; i < exportedSymbolCount; i++) {
-		ut32 ofs = exportTable + 10 * i;
+		const ut64 ofs = exportTable + 10ULL * i;
 		ut8 kind = 0;
 		r_buf_read_at (bf->buf, ofs, &kind, 1);
 		ut32 nameOfs = pef->ldrsec + loaderStringsOffset + (r_buf_read_be32_at (bf->buf, ofs) & 0xffffff);
 		ut32 addr = r_buf_read_be32_at (bf->buf, ofs + 4);
 		st16 index = r_buf_read_be16_at (bf->buf, ofs + 8);
-		ut16 nameLen = r_buf_read_be16_at (bf->buf, stringLenTable + 4 * i);
+		ut16 nameLen = r_buf_read_be16_at (bf->buf, stringLenTable + 4ULL * i);
 		if (index < 0 || index >= pef->nsec) {
 			continue; // re-exported func or absolute mem address, not supported
 		}

@@ -5,15 +5,15 @@
 R_IPI bool pdc_decompile(RCore *core, const char *input);
 
 static RCoreHelpMessage help_msg_pdc = {
-	"Usage: pdc[acjlot*]", "", "experimental, unreliable and hacky pseudo-decompiler",
-	"pdc", "", "pseudo decompile function in current offset",
-	"pdc*", "", "emit decompiled lines as CCu comment commands",
-	"pdca", "", "side by side comparing assembly and pseudo",
-	"pdcc", "", "pseudo-decompile with C helpers around",
-	"pdcl", "", "linear pseudo-decompilation scrolling across functions",
-	"pdco", "", "show associated offset next to pseudecompiled output",
-	"pdcj", "", "in json format for codemeta annotations (used by frontends like iaito)",
-	"pdct", "", "dump the structuring region AST (decompiler debug)",
+	"Usage: pd:c[acjlot*]", "", "experimental, unreliable and hacky pseudo-decompiler",
+	"pd:c", "", "pseudo decompile function in current offset",
+	"pd:c*", "", "emit decompiled lines as CCu comment commands",
+	"pd:ca", "", "side by side comparing assembly and pseudo",
+	"pd:cc", "", "pseudo-decompile with C helpers around",
+	"pd:cl", "", "linear pseudo-decompilation scrolling across functions",
+	"pd:co", "", "show associated offset next to pseudecompiled output",
+	"pd:cj", "", "in json format for codemeta annotations (used by frontends like iaito)",
+	"pd:ct", "", "dump the structuring region AST (decompiler debug)",
 	NULL
 };
 
@@ -77,7 +77,7 @@ static void linear_pseudo(RCore *core, const char *arg) {
 	ut64 addr = initial_addr;
 repeat:;
 	offpos = NULL;
-	char *cur = r_core_cmd_str (core, "pdco");
+	char *cur = r_core_cmd_str (core, "pd:co");
 	if (cur) {
 		// we have a function, but we need to find the
 		// current offset inside the output of the decompiler
@@ -143,8 +143,8 @@ repeat:;
 
 static RCmdResult pseudo_help(RCmdContext *ctx, char sub) {
 	if (sub) {
-		char subhelp[5] = "pdc";
-		subhelp[3] = sub;
+		char subhelp[6] = "pd:c";
+		subhelp[4] = sub;
 		if (r_cons_cmd_help_match (ctx->cons, help_msg_pdc, subhelp, 0, true) > 0) {
 			return (RCmdResult) { 0 };
 		}
@@ -155,9 +155,9 @@ static RCmdResult pseudo_help(RCmdContext *ctx, char sub) {
 
 static RCmdResult pseudo_callback(RCmdContext *ctx) {
 	RCore *core = ctx->user;
-	if (r_cmd_ctx_help (ctx)) {
+	if (r_cmdctx_help (ctx)) {
 		const bool row = r_strs_len (ctx->subcmd) == 2;
-		return pseudo_help (ctx, row? r_cmd_ctx_mode (ctx, "acjlot*"): 0);
+		return pseudo_help (ctx, row? r_cmdctx_mode (ctx, "acjlot*"): 0);
 	}
 	const char *tail = ctx->subcmd.a;
 	if (r_strs_lastch (ctx->subcmd) == 'l') {
@@ -170,28 +170,44 @@ static RCmdResult pseudo_callback(RCmdContext *ctx) {
 
 static bool plugin_init(RCorePluginSession *cps) {
 	RCore *core = cps->core;
-	RCmd *cmd = core->rcmd;
-	if (!r_cmd_register (cmd, "pdc", pseudo_callback, NULL)) {
-		return false;
-	}
+	RConfig *cfg = core->config;
+	r_config_lock (cfg, false);
+	RConfigNode *node = r_config_set_b (cfg, "pdc.structured", true);
+	r_config_node_desc (node, "emit structured if/else instead of goto in pdc");
+	node = r_config_set_b (cfg, "pdc.trycatch", true);
+	r_config_node_desc (node, "render the exception regions of the bin as try/catch blocks");
+	node = r_config_set_b (cfg, "pdc.optimize", true);
+	r_config_node_desc (node, "simplify register expressions and remove dead assignments in pdc");
+	node = r_config_set_b (cfg, "pdc.inline", false);
+	r_config_node_desc (node, "expand calls to functions marked inline in pdc");
+	r_config_lock (cfg, true);
 	return true;
 }
 
 static bool plugin_fini(RCorePluginSession *cps) {
-	R_RETURN_VAL_IF_FAIL (cps && cps->core && cps->core->rcmd, false);
-	r_cmd_unregister (cps->core->rcmd, "pdc");
+	R_RETURN_VAL_IF_FAIL (cps && cps->core, false);
+	RCore *core = cps->core;
+	// r_core_fini frees the config before it unloads the core plugins
+	if (core->config) {
+		r_config_rm (core->config, "pdc.structured");
+		r_config_rm (core->config, "pdc.trycatch");
+		r_config_rm (core->config, "pdc.optimize");
+		r_config_rm (core->config, "pdc.inline");
+	}
 	return true;
 }
 
 RCorePlugin r_core_plugin_pseudo = {
 	.meta = {
 		.name = "pseudo",
-		.desc = "pdc pseudo decompiler",
+		.desc = "pd:c pseudo decompiler",
 		.license = "LGPL-3.0-only",
 		.author = "pancake",
 	},
 	.init = plugin_init,
 	.fini = plugin_fini,
+	.command = "pd:c",
+	.call_ctx = pseudo_callback,
 };
 
 #ifndef R2_PLUGIN_INCORE

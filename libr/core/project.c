@@ -47,7 +47,7 @@ static char *get_project_script_path(RCore *core, const char *file) {
 		}
 	}
 	char *data = r_file_slurp (prjfile, NULL);
-	if (data && !r_str_startswith (data, "# r2 rdb project file")) {
+	if (data? !r_str_startswith (data, "# r2 rdb project file"): r_file_exists (prjfile)) {
 		R_FREE (prjfile);
 	}
 	free (data);
@@ -63,16 +63,6 @@ static bool project_path_is_within_projects_dir(RCore *core, const char *path) {
 	free (pdir);
 	free (ppath);
 	return inside;
-}
-
-static bool make_projects_directory(RCore *core) {
-	char *prjdir = r_file_abspath (r_config_get (core->config, "dir.projects"));
-	bool ret = r_sys_mkdirp (prjdir);
-	if (!ret) {
-		R_LOG_ERROR ("Cannot mkdir dir.projects");
-	}
-	free (prjdir);
-	return ret;
 }
 
 R_API bool r_core_is_project(RCore *core, const char *name) {
@@ -110,38 +100,33 @@ R_API void r_core_project_cat(RCore *core, const char *name) {
 }
 
 R_API int r_core_project_list(RCore *core, int mode) {
-	PJ *pj = NULL;
 	RListIter *iter;
-
 	char *foo, *path = r_file_abspath (r_config_get (core->config, "dir.projects"));
 	if (!path) {
 		return 0;
 	}
-	RList *list = r_sys_dir (path);
-	switch (mode) {
-	case 'j':
-		pj = r_core_pj_new (core);
-		if (!pj) {
-			break;
-		}
+	PJ *pj = mode == 'j'? r_core_pj_new (core): NULL;
+	if (mode == 'j' && !pj) {
+		free (path);
+		return 0;
+	}
+	if (pj) {
 		pj_a (pj);
-		r_list_foreach (list, iter, foo) {
-			// todo. escape string
-			if (r_core_is_project (core, foo)) {
+	}
+	RList *list = r_sys_dir (path);
+	r_list_foreach (list, iter, foo) {
+		if (r_core_is_project (core, foo)) {
+			if (pj) {
 				pj_s (pj, foo);
-			}
-		}
-		pj_end (pj);
-		r_cons_println (core->cons, pj_string (pj));
-		pj_free (pj);
-		break;
-	default:
-		r_list_foreach (list, iter, foo) {
-			if (r_core_is_project (core, foo)) {
+			} else {
 				r_cons_println (core->cons, foo);
 			}
 		}
-		break;
+	}
+	if (pj) {
+		pj_end (pj);
+		r_cons_println (core->cons, pj_string (pj));
+		pj_free (pj);
 	}
 	r_list_free (list);
 	free (path);
@@ -190,13 +175,10 @@ R_API void r_core_project_execute_cmds(RCore *core, const char *prjfile) {
 	char *data = r_file_slurp (str, NULL);
 	free (str);
 	R_RETURN_IF_FAIL (data);
-	Output out = {0};
-	out.cout = r_strbuf_new (NULL);
-	struct Proc proc;
-	spp_proc_set (&proc, "spp", 1);
-	spp_eval (data, &out);
+	char *expanded = spp_eval_str (NULL, data);
 	free (data);
-	data = strdup (r_strbuf_get (out.cout));
+	R_RETURN_IF_FAIL (expanded);
+	data = expanded;
 	char *save_ptr = NULL;
 	char *bol = r_str_tok_r (data, "\n", &save_ptr);
 	while (bol) {
@@ -215,128 +197,136 @@ typedef struct {
 } ProjectState;
 
 // extract the binary file path from the "o " line in the project rc script data
-static char *project_extract_file(const char *rc_data) {
+R_IPI char *r_core_project_file(const char *rc_data) {
 	const char *line = strstr (rc_data, "\no \"");
 	if (line) {
 		line += 4; // skip \no "
 		const char *end = strchr (line, '"');
 		if (end) {
-			return r_str_ndup (line, end - line);
+			char *file = r_str_ndup (line, end - line);
+			if (r_str_startswith (file, "base64:")) {
+				char *decoded = (char *)sdb_decode (file + 7, NULL);
+				free (file);
+				return decoded;
+			}
+			return file;
 		}
 	}
 	return NULL;
 }
 
+typedef struct {
+	RCore *core;
+	const char *data;
+} ProjectScript;
+
+static void *project_run_script(void *user) {
+	ProjectScript *script = user;
+	return r_core_cmd_lines (script->core, script->data)? user: NULL;
+}
+
 static bool r_core_project_load(RCore *core, const char *prj_name, const char *rcpath) {
-	if (!core) {
+	if (!core || R_STR_ISEMPTY (prj_name) || !rcpath) {
 		return false;
 	}
-	if (R_STR_ISEMPTY (prj_name)) {
-		prj_name = r_core_project_name (core, rcpath);
-	}
-	if (r_project_is_loaded (core->prj)) {
-		R_LOG_INFO ("o--;e prj.name=");
-	//	return false;
-	}
-	if (!r_project_open (core->prj, prj_name, rcpath)) {
-		return false;
-	}
+	const bool sandbox = r_sandbox_enable (false);
 	const bool cfg_fortunes = r_config_get_b (core->config, "cfg.fortunes");
 	const bool scr_interactive = r_cons_is_interactive (core->cons);
 	const bool scr_prompt = r_config_get_b (core->config, "scr.prompt");
-	if (r_config_get_b (core->config, "prj.new")) {
-		char *prj_dir = r_file_dirname (rcpath);
-		char *prj_bin = prj_dir? r_file_new (prj_dir, "prj.bin", NULL): NULL;
-		if (prj_bin && r_file_exists (prj_bin)) {
-			bool ret = r_core_cmdf (core, "prj load %s", prj_bin) != -1;
-			free (prj_bin);
-			char *prj_path = prj_dir;
-			if (prj_path) {
-				Rvc *vc = rvc_open (prj_path, RVC_TYPE_GIT);
-				core->prj->rvc = vc;
-			} else {
-				R_LOG_ERROR ("Failed to load rvc");
-			}
-			if (r_config_get_b (core->config, "prj.history")) {
-				char *file = r_file_new (prj_path, "history", NULL);
-				r_line_hist_free (core->cons->line); // R2_600 - hist_reset ?
-				r_line_hist_load (core->cons->line, file);
-				free (file);
-			}
-			free (prj_path);
-			r_config_set_b (core->config, "cfg.fortunes", cfg_fortunes);
-			r_config_set_b (core->config, "scr.interactive", scr_interactive);
-			r_config_set_b (core->config, "scr.prompt", scr_prompt);
-			r_config_bump (core->config, "asm.arch");
-			r_config_set (core->config, "prj.name", prj_name);
-			return ret;
+	char *prj_path = r_file_dirname (rcpath);
+	bool ret = false;
+	if (!sandbox && r_config_get_b (core->config, "prj.new")) {
+		char *prj_bin = prj_path? r_file_new (prj_path, "prj.bin", NULL): NULL;
+		bool exists = prj_bin && r_file_exists (prj_bin);
+		if (exists) {
+			ret = r_core_cmdf (core, "prj load %s", prj_bin) != -1;
+		} else {
+			R_LOG_WARN ("Binary project '%s' not found; falling back to legacy script", prj_bin? prj_bin: "prj.bin");
 		}
-		R_LOG_WARN ("Binary project '%s' not found; falling back to legacy script", prj_bin? prj_bin: "prj.bin");
 		free (prj_bin);
-		free (prj_dir);
+		if (exists) {
+			goto loaded;
+		}
 	}
 
-	// check if the target binary file exists before loading the project script
-	char *rc_abspath = r_file_abspath (rcpath);
-	char *rc_data = r_file_slurp (rc_abspath? rc_abspath: rcpath, NULL);
-	free (rc_abspath);
-	if (!rc_data) {
+	char *rc_data = r_file_slurp (rcpath, NULL);
+	if (!rc_data || !r_str_startswith (rc_data, "# r2 rdb project file")) {
 		R_LOG_ERROR ("Cannot read project script '%s'", rcpath);
+		free (rc_data);
+		free (prj_path);
 		return false;
 	}
-	char *prj_file = project_extract_file (rc_data);
+	char *prj_file = sandbox? NULL: r_core_project_file (rc_data);
 	if (prj_file && !strstr (prj_file, "://") && !r_file_exists (prj_file)) {
 		R_LOG_ERROR ("File associated with the project is missing: %s", prj_file);
-		if (r_config_get_b (core->config, "prj.prompt") && r_cons_is_interactive (core->cons)) {
+		if (r_config_get_b (core->config, "prj.prompt") && scr_interactive) {
 			char *prompt = r_str_newf ("New path for '%s': ", prj_file);
 			char *new_path = r_cons_input (core->cons, prompt);
 			free (prompt);
 			if (R_STR_ISNOTEMPTY (new_path)) {
-				// replace old path with the new one in the rc script
-				char *old_o_line = r_str_newf ("o \"%s\"", prj_file);
-				char *new_o_line = r_str_newf ("o \"%s\"", new_path);
-				char *patched = r_str_replace (rc_data, old_o_line, new_o_line, 0);
+				char *old_arg = r_str_r2arg (prj_file);
+				char *new_arg = r_str_r2arg (new_path);
+				char *old_o_line = r_str_newf ("o \"%s\"", old_arg);
+				char *new_o_line = r_str_newf ("o \"%s\"", new_arg);
+				rc_data = r_str_replace (rc_data, old_o_line, new_o_line, 0);
 				free (old_o_line);
 				free (new_o_line);
-				rc_data = patched;
+				free (old_arg);
+				free (new_arg);
 			}
 			free (new_path);
 		}
 	}
 	free (prj_file);
-
-	const bool sandy = r_config_get_b (core->config, "prj.sandbox");
-	bool ret = false;
-	if (sandy) {
-		int oldgrain = r_sandbox_grain (R_SANDBOX_GRAIN_DISK | R_SANDBOX_GRAIN_FILES);
-		r_sandbox_enable (true);
-		ret = r_core_cmd_lines (core, rc_data);
-		r_sandbox_disable (true);
-		r_sandbox_grain (oldgrain);
-	} else {
-		ret = r_core_cmd_lines (core, rc_data);
+	if (sandbox) {
+		char *line = rc_data, *out = rc_data;
+		while (*line) {
+			char *next = strchr (line, '\n');
+			size_t len = next? next + 1 - line: strlen (line);
+			// Reuse the current binary instead of replaying generated I/O commands.
+			if (*line != 'o' && !r_str_startswith (line, "'e prj.name = ")) {
+				memmove (out, line, len);
+				out += len;
+			}
+			line += len;
+		}
+		*out = 0;
+		if (core->prj->rvc) {
+			rvc_close (core->prj->rvc, false);
+			core->prj->rvc = NULL;
+		}
 	}
+	ProjectScript script = { core, rc_data };
+	ret = r_config_get_b (core->config, "prj.sandbox")
+		? r_sandbox_run (R_SANDBOX_GRAIN_DISK | R_SANDBOX_GRAIN_FILES, project_run_script, &script) != NULL
+		: r_core_cmd_lines (core, rc_data);
 	free (rc_data);
-	char *prj_path = r_file_dirname (rcpath);
-	if (prj_path) {
-		//check if the project uses git
-		Rvc *vc = rvc_open (prj_path, RVC_TYPE_GIT);
-		core->prj->rvc = vc;
-	} else {
-		R_LOG_ERROR ("Failed to load rvc");
-	}
-	if (r_config_get_b (core->config, "prj.history")) {
-		char *file = r_file_new (prj_path, "history", NULL);
-		r_line_hist_free (core->cons->line); // R2_600 - hist_reset ?
-		r_line_hist_load (core->cons->line, file);
-		free (file);
-	}
-	free (prj_path);
+loaded:
 	r_config_set_b (core->config, "cfg.fortunes", cfg_fortunes);
 	r_config_set_b (core->config, "scr.interactive", scr_interactive);
 	r_config_set_b (core->config, "scr.prompt", scr_prompt);
 	r_config_bump (core->config, "asm.arch");
-	r_config_set (core->config, "prj.name", prj_name);
+	if (ret) {
+		r_config_set (core->config, "prj.name", prj_name);
+		ret = !strcmp (r_config_get (core->config, "prj.name"), prj_name);
+	}
+	if (ret) {
+		free (core->prj->path);
+		core->prj->path = prj_path;
+		prj_path = NULL;
+		if (!sandbox) {
+			if (r_config_get_b (core->config, "prj.vc")) {
+				core->prj->rvc = rvc_open (core->prj->path, RVC_TYPE_GIT);
+			}
+			if (r_config_get_b (core->config, "prj.history")) {
+				char *file = r_file_new (core->prj->path, "history", NULL);
+				r_line_hist_free (core->cons->line);
+				r_line_hist_load (core->cons->line, file);
+				free (file);
+			}
+		}
+	}
+	free (prj_path);
 	return ret;
 }
 
@@ -350,91 +340,66 @@ static RThreadFunctionRet project_load_background(RThread *th) {
 }
 
 R_API RThread *r_core_project_load_bg(RCore *core, const char *prj_name, const char *rc_path) {
+	R_RETURN_VAL_IF_FAIL (core && rc_path, NULL);
 	ProjectState *ps = R_NEW0 (ProjectState);
 	ps->core = core;
-	ps->prj_name = strdup (prj_name);
+	ps->prj_name = r_core_project_name (core, R_STR_ISNOTEMPTY (prj_name)? prj_name: rc_path);
 	ps->rc_path = strdup (rc_path);
 	RThread *th = r_th_new (project_load_background, ps, false);
 	if (th) {
 		r_th_start (th);
 		char thname[32] = {0};
-		size_t thlen = R_MIN (strlen (prj_name), sizeof (thname) - 1);
-		r_str_ncpy (thname, prj_name, thlen);
+		size_t thlen = R_MIN (strlen (r_str_get (prj_name)), sizeof (thname) - 1);
+		r_str_ncpy (thname, r_str_get (prj_name), thlen);
 		r_th_setname (th, thname);
 	}
 	return th;
 }
 
 R_API bool r_core_project_open(RCore *core, const char *prj_path) {
-	RCons *cons = core->cons;
 	R_RETURN_VAL_IF_FAIL (core && !R_STR_ISEMPTY (prj_path), false);
-	bool interactive = r_config_get_b (core->config, "scr.interactive");
-	bool close_current_session = true;
-	bool ask_for_closing = true;
-	if (r_project_is_loaded (core->prj)) {
-		R_LOG_ERROR ("There's a project already opened");
-		ask_for_closing = false;
-		bool ccs = interactive? r_cons_yesno (cons, 'y', "Close current session? (Y/n)"): true;
-		if (!ccs) {
-			R_LOG_ERROR ("Project not loaded");
-			return false;
-		}
-		r_core_cmd0 (core, "o--");
-		r_core_cmd0 (core, "P-");
+	const bool sandbox = r_sandbox_enable (false);
+	if (sandbox && !core->io->desc) {
+		R_LOG_ERROR ("Open a binary before loading a sandboxed project");
+		return false;
 	}
 	char *prj_name = r_core_project_name (core, prj_path);
 	char *prj_script = get_project_script_path (core, prj_path);
-	if (!prj_script) {
+	bool ret = false;
+	if (!prj_name || !prj_script) {
 		R_LOG_ERROR ("Invalid project name '%s'", prj_path);
-		return false;
+		goto beach;
 	}
-	if (ask_for_closing && r_project_is_loaded (core->prj)) {
-		if (r_cons_is_interactive (core->cons)) {
-			close_current_session = interactive
-				? r_cons_yesno (cons, 'y', "Close current session? (Y/n)")
-				: true;
+	if (!sandbox) {
+		if (r_project_is_loaded (core->prj) && r_config_get_b (core->config, "scr.interactive")
+				&& !r_cons_yesno (core->cons, 'y', "Close current session? (Y/n)")) {
+			goto beach;
 		}
-	}
-	if (close_current_session) {
 		r_config_set (core->config, "prj.name", "");
 		r_core_cmd0 (core, "o--");
 	}
-	/* load sdb stuff in here */
-	bool ret = r_core_project_load (core, prj_name, prj_script);
-	free (prj_name);
-	free (prj_script);
+	ret = r_core_project_load (core, prj_name, prj_script);
 	if (ret) {
 		r_core_project_undirty (core);
 	}
+beach:
+	free (prj_name);
+	free (prj_script);
 	return ret;
 }
 
 static char *get_project_name(const char *prj_script) {
+	const char *prefix = "'e prj.name = ";
 	char buf[1024];
 	char *file = NULL;
 	FILE *fd = r_sandbox_fopen (prj_script, "r");
 	if (fd) {
-		for (;;) {
-			if (!fgets (buf, sizeof (buf), fd)) {
-				break;
+		while (fgets (buf, sizeof (buf), fd)) {
+			if (!r_str_startswith (buf, prefix)) {
+				continue;
 			}
-			if (feof (fd)) {
-				break;
-			}
-			if (r_str_startswith (buf, "\"\"e prj.name = ")) {
-				file = strdup (buf + strlen ("\"\"e prj.name"));
-				break;
-			}
-			if (r_str_startswith (buf, "\"e prj.name = ")) {
-				// if (!strncmp (buf, "\"e prj.name = ", 14))
-				buf[strlen (buf) - 2] = 0; // remove trailing '"'
-				file = strdup (buf + 14);
-				break;
-			}
-			if (r_str_startswith (buf, "'e prj.name = ")) {
-				file = strdup (buf + strlen ("'e prj.name"));
-				break;
-			}
+			file = r_str_trim_dup (buf + strlen (prefix));
+			break;
 		}
 		fclose (fd);
 	} else {
@@ -483,13 +448,20 @@ static void flush(RCore *core, RStrBuf *sb) {
 	}
 }
 
-R_API bool r_core_project_save_script(RCore *core, const char *file, int opts) {
-	R_RETURN_VAL_IF_FAIL (core && file, false);
-	if (R_STR_ISEMPTY (file)) {
+static bool project_save_script(RCore *core, const char *file, int opts, const char *prj_name) {
+	RConfig *config = prj_name? r_config_clone (core->config): core->config;
+	if (!config) {
 		return false;
 	}
-
-	char *filename = r_str_word_get_first (file);
+	if (prj_name) {
+		r_config_set_setter (config, "prj.name", NULL);
+		if (!r_config_set (config, "prj.name", prj_name)
+				|| strcmp (r_config_get (config, "prj.name"), prj_name)) {
+			r_config_free (config);
+			return false;
+		}
+	}
+	r_cons_push (core->cons);
 	char *ohl = NULL;
 	char *hl = core->cons->highlight;
 	if (hl) {
@@ -497,13 +469,14 @@ R_API bool r_core_project_save_script(RCore *core, const char *file, int opts) {
 		r_cons_highlight (core->cons, NULL);
 	}
 	RStrBuf *sb = r_strbuf_new ("");
+	const bool was_interactive = core->cons->context->is_interactive;
 	core->cons->context->is_interactive = false;
 	RCons *cons = core->cons;
 	r_cons_printf (cons, "# r2 rdb project file\n");
 	// new behaviour to project load routine (see io maps below).
 	if (opts & R_CORE_PRJ_EVAL) {
 		r_cons_printf (core->cons, "# eval\n");
-		char *res = r_config_list (core->config, NULL, 'r');
+		char *res = r_config_list (config, NULL, 'r');
 		r_cons_println (core->cons, res);
 		free (res);
 		flush (core, sb);
@@ -511,7 +484,10 @@ R_API bool r_core_project_save_script(RCore *core, const char *file, int opts) {
 	if (opts & R_CORE_PRJ_IO_MAPS) {
 		r_core_cmd (core, "o*", 0);
 		r_core_cmd (core, "om*", 0);
-		r_cons_printf (cons, "o=%d\n", core->io->desc->fd);
+		// no current fd after o-- or when r2 was started without a file
+		if (core->io->desc) {
+			r_cons_printf (cons, "o=%d\n", core->io->desc->fd);
+		}
 		flush (core, sb);
 	}
 	r_core_cmd0 (core, "tcc*");
@@ -543,7 +519,7 @@ R_API bool r_core_project_save_script(RCore *core, const char *file, int opts) {
 		r_cons_printf (cons, "# meta\n");
 		r_meta_print_list_all (core->anal, R_META_TYPE_ANY, 1, NULL, NULL);
 		flush (core, sb);
-		r_core_cmd (core, "fV*", 0);
+		r_core_cmd (core, "fv*", 0);
 		flush (core, sb);
 		r_core_cmd (core, "ano*@@@F", 0);
 		flush (core, sb);
@@ -581,25 +557,38 @@ R_API bool r_core_project_save_script(RCore *core, const char *file, int opts) {
 		r_cons_printf (cons, "# seek\n" "s 0x%08" PFMT64x "\n", core->addr);
 		flush (core, sb);
 	}
-	core->cons->context->is_interactive = true;
+	core->cons->context->is_interactive = was_interactive;
 	flush (core, sb);
-	char *s = r_strbuf_drain (sb);
-	if (!strcmp (filename, "/dev/stdout")) {
-		r_cons_printf (cons, "%s\n", s);
-	} else {
-		if (!r_file_dump (filename, (const ut8*)s, strlen (s), 0)) {
-			R_LOG_ERROR ("Cannot save file");
-		}
-	}
-	free (s);
-
 	if (ohl) {
 		r_cons_highlight (cons, ohl);
 		free (ohl);
 	}
+	if (prj_name) {
+		r_config_free (config);
+	}
+	char *s = r_strbuf_drain (sb);
+	r_cons_pop (core->cons);
+	if (!s) {
+		return false;
+	}
+	char *filename = r_str_word_get_first (file);
+	bool ret = true;
+	if (!strcmp (filename, "/dev/stdout")) {
+		r_cons_printf (core->cons, "%s\n", s);
+	} else {
+		ret = r_file_dump (filename, (const ut8*)s, strlen (s), 0);
+		if (!ret) {
+			R_LOG_ERROR ("Cannot save file");
+		}
+	}
+	free (s);
 	free (filename);
+	return ret;
+}
 
-	return true;
+R_API bool r_core_project_save_script(RCore *core, const char *file, int opts) {
+	R_RETURN_VAL_IF_FAIL (core && file, false);
+	return R_STR_ISNOTEMPTY (file) && project_save_script (core, file, opts, NULL);
 }
 
 static void r_core_project_zip(RCore *core, const char *prj_dir) {
@@ -636,6 +625,10 @@ R_API bool r_core_project_save(RCore *core, const char *prj_name) {
 		R_LOG_ERROR ("radare2 does not support projects on debugged bins");
 		return false;
 	}
+	if (!core->io->desc) {
+		R_LOG_ERROR ("Open a binary before saving a project");
+		return false;
+	}
 	char *script_path = get_project_script_path (core, prj_name);
 	if (!script_path) {
 		R_LOG_ERROR ("Invalid project name '%s'", prj_name);
@@ -644,11 +637,6 @@ R_API bool r_core_project_save(RCore *core, const char *prj_name) {
 	char *prj_dir = r_str_endswith (script_path, R_SYS_DIR "rc.r2")
 		? r_file_dirname (script_path)
 		: r_str_newf ("%s.d", script_path);
-	if (r_file_exists (script_path)) {
-		if (r_file_is_directory (script_path)) {
-			R_LOG_ERROR ("Structural error: rc.r2 shouldnt be a directory");
-		}
-	}
 	if (!prj_dir) {
 		prj_dir = strdup (prj_name);
 	}
@@ -658,27 +646,41 @@ R_API bool r_core_project_save(RCore *core, const char *prj_name) {
 		free (prj_dir);
 		return false;
 	}
-	if (!r_file_is_directory (prj_dir)) {
-		r_sys_mkdirp (prj_dir);
+	if (!r_sys_mkdirp (prj_dir)) {
+		free (script_path);
+		free (prj_dir);
+		return false;
 	}
 	if (r_config_get_b (core->config, "scr.null")) {
 		r_config_set_b (core->config, "scr.null", false);
 		scr_null = true;
 	}
-	make_projects_directory (core);
 
-	r_config_set (core->config, "prj.name", prj_name);
-	if (!r_core_project_save_script (core, script_path, R_CORE_PRJ_ALL)) {
+	if (!project_save_script (core, script_path, R_CORE_PRJ_ALL, prj_name)) {
 		R_LOG_ERROR ("Cannot open '%s' project name", prj_name);
 		ret = false;
-		r_config_set (core->config, "prj.name", "");
-	} else if (r_config_get_b (core->config, "prj.new")) {
+		goto beach;
+	}
+	const bool sandbox = r_sandbox_enable (false);
+	if (sandbox && core->prj->rvc) {
+		rvc_close (core->prj->rvc, false);
+		core->prj->rvc = NULL;
+	}
+	r_config_set (core->config, "prj.name", prj_name);
+	if (strcmp (r_config_get (core->config, "prj.name"), prj_name)) {
+		ret = false;
+		goto beach;
+	}
+	if (sandbox) {
+		goto saved;
+	}
+	if (r_config_get_b (core->config, "prj.new")) {
 		char *prj_file = r_file_new (prj_dir, "prj.bin", NULL);
 		r_file_rm (prj_file);
 		r_core_cmdf (core, "prj save %s", prj_file);
 		if (!r_file_exists (prj_file)) {
-			R_LOG_ERROR ("Cannot create binary project '%s'", prj_file);
-			ret = false;
+			// the binary project is an optional artifact, the rc.r2 script is already saved
+			R_LOG_WARN ("Cannot create binary project '%s', the project script was saved", prj_file);
 		}
 		free (prj_file);
 	}
@@ -700,32 +702,28 @@ R_API bool r_core_project_save(RCore *core, const char *prj_name) {
 		free (bin_file);
 	}
 	if (core->prj->rvc || r_config_get_b (core->config, "prj.vc")) {
+		// version control is a secondary step, a failure here must not
+		// discard the project script that was already saved on disk
 		// assume that if the repo is not loaded, the repo doesn't exist
 		if (!core->prj->rvc) {
 			core->prj->rvc = rvc_open (prj_dir, RVC_TYPE_GIT);
-			if (!core->prj->rvc) {
-				R_LOG_WARN ("Cannot initialize git repositorty");
-				free (prj_dir);
-				free (script_path);
-				return false;
+		}
+		if (!core->prj->rvc) {
+			R_LOG_WARN ("Cannot initialize the version control repository, project saved without versioning");
+		} else {
+			RList *paths = r_list_new ();
+			if (paths && r_list_append (paths, prj_dir)) {
+				const char *author = r_config_get (core->config, "cfg.user");
+				const char *message = r_config_get (core->config, "prj.vc.message");
+				if (rvc_commit (core->prj->rvc, message, author, paths)) {
+					rvc_save (core->prj->rvc);
+				} else {
+					// commit fails when there's nothing new to commit, which is not a save error
+					R_LOG_WARN ("Nothing to commit or version control commit failed, project saved anyway");
+				}
 			}
-		}
-		RList *paths = r_list_new ();
-		if (!paths || !r_list_append (paths, prj_dir)) {
 			r_list_free (paths);
-			free (prj_dir);
-			free (script_path);
-			return false;
 		}
-		const char *author = r_config_get (core->config, "cfg.user");
-		const char *message = r_config_get (core->config, "prj.vc.message");
-		if (!rvc_commit (core->prj->rvc, message, author, paths)) {
-			r_list_free (paths);
-			free (prj_dir);
-			free (script_path);
-			return false;
-		}
-		rvc_save (core->prj->rvc);
 	}
 	if (r_config_get_b (core->config, "prj.history")) {
 		char *history = r_core_cmd_str (core, "!!");
@@ -737,15 +735,19 @@ R_API bool r_core_project_save(RCore *core, const char *prj_name) {
 	if (r_config_get_b (core->config, "prj.zip")) {
 		r_core_project_zip (core, prj_dir);
 	}
-	// LEAK : not always in heap free (prj_name);
+saved:
 	free (core->prj->path);
 	core->prj->path = prj_dir;
+	prj_dir = NULL;
+beach:
 	if (scr_null) {
 		r_config_set_b (core->config, "scr.null", true);
 	}
 	free (script_path);
-	r_config_set (core->config, "prj.name", prj_name);
-	r_core_project_undirty (core);
+	free (prj_dir);
+	if (ret) {
+		r_core_project_undirty (core);
+	}
 	return ret;
 }
 
@@ -756,9 +758,11 @@ R_API char *r_core_project_notes_file(RCore *core, const char *prj_name) {
 	char *prjpath = r_file_abspath (prjdir);
 	char *notes_txt = r_file_new (prjpath, prj_name, "notes.txt", NULL);
 	char *link = notes_txt? r_file_readlink (notes_txt): NULL;
-	if (link && strcmp (link, notes_txt)) {
+	char *ndir = notes_txt? r_file_dirname (notes_txt): NULL;
+	if ((link && strcmp (link, notes_txt)) || !ndir || !project_path_is_within_projects_dir (core, ndir)) {
 		R_FREE (notes_txt);
 	}
+	free (ndir);
 	free (link);
 	free (prjpath);
 	return notes_txt;

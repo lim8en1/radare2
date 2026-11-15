@@ -2,26 +2,19 @@
 
 // R2R db/formats/elf/versioninfo
 // R2R db/formats/elf/reloc
+// R2R db/formats/elf/gnu-debugdata
 #define R_LOG_ORIGIN "elf"
 #include <r_types.h>
 #include <r_util.h>
+#include <sdb/ht_su.h>
 #include "elf.h"
 #include "../../i/private.h"
 
 /// XXX this should be a runtime option
 #define PERMIT_UNNAMED_SYMBOLS 0
 
-#define MIPS_PLT_OFFSET 0x20
-#define RISCV_PLT_OFFSET 0x20
-#define LOONGARCH_PLT_OFFSET 0x20
-#define S390_PLT_OFFSET 0x20
+#define DT_AARCH64_PAC_PLT (DT_LOPROC + 3)
 
-#define RISCV_PLT_ENTRY_SIZE 0x10
-#define LOONGARCH_PLT_ENTRY_SIZE 0x10
-#define X86_PLT_ENTRY_SIZE 0x10
-
-#define SPARC_OFFSET_PLT_ENTRY_FROM_GOT_ADDR -0x6
-#define X86_OFFSET_PLT_ENTRY_FROM_GOT_ADDR -0x6
 
 #define ELF_PAGE_MASK 0xFFFFFFFFFFFFF000LL
 #define ELF_PAGE_SIZE 4096
@@ -42,8 +35,6 @@
 #define BREAD32(x, i) r_buf_read_ble32_at (x, i, eo->endian); (i) += 4
 #define BREAD64(x, i) r_buf_read_ble64_at (x, i, eo->endian); (i) += 8
 #define NUMENTRIES_ROUNDUP(sectionsize, entrysize) (((sectionsize) + (entrysize) - 1) / (entrysize))
-#define COMPUTE_PLTGOT_POSITION(rel, pltgot_addr, n_initial_unused_entries) \
-	((rel->rva - pltgot_addr - n_initial_unused_entries * R_BIN_ELF_WORDSIZE) / R_BIN_ELF_WORDSIZE)
 
 #define round_up(a) ((((a) + (4) - (1)) / (4)) * (4))
 
@@ -61,6 +52,12 @@ static bool reloc_fill_local_address(ELFOBJ *eo);
 static bool compute_has_nx(ELFOBJ *eo);
 static inline bool is_elfclass64(Elf_(Ehdr) * h) {
 	return h->e_ident[EI_CLASS] == ELFCLASS64;
+}
+
+// every string table in ELFOBJ is allocated with a trailing NUL, so any
+// offset inside it yields a bounded C string. returns NULL when out of range
+static inline const char *strtab_str(const char *strtab, size_t strtab_size, ut64 off) {
+	return (strtab && off < strtab_size)? strtab + off: NULL;
 }
 
 static bool is_intel(const ELFOBJ *eo) {
@@ -117,15 +114,15 @@ enum {
 
 typedef struct reginfo {
 	ut32 regsize;
-	ut32 regdelta;
+	ut32 regoffset;
 } reginfo_t;
 
 static const reginfo_t reginf[ARCH_LEN] = {
-	{ 160, 0x5c },
-	{ 216, 0x84 },
-	{ 72, 0x5c },
-	{ 272, 0x84 },
-	{ 272, 0x84 }
+	{ 68, 72 },
+	{ 216, 112 },
+	{ 72, 72 },
+	{ 272, 112 },
+	{ 272, 112 }
 };
 
 static bool is_bin_etrel(ELFOBJ *eo) {
@@ -218,6 +215,30 @@ ut64 Elf_(get_phnum)(ELFOBJ *eo) {
 		}
 	}
 	return eo->ehdr.e_phnum & UT16_MAX;
+}
+
+// extended e_shnum: real count is in section[0].sh_size (gABI, mirrors get_phnum's PN_XNUM path).
+ut64 Elf_(get_shnum)(ELFOBJ *eo) {
+	R_RETURN_VAL_IF_FAIL (eo, 0);
+
+	if (eo->ehdr.e_shnum != 0 || eo->inmem) {
+		return eo->ehdr.e_shnum;
+	}
+	if (eo->ehdr.e_shoff == 0 || eo->ehdr.e_shoff > eo->size
+			|| sizeof (Elf_(Shdr)) > eo->size - eo->ehdr.e_shoff) {
+		return 0;
+	}
+	ut8 shdr[sizeof (Elf_(Shdr))] = {0};
+	if (r_buf_read_at (eo->b, eo->ehdr.e_shoff, shdr, sizeof (shdr)) != sizeof (shdr)) {
+		return 0;
+	}
+	int i = 0;
+	(void)READ32 (shdr, i);              // sh_name
+	(void)READ32 (shdr, i);              // sh_type
+	(void)R_BIN_ELF_READWORD (shdr, i);  // sh_flags
+	(void)R_BIN_ELF_READWORD (shdr, i);  // sh_addr
+	(void)R_BIN_ELF_READWORD (shdr, i);  // sh_offset
+	return R_BIN_ELF_READWORD (shdr, i); // sh_size
 }
 
 static bool read_phdr(ELFOBJ *eo) {
@@ -363,8 +384,10 @@ static int init_phdr(ELFOBJ *eo) {
 static int init_shdr(ELFOBJ *eo) {
 	R_RETURN_VAL_IF_FAIL (eo && !eo->shdr, false);
 
-	ut32 shdr_size;
-	if (!UT32_MUL (&shdr_size, eo->ehdr.e_shnum, sizeof (Elf_(Shdr)))) {
+	eo->shnum = Elf_(get_shnum) (eo);
+
+	ut64 shdr_size;
+	if (!UT64_MUL (&shdr_size, eo->shnum, sizeof (Elf_(Shdr)))) {
 		return false;
 	}
 	if (shdr_size < 1 || shdr_size > eo->size) {
@@ -373,7 +396,7 @@ static int init_shdr(ELFOBJ *eo) {
 	if (eo->ehdr.e_shoff > eo->size || eo->ehdr.e_shoff + shdr_size > eo->size) {
 		return false;
 	}
-	if (!(eo->shdr = R_NEWS0 (Elf_(Shdr), eo->ehdr.e_shnum))) {
+	if (!(eo->shdr = R_NEWS0 (Elf_(Shdr), eo->shnum))) {
 		r_sys_perror ("malloc (shdr)");
 		return false;
 	}
@@ -386,7 +409,7 @@ static int init_shdr(ELFOBJ *eo) {
 
 	ut8 shdr[sizeof (Elf_(Shdr))] = {0};
 	size_t i;
-	for (i = 0; i < eo->ehdr.e_shnum; i++) {
+	for (i = 0; i < eo->shnum; i++) {
 		size_t j = 0;
 		size_t len = r_buf_read_at (eo->b, eo->ehdr.e_shoff + i * sizeof (Elf_(Shdr)), shdr, sizeof (Elf_(Shdr)));
 		if (len != sizeof (Elf_(Shdr))) {
@@ -430,7 +453,7 @@ static int init_shdr(ELFOBJ *eo) {
 }
 
 static bool is_shidx_valid(ELFOBJ *eo, Elf_(Half) value) {
-	return value < eo->ehdr.e_shnum && !R_BETWEEN (SHN_LORESERVE, value, SHN_HIRESERVE);
+	return value < eo->shnum && !R_BETWEEN (SHN_LORESERVE, value, SHN_HIRESERVE);
 }
 
 static bool init_strtab(ELFOBJ *eo) {
@@ -440,8 +463,17 @@ static bool init_strtab(ELFOBJ *eo) {
 		return false;
 	}
 
-	Elf_(Half) shstrndx = eo->ehdr.e_shstrndx;
-	if (shstrndx != SHN_UNDEF && !is_shidx_valid (eo, shstrndx)) {
+	// extended e_shstrndx: real index is in section[0].sh_link (gABI SHN_XINDEX).
+	ut32 shstrndx = eo->ehdr.e_shstrndx;
+	if (shstrndx == SHN_XINDEX && eo->shdr && eo->shnum > 0) {
+		// full 32-bit check: is_shidx_valid()'s 16-bit truncation would let 0x00010001 pass as 1.
+		ut32 real_idx = eo->shdr[0].sh_link;
+		if (real_idx == 0 || real_idx >= eo->shnum) {
+			R_LOG_DEBUG ("invalid extended shstrndx");
+			return false;
+		}
+		shstrndx = real_idx;
+	} else if (shstrndx != SHN_UNDEF && !is_shidx_valid (eo, (Elf_(Half))shstrndx)) {
 		R_LOG_DEBUG ("invalid section header index");
 		return false;
 	}
@@ -493,8 +525,9 @@ static Elf_(Phdr) *get_dynamic_segment(ELFOBJ *eo) {
 		if (p->p_type != PT_DYNAMIC) {
 			continue;
 		}
-		if (p->p_filesz > eo->size || p->p_offset > eo->size
-			|| p->p_offset + sizeof (Elf_(Dyn)) > eo->size) {
+		// init_dynamic_section bounds a memory image through v2p
+		if (!eo->inmem && (p->p_filesz > eo->size || p->p_offset > eo->size
+			|| p->p_offset + sizeof (Elf_(Dyn)) > eo->size)) {
 			return NULL;
 		}
 		return p;
@@ -505,20 +538,26 @@ static Elf_(Phdr) *get_dynamic_segment(ELFOBJ *eo) {
 static void set_default_value_dynamic_info(ELFOBJ *eo) {
 	RBinElfDynamicInfo *di = &eo->dyn_info;
 	di->dt_pltrelsz = 0;
+	di->relasz_read = 0;
+	di->relsz_read = 0;
+	di->relrsz_read = 0;
+	di->pltrelsz_read = 0;
+	di->androidrelsz_read = 0;
 	di->dt_hash = R_BIN_ELF_ADDR_MAX;
+	di->dt_gnu_hash = R_BIN_ELF_ADDR_MAX;
 	di->dt_strtab = R_BIN_ELF_ADDR_MAX;
 	di->dt_symtab = R_BIN_ELF_ADDR_MAX;
 	di->dt_rela = R_BIN_ELF_ADDR_MAX;
 	di->dt_relr = R_BIN_ELF_ADDR_MAX;
 	di->dt_relasz = 0;
-	di->dt_relaent = 0;
+	di->dt_relaent = sizeof (Elf_(Rela));
 	di->dt_relrsz = 0;
 	di->dt_relrent = 0;
 	di->dt_strsz = 0;
 	di->dt_syment = 0;
 	di->dt_rel = R_BIN_ELF_ADDR_MAX;
 	di->dt_relsz = 0;
-	di->dt_relent = 0;
+	di->dt_relent = sizeof (Elf_(Rel));
 	di->dt_pltrel = R_BIN_ELF_XWORD_MAX;
 	di->dt_jmprel = R_BIN_ELF_ADDR_MAX;
 	di->dt_pltgot = R_BIN_ELF_ADDR_MAX;
@@ -527,7 +566,11 @@ static void set_default_value_dynamic_info(ELFOBJ *eo) {
 	di->dt_mips_gotsym = R_BIN_ELF_XWORD_MAX;
 	di->dt_mips_symtabno = 0;
 	di->dt_ppc64_glink = R_BIN_ELF_ADDR_MAX;
+	di->dt_aarch64_pac_plt = false;
 	di->dt_crel = R_BIN_ELF_ADDR_MAX;
+	di->dt_android_rel = R_BIN_ELF_ADDR_MAX;
+	di->dt_android_relsz = 0;
+	di->dt_android_is_rela = false;
 	di->dt_bind_now = false;
 	di->dt_flags = R_BIN_ELF_XWORD_MAX;
 	di->dt_flags_1 = R_BIN_ELF_XWORD_MAX;
@@ -540,6 +583,36 @@ static inline size_t get_maximum_number_of_dynamic_entries(ut64 dyn_size) {
 	return dyn_size / sizeof (Elf_(Dyn));
 }
 
+static bool backing_at(ELFOBJ *eo, ut64 vaddr, ut64 *off, ut64 *left);
+
+// glibc rewrites these in place to runtime addresses in a loaded image
+static inline bool is_loader_rebased(ut64 tag) {
+	switch (tag) {
+	case DT_HASH:
+	case DT_PLTGOT:
+	case DT_STRTAB:
+	case DT_SYMTAB:
+	case DT_RELA:
+	case DT_REL:
+	case DT_JMPREL:
+	case DT_RELR:
+	case DT_VERSYM:
+	case DT_GNU_HASH:
+		return true;
+	}
+	return false;
+}
+
+static ut64 dyn_link_ptr(ELFOBJ *eo, ut64 tag, ut64 ptr) {
+	if (!eo->inmem || eo->user_baddr == UT64_MAX || !is_loader_rebased (tag)) {
+		return ptr;
+	}
+	const ut64 bias = eo->user_baddr - eo->memory_base;
+	ut64 off, left;
+	return (bias && !backing_at (eo, ptr, &off, &left) && backing_at (eo, ptr - bias, &off, &left))
+		? ptr - bias: ptr;
+}
+
 static bool fill_dynamic_entry(ELFOBJ *eo, ut64 entry_offset, Elf_(Dyn) *d) {
 	ut8 sdyn[sizeof (Elf_(Dyn))] = {0};
 	int len = r_buf_read_at (eo->b, entry_offset, sdyn, sizeof (sdyn));
@@ -548,7 +621,8 @@ static bool fill_dynamic_entry(ELFOBJ *eo, ut64 entry_offset, Elf_(Dyn) *d) {
 	}
 	int j = 0; // required because its used in a macro
 	d->d_tag = R_BIN_ELF_READWORD (sdyn, j);
-	d->d_un.d_ptr = R_BIN_ELF_READWORD (sdyn, j);
+	const ut64 value = R_BIN_ELF_READWORD (sdyn, j);
+	d->d_un.d_ptr = dyn_link_ptr (eo, d->d_tag, value);
 	return true;
 }
 
@@ -576,6 +650,9 @@ static void fill_dynamic_entries(ELFOBJ *eo, ut64 loaded_offset, ut64 dyn_size) 
 		case DT_HASH:
 			di->dt_hash = d.d_un.d_ptr;
 			break;
+		case DT_GNU_HASH:
+			di->dt_gnu_hash = d.d_un.d_ptr;
+			break;
 		case DT_STRTAB:
 			di->dt_strtab = d.d_un.d_ptr;
 			break;
@@ -586,12 +663,15 @@ static void fill_dynamic_entries(ELFOBJ *eo, ut64 loaded_offset, ut64 dyn_size) 
 			di->dt_rela = d.d_un.d_ptr;
 			break;
 		case DT_RELR:
+		case DT_ANDROID_RELR:
 			di->dt_relr = d.d_un.d_ptr;
 			break;
 		case DT_RELRSZ:
+		case DT_ANDROID_RELRSZ:
 			di->dt_relrsz = d.d_un.d_val;
 			break;
 		case DT_RELRENT:
+		case DT_ANDROID_RELRENT:
 			di->dt_relrent = d.d_un.d_val;
 			break;
 		case DT_RELASZ:
@@ -636,8 +716,26 @@ static void fill_dynamic_entries(ELFOBJ *eo, ut64 loaded_offset, ut64 dyn_size) 
 		case DT_PPC64_GLINK:
 			di->dt_ppc64_glink = d.d_un.d_ptr;
 			break;
+		case DT_AARCH64_PAC_PLT:
+			// shares its value with DT_PPC64_OPT and DT_MIPS_ICHECKSUM, so gate by machine
+			if (eo->ehdr.e_machine == EM_AARCH64) {
+				di->dt_aarch64_pac_plt = true;
+			}
+			break;
 		case DT_CREL:
 			di->dt_crel = d.d_un.d_ptr;
+			break;
+		case DT_ANDROID_REL:
+			di->dt_android_rel = d.d_un.d_ptr;
+			di->dt_android_is_rela = false;
+			break;
+		case DT_ANDROID_RELA:
+			di->dt_android_rel = d.d_un.d_ptr;
+			di->dt_android_is_rela = true;
+			break;
+		case DT_ANDROID_RELSZ:
+		case DT_ANDROID_RELASZ:
+			di->dt_android_relsz = d.d_un.d_val;
 			break;
 		case DT_BIND_NOW:
 			di->dt_bind_now = true;
@@ -658,7 +756,11 @@ static void fill_dynamic_entries(ELFOBJ *eo, ut64 loaded_offset, ut64 dyn_size) 
 			RVecElfOff_push_back (&di->dt_needed, &d.d_un.d_val);
 			break;
 		case DT_INIT:
+			di->dt_init = d.d_un.d_ptr;
+			break;
 		case DT_FINI:
+			di->dt_fini = d.d_un.d_ptr;
+			break;
 		case DT_DEBUG:
 		case DT_INIT_ARRAY:
 		case DT_FINI_ARRAY:
@@ -667,7 +769,6 @@ static void fill_dynamic_entries(ELFOBJ *eo, ut64 loaded_offset, ut64 dyn_size) 
 		case DT_PREINIT_ARRAY:
 		case DT_PREINIT_ARRAYSZ:
 		case DT_SONAME:
-		case DT_GNU_HASH:
 			// common dynamic entries in ELF, but we don't need to
 			// do anything with them.
 			break;
@@ -683,6 +784,60 @@ static void fill_dynamic_entries(ELFOBJ *eo, ut64 loaded_offset, ut64 dyn_size) 
 			break;
 		}
 	}
+}
+
+static bool segment_backing(ELFOBJ *eo, const Elf_(Phdr) *p, ut64 vaddr, ut64 *off, ut64 *left) {
+	if (p->p_type != PT_LOAD || vaddr < p->p_vaddr) {
+		return false;
+	}
+	const ut64 delta = vaddr - p->p_vaddr;
+	const ut64 span = eo->inmem? p->p_memsz: p->p_filesz;
+	if (span > UT64_MAX - p->p_vaddr || delta >= span || (eo->inmem && p->p_vaddr < eo->memory_base)) {
+		return false;
+	}
+	const ut64 base = eo->inmem? p->p_vaddr - eo->memory_base: p->p_offset;
+	if (base > eo->size || delta >= eo->size - base) {
+		return false;
+	}
+	*off = base + delta;
+	*left = R_MIN (span - delta, eo->size - *off);
+	return true;
+}
+
+static bool backing_at(ELFOBJ *eo, ut64 vaddr, ut64 *off, ut64 *left) {
+	size_t i;
+	for (i = 0; i < eo->phnum; i++) {
+		if (segment_backing (eo, &eo->phdr[i], vaddr, off, left)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static ut64 reloc_section_size_at(ELFOBJ *eo, ut64 vaddr, ut32 sh_type) {
+	size_t i;
+	for (i = 0; eo->shdr && i < eo->shnum; i++) {
+		const Elf_(Shdr) *sh = &eo->shdr[i];
+		if (sh->sh_type == sh_type && sh->sh_addr == vaddr && (sh->sh_flags & SHF_ALLOC)
+			&& Elf_(v2p) (eo, vaddr) == sh->sh_offset) {
+			return sh->sh_size;
+		}
+	}
+	return 0;
+}
+
+// a header only speaks for a table whose declared size overruns its bytes
+static Elf_(Xword) reloc_read_size(ELFOBJ *eo, ut64 vaddr, Elf_(Xword) size, ut32 sh_type) {
+	if (vaddr == R_BIN_ELF_ADDR_MAX || !size) {
+		return size;
+	}
+	ut64 off, loaded = 0;
+	backing_at (eo, vaddr, &off, &loaded);
+	if (size <= loaded) {
+		return size;
+	}
+	const ut64 shsize = reloc_section_size_at (eo, vaddr, sh_type);
+	return (shsize && shsize < loaded)? shsize: loaded;
 }
 
 static int init_dynamic_section(ELFOBJ *eo) {
@@ -705,13 +860,23 @@ static int init_dynamic_section(ELFOBJ *eo) {
 
 	ut64 dyn_size = dyn_phdr->p_filesz;
 
-	if (!dyn_size || loaded_offset + dyn_size > eo->size) {
+	if (!dyn_size || loaded_offset > eo->size || dyn_size > eo->size - loaded_offset) {
 		return false;
 	}
 
 	fill_dynamic_entries (eo, loaded_offset, dyn_size);
 
 	RBinElfDynamicInfo *di = &eo->dyn_info;
+	// an entry stride below the entry size reads entries that overlap
+	di->dt_relaent = R_MAX (di->dt_relaent, sizeof (Elf_(Rela)));
+	di->dt_relent = R_MAX (di->dt_relent, sizeof (Elf_(Rel)));
+	di->relasz_read = reloc_read_size (eo, di->dt_rela, di->dt_relasz, SHT_RELA);
+	di->relsz_read = reloc_read_size (eo, di->dt_rel, di->dt_relsz, SHT_REL);
+	di->relrsz_read = reloc_read_size (eo, di->dt_relr, di->dt_relrsz, SHT_RELR);
+	di->pltrelsz_read = reloc_read_size (eo, di->dt_jmprel, di->dt_pltrelsz,
+		di->dt_pltrel == DT_RELA? SHT_RELA: SHT_REL);
+	di->androidrelsz_read = reloc_read_size (eo, di->dt_android_rel, di->dt_android_relsz,
+		di->dt_android_is_rela? SHT_ANDROID_RELA: SHT_ANDROID_REL);
 	ut64 strtabaddr = 0;
 	if (di->dt_strtab != R_BIN_ELF_ADDR_MAX) {
 		strtabaddr = Elf_(v2p) (eo, di->dt_strtab);
@@ -803,16 +968,9 @@ static inline ut16 *_parse_edata(ELFOBJ *eo, EDataState *edata_state) {
 		free (edata);
 		return NULL;
 	}
-	const char *section_name = "";
-	if (eo->shstrtab && shdr->sh_name < eo->shstrtab_size) {
-		section_name = &eo->shstrtab[shdr->sh_name];
-	}
-
+	const char *section_name = r_str_get (strtab_str (eo->shstrtab, eo->shstrtab_size, shdr->sh_name));
 	Elf_(Shdr) *link_shdr = &eo->shdr[shdr->sh_link];
-	const char *link_section_name = "";
-	if (eo->shstrtab && link_shdr->sh_name < eo->shstrtab_size) {
-		link_section_name = &eo->shstrtab[link_shdr->sh_name];
-	}
+	const char *link_section_name = r_str_get (strtab_str (eo->shstrtab, eo->shstrtab_size, link_shdr->sh_name));
 	edata[0] = 0;
 	(void)r_buf_read_at (eo->b, off, edata, sizeof (ut16) * num_entries);
 	sdb_set (sdb, "section_name", section_name, 0);
@@ -831,17 +989,15 @@ static inline ut16 *_parse_edata(ELFOBJ *eo, EDataState *edata_state) {
 	return data;
 }
 
-typedef struct parse_vernaux_state_t {
-	int i;
-	int j;
-	Sdb *sdb;
-	ut16 *data;
-	const char *tmp_val;
-	const char *key;
-	bool check_def;  // used as output parameter
-} ParseVernauxState;
+// the DT_VERNEED and DT_VERDEF lists are walked once per object, not once per Versym entry
+typedef struct version_names_t {
+	HtUU *need; // vna_other -> vna_name
+	HtUU *def; // vd_ndx -> Verdaux offset
+	bool need_ok; // false when the walk stopped at an invalid record
+	bool def_ok;
+} VersionNames;
 
-static inline bool _maybe_parse_aux_ver_needed_info(ELFOBJ *eo, ParseVernauxState *state) {
+static bool load_verneed_names(ELFOBJ *eo, HtUU *names) {
 	if (!eo->version_info[DT_VERSIONTAGIDX (DT_VERNEED)]) {
 		return true;
 	}
@@ -851,8 +1007,10 @@ static inline bool _maybe_parse_aux_ver_needed_info(ELFOBJ *eo, ParseVernauxStat
 	if (offset == UT64_MAX) {
 		return false;
 	}
+	// Verneed and Vernaux are the same size, a file only holds more records if they overlap or are shared
+	ut64 left = eo->size / sizeof (vn);
 	do {
-		if (offset > eo->size || offset + sizeof (vn) > eo->size) {
+		if (!left-- || offset > eo->size || offset + sizeof (vn) > eo->size) {
 			return false;
 		}
 
@@ -869,14 +1027,10 @@ static inline bool _maybe_parse_aux_ver_needed_info(ELFOBJ *eo, ParseVernauxStat
 		vn.vn_aux = READ32 (svn, k);
 		vn.vn_next = READ32 (svn, k);
 
-		const int i = state->i;
-		const int j = state->j;
-		const ut16 *data = state->data;
-
 		Elf_(Vernaux) vna;
 		ut64 a_off = offset + vn.vn_aux;
 		do {
-			if (a_off > eo->size || a_off + sizeof (vna) > eo->size) {
+			if (!left-- || a_off > eo->size || a_off + sizeof (vna) > eo->size) {
 				return false;
 			}
 
@@ -892,39 +1046,19 @@ static inline bool _maybe_parse_aux_ver_needed_info(ELFOBJ *eo, ParseVernauxStat
 			vna.vna_name = READ32 (svna, k);
 			vna.vna_next = READ32 (svna, k);
 			a_off += vna.vna_next;
-		} while (vna.vna_other != data[i + j] && vna.vna_next != 0);
+			// the first record with a given index wins
+			ht_uu_insert (names, vna.vna_other, vna.vna_name);
+		} while (vna.vna_next != 0);
 
-		if (vna.vna_other == data[i + j]) {
-			if (vna.vna_name > eo->strtab_size) {
-				return false;
-			}
-			char *val = r_str_newf ("%s(%s)", state->tmp_val, eo->strtab + vna.vna_name);
-			sdb_set (state->sdb, state->key, val, 0);
-			free (val);
-			state->check_def = false;
-			return true;
-		}
 		offset += vn.vn_next;
 	} while (vn.vn_next);
 
 	return true;
 }
 
-typedef struct parse_ver_def_state_t {
-	int i;
-	int j;
-	Sdb *sdb;
-	const char *key;
-	const char *tmp_val;
-	ut16 *data;
-} ParseVerDefState;
-
-static inline bool _maybe_parse_version_definition_info(ELFOBJ *eo, ParseVerDefState *state) {
-	const int i = state->i;
-	const int j = state->j;
-	const ut16 *data = state->data;
+static bool load_verdef_names(ELFOBJ *eo, HtUU *names) {
 	const ut64 vinfoaddr = eo->version_info[DT_VERSIONTAGIDX (DT_VERDEF)];
-	if (!(data[i + j] != 0x8001 && vinfoaddr)) {
+	if (!vinfoaddr) {
 		return true;
 	}
 
@@ -935,8 +1069,9 @@ static inline bool _maybe_parse_version_definition_info(ELFOBJ *eo, ParseVerDefS
 		return false;
 	}
 
+	ut64 left = eo->size / sizeof (vd);
 	do {
-		if (r_buf_read_at (eo->b, offset, svd, sizeof (svd)) != sizeof (svd)) {
+		if (!left-- || r_buf_read_at (eo->b, offset, svd, sizeof (svd)) != sizeof (svd)) {
 			R_LOG_DEBUG ("Cannot read Verdef for Versym");
 			return false;
 		}
@@ -949,13 +1084,64 @@ static inline bool _maybe_parse_version_definition_info(ELFOBJ *eo, ParseVerDefS
 		vd.vd_hash = READ32 (svd, k);
 		vd.vd_aux = READ32 (svd, k);
 		vd.vd_next = READ32 (svd, k);
+		ht_uu_insert (names, vd.vd_ndx, offset + vd.vd_aux);
 		offset += vd.vd_next;
-	} while (vd.vd_ndx != (data[i + j] & 0x7FFF) && vd.vd_next != 0);
+	} while (vd.vd_next != 0);
 
-	if (vd.vd_ndx == (data[i + j] & 0x7FFF)) {
+	return true;
+}
+
+typedef struct parse_vernaux_state_t {
+	int i;
+	int j;
+	Sdb *sdb;
+	ut16 *data;
+	const char *tmp_val;
+	const char *key;
+	const VersionNames *names;
+	bool check_def;  // used as output parameter
+} ParseVernauxState;
+
+static inline bool _maybe_parse_aux_ver_needed_info(ELFOBJ *eo, ParseVernauxState *state) {
+	bool found = false;
+	const ut64 vna_name = ht_uu_find (state->names->need, state->data[state->i + state->j], &found);
+	if (!found) {
+		return state->names->need_ok;
+	}
+	const char *name = strtab_str (eo->strtab, eo->strtab_size, vna_name);
+	if (!name) {
+		return false;
+	}
+	char *val = r_str_newf ("%s(%s)", state->tmp_val, name);
+	sdb_set (state->sdb, state->key, val, 0);
+	free (val);
+	state->check_def = false;
+	return true;
+}
+
+typedef struct parse_ver_def_state_t {
+	int i;
+	int j;
+	Sdb *sdb;
+	const char *key;
+	const char *tmp_val;
+	ut16 *data;
+	const VersionNames *names;
+} ParseVerDefState;
+
+static inline bool _maybe_parse_version_definition_info(ELFOBJ *eo, ParseVerDefState *state) {
+	const int i = state->i;
+	const int j = state->j;
+	const ut16 *data = state->data;
+	if (data[i + j] == 0x8001) {
+		return true;
+	}
+
+	bool found = false;
+	const ut64 off_vda = ht_uu_find (state->names->def, data[i + j] & 0x7FFF, &found);
+	if (found) {
 		Elf_(Verdaux) vda;
 		ut8 svda[sizeof (Elf_(Verdaux))] = {0};
-		ut64 off_vda = offset - vd.vd_next + vd.vd_aux;
 		if (off_vda > eo->size || off_vda + sizeof (vda) > eo->size) {
 			return false;
 		}
@@ -968,29 +1154,26 @@ static inline bool _maybe_parse_version_definition_info(ELFOBJ *eo, ParseVerDefS
 		int k = 0;
 		vda.vda_name = READ32 (svda, k);
 		vda.vda_next = READ32 (svda, k);
-		if (vda.vda_name > eo->strtab_size) {
+		const char *name = strtab_str (eo->strtab, eo->strtab_size, vda.vda_name);
+		if (!name) {
 			return false;
 		}
-
-		const char *name = eo->strtab + vda.vda_name;
-		if (name) {
-			char *fname = r_str_newf ("%s(%s%-*s)", state->tmp_val, name, (int)(12 - strlen (name)),")");
-			sdb_set (state->sdb, state->key, fname, 0);
-			free (fname);
-		}
+		char *fname = r_str_newf ("%s(%s%-*s)", state->tmp_val, name, (int)(12 - strlen (name)),")");
+		sdb_set (state->sdb, state->key, fname, 0);
+		free (fname);
 	}
 
-	return true;
+	return found || state->names->def_ok;
 }
 
-static Sdb *store_versioninfo_gnu_versym(ELFOBJ *eo, Elf_(Shdr) *shdr, int sz) {
+static Sdb *store_versioninfo_gnu_versym(ELFOBJ *eo, Elf_(Shdr) *shdr, int sz, const VersionNames *names) {
 	if (!eo->strtab) {
 		return NULL;
 	}
 	if (!eo->version_info[DT_VERSIONTAGIDX (DT_VERSYM)]) {
 		return NULL;
 	}
-	if (shdr->sh_link >= eo->ehdr.e_shnum) {
+	if (shdr->sh_link >= eo->shnum) {
 		return NULL;
 	}
 
@@ -1031,6 +1214,7 @@ static Sdb *store_versioninfo_gnu_versym(ELFOBJ *eo, Elf_(Shdr) *shdr, int sz) {
 					.data = data,
 					.tmp_val = tmp_val,
 					.key = key,
+					.names = names,
 					.check_def = true,
 				};
 				if (!_maybe_parse_aux_ver_needed_info (eo, &vernaux_state)) {
@@ -1039,7 +1223,7 @@ static Sdb *store_versioninfo_gnu_versym(ELFOBJ *eo, Elf_(Shdr) *shdr, int sz) {
 					return sdb;
 				}
 
-				ParseVerDefState parse_vd_state = { .i = i, .j = j, .sdb = sdb, .key = key, .tmp_val = tmp_val, .data = data };
+				ParseVerDefState parse_vd_state = { .i = i, .j = j, .sdb = sdb, .key = key, .tmp_val = tmp_val, .data = data, .names = names };
 				if (vernaux_state.check_def && !_maybe_parse_version_definition_info (eo, &parse_vd_state)) {
 					free (tmp_val);
 					free (data);
@@ -1064,6 +1248,7 @@ typedef struct process_verdef_state_t {
 	const char *vstart;
 	size_t vstart_off;
 	Sdb *sdb_verdef;
+	ut64 *aux_left;
 } ProcessVerdefState;
 
 static inline bool _process_verdef(ELFOBJ *eo, ProcessVerdefState *state) {
@@ -1075,6 +1260,10 @@ static inline bool _process_verdef(ELFOBJ *eo, ProcessVerdefState *state) {
 
 	int j;
 	for (j = 1; j < state->vd_cnt; j++) {
+		// break if aux->vda_next is 0 (last entry), otherwise it will parse the same entry vd_cnt times
+		if (aux->vda_next < sizeof (Elf_(Verdaux))) {
+			break;
+		}
 		if (shdr->sh_size - vstart_off < aux->vda_next) {
 			return false;
 		}
@@ -1090,6 +1279,10 @@ static inline bool _process_verdef(ELFOBJ *eo, ProcessVerdefState *state) {
 		aux->vda_name = READ32 (vstart, k);
 		aux->vda_next = READ32 (vstart, k);
 		if (aux->vda_name > eo->dynstr_size) {
+			return false;
+		}
+		// many Verdef can share one Verdaux list, dont parse more entries than the section can hold
+		if (!(*state->aux_left)--) {
 			return false;
 		}
 
@@ -1119,6 +1312,7 @@ typedef struct process_verdefs_state_t {
 static inline bool _process_verdefs(ELFOBJ *eo, ProcessVerdefsState *state) {
 	Elf_(Shdr) *shdr = state->shdr;
 	char *end = (char *)state->defs + state->shsize; //& shdr->sh_size;
+	ut64 aux_left = shdr->sh_size / sizeof (Elf_(Verdaux));
 	ut32 cnt;
 	size_t i;
 	for (cnt = 0, i = 0; cnt < shdr->sh_info && i < shdr->sh_size; cnt++) {
@@ -1184,13 +1378,15 @@ static inline bool _process_verdefs(ELFOBJ *eo, ProcessVerdefsState *state) {
 			.vstart = vstart,
 			.vstart_off = vstart_off,
 			.sdb_verdef = sdb_verdef,
+			.aux_left = &aux_left,
 		};
 		if (!_process_verdef (eo, &verdef_state)) {
 			sdb_free (sdb_verdef);
 			return false;
 		}
 
-		if (!verdef->vd_next || shdr->sh_size - i < verdef->vd_next) {
+		// records smaller than the header would overlap the next one
+		if (verdef->vd_next < sizeof (Elf_(Verdef)) || shdr->sh_size - i < verdef->vd_next) {
 			sdb_free (sdb_verdef);
 			return false;
 		}
@@ -1215,7 +1411,7 @@ static Sdb *store_versioninfo_gnu_verdef(ELFOBJ *eo, Elf_(Shdr) *shdr, int sz) {
 	if (!eo->dynstr) {
 		return NULL;
 	}
-	if (shdr->sh_link >= eo->ehdr.e_shnum) {
+	if (shdr->sh_link >= eo->shnum) {
 		return NULL;
 	}
 	if (shdr->sh_size < sizeof (Elf_(Verdef)) || shdr->sh_size < sizeof (Elf_(Verdaux))) {
@@ -1244,10 +1440,8 @@ static Sdb *store_versioninfo_gnu_verdef(ELFOBJ *eo, Elf_(Shdr) *shdr, int sz) {
 	}
 
 	Elf_(Shdr) *link_shdr = &eo->shdr[shdr->sh_link];
-	const char *link_section_name = (eo->shstrtab && link_shdr->sh_name < eo->shstrtab_size)
-		? &eo->shstrtab[link_shdr->sh_name] : "";
-	const char *section_name = (eo->shstrtab && shdr->sh_name < eo->shstrtab_size)
-		? &eo->shstrtab[shdr->sh_name] : "";
+	const char *link_section_name = r_str_get (strtab_str (eo->shstrtab, eo->shstrtab_size, link_shdr->sh_name));
+	const char *section_name = r_str_get (strtab_str (eo->shstrtab, eo->shstrtab_size, shdr->sh_name));
 	sdb_set (sdb, "section_name", section_name, 0);
 	sdb_num_set (sdb, "entries", shdr->sh_info, 0);
 	sdb_num_set (sdb, "addr", shdr->sh_addr, 0);
@@ -1280,6 +1474,8 @@ static inline bool _process_verneed_state(ELFOBJ *eo, ProcessVerneedState *state
 	ut64 i;
 	ut8 *fend = need - shdr->sh_offset + eo->size;
 	end = R_MIN (fend, end);
+	// many Verneed can share one Vernaux list, dont parse more entries than the section can hold
+	ut64 aux_left = shdr->sh_size / sizeof (Elf_(Vernaux));
 
 	char key[32] = {0};
 
@@ -1341,6 +1537,10 @@ static inline bool _process_verneed_state(ELFOBJ *eo, ProcessVerneedState *state
 				sdb_free (sdb_version);
 				return false;
 			}
+			if (!aux_left--) {
+				sdb_free (sdb_version);
+				return false;
+			}
 			// XXX this is awfully slow and unnecessary
 			Sdb *sdb_vernaux = sdb_new0 ();
 			if (!sdb_vernaux) {
@@ -1372,8 +1572,8 @@ static inline bool _process_verneed_state(ELFOBJ *eo, ProcessVerneedState *state
 		sdb_ns_set (state->sdb, key, sdb_version);
 
 		i += entry->vn_next;
-		// break if entry->vn_next is 0, otherwise it will iterate infinitely
-		if (!entry->vn_next) {
+		// break if entry->vn_next is 0 (last entry), smaller steps would overlap the next one
+		if (entry->vn_next < sizeof (Elf_(Verneed))) {
 			break;
 		}
 	}
@@ -1385,7 +1585,7 @@ static Sdb *store_versioninfo_gnu_verneed(ELFOBJ *eo, Elf_(Shdr) *shdr, int sz) 
 	if (!eo->dynstr) {
 		return NULL;
 	}
-	if (shdr->sh_link >= eo->ehdr.e_shnum) {
+	if (shdr->sh_link >= eo->shnum) {
 		return NULL;
 	}
 #ifdef R_BIN_ELF64
@@ -1409,10 +1609,8 @@ static Sdb *store_versioninfo_gnu_verneed(ELFOBJ *eo, Elf_(Shdr) *shdr, int sz) 
 	}
 
 	Elf_(Shdr) *link_shdr = &eo->shdr[shdr->sh_link];
-	const char *link_section_name = eo->shstrtab && link_shdr->sh_name < eo->shstrtab_size
-		? &eo->shstrtab[link_shdr->sh_name] : "";
-	const char *section_name = eo->shstrtab && shdr->sh_name < eo->shstrtab_size
-		? &eo->shstrtab[shdr->sh_name] : "";
+	const char *link_section_name = r_str_get (strtab_str (eo->shstrtab, eo->shstrtab_size, link_shdr->sh_name));
+	const char *section_name = r_str_get (strtab_str (eo->shstrtab, eo->shstrtab_size, shdr->sh_name));
 	sdb_set (sdb, "section_name", section_name, 0);
 	sdb_num_set (sdb, "num_entries", shdr->sh_info, 0);
 	sdb_num_set (sdb, "addr", shdr->sh_addr, 0);
@@ -1467,8 +1665,9 @@ static Sdb *store_versioninfo(ELFOBJ *eo) {
 	int num_verdef = 0;
 	int num_verneed = 0;
 	int num_versym = 0;
+	VersionNames names = {0};
 	size_t i;
-	for (i = 0; i < eo->ehdr.e_shnum; i++) {
+	for (i = 0; i < eo->shnum; i++) {
 		Elf_(Shdr) *sh = &eo->shdr[i];
 		const ut64 sh_offset = sh->sh_offset;
 		if (sh_offset >= eo->size) {
@@ -1494,12 +1693,20 @@ static Sdb *store_versioninfo(ELFOBJ *eo) {
 			sdb_ns_set (sdb_versioninfo, key, sdb);
 			break;
 		case SHT_GNU_versym:
-			sdb = store_versioninfo_gnu_versym (eo, sh, left);
+			if (!names.need) {
+				names.need = ht_uu_new0 ();
+				names.def = ht_uu_new0 ();
+				names.need_ok = load_verneed_names (eo, names.need);
+				names.def_ok = load_verdef_names (eo, names.def);
+			}
+			sdb = store_versioninfo_gnu_versym (eo, sh, left, &names);
 			snprintf (key, sizeof (key), "versym%d", num_versym++);
 			sdb_ns_set (sdb_versioninfo, key, sdb);
 			break;
 		}
 	}
+	ht_uu_free (names.need);
+	ht_uu_free (names.def);
 
 	return sdb_versioninfo;
 }
@@ -1514,7 +1721,7 @@ static bool init_dynstr(ELFOBJ *eo) {
 	ut8 name[128] = {0};
 	const size_t shstrtab_size = eo->shstrtab_size;
 	int i;
-	for (i = 0; i < eo->ehdr.e_shnum; i++) {
+	for (i = 0; i < eo->shnum; i++) {
 		Elf_(Shdr) *sh = &eo->shdr[i];
 		const size_t sh_name = sh->sh_name;
 		const bool inshstrtab = (sh_name < shstrtab_size);
@@ -1573,6 +1780,50 @@ static bool init_dynstr(ELFOBJ *eo) {
 
 static const RVecRBinElfSection *_load_elf_sections(ELFOBJ *eo);
 
+// NOBITS own no file bytes: put them past the file image and the import slots
+static void etrel_place_nobits(ELFOBJ *eo) {
+	if (!eo->shdr) {
+		return;
+	}
+	ut64 end = 0;
+	RBinElfSection *s;
+	R_VEC_FOREACH (&eo->g_sections, s) {
+		if (s->type == SHT_NOBITS || s->size > UT64_MAX - s->offset) {
+			continue;
+		}
+		end = R_MAX (end, s->offset + s->size);
+	}
+	eo->etrel_slots = end? end: eo->size;
+	// slots are at most 8 bytes; the spare one absorbs the base rounding
+	const ut64 slots = ((ut64)eo->g_reloc_num + 1) * 8;
+	if (eo->etrel_slots > UT64_MAX - slots) {
+		return;
+	}
+	ut64 at = R_MAX (eo->etrel_slots + slots, eo->size);
+	R_VEC_FOREACH (&eo->g_sections, s) {
+		if (s->type != SHT_NOBITS) {
+			continue;
+		}
+		const ut64 a = s->align;
+		if (a > 1 && a <= 0x100000 && at <= UT64_MAX - a) {
+			at = R_ROUND (at, a);
+		}
+		if (at > UT64_MAX - s->size || at > UT64_MAX - eo->baddr) {
+			break;
+		}
+		s->offset = at;
+		s->rva = eo->baddr + at;
+		at += s->size;
+	}
+}
+
+static ut64 etrel_symbol_offset(ELFOBJ *eo, Elf_(Sym) *sym) {
+	if (sym->st_shndx < RVecRBinElfSection_length (&eo->g_sections)) {
+		return sym->st_value + RVecRBinElfSection_at (&eo->g_sections, sym->st_shndx)->offset;
+	}
+	return sym->st_value + eo->shdr[sym->st_shndx].sh_offset;
+}
+
 static void relro_insdb(ELFOBJ *eo) {
 	int r = Elf_(has_relro) (eo);
 	switch (r) {
@@ -1591,6 +1842,21 @@ static void relro_insdb(ELFOBJ *eo) {
 /* Look down */
 static void sdb_init_const(ELFOBJ *eo);
 
+static bool init_memory_base(ELFOBJ *eo) {
+	const ut64 headers_end = eo->ehdr.e_phoff + ((ut64)eo->phnum * sizeof (Elf_(Phdr)));
+	size_t i;
+	for (i = 0; eo->phdr && i < eo->phnum; i++) {
+		const Elf_(Phdr) *p = &eo->phdr[i];
+		if (p->p_type == PT_LOAD && !p->p_offset && p->p_filesz >= headers_end) {
+			eo->memory_base = p->p_vaddr;
+			// a loader never maps the section table
+			eo->ehdr.e_shnum = 0;
+			return true;
+		}
+	}
+	return false;
+}
+
 static bool elf_init(ELFOBJ *eo) {
 	// eo is not an ELF
 	if (!init_ehdr (eo)) {
@@ -1601,6 +1867,12 @@ static bool elf_init(ELFOBJ *eo) {
 
 	if (!init_phdr (eo) && !is_bin_etrel (eo)) {
 		R_LOG_DEBUG ("Cannot initialize program headers");
+	}
+	if (eo->inmem && !init_memory_base (eo)) {
+		if (eo->ehdr.e_type == ET_EXEC || eo->ehdr.e_type == ET_DYN) {
+			R_LOG_WARN ("No PT_LOAD maps the ELF header, reading it as a file");
+		}
+		eo->inmem = false;
 	}
 
 	if (eo->ehdr.e_type != ET_CORE) {
@@ -1634,6 +1906,9 @@ static bool elf_init(ELFOBJ *eo) {
 	eo->boffset = Elf_(get_boffset) (eo);
 	eo->rel_cache = ht_uu_new0 ();
 	(void) Elf_(load_relocs) (eo);
+	if (is_bin_etrel (eo)) {
+		etrel_place_nobits (eo);
+	}
 	sdb_ns_set (eo->kv, "versioninfo", store_versioninfo (eo));
 	reloc_fill_local_address (eo);
 	return true;
@@ -1659,142 +1934,6 @@ ut64 Elf_(get_section_size)(ELFOBJ *eo, const char *section_name) {
 	return section? section->size: UT64_MAX;
 }
 
-static ut64 get_got_entry(ELFOBJ *eo, RBinElfReloc *rel) {
-	if (!rel || !rel->rva || rel->rva == UT64_MAX) {
-		return UT64_MAX;
-	}
-	ut64 p_sym_got_addr = Elf_(v2p) (eo, rel->rva);
-	ut64 addr = R_BIN_ELF_BREADWORD (eo->b, p_sym_got_addr);
-	return (!addr || addr == R_BIN_ELF_WORD_MAX) ? UT64_MAX : addr;
-}
-
-static ut64 get_import_addr_qdsp6(ELFOBJ *eo, RBinElfReloc *rel) {
-	ut64 got_addr = eo->dyn_info.dt_pltgot;
-	if (got_addr == R_BIN_ELF_ADDR_MAX) {
-		return UT64_MAX;
-	}
-
-	ut64 plt_addr = get_got_entry (eo, rel);
-	if (plt_addr == UT64_MAX) {
-		return UT64_MAX;
-	}
-
-	const ut64 pos = COMPUTE_PLTGOT_POSITION (rel, got_addr, 0x3);
-
-	switch (rel->type) {
-	case R_QDSP6_JUMP_SLOT:
-		return plt_addr + pos * 16 + 32;
-	}
-	return UT64_MAX;
-}
-
-static ut64 get_import_addr_arm(ELFOBJ *eo, RBinElfReloc *rel) {
-	ut64 got_addr = eo->dyn_info.dt_pltgot;
-	if (got_addr == R_BIN_ELF_ADDR_MAX) {
-		return UT64_MAX;
-	}
-
-	ut64 plt_addr = get_got_entry (eo, rel);
-	if (plt_addr == UT64_MAX) {
-		return UT64_MAX;
-	}
-
-	const ut64 pos = COMPUTE_PLTGOT_POSITION (rel, got_addr, 0x3);
-
-	switch (rel->type) {
-	case R_ARM_JUMP_SLOT:
-		plt_addr += pos * 12 + 20;
-		if (plt_addr & 1) {
-			plt_addr--;
-		}
-		return plt_addr;
-	case R_ARM_GLOB_DAT:
-	case R_ARM_ABS32:
-		return rel->rva;
-	default:
-		R_LOG_WARN ("Unsupported relocation type for imports %d", rel->type);
-		return UT64_MAX;
-	}
-	return UT64_MAX;
-}
-
-static ut64 get_import_addr_arm64(ELFOBJ *eo, RBinElfReloc *rel) {
-	ut64 got_addr = eo->dyn_info.dt_pltgot;
-	if (got_addr == R_BIN_ELF_ADDR_MAX) {
-		return UT64_MAX;
-	}
-
-	ut64 plt_addr = get_got_entry (eo, rel);
-	if (plt_addr == UT64_MAX) {
-		return UT64_MAX;
-	}
-
-	const ut64 pos = COMPUTE_PLTGOT_POSITION (rel, got_addr, 0x3);
-
-	switch (rel->type) {
-	case R_AARCH64_RELATIVE:
-		// Direct binding: adjust by program base for relative relocations.
-		return eo->baddr + rel->addend;
-	case R_AARCH64_IRELATIVE:
-		if (rel->addend > plt_addr) { // start
-			return (plt_addr + pos * 16 + 32) + rel->addend;
-		}
-		// same as fallback to JUMP_SLOT
-		return plt_addr + pos * 16 + 32;
-	case R_AARCH64_JUMP_SLOT:
-		return plt_addr + pos * 16 + 32;
-	case R_AARCH64_GLOB_DAT:
-		return rel->rva;
-	default:
-		R_LOG_WARN ("Unsupported relocation type for imports %d", rel->type);
-		return UT64_MAX;
-	}
-	return UT64_MAX;
-}
-
-static ut64 get_import_addr_mips(ELFOBJ *bin, RBinElfReloc *rel) {
-	ut64 jmprel_addr = bin->dyn_info.dt_jmprel;
-	ut64 got_addr = bin->dyn_info.dt_mips_pltgot;
-	if (jmprel_addr != R_BIN_ELF_ADDR_MAX && got_addr != R_BIN_ELF_ADDR_MAX) {
-		ut64 pos = COMPUTE_PLTGOT_POSITION (rel, got_addr, 0x2);
-		ut8 buf[128]; /// XXX why arbitrary 128
-		ut64 plt_addr = jmprel_addr + bin->dyn_info.dt_pltrelsz;
-		ut64 p_plt_addr = Elf_(v2p) (bin, plt_addr);
-		int res = r_buf_read_at (bin->b, p_plt_addr, buf, sizeof (buf));
-		if (res == sizeof (buf)) {
-			const ut8 *base = r_mem_mem_aligned (buf, sizeof (buf), (const ut8 *)"\x3c\x0f\x00", 3, 4);
-			plt_addr += base? (int)(size_t) (base - buf):  MIPS_PLT_OFFSET + 8; // HARDCODED HACK
-			plt_addr += pos * 16;
-			return plt_addr;
-		}
-	}
-	return UT64_MAX;
-}
-
-static ut64 get_import_addr_riscv(ELFOBJ *bin, RBinElfReloc *rel) {
-	ut64 got_addr = bin->dyn_info.dt_pltgot;
-	if (got_addr != R_BIN_ELF_ADDR_MAX) {
-		ut64 plt_addr = get_got_entry (bin, rel);
-		if (plt_addr != UT64_MAX) {
-			ut64 pos = COMPUTE_PLTGOT_POSITION (rel, got_addr, 2);
-			return plt_addr + RISCV_PLT_OFFSET + pos * RISCV_PLT_ENTRY_SIZE;
-		}
-	}
-	return UT64_MAX;
-}
-
-static ut64 get_import_addr_loongarch(ELFOBJ *bin, RBinElfReloc *rel) {
-	ut64 got_addr = bin->dyn_info.dt_pltgot;
-	if (got_addr != R_BIN_ELF_ADDR_MAX) {
-		ut64 plt_addr = get_got_entry (bin, rel);
-		if (plt_addr != UT64_MAX) {
-			ut64 pos = COMPUTE_PLTGOT_POSITION (rel, got_addr, 2);
-			return plt_addr + LOONGARCH_PLT_OFFSET + pos * LOONGARCH_PLT_ENTRY_SIZE;
-		}
-	}
-	return UT64_MAX;
-}
-
 static size_t get_size_rel_mode(Elf_(Xword) mode) {
 	if (mode == DT_RELA) {
 		return sizeof (Elf_(Rela));
@@ -1811,51 +1950,29 @@ static size_t get_size_rel_mode(Elf_(Xword) mode) {
 	return 0;
 }
 
+static ut64 plt_relocs_in(const RBinElfDynamicInfo *di, ut64 size) {
+	const ut64 relsize = get_size_rel_mode (di->dt_pltrel);
+	return relsize? size / relsize: 0;
+}
+
 static ut64 get_num_relocs_dynamic_plt(ELFOBJ *eo) {
-	if (eo->dyn_info.dt_pltrelsz) {
-		const ut64 size = eo->dyn_info.dt_pltrelsz;
-		const ut64 relsize = get_size_rel_mode (eo->dyn_info.dt_pltrel);
-		return relsize ? size / relsize : 0;
-	}
-	return 0;
+	return plt_relocs_in (&eo->dyn_info, eo->dyn_info.pltrelsz_read);
 }
 
-static ut64 get_import_addr_sparc(ELFOBJ *eo, RBinElfReloc *rel) {
-	if (rel->type != R_SPARC_JMP_SLOT) {
-		R_LOG_DEBUG ("Unknown sparc reloc type %d", rel->type);
-		return UT64_MAX;
-	}
-
-	ut64 tmp = get_got_entry (eo, rel);
-	return (tmp == UT64_MAX) ? UT64_MAX : tmp + SPARC_OFFSET_PLT_ENTRY_FROM_GOT_ADDR;
+// exported for the plt geometry code in plt.c
+RBinElfSection *Elf_(plt_section_by_name)(ELFOBJ *eo, const char *name) {
+	return get_section_by_name (eo, name);
 }
 
-static ut64 get_import_addr_s390x(ELFOBJ *eo, RBinElfReloc *rel) {
-	ut64 a = get_got_entry (eo, rel);
-	if (a == UT64_MAX) {
-		// GLOBALS, OBJECTS, NOTYPE, ..
-		return UT64_MAX;
-	}
-	return a - 14;
-}
-
-// EF_PPC64_ABI: 1 = ELFv1, 2 = ELFv2, 3 = undefined; unflagged objects predate the field, so guess from the endian
-static int ppc64_abi(ELFOBJ *eo) {
-	if (eo->ehdr.e_machine != EM_PPC64) {
-		return 0;
-	}
-	switch (eo->ehdr.e_flags & EF_PPC64_ABI) {
-	case 1: return 1;
-	case 2: return 2;
-	case 3: return 0;
-	}
-	return eo->endian? 1: 2;
+// the plt geometry keeps the declared DT_PLTRELSZ
+ut64 Elf_(plt_num_relocs)(ELFOBJ *eo) {
+	return plt_relocs_in (&eo->dyn_info, eo->dyn_info.dt_pltrelsz);
 }
 
 #if R_BIN_ELF64
 // ELFv1 function st_value points at a .opd descriptor [code, toc, env]; deref the code address
 static ut64 ppc64v1_opd_deref(ELFOBJ *eo, ut64 vaddr) {
-	if (ppc64_abi (eo) != 1) {
+	if (Elf_(plt_ppc64_abi) (eo) != 1) {
 		return UT64_MAX;
 	}
 	if (!eo->sections_loaded) {
@@ -1869,266 +1986,18 @@ static ut64 ppc64v1_opd_deref(ELFOBJ *eo, ut64 vaddr) {
 	return r_buf_read_ble64_at (eo->b, foff, eo->endian);
 }
 
-// PLT slot vaddr -> lazy glink stub vaddr; the N-th DT_JMPREL entry owns the N-th
-// stub after DT_PPC64_GLINK + 32 (binutils ppc64_elf_get_synthetic_symtab)
-static HtUU *ppc64_build_glink_map(ELFOBJ *eo, int abi) {
-	const RBinElfDynamicInfo *di = &eo->dyn_info;
-	if (di->dt_ppc64_glink == R_BIN_ELF_ADDR_MAX) {
-		return NULL;
-	}
-	if (di->dt_jmprel == R_BIN_ELF_ADDR_MAX || !di->dt_pltrelsz) {
-		return NULL;
-	}
-	size_t relsize = get_size_rel_mode (di->dt_pltrel);
-	if (!relsize) {
-		return NULL;
-	}
-	HtUU *map = ht_uu_new0 ();
-	if (!map) {
-		return NULL;
-	}
-	ut64 stub_vma = di->dt_ppc64_glink + 32;
-	ut64 num_plts = di->dt_pltrelsz / relsize;
-	ut64 n;
-	for (n = 0; n < num_plts; n++) {
-		ut64 rela_off = Elf_(v2p) (eo, di->dt_jmprel + n * relsize);
-		if (rela_off == UT64_MAX) {
-			break;
-		}
-		ut64 slot_vaddr = r_buf_read_ble64_at (eo->b, rela_off, eo->endian);
-		if (slot_vaddr == UT64_MAX) {
-			break;
-		}
-		ht_uu_insert (map, slot_vaddr, stub_vma);
-		// an ELFv2 stub is a single branch; ELFv1 stubs grow to 12 bytes past slot 0x8000
-		stub_vma += (abi == 2)? 4: (n >= 0x8000)? 12: 8;
-	}
-	return map;
-}
 #endif
-
-// PLT stub vaddr for the given GOT slot in a ppc64 binary, building the stub cache on demand
-ut64 Elf_(ppc64_get_plt_stub_for_slot)(ELFOBJ *eo, ut64 slot_vaddr) {
-#if R_BIN_ELF64
-	const int abi = ppc64_abi (eo);
-	if (!abi) {
-		return UT64_MAX;
-	}
-	if (!eo->ppc64_plt_stubs) {
-		eo->ppc64_plt_stubs = ppc64_build_glink_map (eo, abi);
-	}
-	if (eo->ppc64_plt_stubs) {
-		bool found = false;
-		ut64 stub = ht_uu_find (eo->ppc64_plt_stubs, slot_vaddr, &found);
-		if (found) {
-			return stub;
-		}
-	}
-#endif
-	return UT64_MAX;
-}
-
-static ut64 get_import_addr_ppc(ELFOBJ *eo, RBinElfReloc *rel) {
-#if R_BIN_ELF64
-	if (ppc64_abi (eo)) {
-		ut64 stub = Elf_(ppc64_get_plt_stub_for_slot) (eo, rel->rva);
-		if (stub != UT64_MAX) {
-			return stub;
-		}
-		return rel->rva; // no DT_PPC64_GLINK or no map entry
-	}
-#endif
-	ut64 plt_addr = eo->dyn_info.dt_pltgot;
-	if (plt_addr == R_BIN_ELF_ADDR_MAX) {
-		return UT64_MAX;
-	}
-
-	if (rel->rva < plt_addr) {
-		ut64 orva = rel->rva;
-		int delta = plt_addr - rel->rva;
-		orva += (2* delta);
-		// orva += 0xef0;
-		R_LOG_DEBUG ("Massaged pointer below plt from 0x%"PFMT64x" to 0x%"PFMT64x, rel->rva, orva);
-		return orva;
-	}
-
-	ut64 p_plt_addr = Elf_(v2p) (eo, plt_addr);
-	if (p_plt_addr == UT64_MAX) {
-		return UT64_MAX;
-	}
-
-	ut64 base = r_buf_read_ble32_at (eo->b, p_plt_addr, eo->endian);
-	if (base == UT32_MAX) {
-		return UT64_MAX;
-	}
-
-	ut64 nrel = get_num_relocs_dynamic_plt (eo);
-	ut64 pos = COMPUTE_PLTGOT_POSITION (rel, plt_addr, 0x0);
-
-	if (eo->endian) {
-#if 0
-		base += plt_addr;
-		base -= (nrel * 16);
-		base += (pos * 8);
-#else
-		base -= (nrel * 16);
-		base += (pos * 16);
-#endif
-		return base;
-	}
-
-	base -= (nrel * 12) + 20;
-	base += (pos * 8);
-	return base;
-}
-
-static ut64 get_import_addr_x86_manual(ELFOBJ *eo, RBinElfReloc *rel) {
-	ut64 got_addr = eo->dyn_info.dt_pltgot;
-	if (got_addr == R_BIN_ELF_ADDR_MAX) {
-		return UT64_MAX;
-	}
-
-	ut64 got_offset = Elf_(v2p) (eo, got_addr);
-	if (got_offset == UT64_MAX) {
-		return UT64_MAX;
-	}
-
-	//XXX HACK ALERT!!!! full relro?? try to fix it
-	//will there always be .plt.got, what would happen if is .got.plt?
-	RBinElfSection *s = get_section_by_name (eo, ".plt.got");
-	if (Elf_(has_relro) (eo) < R_ELF_PART_RELRO || !s) {
-		return UT64_MAX;
-	}
-
-	ut8 buf[sizeof (Elf_(Addr))] = {0};
-	// Elf_(Addr) buf;
-
-	ut64 plt_addr = s->offset;
-	ut64 plt_sym_addr;
-
-	while (plt_addr + 2 + 4 < s->offset + s->size && plt_addr + 2 + 4 < eo->size) {
-		/*we try to locate the plt entry that correspond with the relocation
-		  since got does not point back to .plt. In this case it has the following
-		  form
-		  ff253a152000   JMP QWORD [RIP + 0x20153A]
-		  6690		     NOP
-		  ----
-		  ff25ec9f0408   JMP DWORD [reloc.puts_236]
-		  plt_addr + 2 to remove jmp opcode and get the imm reading 4
-		  and if RIP (plt_addr + 6) + imm == rel->offset
-		  return plt_addr, that will be our sym addr
-		  perhaps this hack doesn't work on 32 bits
-		  */
-		int res = r_buf_read_at (eo->b, plt_addr + 2, buf, sizeof (ut32));
-		if (res < 0) {
-			return UT64_MAX;
-		}
-
-		size_t i = 0;
-		plt_sym_addr = R_BIN_ELF_READWORD (buf, i);
-
-		//relative address
-		if ((plt_addr + 6 + plt_sym_addr) == rel->rva) {
-			return plt_addr;
-		}
-		if (plt_sym_addr == rel->rva) {
-			return plt_addr;
-		}
-		plt_addr += 8;
-	}
-
-	return UT64_MAX;
-}
-
-static ut64 get_import_addr_x86(ELFOBJ *eo, RBinElfReloc *rel) {
-	ut64 tmp = get_got_entry (eo, rel);
-	if (tmp == UT64_MAX) {
-		return get_import_addr_x86_manual (eo, rel);
-	}
-	RBinElfSection *pltsec = get_section_by_name (eo, ".plt.sec");
-	if (pltsec) {
-		ut64 got_addr = eo->dyn_info.dt_pltgot;
-		ut64 pos = COMPUTE_PLTGOT_POSITION (rel, got_addr, 3);
-		return pltsec->rva + pos * X86_PLT_ENTRY_SIZE;
-	}
-	return tmp + X86_OFFSET_PLT_ENTRY_FROM_GOT_ADDR;
-}
-
-static ut64 get_import_addr(ELFOBJ *eo, int sym) {
-	if ((!eo->shdr || !eo->strtab) && !eo->phdr) {
-		return UT64_MAX;
-	}
-
-	if (!eo->rel_cache) {
-		return UT64_MAX;
-	}
-
-	int index = ht_uu_find (eo->rel_cache, sym + 1, NULL);
-	if (index < 1) {
-		return UT64_MAX;
-	}
-	// lookup the right rel/rela entry
-	RBinElfReloc *rel = RVecRBinElfReloc_at (&eo->g_relocs, index - 1);
-	if (!rel) {
-		return UT64_MAX;
-	}
-
-	switch (eo->ehdr.e_machine) {
-	case EM_S390:
-		return get_import_addr_s390x (eo, rel);
-	case EM_ARM:
-		return get_import_addr_arm (eo, rel);
-	case EM_AARCH64:
-		return get_import_addr_arm64 (eo, rel);
-	case EM_MIPS: // MIPS32 BIG ENDIAN relocs
-		return get_import_addr_mips (eo, rel);
-	case EM_QDSP6: // also known as HEXAGON
-		return get_import_addr_qdsp6 (eo, rel);
-	case EM_VAX:
-		// as beautiful as riscv <3
-		return get_import_addr_riscv (eo, rel);
-	case EM_RISCV:
-		return get_import_addr_riscv (eo, rel);
-	case EM_SPARC:
-	case EM_SPARCV9:
-	case EM_SPARC32PLUS:
-		return get_import_addr_sparc (eo, rel);
-	case EM_PPC:
-	case EM_PPC64:
-		return get_import_addr_ppc (eo, rel);
-	case EM_386:
-	case EM_X86_64:
-	case EM_IAMCU:
-		return get_import_addr_x86 (eo, rel);
-	case EM_LOONGARCH:
-		return get_import_addr_loongarch (eo, rel);
-	case EM_SBPF:
-		// sBPF relocations are handled in patch_reloc, return the offset for imports
-		return rel->offset;
-	case EM_BPF:
-		return rel->offset;
-	case EM_V800:
-	case EM_V850:
-		return rel->offset;
-	case EM_NDS32:
-		return rel->offset;
-	default:
-		R_LOG_WARN ("Unsupported relocs type %" PFMT64u " for arch %d",
-				(ut64) rel->type, eo->ehdr.e_machine);
-		return UT64_MAX;
-	}
-}
 
 bool Elf_(has_nobtcfi)(ELFOBJ *eo) {
 	return eo->has_nobtcfi;
 }
 
 static bool qnx_has_nx(ELFOBJ *eo) {
-	if (!eo->shdr || eo->ehdr.e_shnum < 1) {
+	if (!eo->shdr || eo->shnum < 1) {
 		return false;
 	}
 	size_t i;
-	for (i = 0; i < eo->ehdr.e_shnum; i++) {
+	for (i = 0; i < eo->shnum; i++) {
 		Elf_(Shdr) *sh = &eo->shdr[i];
 		if (sh->sh_type != SHT_NOTE) {
 			continue;
@@ -2275,6 +2144,14 @@ ut64 Elf_(get_boffset)(ELFOBJ *eo) {
 
 ut64 Elf_(get_init_offset)(ELFOBJ *eo) {
 	R_RETURN_VAL_IF_FAIL (eo, UT64_MAX);
+	// DT_INIT names the initialization hook outright, on every architecture.
+	// The scan below only recognizes a 32-bit x86 startup idiom.
+	if (eo->dyn_info.dt_init) {
+		ut64 offset = Elf_(v2p) (eo, eo->dyn_info.dt_init);
+		if (offset != UT64_MAX) {
+			return offset;
+		}
+	}
 	if (is_intel (eo)) { // push // x86 only
 		ut64 entry = Elf_(get_entry_offset) (eo);
 		if (entry == UT64_MAX) {
@@ -2294,6 +2171,13 @@ ut64 Elf_(get_init_offset)(ELFOBJ *eo) {
 
 ut64 Elf_(get_fini_offset)(ELFOBJ *eo) {
 	R_RETURN_VAL_IF_FAIL (eo, UT64_MAX);
+	// DT_FINI is the finalization hook the loader itself uses.
+	if (eo->dyn_info.dt_fini) {
+		ut64 offset = Elf_(v2p) (eo, eo->dyn_info.dt_fini);
+		if (offset != UT64_MAX) {
+			return offset;
+		}
+	}
 	if (is_intel (eo)) { // push // x86 only
 		ut64 entry = Elf_(get_entry_offset) (eo);
 		if (entry == UT64_MAX) {
@@ -2325,6 +2209,18 @@ static ut64 get_entry_offset_from_shdr(ELFOBJ *eo) {
 	return UT64_MAX;
 }
 
+// e_entry, or the code a PPC64 ELFv1 descriptor at e_entry names
+ut64 Elf_(get_entry_vaddr)(ELFOBJ *eo) {
+	ut64 entry = eo->ehdr.e_entry;
+#if R_BIN_ELF64
+	ut64 code_addr = entry? ppc64v1_opd_deref (eo, entry): UT64_MAX;
+	if (code_addr != UT64_MAX) {
+		return code_addr;
+	}
+#endif
+	return entry;
+}
+
 ut64 Elf_(get_entry_offset)(ELFOBJ *eo) {
 	R_RETURN_VAL_IF_FAIL (eo, UT64_MAX);
 
@@ -2332,14 +2228,8 @@ ut64 Elf_(get_entry_offset)(ELFOBJ *eo) {
 		return UT64_MAX;
 	}
 
-	ut64 entry = eo->ehdr.e_entry;
+	ut64 entry = Elf_(get_entry_vaddr) (eo);
 	if (entry) {
-#if R_BIN_ELF64
-		ut64 code_addr = ppc64v1_opd_deref (eo, entry);
-		if (code_addr != UT64_MAX) {
-			entry = code_addr;
-		}
-#endif
 		return Elf_(v2p) (eo, entry);
 	}
 
@@ -2561,10 +2451,9 @@ static bool has_interp_program_header(ELFOBJ *eo) {
 }
 
 static bool is_known_runtime_export(const char *name) {
-	return !strcmp (name, "_init") || !strcmp (name, "_fini") || !strcmp (name, "_start") ||
-		!strcmp (name, "__libc_csu_init") || !strcmp (name, "__libc_csu_fini") ||
-		!strcmp (name, "deregister_tm_clones") || !strcmp (name, "register_tm_clones") ||
-		!strcmp (name, "__do_global_dtors_aux") || !strcmp (name, "frame_dummy");
+	return R_STR_CMP_ANY (name, "_init", "_fini", "_start", "__libc_csu_init",
+		"__libc_csu_fini", "deregister_tm_clones", "register_tm_clones",
+		"__do_global_dtors_aux", "frame_dummy");
 }
 
 static const char *normalized_visibility_name(const char *name) {
@@ -2594,7 +2483,7 @@ static bool has_public_visibility_leaks(ELFOBJ *eo) {
 	RBinElfSymbol *symbol;
 	R_VEC_FOREACH (eo->g_symbols_vec, symbol) {
 		const char *name = symbol->name;
-		if (!name || !*name || symbol->is_imported || symbol->is_sht_null) {
+		if (R_STR_ISEMPTY (name) || symbol->st_shndx == SHN_UNDEF) {
 			continue;
 		}
 		if (strcmp (symbol->bind, R_BIN_BIND_GLOBAL_STR) && strcmp (symbol->bind, R_BIN_BIND_WEAK_STR)) {
@@ -2624,7 +2513,7 @@ bool Elf_(get_stripped)(ELFOBJ *eo, bool *have_lines, bool *have_syms, bool *hav
 	// R_BIN_DBG_LINENUMS
 	*have_lines = (sec && sec->size > 16);
 	size_t i;
-	for (i = 0; i < eo->ehdr.e_shnum; i++) {
+	for (i = 0; i < eo->shnum; i++) {
 		if (eo->shdr[i].sh_type == SHT_SYMTAB) {
 			// R_BIN_DBG_SYMS
 			*have_syms = true;
@@ -2649,6 +2538,10 @@ char *Elf_(intrp)(ELFOBJ *eo) {
 		}
 
 		ut64 addr = p->p_offset;
+		ut64 left;
+		if (eo->inmem && (!backing_at (eo, p->p_vaddr, &addr, &left) || left < p->p_filesz)) {
+			return NULL;
+		}
 		int sz = p->p_filesz;
 		sdb_num_set (eo->kv, "elf_header.intrp_addr", addr, 0);
 		sdb_num_set (eo->kv, "elf_header.intrp_size", sz, 0);
@@ -2698,7 +2591,8 @@ char* Elf_(get_data_encoding)(ELFOBJ *eo) {
 }
 
 int Elf_(has_va)(ELFOBJ *eo) {
-	return true;
+	/* CUDA relocatable executables use zero-valued section virtual addresses. */
+	return eo->ehdr.e_machine != EM_CUDA;
 }
 
 char* Elf_(get_arch)(ELFOBJ *eo) {
@@ -2881,7 +2775,7 @@ char* Elf_(get_abi)(ELFOBJ *eo) {
 		}
 		break;
 	case EM_PPC64:
-		switch (ppc64_abi (eo)) {
+		switch (Elf_(plt_ppc64_abi) (eo)) {
 		case 1: return strdup ("elfv1");
 		case 2: return strdup ("elfv2");
 		}
@@ -2935,7 +2829,7 @@ static const char *v850_flags_to_cpu(ut32 type) {
 	case E_V850E2_ARCH: return "e2";
 	case E_V850E2V3_ARCH: return "e2v3";
 	case E_V850E3V5_ARCH: return "e3v5";
-	case EF_V850_ARCH: return "e1"; // type = 0xf0
+	case EF_V850_ARCH: return "e3v5"; // RH850 ABI
 	}
 	return NULL;
 }
@@ -2983,6 +2877,9 @@ char* Elf_(get_cpu)(ELFOBJ *eo) {
 	char *cpu = NULL;
 
 	switch (eo->ehdr.e_machine) {
+	case EM_CUDA:
+		cpu = r_str_newf ("sm_%u", (eo->ehdr.e_flags >> 8) & 0xff);
+		break;
 	case EM_MIPS:
 		if (is_mips_micro (&eo->ehdr)) {
 			cpu = strdup ("micro");
@@ -3214,6 +3111,21 @@ char* Elf_(get_elf_class)(ELFOBJ *eo) {
 	}
 }
 
+static bool is_arm_function_symbol(ELFOBJ *eo, const char *type) {
+	if (!type) {
+		return false;
+	}
+	if (!strcmp (type, R_BIN_TYPE_FUNC_STR) || !strcmp (type, R_BIN_TYPE_LOPROC_STR)) {
+		return true;
+	}
+	if (!strcmp (type, R_BIN_TYPE_LOOS_STR)) {
+		// LOOS is STT_GNU_IFUNC under these OSABIs
+		const ut8 osabi = eo->ehdr.e_ident[EI_OSABI];
+		return osabi == ELFOSABI_NONE || osabi == ELFOSABI_GNU || osabi == ELFOSABI_FREEBSD;
+	}
+	return false;
+}
+
 int Elf_(get_bits)(ELFOBJ *eo) {
 	if (eo->bits_cache) {
 		return eo->bits_cache;
@@ -3301,8 +3213,7 @@ int Elf_(get_bits)(ELFOBJ *eo) {
 						thumb_count++;
 						continue;
 					}
-					ut64 paddr = symbol->offset;
-					if (paddr & 1) {
+					if ((symbol->offset & 1) && is_arm_function_symbol (eo, symbol->type)) {
 						thumb_count++;
 					}
 				}
@@ -3361,7 +3272,7 @@ static char* guess_osabi_name(ELFOBJ *eo) {
 	}
 
 	if (eo->shdr && eo->shstrtab) {
-		size_t num = eo->ehdr.e_shnum;
+		size_t num = eo->shnum;
 		size_t i;
 		for (i = 0; i < num; i++) {
 			Elf_(Shdr) *sh = &eo->shdr[i];
@@ -3415,96 +3326,75 @@ char* Elf_(get_osabi_name)(ELFOBJ *eo) {
 	return strdup (eo->osabi);
 }
 
-typedef struct reg_offset_state {
-	size_t i;
-	ut64 offset;  // used as output parameter
-} RegOffsetState;
-
-static inline bool _calculate_reg_offset(ELFOBJ *eo, RegOffsetState *state) {
-	bool success = true;
-	ut64 offset = 0;
-	const ut64 p_offset = eo->phdr[state->i].p_offset;
-	while (true) {
-		ut8 elf_nhdr[sizeof (Elf_(Nhdr))] = {0};
-		const size_t elf_nhdr_size = sizeof (Elf_(Nhdr));
-		int ret = r_buf_read_at (eo->b, p_offset + offset, elf_nhdr, elf_nhdr_size);
-		if (ret != elf_nhdr_size) {
-			R_LOG_DEBUG ("Cannot read NOTES hdr from CORE file");
-			success = false;
-			break;
-		}
-
-		ut32 n_namesz = r_read_ble32 (elf_nhdr, eo->endian);
-		ut32 n_descsz = r_read_ble32 (elf_nhdr + 4, eo->endian);
-		ut32 n_type = r_read_ble32 (elf_nhdr + 8, eo->endian);
-		if (n_type == NT_PRSTATUS) {
-			break;
-		}
-
-		offset += elf_nhdr_size + round_up (n_descsz) + round_up (n_namesz);
+static const reginfo_t *core_reginfo(ELFOBJ *eo) {
+	switch (eo->ehdr.e_machine) {
+	case EM_386:
+	case EM_IAMCU: return &reginf[X86];
+	case EM_X86_64: return &reginf[X86_64];
+	case EM_ARM: return &reginf[ARM];
+	case EM_AARCH64: return &reginf[AARCH64];
 	}
+	return NULL;
+}
 
-	state->offset = offset;
-	return success;
+static bool read_core_note(ELFOBJ *eo, const Elf_(Phdr) *p, ut64 *offset, Elf_(Nhdr) *note, ut64 *desc) {
+	ut8 hdr[12], owner[6];
+	const ut64 size = r_buf_size (eo->b);
+	if (p->p_offset > size || p->p_filesz > size - p->p_offset
+		|| *offset > p->p_filesz || p->p_filesz - *offset < sizeof (hdr)
+		|| r_buf_read_at (eo->b, p->p_offset + *offset, hdr, sizeof (hdr)) != sizeof (hdr)) {
+		return false;
+	}
+	note->n_namesz = r_read_ble32 (hdr, eo->endian);
+	note->n_descsz = r_read_ble32 (hdr + 4, eo->endian);
+	note->n_type = r_read_ble32 (hdr + 8, eo->endian);
+	const ut64 namesz = round_up ((ut64)note->n_namesz);
+	const ut64 descsz = round_up ((ut64)note->n_descsz);
+	*offset += sizeof (hdr);
+	if (namesz > p->p_filesz - *offset || descsz > p->p_filesz - *offset - namesz) {
+		return false;
+	}
+	if ((note->n_namesz != 5 && note->n_namesz != 6)
+		|| r_buf_read_at (eo->b, p->p_offset + *offset, owner, note->n_namesz) != note->n_namesz
+		|| (note->n_namesz == 5? memcmp (owner, "CORE", 5): memcmp (owner, "LINUX", 6))) {
+		note->n_type = 0;
+	}
+	*desc = p->p_offset + *offset + namesz;
+	*offset += namesz + descsz;
+	return true;
 }
 
 ut8 *Elf_(grab_regstate)(ELFOBJ *eo, int *len) {
-	if (!eo->phdr) {
-		R_LOG_DEBUG ("Cannot find NOTE section");
+	const reginfo_t *regs = core_reginfo (eo);
+	if (!eo->phdr || !regs) {
 		return NULL;
 	}
-
 	size_t i;
 	for (i = 0; i < eo->phnum; i++) {
 		Elf_(Phdr) *p = &eo->phdr[i];
 		if (p->p_type != PT_NOTE) {
 			continue;
 		}
-
-		RegOffsetState state = { .i = i, .offset = 0 };
-		if (!_calculate_reg_offset (eo, &state)) {
-			break;
+		ut64 offset = 0, desc;
+		Elf_(Nhdr) note;
+		while (read_core_note (eo, p, &offset, &note, &desc)) {
+			if (note.n_type != NT_PRSTATUS || note.n_descsz < regs->regoffset + regs->regsize) {
+				continue;
+			}
+			ut8 *buf = malloc (regs->regsize);
+			if (!buf) {
+				return NULL;
+			}
+			if (r_buf_read_at (eo->b, desc + regs->regoffset, buf, regs->regsize) != regs->regsize) {
+				free (buf);
+				return NULL;
+			}
+			if (len) {
+				*len = regs->regsize;
+			}
+			return buf;
 		}
-
-		ut64 offset = state.offset;
-		int regdelta = 0;
-		int regsize = 0;
-		switch (eo->ehdr.e_machine) {
-		case EM_AARCH64:
-			regsize = reginf[AARCH64].regsize;
-			regdelta = reginf[AARCH64].regdelta;
-			break;
-		case EM_ARM:
-			regsize = reginf[ARM].regsize;
-			regdelta = reginf[ARM].regdelta;
-			break;
-		case EM_386:
-		case EM_IAMCU:
-			regsize = reginf[X86].regsize;
-			regdelta = reginf[X86].regdelta;
-			break;
-		case EM_X86_64:
-			regsize = reginf[X86_64].regsize;
-			regdelta = reginf[X86_64].regdelta;
-			break;
-		}
-
-		ut8 *buf = malloc (regsize);
-		if (!buf) {
-			break;
-		}
-		if (r_buf_read_at (eo->b, p->p_offset + offset + regdelta, buf, regsize) != regsize) {
-			free (buf);
-			R_LOG_DEBUG ("Cannot read register state from CORE file");
-			break;
-		}
-		if (len) {
-			*len = regsize;
-		}
-		return buf;
 	}
-
-	R_LOG_DEBUG ("Cannot find NOTE section");
 	return NULL;
 }
 
@@ -3529,24 +3419,20 @@ char *Elf_(get_rpath)(ELFOBJ *eo) {
 	} else {
 		return NULL;
 	}
-	if (val >= eo->strtab_size) {
-		return NULL;
-	}
-
-	size_t maxlen = R_MIN (ELF_STRING_LENGTH, (eo->strtab_size - val));
-	return r_str_ndup (eo->strtab + val, maxlen);
+	const char *rpath = strtab_str (eo->strtab, eo->strtab_size, val);
+	return rpath? r_str_ndup (rpath, ELF_STRING_LENGTH): NULL;
 }
 
 static bool has_valid_section_header(ELFOBJ *eo, size_t pos) {
 	RBinElfSection *section = RVecRBinElfSection_at (&eo->g_sections, pos);
-	return section->info < eo->ehdr.e_shnum && eo->shdr;
+	return section->info < eo->shnum && eo->shdr;
 }
 
 static void fix_rva_and_offset_relocable_file(ELFOBJ *eo, RBinElfReloc *r, size_t pos) {
 	if (has_valid_section_header (eo, pos)) {
 		RBinElfSection *section = RVecRBinElfSection_at (&eo->g_sections, pos);
 		size_t idx = section->info;
-		if (idx < eo->ehdr.e_shnum) {
+		if (idx < eo->shnum) {
 			ut64 pa = eo->shdr[idx].sh_offset + r->offset;
 			r->offset = pa;
 			ut64 rva = Elf_(p2v) (eo, pa);
@@ -3558,7 +3444,6 @@ static void fix_rva_and_offset_relocable_file(ELFOBJ *eo, RBinElfReloc *r, size_
 		r->rva = r->offset;
 	}
 }
-
 
 static void fix_rva_and_offset_exec_file(ELFOBJ *eo, RBinElfReloc *r) {
 	r->rva = r->offset;
@@ -3640,35 +3525,76 @@ typedef struct {
 	ut32 symidx;      // Current symbol index
 	ut32 type;        // Current relocation type
 	st64 addend;      // Current addend
-	ut64 section_offset; // File offset of the section
-	ut64 current_pos; // Current position within the section
+	RBuffer *b;       // Slice of the section bytes holding the stream
+	ut64 current_pos; // Current position within the slice
 	bool header_read; // Whether header has been read
 } CrelInfo;
 
-// Helper function to initialize a CrelInfo structure
-static bool init_crel_info(ELFOBJ *eo, ut64 section_offset, CrelInfo *info) {
-	R_RETURN_VAL_IF_FAIL (eo && info, false);
-	memset (info, 0, sizeof (CrelInfo));
-	info->section_offset = section_offset;
-	info->current_pos = section_offset;
-	info->header_read = false;
-	return true;
+static bool crel_open(ELFOBJ *eo, CrelInfo *info, ut64 offset, ut64 size) {
+	memset (info, 0, sizeof (*info));
+	ut64 end;
+	if (!size || r_add_overflow_ut64 (offset, size, &end) || end > eo->size) {
+		return false;
+	}
+	info->b = r_buf_new_slice (eo->b, offset, size);
+	return info->b != NULL;
 }
 
-// Function to read a CREL header
-static bool read_crel_header(ELFOBJ *eo, CrelInfo *info) {
+// opens the stream at vaddr within the allocated section that contains it
+static bool crel_open_at(ELFOBJ *eo, CrelInfo *info, ut64 vaddr) {
+	memset (info, 0, sizeof (*info));
+	size_t i;
+	for (i = 0; eo->shdr && i < eo->shnum; i++) {
+		const Elf_(Shdr) *sh = &eo->shdr[i];
+		if (sh->sh_type == SHT_NOBITS || !(sh->sh_flags & SHF_ALLOC)) {
+			continue;
+		}
+		if (vaddr < sh->sh_addr || vaddr - sh->sh_addr >= sh->sh_size) {
+			continue;
+		}
+		ut64 section_end;
+		if (r_add_overflow_ut64 (sh->sh_offset, sh->sh_size, &section_end) || section_end > eo->size) {
+			return false;
+		}
+		ut64 delta = vaddr - sh->sh_addr;
+		return crel_open (eo, info, sh->sh_offset + delta, sh->sh_size - delta);
+	}
+	return false;
+}
+
+static void crel_close(CrelInfo *info) {
+	r_unref (info->b);
+}
+
+static bool crel_leb_complete(const ut8 *data, int bytes_read) {
+	return bytes_read > 0 && !(data[bytes_read - 1] & 0x80);
+}
+
+static int crel_read_avail(CrelInfo *info, ut8 *buf, int buf_size) {
+	ut64 size = r_buf_size (info->b);
+	if (info->current_pos >= size) {
+		return 0;
+	}
+	int avail = (int)R_MIN ((ut64)buf_size, size - info->current_pos);
+	return r_buf_read_at (info->b, info->current_pos, buf, avail) == avail? avail: 0;
+}
+
+static bool read_crel_header(CrelInfo *info) {
 	if (!info || info->header_read) {
 		return false;
 	}
 	ut8 header_buf[16] = {0}; // Max ULEB128 size for 64-bit
-	int res = r_buf_read_at (eo->b, info->current_pos, header_buf, sizeof (header_buf));
-	if (res <= 0) {
+	int avail = crel_read_avail (info, header_buf, sizeof (header_buf));
+	if (avail <= 0) {
 		return false;
 	}
 	ut64 header_val = 0;
 	int bytes_read = 0;
-	read_uleb128 (header_buf, sizeof (header_buf), &header_val, &bytes_read);
-	info->count = header_val >> 3;
+	read_uleb128 (header_buf, avail, &header_val, &bytes_read);
+	if (!crel_leb_complete (header_buf, bytes_read)) {
+		return false;
+	}
+	info->count = R_MIN (header_val >> 3, r_buf_size (info->b));
 	info->addend_bit = (header_val >> 2) & 1;
 	info->shift = header_val & 3;
 	info->current_pos += bytes_read;
@@ -3676,175 +3602,196 @@ static bool read_crel_header(ELFOBJ *eo, CrelInfo *info) {
 	return true;
 }
 
-// Function to read a CREL relocation entry
-static bool read_crel_reloc(ELFOBJ *eo, RBinElfReloc *r, ut64 vaddr, ut64 *next_offset) {
-	static CrelInfo crel_info = {0};
-	static ut64 last_section_offset = 0;
-	ut64 offset = Elf_(v2p) (eo, vaddr);
-	if (offset == UT64_MAX) {
-		return false;
-	}
-	// Check if we're processing a new section
-	if (offset != last_section_offset && offset != crel_info.current_pos) {
-		init_crel_info(eo, offset, &crel_info);
-		last_section_offset = offset;
-	}
-	// Read the CREL header if we haven't already
-	if (!crel_info.header_read) {
-		if (!read_crel_header(eo, &crel_info)) {
+// decodes the next entry of the CREL stream held by info
+static bool read_crel_reloc(CrelInfo *info, RBinElfReloc *r) {
+	if (!info->header_read) {
+		if (!read_crel_header (info)) {
 			return false;
 		}
 	}
-	// Make sure we have relocations left to read
-	if (crel_info.count <= 0) {
+	if (info->count <= 0) {
 		return false;
 	}
-	// Read the next relocation entry
-	ut8 buf[64] = {0}; // Buffer for reading relocation data
-	int res = r_buf_read_at (eo->b, crel_info.current_pos, buf, sizeof (buf));
-	if (res <= 0) {
+	ut8 buf[64] = {0};
+	int avail = crel_read_avail (info, buf, sizeof (buf));
+	if (avail <= 0) {
 		return false;
 	}
-	// Parse delta offset and flags
 	int read_pos = 0;
 	ut8 b = buf[read_pos++];
-	// Extract flags
-	int flag_bits = crel_info.addend_bit ? 3 : 2;
+	int flag_bits = info->addend_bit ? 3 : 2;
 	ut8 flags = b & ((1 << flag_bits) - 1);
-	// Extract delta offset
 	ut64 delta_offset = b >> flag_bits;
 	if (b & 0x80) {
-		// Handle large delta_offset
 		int bytes_read = 0;
 		ut64 high_bits = 0;
-		read_uleb128 (&buf[read_pos], sizeof (buf) - read_pos, &high_bits, &bytes_read);
+		read_uleb128 (&buf[read_pos], avail - read_pos, &high_bits, &bytes_read);
+		if (!crel_leb_complete (&buf[read_pos], bytes_read)) {
+			return false;
+		}
 		read_pos += bytes_read;
 		delta_offset = delta_offset | (high_bits << (7 - flag_bits));
 		delta_offset -= (0x80 >> flag_bits);
 	}
-	// Apply shift to delta_offset
-	crel_info.offset += (delta_offset << crel_info.shift);
-	// Handle delta symbol index if present
+	info->offset += (delta_offset << info->shift);
 	if (flags & 1) {
 		st64 delta_symidx = 0;
 		int bytes_read = 0;
-		read_sleb128 (&buf[read_pos], sizeof (buf) - read_pos, &delta_symidx, &bytes_read);
+		read_sleb128 (&buf[read_pos], avail - read_pos, &delta_symidx, &bytes_read);
+		if (!crel_leb_complete (&buf[read_pos], bytes_read)) {
+			return false;
+		}
 		read_pos += bytes_read;
-		crel_info.symidx += delta_symidx;
+		info->symidx += delta_symidx;
 	}
-	// Handle delta type if present
 	if (flags & 2) {
 		st64 delta_type = 0;
 		int bytes_read = 0;
-		read_sleb128 (&buf[read_pos], sizeof (buf) - read_pos, &delta_type, &bytes_read);
+		read_sleb128 (&buf[read_pos], avail - read_pos, &delta_type, &bytes_read);
+		if (!crel_leb_complete (&buf[read_pos], bytes_read)) {
+			return false;
+		}
 		read_pos += bytes_read;
-		crel_info.type += delta_type;
+		info->type += delta_type;
 	}
-	// Handle delta addend if present and addend_bit is set
-	if ((flags & 4) && crel_info.addend_bit) {
+	if ((flags & 4) && info->addend_bit) {
 		st64 delta_addend = 0;
 		int bytes_read = 0;
-		read_sleb128 (&buf[read_pos], sizeof (buf) - read_pos, &delta_addend, &bytes_read);
+		read_sleb128 (&buf[read_pos], avail - read_pos, &delta_addend, &bytes_read);
+		if (!crel_leb_complete (&buf[read_pos], bytes_read)) {
+			return false;
+		}
 		read_pos += bytes_read;
-		crel_info.addend += delta_addend;
+		info->addend += delta_addend;
 	}
-	// Update position for next read
-	crel_info.current_pos += read_pos;
-	crel_info.count--;
-	// Fill in the relocation structure
+	info->current_pos += read_pos;
+	info->count--;
 	r->mode = DT_CREL;
-	r->offset = crel_info.offset;  // This is the file offset
-	r->rva = crel_info.offset;     // Also store as RVA for now, will be adjusted in fix_rva_and_offset
-	r->sym = crel_info.symidx;
-	r->type = crel_info.type;
-	r->addend = crel_info.addend_bit ? crel_info.addend : 0;
-	// Return next offset if requested
-	if (next_offset) {
-		*next_offset = crel_info.current_pos - offset;
-	}
+	r->implicit_addend = !info->addend_bit;
+	r->offset = info->offset;
+	// a file offset, not an rva yet: the callers fix it up
+	r->rva = info->offset;
+	r->sym = info->symidx;
+	r->type = info->type;
+	r->addend = info->addend_bit ? info->addend : 0;
 	return true;
 }
 
-typedef struct {
-	ut64 next_addr;
-	bool has_next_addr;
-} RelrInfo;
-
-static bool read_relr_entry(ELFOBJ *eo, RBinElfReloc *r, ut64 vaddr, ut64 entry, RelrInfo *info) {
-	R_RETURN_VAL_IF_FAIL (eo && r && info, false);
-	bool arm64 = eo->ehdr.e_machine == EM_AARCH64;
-
-	// If entry is even (LSB == 0), it's an address to relocate
-	if ((entry & 1) == 0) {
-		r->mode = DT_RELR;
-		r->offset = entry;
-		r->rva = entry;
-		r->type = arm64? R_AARCH64_RELATIVE: R_X86_64_RELATIVE;
-		r->sym = 0; // RELR relocations don't refer to symbols
-		r->addend = 0;
-		// Set next_addr to the word after the one pointed to by entry
-		info->next_addr = entry + sizeof (Elf_(Addr));
-		info->has_next_addr = true;
-		return true;
-	}
-	// It's a bitmap - only process if we have a valid next_addr
-	if (!info->has_next_addr) {
+// read one address-sized RELR word at a virtual address
+static bool relr_word(ELFOBJ *eo, ut64 vaddr, ut64 *out) {
+	ut64 paddr = Elf_(v2p) (eo, vaddr);
+	if (paddr == UT64_MAX) {
 		return false;
 	}
-	// Find first set bit in bitmap (skipping LSB which is always 1)
-	ut64 bitmap = entry >> 1;
-	int bit_pos = 0;
-	while (bitmap) {
-		if (bitmap & 1) {
-			r->mode = DT_RELR;
-			r->offset = info->next_addr + (bit_pos * sizeof (Elf_(Addr)));
-			r->rva = r->offset;
-			r->type = arm64? R_AARCH64_RELATIVE: R_X86_64_RELATIVE;
-			r->sym = 0; // RELR relocations don't refer to symbols
-			r->addend = 0;
-			return true;
-		}
-		bitmap >>= 1;
-		bit_pos++;
+	ut8 b[sizeof (Elf_(Addr))] = {0};
+	if (r_buf_read_at (eo->b, paddr, b, sizeof (b)) != (int)sizeof (b)) {
+		return false;
 	}
-	// No bits set or all processed - update next_addr for next bitmap
-	info->next_addr += (sizeof (Elf_(Addr)) * 8 - 1) * sizeof (Elf_(Addr));
-	return false;
+#if R_BIN_ELF64
+	*out = r_read_ble64 (b, eo->endian);
+#else
+	*out = (ut64) r_read_ble32 (b, eo->endian);
+#endif
+	return true;
 }
 
-static bool read_reloc(ELFOBJ *eo, RBinElfReloc *r, Elf_(Xword) rel_mode, ut64 vaddr) {
-	static RelrInfo relr_info = {0};
-	// Handle RELR entries
-	if (rel_mode == DT_RELR) {
-		ut64 offset = Elf_(v2p) (eo, vaddr);
-		if (offset == UT64_MAX) {
-			return false;
+// exact number of relocs a RELR table encodes: one per even (address) word plus
+// one per set bit (minus the marker) of each odd (bitmap) word
+static size_t get_num_relocs_relr_at(ELFOBJ *eo, ut64 vaddr, ut64 vsize) {
+	const int ws = sizeof (Elf_(Addr));
+	size_t count = 0;
+	ut64 off;
+	for (off = 0; off + ws <= vsize; off += ws) {
+		ut64 entry;
+		if (!relr_word (eo, vaddr + off, &entry)) {
+			break;
 		}
-		ut8 buf[sizeof (Elf_(Addr))] = {0};
-		int res = r_buf_read_at (eo->b, offset, buf, sizeof (Elf_(Addr)));
-		if (res != sizeof (Elf_(Addr))) {
-			return false;
+		if (entry & 1) {
+			for (entry >>= 1; entry; entry >>= 1) {
+				count += entry & 1;
+			}
+		} else {
+			count++;
 		}
-#if R_BIN_ELF64
-		ut64 entry = r_read_ble64 (buf, eo->endian);
-#else
-		ut64 entry = (ut64)r_read_ble32 (buf, eo->endian);
-#endif
-		return read_relr_entry (eo, r, vaddr, entry, &relr_info);
 	}
-	// Handle CREL entries differently
-	if (rel_mode == DT_CREL) {
-		ut64 next_offset = 0;
-		return read_crel_reloc (eo, r, vaddr, &next_offset);
+	return count;
+}
+
+// relr holds only relative relocs; the type number is per-machine, 0 = unknown
+static int relr_reloc_type(ut16 machine) {
+	switch (machine) {
+	case EM_AARCH64: return R_AARCH64_RELATIVE;
+	case EM_ARM: return R_ARM_RELATIVE;
+	case EM_386: return R_386_RELATIVE;
+	case EM_X86_64: return R_X86_64_RELATIVE;
+	case EM_PPC:
+	case EM_PPC64: return R_PPC_RELATIVE;
+	case EM_RISCV: return R_RISCV_RELATIVE;
+	case EM_S390: return R_390_RELATIVE;
+	case EM_SPARC:
+	case EM_SPARCV9: return R_SPARC_RELATIVE;
+	case EM_68K: return R_68K_RELATIVE;
+	case EM_MIPS: return R_MIPS_REL32;
 	}
-	// Regular REL/RELA processing
-	ut64 offset = Elf_(v2p) (eo, vaddr);
-	if (offset == UT64_MAX) {
-		return false;
+	return 0;
+}
+
+static void rel_cache_add(ELFOBJ *eo, const RBinElfReloc *reloc) {
+	// sym is unvalidated file data, widen before +1 to avoid overflow
+	ht_uu_insert (eo->rel_cache, (ut64)reloc->sym + 1, RVecRBinElfReloc_length (&eo->g_relocs));
+}
+
+static size_t add_relr_reloc(ELFOBJ *eo, ut64 vaddr, int type, size_t pos) {
+	RBinElfReloc *reloc = RVecRBinElfReloc_emplace_back (&eo->g_relocs);
+	reloc->mode = DT_RELR;
+	reloc->implicit_addend = true;
+	reloc->type = type;
+	reloc->offset = vaddr;
+	reloc->rva = vaddr;
+	rel_cache_add (eo, reloc);
+	fix_rva_and_offset_exec_file (eo, reloc);
+	return pos + 1;
+}
+
+// RELR: an even entry is an address to relocate that also arms the cursor at the
+// next word; an odd entry is a bitmap whose set bits 1..N-1 relocate cursor +
+// (bit-1) words, after which the cursor advances by (N-1) words.
+static size_t populate_relr_at(ELFOBJ *eo, ut64 vaddr, ut64 vsize, size_t pos, size_t num_relocs) {
+	const int ws = sizeof (Elf_(Addr));
+	const int type = relr_reloc_type (eo->ehdr.e_machine);
+	ut64 cursor = 0;
+	bool armed = false;
+	ut64 off;
+	for (off = 0; off + ws <= vsize && pos < num_relocs; off += ws) {
+		ut64 entry;
+		if (!relr_word (eo, vaddr + off, &entry)) {
+			break;
+		}
+		if (!(entry & 1)) {
+			pos = add_relr_reloc (eo, entry, type, pos);
+			cursor = entry + ws;
+			armed = true;
+			continue;
+		}
+		if (!armed) {
+			// a bitmap with no preceding address word can't be placed
+			continue;
+		}
+		int bit;
+		for (bit = 1; bit < ws * 8 && pos < num_relocs; bit++) {
+			if (entry & (1ULL << bit)) {
+				pos = add_relr_reloc (eo, cursor + (ut64)(bit - 1) * ws, type, pos);
+			}
+		}
+		cursor += (ut64)(ws * 8 - 1) * ws;
 	}
+	return pos;
+}
+
+static bool read_reloc_at(ELFOBJ *eo, RBuffer *b, RBinElfReloc *r, Elf_(Xword) rel_mode, ut64 offset) {
 	size_t size_struct = get_size_rel_mode (rel_mode);
 	ut8 buf[sizeof (Elf_(Rela))] = {0};
-	int res = r_buf_read_at (eo->b, offset, buf, size_struct);
+	int res = r_buf_read_at (b, offset, buf, size_struct);
 	if (res != size_struct) {
 		return false;
 	}
@@ -3857,10 +3804,27 @@ static bool read_reloc(ELFOBJ *eo, RBinElfReloc *r, Elf_(Xword) rel_mode, ut64 v
 		r->addend = reloc_info.r_addend;
 	}
 	r->mode = rel_mode;
+	r->implicit_addend = rel_mode != DT_RELA;
 	r->offset = reloc_info.r_offset;
 	r->sym = ELF_R_SYM (reloc_info.r_info);
 	r->type = ELF_R_TYPE (reloc_info.r_info);
 	return true;
+}
+
+static bool read_reloc(ELFOBJ *eo, RBinElfReloc *r, Elf_(Xword) rel_mode, ut64 vaddr) {
+	// RELR is fully expanded by populate_relr_at, not one entry at a time
+	if (rel_mode == DT_CREL) {
+		// one entry only, so decoder state does not outlive the call
+		CrelInfo crel;
+		bool ok = crel_open_at (eo, &crel, vaddr) && read_crel_reloc (&crel, r);
+		crel_close (&crel);
+		return ok;
+	}
+	ut64 offset = Elf_(v2p) (eo, vaddr);
+	if (offset == UT64_MAX) {
+		return false;
+	}
+	return read_reloc_at (eo, eo->b, r, rel_mode, offset);
 }
 
 static size_t get_num_relocs_mips_got(ELFOBJ *eo) {
@@ -3871,31 +3835,56 @@ static size_t get_num_relocs_mips_got(ELFOBJ *eo) {
 	return di->dt_mips_symtabno - di->dt_mips_gotsym;
 }
 
-static size_t get_num_relocs_dynamic(ELFOBJ *eo) {
+// the APS2 header stores the total reloc count as its first sleb128 field
+static size_t get_num_relocs_android(ELFOBJ *eo) {
 	const RBinElfDynamicInfo *di = &eo->dyn_info;
-	size_t res = 0;
-
-	if (di->dt_relaent) {
-		res += di->dt_relasz / di->dt_relaent;
+	if (di->dt_android_rel == R_BIN_ELF_ADDR_MAX || di->androidrelsz_read < 5) {
+		return 0;
 	}
-	if (di->dt_relent) {
-		res += di->dt_relsz / di->dt_relent;
+	ut64 paddr = Elf_(v2p) (eo, di->dt_android_rel);
+	if (paddr == UT64_MAX) {
+		return 0;
 	}
-	// Add RELR relocations count estimation
-	// Each RELR entry is the size of an address, but bitmap entries can encode multiple relocations
-	// So we use a conservative estimate of the number of relocations
-	if (di->dt_relrent && di->dt_relrsz) {
-		// Estimate the number of relocations - in worst case, each entry is just a single relocation
-		res += di->dt_relrsz / di->dt_relrent;
-	} else if (di->dt_relrsz) {
-		// If relrent is not set, assume it's the size of an address
-		res += di->dt_relrsz / sizeof (Elf_(Addr));
+	ut8 hdr[16] = {0};
+	int n = r_buf_read_at (eo->b, paddr, hdr, sizeof (hdr));
+	if (n < 5 || memcmp (hdr, "APS2", 4)) {
+		return 0;
 	}
-	return res + get_num_relocs_dynamic_plt (eo) + get_num_relocs_mips_got (eo);
+	st64 count = 0;
+	read_sleb128 (hdr + 4, n - 4, &count, NULL);
+	return (count > 0)? (size_t)count: 0;
 }
 
-static bool section_is_valid(ELFOBJ *eo, RBinElfSection *sect) {
-	return sect->offset + sect->size <= eo->size;
+static size_t get_num_relocs_crel(CrelInfo *crel) {
+	size_t count = read_crel_header (crel)? crel->count: 0;
+	crel_close (crel);
+	return count;
+}
+
+static size_t get_num_relocs_dynamic(ELFOBJ *eo) {
+	const RBinElfDynamicInfo *di = &eo->dyn_info;
+	size_t res = get_num_relocs_android (eo);
+
+	// ET_CORE and unknown machines never reach the dynamic parser, so the
+	// strides can still be their zero default here
+	if (di->dt_relaent) {
+		res += di->relasz_read / di->dt_relaent;
+	}
+	if (di->dt_relent) {
+		res += di->relsz_read / di->dt_relent;
+	}
+	// RELR bitmap words each encode up to wordsize*8-1 relocations, so scan the
+	// table for the exact count instead of assuming one reloc per entry
+	if (di->dt_relr != R_BIN_ELF_ADDR_MAX && di->relrsz_read) {
+		res += get_num_relocs_relr_at (eo, di->dt_relr, di->relrsz_read);
+	}
+	if (di->dt_crel != R_BIN_ELF_ADDR_MAX) {
+		CrelInfo crel;
+		if (crel_open_at (eo, &crel, di->dt_crel)) {
+			res += get_num_relocs_crel (&crel);
+		}
+	}
+	return res + get_num_relocs_dynamic_plt (eo) + get_num_relocs_mips_got (eo);
 }
 
 static Elf_(Xword) get_section_mode(ELFOBJ *eo, size_t pos) {
@@ -3922,7 +3911,48 @@ static bool is_reloc_section(Elf_(Xword) rel_mode) {
 	return rel_mode == DT_REL || rel_mode == DT_RELA || rel_mode == DT_CREL || rel_mode == DT_RELR;
 }
 
-static size_t get_num_relocs_sections(ELFOBJ *eo) {
+static int cmp_off(const Elf_(Off) *a, const Elf_(Off) *b) {
+	return (*a > *b) - (*a < *b);
+}
+
+static void alloc_section_offsets(ELFOBJ *eo, RVecElfOff *starts) {
+	if (!eo->shdr || is_bin_etrel (eo)) {
+		return;
+	}
+	size_t i;
+	for (i = 0; i < eo->shnum; i++) {
+		const Elf_(Shdr) *sh = &eo->shdr[i];
+		if ((sh->sh_flags & SHF_ALLOC) && sh->sh_size && sh->sh_type != SHT_NOBITS) {
+			RVecElfOff_push_back (starts, &sh->sh_offset);
+		}
+	}
+	RVecElfOff_sort (starts, cmp_off);
+}
+
+// sections do not overlap in the file, so the next one bounds a corrupt size
+static ut64 reloc_section_bound(RVecElfOff *starts, RBinElfSection *section) {
+	Elf_(Off) off = section->offset;
+	if (!section->rva || !(section->flags & SHF_ALLOC)) {
+		return section->size;
+	}
+	const size_t i = RVecElfOff_upper_bound (starts, &off, cmp_off);
+	if (i == RVecElfOff_length (starts)) {
+		return section->size;
+	}
+	return R_MIN (section->size, *RVecElfOff_at (starts, i) - off);
+}
+
+static ut64 reloc_section_extent(ELFOBJ *eo, RVecElfOff *starts, size_t i, Elf_(Xword) *rel_mode) {
+	RBinElfSection *section = RVecRBinElfSection_at (&eo->g_sections, i);
+	*rel_mode = get_section_mode (eo, i);
+	if (!is_reloc_section (*rel_mode) || section->offset > eo->size) {
+		return 0;
+	}
+	const ut64 ssize = reloc_section_bound (starts, section);
+	return ssize <= eo->size - section->offset? ssize: 0;
+}
+
+static size_t get_num_relocs_sections(ELFOBJ *eo, RVecElfOff *starts) {
 	if (!eo->sections_loaded) {
 		return 0;
 	}
@@ -3931,43 +3961,168 @@ static size_t get_num_relocs_sections(ELFOBJ *eo) {
 	size_t i = 0;
 	RBinElfSection *section;
 	R_VEC_FOREACH (&eo->g_sections, section) {
-		if (!section_is_valid (eo, section)) {
+		Elf_(Xword) rel_mode;
+		const ut64 ssize = reloc_section_extent (eo, starts, i, &rel_mode);
+		if (!ssize) {
 			i++;
 			continue;
 		}
-
-		Elf_(Xword) rel_mode = get_section_mode (eo, i);
-		if (!is_reloc_section (rel_mode)) {
+		if (rel_mode == DT_RELR) {
+			// bitmap words expand to many relocs, so count them exactly
+			ret += get_num_relocs_relr_at (eo, section->rva, ssize);
 			i++;
 			continue;
 		}
-
+		if (rel_mode == DT_CREL) {
+			CrelInfo crel;
+			if (crel_open (eo, &crel, section->offset, ssize)) {
+				ret += get_num_relocs_crel (&crel);
+			}
+			i++;
+			continue;
+		}
 		size_t size = get_size_rel_mode (rel_mode);
 		if (size > 0) {
-			ret += NUMENTRIES_ROUNDUP (section->size, size);
+			ret += NUMENTRIES_ROUNDUP (ssize, size);
 		}
 		i++;
 	}
-
 	return ret;
 }
 
-static size_t get_num_relocs_approx(ELFOBJ *eo) {
-	size_t total = get_num_relocs_dynamic (eo) + get_num_relocs_sections (eo);
+static size_t get_num_relocs_approx(ELFOBJ *eo, RVecElfOff *starts) {
+	size_t total = get_num_relocs_dynamic (eo) + get_num_relocs_sections (eo, starts);
 	if (total > eo->size) {
 		return eo->size / 2;
 	}
 	return total;
 }
 
+// Android packed relocations (APS2): a delta+group encoded RELA/REL stream.
+// See bionic's packed_reloc_iterator for the reference decoder.
+#define ANDROID_GROUPED_BY_INFO_FLAG         1
+#define ANDROID_GROUPED_BY_OFFSET_DELTA_FLAG 2
+#define ANDROID_GROUPED_BY_ADDEND_FLAG       4
+#define ANDROID_GROUP_HAS_ADDEND_FLAG        8
+
+static size_t populate_relocs_record_from_android(ELFOBJ *eo, size_t pos, size_t num_relocs) {
+	const RBinElfDynamicInfo *di = &eo->dyn_info;
+	const ut64 relsz = di->androidrelsz_read;
+	// relsz is unvalidated file data, cap it before it narrows to int
+	if (di->dt_android_rel == R_BIN_ELF_ADDR_MAX || relsz < 5 || relsz > r_buf_size (eo->b)) {
+		return pos;
+	}
+	ut64 paddr = Elf_(v2p) (eo, di->dt_android_rel);
+	if (paddr == UT64_MAX) {
+		return pos;
+	}
+	const int size = (int)relsz;
+	ut8 *buf = malloc (size);
+	if (!buf) {
+		return pos;
+	}
+	if (r_buf_read_at (eo->b, paddr, buf, size) != size || memcmp (buf, "APS2", 4)) {
+		free (buf);
+		return pos;
+	}
+	const bool is_rela = di->dt_android_is_rela;
+	int cur = 4;
+	st64 v = 0;
+	// pop one sleb128 out of the stream, jumping to `done` when it runs dry
+#define POP(dst) do { \
+		int _rb = 0; \
+		if (cur >= size) { goto done; } \
+		read_sleb128 (buf + cur, size - cur, &v, &_rb); \
+		if (_rb < 1) { goto done; } \
+		cur += _rb; (dst) = v; \
+	} while (0)
+	st64 relocation_count = 0, r_offset = 0, r_addend = 0, idx = 0;
+	POP (relocation_count);
+	POP (r_offset);
+	while (idx < relocation_count) {
+		st64 group_size = 0, group_flags = 0, group_offset_delta = 0, group_info = 0;
+		POP (group_size);
+		POP (group_flags);
+		const bool g_by_offset = group_flags & ANDROID_GROUPED_BY_OFFSET_DELTA_FLAG;
+		const bool g_by_info = group_flags & ANDROID_GROUPED_BY_INFO_FLAG;
+		const bool g_by_addend = group_flags & ANDROID_GROUPED_BY_ADDEND_FLAG;
+		const bool g_has_addend = group_flags & ANDROID_GROUP_HAS_ADDEND_FLAG;
+		if (g_by_offset) {
+			POP (group_offset_delta);
+		}
+		if (g_by_info) {
+			POP (group_info);
+		}
+		if (g_has_addend && g_by_addend) {
+			st64 delta = 0;
+			POP (delta);
+			r_addend += delta;
+		}
+		st64 g;
+		for (g = 0; g < group_size && idx < relocation_count; g++, idx++) {
+			if (pos >= num_relocs) {
+				goto done;
+			}
+			if (g_by_offset) {
+				r_offset += group_offset_delta;
+			} else {
+				st64 delta = 0;
+				POP (delta);
+				r_offset += delta;
+			}
+			st64 info = group_info;
+			if (!g_by_info) {
+				POP (info);
+			}
+			if (g_has_addend) {
+				if (!g_by_addend) {
+					st64 delta = 0;
+					POP (delta);
+					r_addend += delta;
+				}
+			} else {
+				r_addend = 0;
+			}
+			RBinElfReloc *reloc = RVecRBinElfReloc_emplace_back (&eo->g_relocs);
+			reloc->mode = is_rela? DT_RELA: DT_REL;
+			reloc->offset = r_offset;
+			reloc->rva = r_offset;
+			reloc->sym = ELF_R_SYM ((Elf_(Xword))info);
+			reloc->type = ELF_R_TYPE ((Elf_(Xword))info);
+			reloc->addend = is_rela? r_addend: 0;
+			reloc->implicit_addend = !is_rela;
+			rel_cache_add (eo, reloc);
+			fix_rva_and_offset_exec_file (eo, reloc);
+			pos++;
+		}
+	}
+done:
+#undef POP
+	free (buf);
+	return pos;
+}
+
+static inline bool in_table(ut64 addr, ut64 base, ut64 size) {
+	return base != R_BIN_ELF_ADDR_MAX && addr >= base && addr - base < size;
+}
+
+static inline bool has_entry(ut64 offset, ut64 size, ut64 read) {
+	return offset <= read && size <= read - offset;
+}
+
+// JMPREL usually points inside RELA/REL, so its entries reparse in that pass
+static inline bool in_pltrel_range(const RBinElfDynamicInfo *di, ut64 addr) {
+	return in_table (addr, di->dt_jmprel, di->pltrelsz_read);
+}
+
 static size_t populate_relocs_record_from_dynamic(ELFOBJ *eo, size_t pos, size_t num_relocs) {
 	const RBinElfDynamicInfo *di = &eo->dyn_info;
 	const size_t size = get_size_rel_mode (di->dt_pltrel);
 	ut64 offset;
-	const ut64 offset_end = di->dt_pltrelsz;
 	// order matters
 	// parse pltrel
-	for (offset = 0; offset < offset_end && pos < num_relocs; offset += size, pos++) {
+	for (offset = 0; size && has_entry (offset, size, di->pltrelsz_read) && pos < num_relocs;
+		offset += size, pos++) {
 		RBinElfReloc *reloc = RVecRBinElfReloc_emplace_back (&eo->g_relocs);
 		if (!read_reloc (eo, reloc, di->dt_pltrel, di->dt_jmprel + offset)) {
 			RVecRBinElfReloc_pop_back (&eo->g_relocs);
@@ -3975,64 +4130,54 @@ static size_t populate_relocs_record_from_dynamic(ELFOBJ *eo, size_t pos, size_t
 		}
 
 		// XXX reloc is a weak pointer we can't own it!
-		int index = (int)RVecRBinElfReloc_length (&eo->g_relocs) - 1;
-		ht_uu_insert (eo->rel_cache, reloc->sym + 1, index + 1);
+		rel_cache_add (eo, reloc);
 		fix_rva_and_offset_exec_file (eo, reloc);
 	}
 	// parse relr - Relative relocations
 	if (di->dt_relr != R_BIN_ELF_ADDR_MAX) {
-		offset = 0;
-		while (offset < di->dt_relrsz && pos < num_relocs) {
-			RBinElfReloc *reloc = RVecRBinElfReloc_emplace_back (&eo->g_relocs);
-			if (!read_reloc (eo, reloc, DT_RELR, di->dt_relr + offset)) {
-				// If read_reloc fails for RELR, it might be processing a bitmap entry
-				// Try the next entry
-				RVecRBinElfReloc_pop_back (&eo->g_relocs);
-				offset += sizeof (Elf_(Addr));
-				continue;
-			}
-			int index = (int)RVecRBinElfReloc_length (&eo->g_relocs) - 1;
-			ht_uu_insert (eo->rel_cache, reloc->sym + 1, index + 1);
-			fix_rva_and_offset_exec_file (eo, reloc);
-			pos++;
-			offset += sizeof (Elf_(Addr));
-		}
+		pos = populate_relr_at (eo, di->dt_relr, di->relrsz_read, pos, num_relocs);
 	}
 	// parse rela
-	for (offset = 0; offset < di->dt_relasz && pos < num_relocs; offset += di->dt_relaent, pos++) {
+	for (offset = 0; has_entry (offset, sizeof (Elf_(Rela)), di->relasz_read) && pos < num_relocs;
+		offset += di->dt_relaent, pos++) {
+		// skip re-read but keep pos++ so the num_relocs budget stays intact
+		if (in_pltrel_range (di, di->dt_rela + offset)) {
+			continue;
+		}
 		RBinElfReloc *reloc = RVecRBinElfReloc_emplace_back (&eo->g_relocs);
 		if (!read_reloc (eo, reloc, DT_RELA, di->dt_rela + offset)) {
 			RVecRBinElfReloc_pop_back (&eo->g_relocs);
 			break;
 		}
-		int index = (int)RVecRBinElfReloc_length (&eo->g_relocs) - 1;
-		ht_uu_insert (eo->rel_cache, reloc->sym + 1, index + 1);
+		rel_cache_add (eo, reloc);
 		fix_rva_and_offset_exec_file (eo, reloc);
 	}
 
-	for (offset = 0; offset < di->dt_relsz && pos < num_relocs; offset += di->dt_relent, pos++) {
+	for (offset = 0; has_entry (offset, sizeof (Elf_(Rel)), di->relsz_read) && pos < num_relocs;
+		offset += di->dt_relent, pos++) {
+		if (in_pltrel_range (di, di->dt_rel + offset)) {
+			continue;
+		}
 		RBinElfReloc *reloc = RVecRBinElfReloc_emplace_back (&eo->g_relocs);
 		if (!read_reloc (eo, reloc, DT_REL, di->dt_rel + offset)) {
 			RVecRBinElfReloc_pop_back (&eo->g_relocs);
 			break;
 		}
-		int index = (int)RVecRBinElfReloc_length (&eo->g_relocs) - 1;
-		ht_uu_insert (eo->rel_cache, reloc->sym + 1, index + 1);
+		rel_cache_add (eo, reloc);
 		fix_rva_and_offset_exec_file (eo, reloc);
 	}
 	// parse crel - Compact Relocations
 	if (di->dt_crel != R_BIN_ELF_ADDR_MAX) {
 		// CREL uses variable-length encoding, so we can't use the same approach as above
-		ut64 next_offset = 0;
-		while (pos < num_relocs) {
+		CrelInfo crel;
+		crel_open_at (eo, &crel, di->dt_crel);
+		while (crel.b && pos < num_relocs) {
 			RBinElfReloc *reloc = RVecRBinElfReloc_emplace_back (&eo->g_relocs);
-			if (!read_crel_reloc (eo, reloc, di->dt_crel + next_offset, &next_offset)) {
+			if (!read_crel_reloc (&crel, reloc)) {
 				RVecRBinElfReloc_pop_back (&eo->g_relocs);
 				break;
 			}
-			int index = (int)RVecRBinElfReloc_length (&eo->g_relocs) - 1;
-			ht_uu_insert (eo->rel_cache, reloc->sym + 1, index + 1);
-			// For CREL relocations from dynamic table, we need to convert offset to address
+			rel_cache_add (eo, reloc);
 			ut64 vaddr = Elf_(p2v) (eo, reloc->offset);
 			if (vaddr != UT64_MAX) {
 				reloc->rva = vaddr;
@@ -4040,6 +4185,7 @@ static size_t populate_relocs_record_from_dynamic(ELFOBJ *eo, size_t pos, size_t
 			fix_rva_and_offset_exec_file (eo, reloc);
 			pos++;
 		}
+		crel_close (&crel);
 	}
 	return pos;
 }
@@ -4064,14 +4210,13 @@ static size_t populate_relocs_record_from_mips_got(ELFOBJ *eo, size_t pos, size_
 		if (!reloc) {
 			break;
 		}
-		memset (reloc, 0, sizeof (*reloc));
 		reloc->sym = (int)i;
 		reloc->type = R_MIPS_REL32;
 		reloc->mode = DT_REL;
+		reloc->implicit_addend = true;
 		reloc->offset = global_got + (i - gotsym) * wordsize;
 		fix_rva_and_offset_exec_file (eo, reloc);
-		int index = (int)RVecRBinElfReloc_length (&eo->g_relocs) - 1;
-		ht_uu_insert (eo->rel_cache, reloc->sym + 1, index + 1);
+		rel_cache_add (eo, reloc);
 		pos++;
 	}
 	return pos;
@@ -4081,17 +4226,14 @@ static ut64 get_next_not_analysed_offset(ELFOBJ *eo, size_t section_vaddr, size_
 	const RBinElfDynamicInfo *di = &eo->dyn_info;
 	const size_t gvaddr = section_vaddr + offset;
 
-	if (di->dt_rela != R_BIN_ELF_ADDR_MAX
-		&& gvaddr >= di->dt_rela && gvaddr < di->dt_rela + di->dt_relasz) {
-		return di->dt_rela + di->dt_relasz - section_vaddr;
+	if (in_table (gvaddr, di->dt_rela, di->relasz_read)) {
+		return di->dt_rela + di->relasz_read - section_vaddr;
 	}
-	if (di->dt_rel != R_BIN_ELF_ADDR_MAX
-		&& gvaddr >= di->dt_rel && gvaddr < di->dt_rel + di->dt_relsz) {
-		return di->dt_rel + di->dt_relsz - section_vaddr;
+	if (in_table (gvaddr, di->dt_rel, di->relsz_read)) {
+		return di->dt_rel + di->relsz_read - section_vaddr;
 	}
-	if (di->dt_jmprel != R_BIN_ELF_ADDR_MAX
-		&& gvaddr >= di->dt_jmprel && gvaddr < di->dt_jmprel + di->dt_pltrelsz) {
-		return di->dt_jmprel + di->dt_pltrelsz - section_vaddr;
+	if (in_table (gvaddr, di->dt_jmprel, di->pltrelsz_read)) {
+		return di->dt_jmprel + di->pltrelsz_read - section_vaddr;
 	}
 	// Add support for CREL sections
 	if (di->dt_crel != R_BIN_ELF_ADDR_MAX && gvaddr >= di->dt_crel) {
@@ -4100,9 +4242,13 @@ static ut64 get_next_not_analysed_offset(ELFOBJ *eo, size_t section_vaddr, size_
 		return UT64_MAX;
 	}
 	// Add support for RELR sections
-	if (di->dt_relr != R_BIN_ELF_ADDR_MAX
-		&& gvaddr >= di->dt_relr && gvaddr < di->dt_relr + di->dt_relrsz) {
-		return di->dt_relr + di->dt_relrsz - section_vaddr;
+	if (in_table (gvaddr, di->dt_relr, di->relrsz_read)) {
+		return di->dt_relr + di->relrsz_read - section_vaddr;
+	}
+	// the APS2 packed stream is decoded from the dynamic pass, so a .rela.dyn
+	// section overlapping it must be skipped here or it reparses as raw RELA
+	if (in_table (gvaddr, di->dt_android_rel, di->androidrelsz_read)) {
+		return di->dt_android_rel + di->androidrelsz_read - section_vaddr;
 	}
 	return offset;
 }
@@ -4126,7 +4272,7 @@ static bool populate_relocs_record_from_section(ELFOBJ *eo, Elf_(Shdr) *shdr) {
 }
 #endif
 
-static size_t populate_relocs_record_from_section(ELFOBJ *eo, size_t pos, size_t num_relocs) {
+static size_t populate_relocs_record_from_section(ELFOBJ *eo, RVecElfOff *starts, size_t pos, size_t num_relocs) {
 	if (!eo->sections_loaded) {
 		return pos;
 	}
@@ -4134,81 +4280,81 @@ static size_t populate_relocs_record_from_section(ELFOBJ *eo, size_t pos, size_t
 	size_t i = 0;
 	RBinElfSection *section;
 	R_VEC_FOREACH (&eo->g_sections, section) {
-		Elf_(Xword) rel_mode = get_section_mode (eo, i);
-		if (!is_reloc_section (rel_mode)) {
-			i++;
-			continue;
-		}
-		if (section->size > eo->size || section->offset > eo->size) {
+		Elf_(Xword) rel_mode;
+		const ut64 ssize = reloc_section_extent (eo, starts, i, &rel_mode);
+		if (!ssize) {
 			i++;
 			continue;
 		}
 
-		// Handle CREL sections differently since they use variable-length encoding
+		// RELR bitmaps expand to many relocs; skip sections already covered by
+		// the dynamic dt_relr pass, otherwise expand them here
+		if (rel_mode == DT_RELR) {
+			const RBinElfDynamicInfo *di = &eo->dyn_info;
+			bool aliases_dynamic = in_table (section->rva, di->dt_relr, di->relrsz_read);
+			if (!aliases_dynamic) {
+				pos = populate_relr_at (eo, section->rva, ssize, pos, num_relocs);
+			}
+			i++;
+			continue;
+		}
 		if (rel_mode == DT_CREL) {
-			ut64 next_offset = 0;
-			ut64 j = 0;
-			// Process all CREL relocations in the section
-			while (j < section->size && pos <= num_relocs) {
+			const RBinElfDynamicInfo *di = &eo->dyn_info;
+			// already decoded by the dynamic dt_crel pass
+			if (di->dt_crel != R_BIN_ELF_ADDR_MAX && in_table (di->dt_crel, section->rva, ssize)) {
+				i++;
+				continue;
+			}
+			CrelInfo crel;
+			crel_open (eo, &crel, section->offset, ssize);
+			while (crel.b && pos < num_relocs) {
 				RBinElfReloc *reloc = RVecRBinElfReloc_emplace_back (&eo->g_relocs);
-				if (!read_crel_reloc (eo, reloc, section->rva + j, &next_offset)) {
-					// If read_crel_reloc returns false, either we're done or encountered an error
-					// In either case, break the loop
+				if (!read_crel_reloc (&crel, reloc)) {
 					RVecRBinElfReloc_pop_back (&eo->g_relocs);
 					break;
 				}
 
-				int index = (int)RVecRBinElfReloc_length (&eo->g_relocs) - 1;
-				ht_uu_insert (eo->rel_cache, reloc->sym, index);
-				// For CREL relocations from sections, make sure rva is properly set
+				rel_cache_add (eo, reloc);
 				if (is_bin_etrel (eo)) {
-					// For relocatable files, find target section
+					// ET_REL offsets are section-relative
 					if (has_valid_section_header (eo, i)) {
 						RBinElfSection *target_section = RVecRBinElfSection_at (&eo->g_sections, i);
 						size_t idx = target_section->info;
-						if (idx < eo->ehdr.e_shnum) {
-							// Map file offset to virtual address in target section
+						if (idx < eo->shnum) {
 							reloc->rva = eo->shdr[idx].sh_addr + reloc->offset;
 						}
 					}
 				} else {
-					// For executables, offset is target address
 					reloc->rva = reloc->offset;
 				}
 				fix_rva_and_offset (eo, reloc, i);
 				pos++;
-
-				// Move to next relocation
-				j += next_offset;
 			}
+			crel_close (&crel);
 		} else {
 			// Standard REL/RELA handling
 			size_t size = get_size_rel_mode (rel_mode);
 			if (!size) {
 				continue;
 			}
-			ut64 dim_relocs = section->size / size;
-			dim_relocs = R_MIN (dim_relocs, num_relocs) + 2;
-			// ET_REL: cap per-section (scount), else cumulative pos (also dedups the dynamic pass)
-			const bool etrel = is_bin_etrel (eo);
-			ut64 scount = 0;
+			RBuffer *section_bytes = r_buf_new_slice (eo->b, section->offset, ssize);
 			ut64 j;
 			for (j = get_next_not_analysed_offset (eo, section->rva, 0);
-				j < section->size && (etrel? scount: pos) <= dim_relocs;
+				section_bytes && has_entry (j, size, ssize) && pos < num_relocs;
 				j = get_next_not_analysed_offset (eo, section->rva, j + size)) {
 
 				RBinElfReloc *reloc = RVecRBinElfReloc_emplace_back (&eo->g_relocs);
-				if (!read_reloc (eo, reloc, rel_mode, section->rva + j)) {
+				// an entry at an address no segment maps stays unread
+				if (Elf_(v2p) (eo, section->rva + j) == UT64_MAX || !read_reloc_at (eo, section_bytes, reloc, rel_mode, j)) {
 					RVecRBinElfReloc_pop_back (&eo->g_relocs);
 					break;
 				}
 
-				int index = (int)RVecRBinElfReloc_length (&eo->g_relocs) - 1;
-				ht_uu_insert (eo->rel_cache, reloc->sym, index);
+				rel_cache_add (eo, reloc);
 				fix_rva_and_offset (eo, reloc, i);
-				scount++;
 				pos++;
 			}
+			r_unref (section_bytes);
 		}
 
 		i++;
@@ -4217,9 +4363,27 @@ static size_t populate_relocs_record_from_section(ELFOBJ *eo, size_t pos, size_t
 	return pos;
 }
 
+// a rel or relr relative keeps its addend in the slot it patches
+static void load_implicit_addends(ELFOBJ *eo) {
+	const int type = relr_reloc_type (eo->ehdr.e_machine);
+	if (!type) {
+		return;
+	}
+	RBinElfReloc *r;
+	R_VEC_FOREACH (&eo->g_relocs, r) {
+		ut64 word;
+		if (r->type == type && !r->sym && r->implicit_addend && relr_word (eo, r->rva, &word)) {
+			r->addend = word;
+		}
+	}
+}
+
 static bool populate_relocs_record(ELFOBJ *eo) {
 	RVecRBinElfReloc_init (&eo->g_relocs);
-	size_t num_relocs = get_num_relocs_approx (eo);
+	RVecElfOff starts;
+	RVecElfOff_init (&starts);
+	alloc_section_offsets (eo, &starts);
+	size_t num_relocs = get_num_relocs_approx (eo, &starts);
 
 	if (!RVecRBinElfReloc_reserve (&eo->g_relocs, num_relocs)) {
 		// In case we can't allocate enough memory for all the claimed
@@ -4227,15 +4391,20 @@ static bool populate_relocs_record(ELFOBJ *eo) {
 		// the dynamic segment.
 		num_relocs = get_num_relocs_dynamic (eo);
 		if (!RVecRBinElfReloc_reserve (&eo->g_relocs, num_relocs)) {
+			RVecElfOff_fini (&starts);
 			return false;
 		}
 	}
 
 	size_t i = 0;
+	// the plt relocs go first, so an import's own jump slot names its plt entry
 	i = populate_relocs_record_from_dynamic (eo, i, num_relocs);
+	i = populate_relocs_record_from_android (eo, i, num_relocs);
 	i = populate_relocs_record_from_mips_got (eo, i, num_relocs);
-	i = populate_relocs_record_from_section (eo, i, num_relocs);
-	eo->g_reloc_num = i;
+	i = populate_relocs_record_from_section (eo, &starts, i, num_relocs);
+	RVecElfOff_fini (&starts);
+	load_implicit_addends (eo);
+	eo->g_reloc_num = RVecRBinElfReloc_length (&eo->g_relocs);
 	return true;
 }
 
@@ -4267,20 +4436,16 @@ const RVecRBinElfLib* Elf_(load_libs)(ELFOBJ *eo) {
 
 	Elf_(Off) *it = NULL;
 	R_VEC_FOREACH (&eo->dyn_info.dt_needed, it) {
-		Elf_(Off) val = *it;
-		if (val > eo->strtab_size) {
+		const char *name = strtab_str (eo->strtab, eo->strtab_size, *it);
+		if (!name) {
 			RVecRBinElfLib_clear (&eo->g_libs);
 			return NULL;
 		}
-
-		const char *const name = (eo->strtab + val);
-		if (!name[0]) {
+		if (!*name) {
 			continue;
 		}
-
 		RBinElfLib *lib = RVecRBinElfLib_emplace_back (&eo->g_libs);
 		r_str_ncpy (lib->name, name, ELF_STRING_LENGTH);
-		lib->name[ELF_STRING_LENGTH - 1] = '\0';
 	}
 
 	return &eo->g_libs;
@@ -4305,10 +4470,13 @@ static const RVecRBinElfSection *load_sections_from_phdr(ELFOBJ *eo) {
 	}
 
 	size_t num_sections = 0;
-	ut64 reldyn = 0, relava = 0, pltgotva = 0, relva = 0;
-	ut64 reldynsz = 0, relasz = 0, pltgotsz = 0;
-	ut64 relr = 0, relrsz = 0;
+	ut64 reldyn = 0, relava = 0, pltgotva = 0, relva = 0, relr = 0;
 	const RBinElfDynamicInfo *di = &eo->dyn_info;
+	// the tables span what the dynamic pass reads, not the declared size
+	const ut64 reldynsz = di->relsz_read;
+	const ut64 relrsz = di->relrsz_read;
+	const ut64 relasz = di->relasz_read;
+	const ut64 pltrelsz = di->pltrelsz_read;
 
 	if (di->dt_rel != R_BIN_ELF_ADDR_MAX) {
 		reldyn = di->dt_rel;
@@ -4322,21 +4490,9 @@ static const RVecRBinElfSection *load_sections_from_phdr(ELFOBJ *eo) {
 		relr = di->dt_relr;
 		num_sections++;
 	}
-	if (di->dt_relsz) {
-		reldynsz = di->dt_relsz;
-	}
-	if (di->dt_relrsz) {
-		relrsz = di->dt_relrsz;
-	}
-	if (di->dt_relasz) {
-		relasz = di->dt_relasz;
-	}
 	if (di->dt_pltgot != R_BIN_ELF_ADDR_MAX) {
 		pltgotva = di->dt_pltgot;
 		num_sections++;
-	}
-	if (di->dt_pltrelsz) {
-		pltgotsz = di->dt_pltrelsz;  // XXX pltrel or pltgot?
 	}
 	if (di->dt_jmprel != R_BIN_ELF_ADDR_MAX) {
 		relava = di->dt_jmprel;
@@ -4348,10 +4504,10 @@ static const RVecRBinElfSection *load_sections_from_phdr(ELFOBJ *eo) {
 	}
 
 	create_section_from_phdr (eo, ".rel.dyn", reldyn, reldynsz);
-	create_section_from_phdr (eo, ".rela.plt", relava, pltgotsz);
+	create_section_from_phdr (eo, ".rela.plt", relava, pltrelsz);
 	create_section_from_phdr (eo, ".relr.dyn", relr, relrsz);
 	create_section_from_phdr (eo, ".rel.plt", relva, relasz);
-	create_section_from_phdr (eo, ".got.plt", pltgotva, pltgotsz);
+	create_section_from_phdr (eo, ".got.plt", pltgotva, pltrelsz);
 	return &eo->g_sections;
 }
 
@@ -4373,7 +4529,7 @@ static const RVecRBinElfSection *_load_elf_sections(ELFOBJ *eo) {
 		return NULL;
 	}
 
-	ut32 count = eo->ehdr.e_shnum;
+	ut32 count = eo->shnum;
 	if (!RVecRBinElfSection_reserve (&eo->g_sections, count)) {
 		return NULL;
 	}
@@ -4473,14 +4629,6 @@ static bool is_wordable_section(const char *name) {
 
 static void dtproceed(RBinFile *bf, ut64 preinit_addr, ut64 preinit_size, int symtype) {
 	ELFOBJ *eo = R_UNWRAP3 (bf, bo, bin_obj);
-	RListIter *iter;
-	RBinAddr *ba;
-	r_list_foreach (eo->inits, iter, ba) {
-		if (preinit_addr == ba->paddr) {
-			return;
-		}
-	}
-
 	int big_endian = Elf_(is_big_endian) (eo);
 	ut64 _baddr = Elf_(get_baddr) (bf->bo->bin_obj);
 	ut64 from = Elf_(v2p) (eo, preinit_addr);
@@ -4508,7 +4656,7 @@ static void dtproceed(RBinFile *bf, ut64 preinit_addr, ut64 preinit_size, int sy
 			R_LOG_DEBUG ("v2p failed for 0x%08"PFMT64x, addr);
 			break;
 		}
-		ba = R_NEW0 (RBinAddr);
+		RBinAddr *ba = R_NEW0 (RBinAddr);
 		ba->paddr = caddr;
 		ba->vaddr = addr;
 		ba->hpaddr = at;
@@ -4557,75 +4705,50 @@ static bool parse_pt_dynamic(RBinFile *bf, RBinSection *ptr) {
 		}
 		switch (entry.d_tag) {
 		case DT_RELR:
-			R_LOG_DEBUG ("RELR section found at 0x%08"PFMT64x, entry.d_un.d_ptr);
-			eo->dyn_info.dt_relr = entry.d_un.d_ptr;
+			R_LOG_DEBUG ("RELR section found at 0x%08"PFMT64x, (ut64)entry.d_un.d_ptr);
+			eo->dyn_info.dt_relr = dyn_link_ptr (eo, entry.d_tag, entry.d_un.d_ptr);
 			break;
 		case DT_RELRSZ:
-			R_LOG_DEBUG ("RELR section size: 0x%08"PFMT64x, entry.d_un.d_val);
+			R_LOG_DEBUG ("RELR section size: 0x%08"PFMT64x, (ut64)entry.d_un.d_val);
 			eo->dyn_info.dt_relrsz = entry.d_un.d_val;
 			break;
 		case DT_RELRENT:
-			R_LOG_DEBUG ("RELR entry size: 0x%08"PFMT64x, entry.d_un.d_val);
+			R_LOG_DEBUG ("RELR entry size: 0x%08"PFMT64x, (ut64)entry.d_un.d_val);
 			eo->dyn_info.dt_relrent = entry.d_un.d_val;
 			break;
+		// the last value of a repeated tag wins, like in the dynamic linker
 		case DT_INIT_ARRAY:
-			R_LOG_DEBUG ("init array");
 			init_addr = entry.d_un.d_val;
-			if (init_size != UT64_MAX) {
-				dtproceed (bf, init_addr, init_size, R_BIN_ENTRY_TYPE_INIT);
-				init_addr = UT64_MAX;
-				init_size = UT64_MAX;
-			}
 			break;
 		case DT_INIT_ARRAYSZ:
 			init_size = entry.d_un.d_val;
-			R_LOG_DEBUG ("init array size");
-			if (init_addr != UT64_MAX) {
-				dtproceed (bf, init_addr, init_size, R_BIN_ENTRY_TYPE_INIT);
-				init_addr = UT64_MAX;
-				init_size = UT64_MAX;
-			}
 			break;
 		case DT_FINI_ARRAY:
-			R_LOG_DEBUG ("fini array");
 			fini_addr = entry.d_un.d_val;
-			if (fini_size != UT64_MAX) {
-				dtproceed (bf, fini_addr, fini_size, R_BIN_ENTRY_TYPE_FINI);
-				fini_addr = UT64_MAX;
-				fini_size = UT64_MAX;
-			}
 			break;
 		case DT_FINI_ARRAYSZ:
 			fini_size = entry.d_un.d_val;
-			R_LOG_DEBUG ("fini array size");
-			if (fini_addr != UT64_MAX) {
-				dtproceed (bf, fini_addr, fini_size, R_BIN_ENTRY_TYPE_FINI);
-				fini_addr = UT64_MAX;
-				fini_size = UT64_MAX;
-			}
 			break;
 		case DT_PREINIT_ARRAY:
-			R_LOG_DEBUG ("preinit array");
 			preinit_addr = entry.d_un.d_val;
-			if (preinit_size != UT64_MAX) {
-				dtproceed (bf, preinit_addr, preinit_size, R_BIN_ENTRY_TYPE_PREINIT);
-				preinit_addr = UT64_MAX;
-				preinit_size = UT64_MAX;
-			}
 			break;
 		case DT_PREINIT_ARRAYSZ:
-			R_LOG_DEBUG ("preinit array size");
 			preinit_size = entry.d_un.d_val;
-			if (preinit_addr != UT64_MAX) {
-				dtproceed (bf, preinit_addr, preinit_size, R_BIN_ENTRY_TYPE_PREINIT);
-				preinit_addr = UT64_MAX;
-				preinit_size = UT64_MAX;
-			}
 			break;
 		default:
-			R_LOG_DEBUG ("add dt.dyn.entry tag=%d value=0x%08"PFMT64x, entry.d_tag, (ut64)entry.d_un.d_val);
+			R_LOG_DEBUG ("add dt.dyn.entry tag=%" PFMT64d " value=0x%08"PFMT64x, (st64)entry.d_tag, (ut64)entry.d_un.d_val);
 			break;
 		}
+	}
+	// expand each array once, repeated tags must not read it again
+	if (preinit_addr != UT64_MAX && preinit_size != UT64_MAX) {
+		dtproceed (bf, preinit_addr, preinit_size, R_BIN_ENTRY_TYPE_PREINIT);
+	}
+	if (init_addr != UT64_MAX && init_size != UT64_MAX) {
+		dtproceed (bf, init_addr, init_size, R_BIN_ENTRY_TYPE_INIT);
+	}
+	if (fini_addr != UT64_MAX && fini_size != UT64_MAX) {
+		dtproceed (bf, fini_addr, fini_size, R_BIN_ENTRY_TYPE_FINI);
 	}
 	return true;
 }
@@ -4729,6 +4852,7 @@ TODO: ptr->flags = elf_flags_tostring (section->flags);
 
 static bool _add_sections_from_phdr(RBinFile *bf, ELFOBJ *eo, bool *found_load) {
 	Elf_(Phdr) *phdr = eo->phdr;
+	bool found_dynamic = false;
 	// program headers is another section
 	ut16 mach = eo->ehdr.e_machine;
 
@@ -4751,13 +4875,27 @@ static bool _add_sections_from_phdr(RBinFile *bf, ELFOBJ *eo, bool *found_load) 
 		ptr->vsize = phdr[i].p_memsz;
 		ptr->paddr = phdr[i].p_offset;
 		ptr->vaddr = phdr[i].p_vaddr;
+		if (eo->inmem) {
+			ut64 left = 0;
+			const bool backed = phdr[i].p_type == PT_LOAD
+				? segment_backing (eo, &phdr[i], ptr->vaddr, &ptr->paddr, &left)
+				: backing_at (eo, ptr->vaddr, &ptr->paddr, &left);
+			if (!backed && ptr->vaddr >= eo->memory_base) {
+				ptr->paddr = ptr->vaddr - eo->memory_base;
+			}
+			ptr->size = phdr[i].p_type == PT_LOAD? left: R_MIN (ptr->size, left);
+		}
 
 		ptr->perm = phdr[i].p_flags; // perm  are rwx like x=1, w=2, r=4, aka no need to convert from r2's R_PERM
 		ptr->is_segment = true;
 		switch (phdr[i].p_type) {
 		case PT_DYNAMIC:
 			ptr->name = strdup ("DYNAMIC");
-			parse_pt_dynamic (bf, ptr);
+			// only the first one counts, like in get_dynamic_segment
+			if (!found_dynamic) {
+				found_dynamic = true;
+				parse_pt_dynamic (bf, ptr);
+			}
 			break;
 		case PT_LOOS:
 			ptr->name = r_str_newf ("LOOS");
@@ -4850,6 +4988,68 @@ static void _add_ehdr_section(RBinFile *bf, ELFOBJ *eo) {
 	ptr->is_segment = true;
 }
 
+static void add_core_sections(ELFOBJ *eo) {
+	const reginfo_t *regs = core_reginfo (eo);
+	if (eo->ehdr.e_type != ET_CORE || !eo->phdr || !regs) {
+		return;
+	}
+	ut32 first_tid = 0, tid = 0;
+	size_t i;
+	for (i = 0; i < eo->phnum; i++) {
+		Elf_(Phdr) *p = &eo->phdr[i];
+		if (p->p_type != PT_NOTE) {
+			continue;
+		}
+		ut64 offset = 0, desc;
+		Elf_(Nhdr) note;
+		while (read_core_note (eo, p, &offset, &note, &desc)) {
+			const char *name;
+			ut64 size = note.n_descsz;
+			switch (note.n_type) {
+			case NT_PRSTATUS:
+				tid = 0;
+				if (size < regs->regoffset + regs->regsize) {
+					continue;
+				}
+				tid = r_buf_read_ble32_at (eo->b, desc + (regs->regoffset == 112? 32: 24), eo->endian);
+				if (!first_tid) {
+					first_tid = tid;
+				}
+				desc += regs->regoffset;
+				size = regs->regsize;
+				name = ".reg";
+				break;
+			case NT_FPREGSET:
+				name = ".reg2";
+				break;
+			case NT_X86_XSTATE:
+				if (eo->ehdr.e_machine != EM_386 && eo->ehdr.e_machine != EM_X86_64) {
+					continue;
+				}
+				name = ".reg-xstate";
+				break;
+			default:
+				continue;
+			}
+			if (!tid || !size) {
+				continue;
+			}
+			int alias;
+			for (alias = 0; alias < (tid == first_tid? 2: 1); alias++) {
+				RBinSection *section = RVecRBinSection_emplace_back (&eo->cached_sections);
+				if (!section) {
+					return;
+				}
+				section->name = alias? strdup (name): r_str_newf ("%s/%u", name, tid);
+				section->paddr = desc;
+				section->vaddr = desc;
+				section->size = section->vsize = size;
+				section->perm = R_PERM_R;
+			}
+		}
+	}
+}
+
 static void _cache_bin_sections(RBinFile *bf, ELFOBJ *eo, const RVecRBinElfSection *elf_bin_sections) {
 	if (elf_bin_sections) {
 		_store_bin_sections (eo, elf_bin_sections);
@@ -4881,9 +5081,9 @@ static void _cache_bin_sections(RBinFile *bf, ELFOBJ *eo, const RVecRBinElfSecti
 		}
 	}
 
+	add_core_sections (eo);
 	_add_ehdr_section (bf, eo);
 }
-
 
 const RVecRBinSection* Elf_(load_sections)(RBinFile *bf, ELFOBJ *eo) {
 	R_RETURN_VAL_IF_FAIL (bf && eo, NULL);
@@ -4972,6 +5172,7 @@ typedef struct {
 	int import_count;
 	RVecRBinElfSymbol *ret;
 	ut64 addr_sym_table;
+	ut64 max_ordinal; // highest retained dynsym ordinal, 0 when none
 } ReadPhdrSymbolState;
 
 static bool _read_symbols_from_phdr(ELFOBJ *eo, ReadPhdrSymbolState *state) {
@@ -5004,24 +5205,22 @@ static bool _read_symbols_from_phdr(ELFOBJ *eo, ReadPhdrSymbolState *state) {
 		new_symbol.st_other = READ8 (s, j);
 		new_symbol.st_shndx = READ16 (s, j);
 #endif
-		bool is_sht_null = false;
 		bool is_vaddr = false;
 		bool is_imported = new_symbol.st_shndx == STN_UNDEF;
 		int tsize = 0;
 		ut64 toffset = 0;
 		// Zero symbol is always empty
 		// Examine entry and maybe store
-		if (type == R_BIN_ELF_IMPORT_SYMBOLS && (new_symbol.st_shndx == SHT_NULL || new_symbol.st_shndx == SHT_DYNSYM)) {
+		if (type == R_BIN_ELF_IMPORT_SYMBOLS && is_imported) {
 			if (new_symbol.st_value) {
 				toffset = new_symbol.st_value;
-			} else if ((toffset = get_import_addr (eo, i)) == UT64_MAX) {
+			} else if ((toffset = Elf_(plt_get_import_addr) (eo, i)) == UT64_MAX) {
 				// toffset = 0;
 			}
 			tsize = 16;
 		} else if (type == R_BIN_ELF_ALL_SYMBOLS) {
 			tsize = new_symbol.st_size;
 			toffset = (ut64) new_symbol.st_value;
-			is_sht_null = new_symbol.st_shndx == SHT_NULL;
 #if R_BIN_ELF64
 			if (ELF64_ST_TYPE (new_symbol.st_info) == STT_FUNC) {
 				ut64 code_addr = ppc64v1_opd_deref (eo, toffset);
@@ -5048,35 +5247,21 @@ static bool _read_symbols_from_phdr(ELFOBJ *eo, ReadPhdrSymbolState *state) {
 			is_vaddr = true;
 		}
 
-		if (new_symbol.st_name + 2 > eo->strtab_size) {
+		// get name before allocating it in the vector
+		const char *symname = strtab_str (eo->strtab, eo->strtab_size, new_symbol.st_name);
+		if (!symname) {
+			// an entry dereferencing the strtab beyond its capacity
+			// can't be a symbol, so this is the end of the table
 			R_LOG_DEBUG ("Symbol name outside the strtab section");
-			// Since we are reading beyond the symbol table what's happening
-			// is that some entry is trying to dereference the strtab beyond its capacity
-			// this can't be a symbol so this is the end
 			break;
 		}
-
-		// R2_590 - getting symbol name requires a unified function to read outside strtab, current code is wrong
-		// get name before alocating it in the vector
-		ut32 st_name = new_symbol.st_name;
-		const size_t rest = ELF_STRING_LENGTH - 1;
-		ut64 maxsize = eo->size;
-		int namelen = 0;
-		if (st_name >= maxsize) {
-			namelen = 0;
-		} else {
-			namelen = r_str_nlen (eo->strtab + st_name, rest) + 1;
-		}
-		const char *symname;
-		if (namelen < 1) {
+		if (!*symname) {
 #if PERMIT_UNNAMED_SYMBOLS
 			symname = "unksym";
 #else
 			R_LOG_DEBUG ("empty symbol name");
 			continue;
 #endif
-		} else {
-			symname = eo->strtab + st_name;
 		}
 
 		RBinElfSymbol *psym = RVecRBinElfSymbol_emplace_back (ret);
@@ -5084,18 +5269,19 @@ static bool _read_symbols_from_phdr(ELFOBJ *eo, ReadPhdrSymbolState *state) {
 		memset (psym, 0, sizeof (RBinElfSymbol));
 		psym->offset = tmp_offset;
 		psym->size = tsize;
-		r_str_ncpy (psym->name, symname, R_MIN (rest, namelen));
+		r_str_ncpy (psym->name, symname, ELF_STRING_LENGTH);
 
 		psym->ordinal = i;
+		state->max_ordinal = i;
 		psym->in_shdr = false;
 		fill_symbol_bind_and_type (eo, psym, &new_symbol);
-		psym->is_sht_null = is_sht_null;
 		psym->is_vaddr = is_vaddr;
-		psym->is_imported = is_imported;
+		psym->st_shndx = new_symbol.st_shndx;
+		psym->st_value = new_symbol.st_value;
 		if (type == R_BIN_ELF_IMPORT_SYMBOLS && is_imported) {
 			const int limit = eo->limit;
 			if (limit > 0 && ++state->import_count >= limit) {
-				if (!eo->shdr || !eo->ehdr.e_shnum || eo->ehdr.e_shnum == 0xffff) {
+				if (!eo->shdr || !eo->shnum) {
 					R_LOG_WARN ("eo.limit reached for imports");
 				}
 				break;
@@ -5105,18 +5291,44 @@ static bool _read_symbols_from_phdr(ELFOBJ *eo, ReadPhdrSymbolState *state) {
 	return true;
 }
 
+// exact symtab entry count for the layouts that state one, 0 when none does
+static ut64 get_phdr_symtab_count(ELFOBJ *eo) {
+	const RBinElfDynamicInfo *di = &eo->dyn_info;
+	if (eo->ehdr.e_machine == EM_MIPS && di->dt_mips_symtabno) {
+		return di->dt_mips_symtabno;
+	}
+	if (di->dt_hash != R_BIN_ELF_ADDR_MAX) {
+		const ut64 off = Elf_(v2p) (eo, di->dt_hash);
+		// sysv hash is nbucket, nchain, and nchain counts the symtab entries
+		if (off != UT64_MAX && off + 8 <= eo->size) {
+			return r_buf_read_ble32_at (eo->b, off + 4, eo->endian);
+		}
+	}
+	return 0;
+}
+
 static ut64 get_phdr_symtab_upper_bound(ELFOBJ *eo, ut64 addr_sym_table) {
 	ut64 bound = eo->size;
 	const RBinElfDynamicInfo *di = &eo->dyn_info;
-	if (di->dt_strtab != R_BIN_ELF_ADDR_MAX) {
-		ut64 strtab_addr = Elf_(v2p) (eo, di->dt_strtab);
-		if (strtab_addr != UT64_MAX && strtab_addr > addr_sym_table) {
-			bound = R_MIN (bound, strtab_addr);
+	// with no exact count the symtab ends where the next table starts
+	const ut64 vsym = eo->version_info[DT_VERSIONTAGIDX (DT_VERSYM)];
+	const Elf_(Addr) table_vaddrs[] = {
+		di->dt_strtab, di->dt_gnu_hash, di->dt_hash,
+		vsym? (Elf_(Addr))vsym: R_BIN_ELF_ADDR_MAX
+	};
+	size_t t;
+	for (t = 0; t < R_ARRAY_SIZE (table_vaddrs); t++) {
+		if (table_vaddrs[t] == R_BIN_ELF_ADDR_MAX) {
+			continue;
+		}
+		const ut64 table_off = Elf_(v2p) (eo, table_vaddrs[t]);
+		if (table_off != UT64_MAX && table_off > addr_sym_table) {
+			bound = R_MIN (bound, table_off);
 		}
 	}
-	if (eo->shdr && eo->ehdr.e_shnum && eo->ehdr.e_shnum != 0xffff) {
+	if (eo->shdr && eo->shnum) {
 		int i;
-		for (i = 0; i < eo->ehdr.e_shnum; i++) {
+		for (i = 0; i < eo->shnum; i++) {
 			ut64 sh_offset = eo->shdr[i].sh_offset;
 			if (sh_offset > addr_sym_table) {
 				bound = R_MIN (bound, sh_offset);
@@ -5133,16 +5345,12 @@ static RVecRBinElfSymbol* load_symbols_from_phdr(ELFOBJ *eo, int type) {
 		return NULL;
 	}
 	const RBinElfDynamicInfo *di = &eo->dyn_info;
-	if (di->dt_symtab == R_BIN_ELF_ADDR_MAX || !di->dt_syment) {
+	if (di->dt_symtab == R_BIN_ELF_ADDR_MAX) {
 		return NULL;
 	}
 
 	ut64 addr_sym_table = Elf_(v2p) (eo, di->dt_symtab);
 	if (addr_sym_table == UT64_MAX) {
-		return NULL;
-	}
-	const ut32 sym_size = di->dt_syment;
-	if (!sym_size) {
 		return NULL;
 	}
 
@@ -5153,7 +5361,12 @@ static RVecRBinElfSymbol* load_symbols_from_phdr(ELFOBJ *eo, int type) {
 
 	// Stop at the next table boundary so the phdr fallback does not decode
 	// adjacent dynamic metadata as synthetic dynsym entries.
-	int nsym = (symtab_end - addr_sym_table) / sym_size;
+	// the class fixes the entry size, a DT_SYMENT that differs is malformed
+	int nsym = (symtab_end - addr_sym_table) / sizeof (Elf_(Sym));
+	const ut64 nexact = get_phdr_symtab_count (eo);
+	if (nexact && nexact < (ut64)nsym) {
+		nsym = (int)nexact;
+	}
 	if (nsym < 1) {
 		return NULL;
 	}
@@ -5178,14 +5391,16 @@ static RVecRBinElfSymbol* load_symbols_from_phdr(ELFOBJ *eo, int type) {
 		R_LOG_WARN ("eo.limit reached for phdr symbols");
 		nsym = limit;
 	}
-	ReadPhdrSymbolState state = { .type = type, .ret = ret, .nsym = nsym, .addr_sym_table = addr_sym_table, };
+	ReadPhdrSymbolState state = { .type = type, .ret = ret, .nsym = nsym, .addr_sym_table = addr_sym_table, .max_ordinal = 0, };
 	if (!_read_symbols_from_phdr (eo, &state)) {
 		RVecRBinElfSymbol_free (ret);
 		return NULL;
 	}
 	RVecRBinElfSymbol_shrink_to_fit (ret);
 	// XXX refactor this code, also allocated in another place, but this is used in other situations..
-	size_t ret_size = RVecRBinElfSymbol_length (ret) + 1;  // + 1 because ordinals are 1-based
+	// Ordinals are 1-based dynsym indexes, and skipped entries leave holes, so
+	// size the lookup by the highest retained ordinal instead of the count.
+	size_t ret_size = state.max_ordinal + 1;
 	if (type == R_BIN_ELF_IMPORT_SYMBOLS && !eo->imports_by_ord_size) {
 		eo->imports_by_ord = (RBinImport**) calloc (ret_size, sizeof (RBinImport*));
 		if (eo->imports_by_ord) {
@@ -5273,6 +5488,14 @@ static bool is_section_local_sym(ELFOBJ *eo, Elf_(Sym) *sym) {
 	return is_shidx_valid (eo, sym->st_shndx);
 }
 
+static bool clear_thumb_bit(ut64 *addr) {
+	if (*addr != UT64_MAX && (*addr & 1)) {
+		(*addr)--;
+		return true;
+	}
+	return false;
+}
+
 static void _set_arm_thumb_bits(struct Elf_(obj_t) *eo, RBinSymbol *sym) {
 	int bin_bits = Elf_(get_bits) (eo);
 	const char *name = r_bin_name_tostring2 (sym->name, 'o');
@@ -5284,12 +5507,8 @@ static void _set_arm_thumb_bits(struct Elf_(obj_t) *eo, RBinSymbol *sym) {
 			return;
 		case 't': // thumb
 			sym->bits = 16;
-			if (sym->vaddr & 1) {
-				sym->vaddr--;
-			}
-			if (sym->paddr & 1) {
-				sym->paddr--;
-			}
+			clear_thumb_bit (&sym->vaddr);
+			clear_thumb_bit (&sym->paddr);
 			return;
 		case 'd': // data
 			return;
@@ -5307,16 +5526,41 @@ static void _set_arm_thumb_bits(struct Elf_(obj_t) *eo, RBinSymbol *sym) {
 		if (sym->type && !strcmp (sym->type, R_BIN_TYPE_LOPROC_STR)) {
 			sym->bits = 16;
 		}
-		if (sym->paddr != UT64_MAX) {
-			if (sym->vaddr & 1) {
-				sym->vaddr--;
-				sym->bits = 16;
-			}
-			if (sym->paddr & 1) {
-				sym->paddr--;
+		if (is_arm_function_symbol (eo, sym->type)) {
+			const bool thumb_vaddr = clear_thumb_bit (&sym->vaddr);
+			const bool thumb_paddr = clear_thumb_bit (&sym->paddr);
+			if (thumb_vaddr || thumb_paddr) {
 				sym->bits = 16;
 			}
 		}
+	}
+}
+
+#ifndef SHN_X86_64_LCOMMON
+#define SHN_X86_64_LCOMMON 0xff02
+#endif
+
+static inline bool is_common_shndx(ELFOBJ *eo, ut16 shndx) {
+	return shndx == SHN_COMMON || (eo->ehdr.e_machine == EM_X86_64 && shndx == SHN_X86_64_LCOMMON) || (eo->ehdr.e_machine == EM_MIPS && shndx == SHN_MIPS_SCOMMON);
+}
+
+static void special_kv_free(HtUPKv *kv) {
+	free (kv->value);
+}
+
+static void set_special_by_ord(ELFOBJ *eo, const RBinElfSymbol *symbol) {
+	const bool common = is_common_shndx (eo, symbol->st_shndx);
+	if (!common && symbol->st_shndx != SHN_ABS) {
+		return;
+	}
+	if (!eo->special_by_ord) {
+		eo->special_by_ord = ht_up_new (NULL, special_kv_free, NULL);
+	}
+	RBinElfSpecialSym *ss = R_NEW (RBinElfSpecialSym);
+	ss->value = symbol->st_value;
+	ss->common = common;
+	if (!eo->special_by_ord || !ht_up_update (eo->special_by_ord, symbol->ordinal, ss)) {
+		free (ss);
 	}
 }
 
@@ -5329,7 +5573,22 @@ static void fill_symbol(ELFOBJ *eo, RBinElfSymbol *symbol, RBinSymbol *sym) {
 			symbol->is_vaddr = false;
 		}
 	}
-	if (symbol->is_vaddr) {
+	if (is_common_shndx (eo, symbol->st_shndx)) {
+		// gABI: a common symbol's value is its alignment; it has no address until the link allocates it
+		vaddr = UT64_MAX;
+		paddr = UT64_MAX;
+	} else if (symbol->st_shndx == SHN_ABS) {
+		// gABI: no relocation moves an absolute value; only a typed one aliasing the file keeps an offset
+		vaddr = symbol->st_value;
+		paddr = UT64_MAX;
+		const char *type = symbol->type;
+		if (type && (!strcmp (type, R_BIN_TYPE_FUNC_STR) || !strcmp (type, R_BIN_TYPE_OBJECT_STR))) {
+			const ut64 offset = Elf_(v2p) (eo, vaddr);
+			if (offset < eo->size) {
+				paddr = offset;
+			}
+		}
+	} else if (symbol->is_vaddr) {
 		paddr = UT64_MAX;
 		vaddr = symbol->offset;
 	} else {
@@ -5342,45 +5601,52 @@ static void fill_symbol(ELFOBJ *eo, RBinElfSymbol *symbol, RBinSymbol *sym) {
 	sym->forwarder = "NONE";
 	sym->bind = symbol->bind;
 	sym->type = symbol->type;
-	sym->is_imported = symbol->is_imported;
+	sym->is_imported = symbol->st_shndx == SHN_UNDEF;
 	sym->paddr = paddr;
 	sym->vaddr = vaddr;
-	sym->size = symbol->size;
+	sym->attr.size = symbol->size;
+	if (symbol->st_shndx == SHN_ABS) {
+		sym->attr.flags |= R_BIN_ATTR_ABSOLUTE;
+	} else if (symbol->type && !strcmp (symbol->type, R_BIN_TYPE_TLS_STR)) {
+		sym->attr.flags |= R_BIN_ATTR_TLS;
+	}
 	sym->ordinal = symbol->ordinal;
 	if (eo->ehdr.e_machine == EM_ARM) {
 		_set_arm_thumb_bits (eo, sym);
 	}
 }
 
-static RBinElfSection *getsection_byname(ELFOBJ *eo, const char *name, size_t *_i) {
+static RBinElfSection *getsection_byname(ELFOBJ *eo, const char *name) {
 	RBinElfSection *s;
-	size_t i = 0;
 	R_VEC_FOREACH (&eo->g_sections, s) {
 		if (!strcmp (s->name, name)) {
 			return s;
 		}
-		i++;
 	}
-	*_i = i;
 	return NULL;
 }
+
+// the mini debuginfo is a stripped down copy of the file carrying it, so that file bounds its unpacked size
+#define GNU_DEBUGDATA_MAXRATIO 4
 
 static RVecRBinElfSymbol *parse_gnu_debugdata(ELFOBJ *eo, size_t *ret_size) {
 	if (ret_size) {
 		*ret_size = 0;
 	}
+	if (eo->is_debugdata || eo->debugdata_rejected) {
+		return NULL;
+	}
 	if (!eo->sections_loaded) {
 		// parse sections pls
 		_load_elf_sections (eo);
 	}
-	size_t rs = 0;
-	RBinElfSection *section = getsection_byname (eo, ".gnu_debugdata", &rs);
+	RBinElfSection *section = getsection_byname (eo, ".gnu_debugdata");
 	if (!section) {
 		return NULL;
 	}
 	ut64 addr = section->offset;
 	ut64 size = section->size;
-	if (size < 10) {
+	if (size < 10 || addr > eo->size || size > eo->size - addr) {
 		return NULL;
 	}
 	ut8 *data = malloc (size + 1);
@@ -5389,39 +5655,72 @@ static RVecRBinElfSymbol *parse_gnu_debugdata(ELFOBJ *eo, size_t *ret_size) {
 	}
 	if (r_buf_read_at (eo->b, addr, data, size) != size) {
 		R_LOG_ERROR ("Cannot read");
+		free (data);
+		return NULL;
 	}
 	size_t osize;
 	ut8 *odata = r_sys_unxz (data, size, &osize);
+	if (odata && osize / GNU_DEBUGDATA_MAXRATIO > eo->size) {
+		R_LOG_WARN ("Ignoring .gnu_debugdata, it unpacks to %"PFMT64u" bytes (xzbomb)", (ut64)osize);
+		R_FREE (odata);
+	}
 	if (odata) {
 		RBuffer *newelf = r_buf_new_with_pointers (odata, osize, false);
-		ELFOBJ* newobj = Elf_(new_buf) (newelf, eo->user_baddr, false);
+		ELFOBJ* newobj = Elf_(new_buf) (newelf, eo->user_baddr, false, false);
 		RVecRBinElfSymbol *symbols = NULL;
 		if (newobj) {
 			newobj->limit = eo->limit;
+			newobj->is_debugdata = true;
 			if (Elf_(load_symbols) (newobj)) {
 				symbols = newobj->g_symbols_vec;
 				newobj->g_symbols_vec = NULL;
+				HtSU *seen = ht_su_new0 ();
+				RBinElfSymbol *symbol, *dst = symbols->_start;
+				R_VEC_FOREACH (symbols, symbol) {
+					// Debug ELF file offsets belong to its own section layout.
+					ut64 vaddr = symbol->is_vaddr? symbol->offset: Elf_(p2v) (newobj, symbol->offset);
+					if (vaddr == UT64_MAX) {
+						vaddr = symbol->offset;
+					}
+					ut64 paddr = Elf_(v2p) (eo, vaddr);
+					symbol->is_vaddr = paddr == UT64_MAX;
+					symbol->offset = symbol->is_vaddr? vaddr: paddr;
+					char *key = r_str_newf ("%"PFMT64x":%"PFMT64x":%d:%s:%s:%s",
+						vaddr, symbol->size, symbol->st_shndx == SHN_UNDEF,
+						symbol->bind, symbol->type, symbol->name);
+					bool duplicate = seen && key && ht_su_find (seen, key, NULL);
+					if (!duplicate) {
+						if (seen && key) {
+							ht_su_insert (seen, key, 1);
+						}
+						*dst++ = *symbol;
+					}
+					free (key);
+				}
+				symbols->_end = dst;
+				ht_su_free (seen);
 			}
 			Elf_(free)(newobj);
 		}
-		if (ret_size) {
-			*ret_size = rs;
+		if (ret_size && symbols) {
+			*ret_size = RVecRBinElfSymbol_length (symbols);
 		}
 		r_unref (newelf);
 		free (odata);
 		free (data);
 		return symbols;
 	}
+	eo->debugdata_rejected = true;
 	free (data);
 	return NULL;
 }
 
-static bool section_matters(ELFOBJ *eo, int i, int type, ut32 shdr_size) {
+static bool section_matters(ELFOBJ *eo, int i, int type, ut64 shdr_size) {
 	const Elf_(Shdr) *sh = &eo->shdr[i];
 	const bool is_symtab = ((type & R_BIN_ELF_SYMTAB_SYMBOLS) && (sh->sh_type == SHT_SYMTAB));
 	const bool is_dyntab = ((type & R_BIN_ELF_DYNSYM_SYMBOLS) && (sh->sh_type == SHT_DYNSYM));
 	if (is_symtab || is_dyntab) {
-		if (sh->sh_link < 1 || sh->sh_link * sizeof (Elf_(Shdr)) >= shdr_size) {
+		if (sh->sh_link < 1 || (ut64)sh->sh_link * sizeof (Elf_(Shdr)) >= shdr_size) {
 			// oops. fix out of range pointers
 			return false;
 		}
@@ -5466,6 +5765,9 @@ static RVecRBinElfSymbol *_load_additional_imported_symbols(ELFOBJ *eo, ImportIn
 	free (eo->symbols_by_ord);
 	eo->symbols_by_ord = symbols_by_ord;
 	eo->symbols_by_ord_size = symbols_by_ord? ord_size: 0;
+	eo->symbols_by_ord_from_phdr = false;
+	ht_up_free (eo->special_by_ord);
+	eo->special_by_ord = NULL;
 	if (ret_ctr > ii->import_ret_ctr + max_ord) {
 		return NULL;
 	}
@@ -5489,7 +5791,7 @@ static RVecRBinElfSymbol *_load_additional_imported_symbols(ELFOBJ *eo, ImportIn
 		bool keep_symbol = true;
 		fill_symbol (eo, symbol, isym);
 		const bool can_store = symbols_by_ord && isym->ordinal < ord_size;
-		if (symbol->is_imported) {
+		if (symbol->st_shndx == SHN_UNDEF) {
 			if (limit > 0 && count >= limit) {
 				keep_symbol = false;
 			} else {
@@ -5501,6 +5803,7 @@ static RVecRBinElfSymbol *_load_additional_imported_symbols(ELFOBJ *eo, ImportIn
 			const ut32 ord = isym->ordinal;
 			r_bin_symbol_free (symbols_by_ord[ord]);
 			symbols_by_ord[ord] = isym;
+			set_special_by_ord (eo, symbol);
 		} else {
 			r_bin_symbol_free (isym);
 		}
@@ -5525,6 +5828,12 @@ static bool _process_symbols_and_imports_in_section(ELFOBJ *eo, int type, Proces
 	size_t *const import_ret_ctr = state->import_ret_ctr;
 
 	Elf_(Shdr) *sh = &eo->shdr[i];
+	if (!sh->sh_size) {
+		if (!*state->ret) {
+			*state->ret = RVecRBinElfSymbol_new ();
+		}
+		return *state->ret != NULL;
+	}
 	Elf_(Shdr) *strtab_section = &eo->shdr[sh->sh_link];
 	if (strtab_section->sh_size > ST32_MAX || strtab_section->sh_size + 8 > eo->size) {
 		R_LOG_ERROR ("size (syms strtab)");
@@ -5631,7 +5940,6 @@ static bool _process_symbols_and_imports_in_section(ELFOBJ *eo, int type, Proces
 		sym.st_other = READ8 (s, j);
 		sym.st_shndx = READ16 (s, j);
 #endif
-		bool is_sht_null = false;
 		bool is_vaddr = false;
 		bool is_imported = sym.st_shndx == STN_UNDEF;
 		ut64 offset = 0;
@@ -5639,14 +5947,13 @@ static bool _process_symbols_and_imports_in_section(ELFOBJ *eo, int type, Proces
 		if (type == R_BIN_ELF_IMPORT_SYMBOLS) {
 			if (sym.st_value) {
 				toffset = sym.st_value;
-			} else if ((toffset = get_import_addr (eo, k)) == UT64_MAX) {
+			} else if ((toffset = Elf_(plt_get_import_addr) (eo, k)) == UT64_MAX) {
 				// toffset = 0;
 			}
 			tsize = 16;
 		} else {
 			tsize = sym.st_size;
 			toffset = (ut64)sym.st_value;
-			is_sht_null = sym.st_shndx == SHT_NULL;
 #if R_BIN_ELF64
 			if (ELF64_ST_TYPE (sym.st_info) == STT_FUNC) {
 				ut64 code_addr = ppc64v1_opd_deref (eo, toffset);
@@ -5658,8 +5965,8 @@ static bool _process_symbols_and_imports_in_section(ELFOBJ *eo, int type, Proces
 		}
 
 		if (is_bin_etrel (eo)) {
-			if (sym.st_shndx < eo->ehdr.e_shnum) {
-				offset = sym.st_value + eo->shdr[sym.st_shndx].sh_offset;
+			if (sym.st_shndx < eo->shnum) {
+				offset = etrel_symbol_offset (eo, &sym);
 			}
 		} else {
 			offset = Elf_(v2p) (eo, toffset);
@@ -5669,14 +5976,13 @@ static bool _process_symbols_and_imports_in_section(ELFOBJ *eo, int type, Proces
 			}
 		}
 
-		if (sym.st_name + 1 > strtab_section->sh_size) {
+		const char *symname = strtab_str (strtab, strtab_section->sh_size, sym.st_name);
+		if (!symname) {
 			R_LOG_DEBUG ("index out of strtab range (%"PFMT64d" / %"PFMT64d")",
 				(ut64)sym.st_name, (ut64)strtab_section->sh_size);
 			continue;
 		}
 
-		const size_t st_name = sym.st_name;
-		ut64 maxsize = strtab_section->sh_size;
 		char name[ELF_STRING_LENGTH] = {0};
 		if (is_section_local_sym (eo, &sym)) {
 			const size_t sym_section = sym.st_shndx;
@@ -5692,13 +5998,9 @@ static bool _process_symbols_and_imports_in_section(ELFOBJ *eo, int type, Proces
 				const ut64 at = strtab_section->sh_offset + eo->shdr[sym_section].sh_name;
 				r_buf_read_at (eo->b, at, (ut8*)name, sizeof (name));
 			}
-		} else if (!st_name || st_name >= maxsize) {
-			name[0] = 0;
-		} else {
-			r_str_ncpy (name, &strtab[st_name], ELF_STRING_LENGTH - 1);
+		} else if (sym.st_name) {
+			r_str_ncpy (name, symname, sizeof (name));
 		}
-
-		name[ELF_STRING_LENGTH - 1] = '\0';
 		if (!eo->load_unnamed && r_bin_name_is_unnamed (name)) {
 			continue;
 		}
@@ -5708,15 +6010,15 @@ static bool _process_symbols_and_imports_in_section(ELFOBJ *eo, int type, Proces
 		es->offset = offset;
 		es->size = tsize;
 		r_str_ncpy (es->name, name, ELF_STRING_LENGTH);
-		if (!is_section_local_sym (eo, &sym) && st_name && st_name < maxsize) {
+		if (!is_section_local_sym (eo, &sym) && sym.st_name) {
 			es->type = type2str (eo, es, &sym);
 		}
 
 		es->ordinal = k;
 		fill_symbol_bind_and_type (eo, es, &sym);
-		es->is_sht_null = is_sht_null;
 		es->is_vaddr = is_vaddr;
-		es->is_imported = is_imported;
+		es->st_shndx = sym.st_shndx;
+		es->st_value = sym.st_value;
 		(*ret_ctr)++;
 		if (type == R_BIN_ELF_IMPORT_SYMBOLS && is_imported) {
 			(*import_ret_ctr)++;
@@ -5730,17 +6032,25 @@ static bool _process_symbols_and_imports_in_section(ELFOBJ *eo, int type, Proces
 	return true;
 }
 
+static RVecRBinElfSymbol *load_primary_symbols_from_phdr(ELFOBJ *eo, int type) {
+	RVecRBinElfSymbol *ret = load_symbols_from_phdr (eo, type);
+	if (ret && type == R_BIN_ELF_ALL_SYMBOLS) {
+		eo->symbols_by_ord_from_phdr = true;
+	}
+	return ret;
+}
+
 // TODO: return RList<RBinSymbol*> .. or run a callback with that symbol constructed, so we don't have to do it twice
 static RVecRBinElfSymbol *Elf_(load_symbols_from)(ELFOBJ *eo, int type) {
 	R_RETURN_VAL_IF_FAIL (eo, NULL);
 
-	if (!eo->shdr || !eo->ehdr.e_shnum || eo->ehdr.e_shnum == 0xffff) {
+	if (!eo->shdr || !eo->shnum) {
 		R_LOG_DEBUG ("invalid section header value");
-		return load_symbols_from_phdr (eo, type);
+		return load_primary_symbols_from_phdr (eo, type);
 	}
 
-	ut32 shdr_size = 0;
-	if (!UT32_MUL (&shdr_size, eo->ehdr.e_shnum, sizeof (Elf_(Shdr)))) {
+	ut64 shdr_size = 0;
+	if (!UT64_MUL (&shdr_size, eo->shnum, sizeof (Elf_(Shdr)))) {
 		R_LOG_DEBUG ("shnum mul overflow");
 		return NULL;
 	}
@@ -5751,12 +6061,22 @@ static RVecRBinElfSymbol *Elf_(load_symbols_from)(ELFOBJ *eo, int type) {
 
 	size_t import_ret_ctr = 0;
 	size_t ret_ctr = 0; // amount of symbols stored in ret
-	RVecRBinElfSymbol *ret = parse_gnu_debugdata (eo, &ret_ctr);
+	RVecRBinElfSymbol *ret = type == R_BIN_ELF_ALL_SYMBOLS? parse_gnu_debugdata (eo, &ret_ctr): NULL;
 	int i;
-	size_t shnum = eo->ehdr.e_shnum;
+	size_t shnum = eo->shnum;
+	ut64 symtabs_size = 0;
 	for (i = 0; i < shnum; i++) {
 		if (!section_matters (eo, i, type, shdr_size)) {
 			continue;
+		}
+		// sections do not overlap in the file, so all the symbol tables fit in it
+		const Elf_(Shdr) *sh = &eo->shdr[i];
+		if (sh->sh_offset < eo->size) {
+			symtabs_size += R_MIN (sh->sh_size, eo->size - sh->sh_offset);
+		}
+		if (symtabs_size > eo->size) {
+			R_LOG_WARN ("Ignoring overlapping symbol tables");
+			break;
 		}
 		ProcessSectionState state = {
 			.i = i,
@@ -5776,7 +6096,7 @@ static RVecRBinElfSymbol *Elf_(load_symbols_from)(ELFOBJ *eo, int type) {
 	}
 
 	if (!ret) {
-		return load_symbols_from_phdr (eo, type);
+		return load_primary_symbols_from_phdr (eo, type);
 	}
 
 	int nsym = Elf_(fix_symbols) (eo, ret_ctr, type, ret);
@@ -5801,7 +6121,8 @@ static RVecRBinElfSymbol *Elf_(load_symbols_from)(ELFOBJ *eo, int type) {
 
 bool Elf_(load_symbols)(ELFOBJ *eo) {
 	R_RETURN_VAL_IF_FAIL (eo, false);
-	if (!eo->g_symbols_vec) {
+	if (!eo->symbols_loaded) {
+		eo->symbols_loaded = true;
 		eo->g_symbols_vec = Elf_(load_symbols_from) (eo, R_BIN_ELF_ALL_SYMBOLS);
 	}
 	return eo->g_symbols_vec != NULL;
@@ -5809,14 +6130,15 @@ bool Elf_(load_symbols)(ELFOBJ *eo) {
 
 bool Elf_(load_imports)(ELFOBJ *eo) {
 	R_RETURN_VAL_IF_FAIL (eo, false);
-	if (!eo->g_imports_vec) {
+	if (!eo->imports_loaded) {
+		eo->imports_loaded = true;
 		eo->g_imports_vec = Elf_(load_symbols_from) (eo, R_BIN_ELF_IMPORT_SYMBOLS);
 	}
 	return eo->g_imports_vec != NULL;
 }
 
-RVecRBinSymbol *Elf_(load_symbols_vec)(ELFOBJ *eo) {
-	R_RETURN_VAL_IF_FAIL (eo, NULL);
+RVecRBinSymbol *Elf_(load_symbols_vec)(RBinFile *bf, ELFOBJ *eo) {
+	R_RETURN_VAL_IF_FAIL (bf && eo, NULL);
 	if (eo->symbols_cached) {
 		return &eo->symbols_cache;
 	}
@@ -5829,11 +6151,11 @@ RVecRBinSymbol *Elf_(load_symbols_vec)(ELFOBJ *eo) {
 		return NULL;
 	}
 	RBinElfSymbol *symbol;
-	// section-less ELFs skip the section path that fills symbols_by_ord; their dynsym ordinals equal reloc->sym, so name defined slots here
-	RBinSymbol **sbo = eo->ehdr.e_shnum? NULL: eo->symbols_by_ord;
+	// the phdr symbol path does not fill symbols_by_ord; its dynsym ordinals equal reloc->sym, so name defined slots here
+	RBinSymbol **sbo = eo->symbols_by_ord_from_phdr? eo->symbols_by_ord: NULL;
 	const size_t sbo_size = eo->symbols_by_ord_size;
 	R_VEC_FOREACH (elf_symbols, symbol) {
-		if (symbol->is_sht_null) {
+		if (symbol->st_shndx == SHN_UNDEF) {
 			continue;
 		}
 		if (!eo->load_unnamed && r_bin_name_is_unnamed (symbol->name)) {
@@ -5841,8 +6163,10 @@ RVecRBinSymbol *Elf_(load_symbols_vec)(ELFOBJ *eo) {
 		}
 		RBinSymbol sym;
 		fill_symbol (eo, symbol, &sym);
-		if (sbo && !symbol->is_imported && symbol->ordinal < sbo_size && !sbo[symbol->ordinal]) {
+		r_bin_register_symbol_language (bf, &sym);
+		if (sbo && symbol->ordinal < sbo_size && !sbo[symbol->ordinal]) {
 			sbo[symbol->ordinal] = r_bin_symbol_clone (&sym);
+			set_special_by_ord (eo, symbol);
 		}
 		RVecRBinSymbol_push_back (&eo->symbols_cache, &sym);
 	}
@@ -5884,8 +6208,8 @@ RVecRBinImport *Elf_(load_imports_vec)(ELFOBJ *eo) {
 	return &eo->imports_cache;
 }
 
-RVecRBinSymbol *Elf_(load_plt_symbols_vec)(ELFOBJ *eo) {
-	R_RETURN_VAL_IF_FAIL (eo, NULL);
+RVecRBinSymbol *Elf_(load_plt_symbols_vec)(RBinFile *bf, ELFOBJ *eo) {
+	R_RETURN_VAL_IF_FAIL (bf && eo, NULL);
 	if (eo->plt_symbols_cached) {
 		return &eo->plt_symbols_cache;
 	}
@@ -5896,7 +6220,7 @@ RVecRBinSymbol *Elf_(load_plt_symbols_vec)(ELFOBJ *eo) {
 	RVecRBinElfSymbol *elf_imports = eo->g_imports_vec;
 	RBinElfSymbol *is;
 	R_VEC_FOREACH (elf_imports, is) {
-		if (!is->size || is->is_sht_null) {
+		if (!is->size) {
 			continue;
 		}
 		if (!eo->load_unnamed && r_bin_name_is_unnamed (is->name)) {
@@ -5915,6 +6239,9 @@ RVecRBinSymbol *Elf_(load_plt_symbols_vec)(ELFOBJ *eo) {
 		}
 		RVecRBinSymbol_push_back (&eo->plt_symbols_cache, &sym);
 	}
+#if R_BIN_ELF64
+	Elf_(plt_ppc64v1_load_text_stubs) (bf, eo);
+#endif
 	eo->plt_symbols_cached = true;
 	return &eo->plt_symbols_cache;
 }
@@ -5959,7 +6286,6 @@ void Elf_(free)(ELFOBJ* eo) {
 	if (!eo) {
 		return;
 	}
-	r_list_free (eo->relocs_list);
 	if (eo->imports_by_ord) {
 		size_t i;
 		for (i = 0; i < eo->imports_by_ord_size; i++) {
@@ -6010,18 +6336,24 @@ void Elf_(free)(ELFOBJ* eo) {
 	}
 	ht_uu_free (eo->rel_cache);
 	ht_uu_free (eo->ppc64_plt_stubs);
+	ht_uu_free (eo->x86_pltgot_stubs);
+	ht_up_free (eo->special_by_ord);
+	free (eo->ppc32_thunks);
 	sdb_free (eo->kv);
 	r_list_free (eo->inits);
+	RVecRBinTrycatch_fini (&eo->trycatch);
 	free (eo);
 }
 
-ELFOBJ* Elf_(new_buf)(RBuffer *buf, ut64 baddr, bool verbose) {
+ELFOBJ* Elf_(new_buf)(RBuffer *buf, ut64 baddr, bool verbose, bool inmem) {
 	ELFOBJ *eo = R_NEW0 (ELFOBJ);
+	RVecRBinTrycatch_init (&eo->trycatch);
 	eo->kv = sdb_new0 ();
 	eo->size = r_buf_size (buf);
 	eo->verbose = verbose;
 	eo->b = r_ref (buf);
 	eo->user_baddr = baddr;
+	eo->inmem = inmem;
 	if (!elf_init (eo)) {
 		Elf_(free) (eo);
 		return NULL;
@@ -6039,6 +6371,10 @@ static int is_in_vphdr(Elf_(Phdr) *p, ut64 addr) {
 
 ut64 Elf_(p2v)(ELFOBJ *eo, ut64 paddr) {
 	R_RETURN_VAL_IF_FAIL (eo, UT64_MAX);
+	if (eo->inmem) {
+		const ut64 vaddr = paddr + eo->memory_base;
+		return Elf_(v2p) (eo, vaddr) == paddr? vaddr: UT64_MAX;
+	}
 	if (eo->phdr) {
 		// When multiple PT_LOAD segments overlap in file-offset space (UPX)
 		// p_vaddr match so p2v/v2p round-trip at the real code region.
@@ -6062,7 +6398,7 @@ ut64 Elf_(p2v)(ELFOBJ *eo, ut64 paddr) {
 	}
 	if (eo->shdr) {
 		size_t i;
-		for (i = 0; i < eo->ehdr.e_shnum; i++) {
+		for (i = 0; i < eo->shnum; i++) {
 			Elf_(Shdr) *s = &eo->shdr[i];
 			if ((s->sh_flags & SHF_ALLOC) && s->sh_size > 0
 					&& paddr >= s->sh_offset
@@ -6076,6 +6412,10 @@ ut64 Elf_(p2v)(ELFOBJ *eo, ut64 paddr) {
 
 ut64 Elf_(v2p)(ELFOBJ *eo, ut64 vaddr) {
 	R_RETURN_VAL_IF_FAIL (eo, UT64_MAX);
+	if (eo->inmem) {
+		ut64 off, left;
+		return backing_at (eo, vaddr, &off, &left)? off: UT64_MAX;
+	}
 	if (eo->phdr) {
 		size_t i;
 		for (i = 0; i < eo->phnum; i++) {
@@ -6091,7 +6431,7 @@ ut64 Elf_(v2p)(ELFOBJ *eo, ut64 vaddr) {
 	}
 	if (eo->shdr) {
 		size_t i;
-		for (i = 0; i < eo->ehdr.e_shnum; i++) {
+		for (i = 0; i < eo->shnum; i++) {
 			Elf_(Shdr) *s = &eo->shdr[i];
 			if ((s->sh_flags & SHF_ALLOC) && s->sh_size > 0
 					&& vaddr >= s->sh_addr
@@ -6228,32 +6568,50 @@ char *Elf_(compiler)(ELFOBJ *eo) {
 	if (!section) {
 		return NULL;
 	}
-
-	ut32 sz = R_MIN (section->size, 128);
-	if (sz < 1 || sz >= ST32_MAX) {
+	// .comment holds NUL-separated strings, sometimes with padding between them
+	const ut32 sz = R_MIN (section->size, 4096);
+	if (sz < 1) {
 		return NULL;
 	}
-
 	char *buf = malloc (sz + 1);
 	if (!buf) {
 		return NULL;
 	}
-
-	ut64 off = section->offset;
-	if (r_buf_read_at (eo->b, off, (ut8*)buf, sz) != sz) {
+	if (r_buf_read_at (eo->b, section->offset, (ut8*)buf, sz) != sz) {
 		free (buf);
 		return NULL;
 	}
 	buf[sz] = 0;
-
-	const size_t buflen = strlen (buf);
-	if (buflen < sz && buflen + 1 < sz && buf[buflen + 1]) {
-		buf[buflen] = ' ';
+	RStrBuf *sb = r_strbuf_new ("");
+	ut32 i = 0;
+	while (i < sz) {
+		char *s = buf + i;
+		const size_t len = strlen (s);
+		i += len + 1;
+		r_str_trim (s);
+		if (!*s) {
+			continue;
+		}
+		// skip entries already emitted (linkers often repeat the same line per object)
+		const char *prev = r_strbuf_get (sb);
+		const char *hit = strstr (prev, s);
+		const size_t slen = strlen (s);
+		if (hit && (hit == prev || hit[-1] == ' ') && (!hit[slen] || hit[slen] == ' ')) {
+			continue;
+		}
+		if (r_strbuf_length (sb) > 0) {
+			r_strbuf_append (sb, " ");
+		}
+		r_strbuf_append (sb, s);
 	}
-	buf[sz] = 0;
-	r_str_trim (buf);
-	char *res = r_str_escape (buf);
 	free (buf);
+	char *str = r_strbuf_drain (sb);
+	if (!*str) {
+		free (str);
+		return NULL;
+	}
+	char *res = r_str_escape (str);
+	free (str);
 	return res;
 }
 

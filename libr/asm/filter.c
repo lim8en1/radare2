@@ -3,8 +3,6 @@
 #include <r_asm.h>
 #include <r_util/r_type.h>
 
-#define FILTER_DWORD 0
-
 #define isx86separator(x) ( \
 	(x) == ' ' || (x) == '\t' || (x) == '\n' || (x) == '\r' || \
 	(x) == ',' || (x) == ';' || (x) == '[' || (x) == ']' || \
@@ -13,7 +11,7 @@
 static bool isvalidflag(RFlagItem *flag) {
 	if (flag) {
 		if (flag->space) {
-			if (!strcmp (flag->space->name, "format")) {
+			if (R_STR_CMP_ANY (flag->space->name, "format", "registers")) {
 				return false;
 			}
 		}
@@ -26,21 +24,6 @@ static bool isvalidflag(RFlagItem *flag) {
 		}
 	}
 	return false;
-}
-
-static char *findEnd(const char *s) {
-	while (*s == 'x' || IS_HEXCHAR (*s)) {
-		s++;
-		// also skip ansi escape codes here :?
-	}
-	return strdup (s);
-}
-
-static void insert(char *dst, const char *src) {
-	char *endNum = findEnd (dst);
-	strcpy (dst, src);
-	strcpy (dst + strlen (src), endNum);
-	free (endNum);
 }
 
 static char *replace_number_token(char *data, char *num_start, char *num_end, const char *value) {
@@ -69,21 +52,6 @@ static char *replace_enum_hint(RAsm *a, RAnalHint *hint, ut64 off, char *data, c
 	char *res = replace_number_token (data, num_start, num_end, ename);
 	free (ename);
 	return res;
-}
-
-// TODO: move into r_util/r_str
-static void replaceWords(char *s, const char *k, const char *v) {
-	for (;;) {
-		char *p = strstr (s, k);
-		if (!p) {
-			break;
-		}
-		char *s = p + strlen (k);
-		char *d = p + strlen (v);
-		memmove (d, s, strlen (s) + 1);
-		memmove (p, v, strlen (v));
-		s = p + strlen (v);
-	}
 }
 
 static char *findNextNumber(char *op) {
@@ -155,9 +123,10 @@ static char *findNextNumber(char *op) {
 	return NULL;
 }
 
-static void __replaceRegisters(RReg *reg, char *s, bool x86) {
+// aliases can be longer than the register names, so s may be reallocated
+static char *__replaceRegisters(RReg *reg, char *s, bool x86) {
 	int i;
-	for (i = 0; i < 64; i++) {
+	for (i = 0; s && i < 64; i++) {
 		const char *k = r_reg_alias_getname (reg, i);
 		if (!k || i == R_REG_ALIAS_PC) {
 			continue;
@@ -166,15 +135,15 @@ static void __replaceRegisters(RReg *reg, char *s, bool x86) {
 		if (!v) {
 			break;
 		}
-		if (x86 && *k == 'r') {
-			replaceWords (s, k, v);
+		s = r_str_replace (s, k, v, true);
+		if (s && x86 && *k == 'r') {
 			char *reg32 = strdup (k);
 			*reg32 = 'e';
-			replaceWords (s, reg32, v);
-		} else {
-			replaceWords (s, k, v);
+			s = r_str_replace (s, reg32, v, true);
+			free (reg32);
 		}
 	}
+	return s;
 }
 
 static char *filter(RAsmPluginSession *aps, ut64 addr, RFlag *f, RAnalHint *hint, const char *data) {
@@ -213,15 +182,15 @@ static char *filter(RAsmPluginSession *aps, ut64 addr, RFlag *f, RAnalHint *hint
 		free (hdata);
 		return 0;
 	}
-#if FILTER_DWORD
-	replaceWords (ptr, "dword ", src);
-	replaceWords (ptr, "qword ", src);
-#endif
 	if (p->subreg) {
-		__replaceRegisters (a->analb.anal->reg, ptr, false);
+		hdata = __replaceRegisters (a->analb.anal->reg, hdata, false);
 		if (x86) {
-			__replaceRegisters (a->analb.anal->reg, ptr, true);
+			hdata = __replaceRegisters (a->analb.anal->reg, hdata, true);
 		}
+		if (!hdata) {
+			return NULL;
+		}
+		ptr = hdata;
 	}
 	ptr2 = NULL;
 	// remove "dword" 2
@@ -304,7 +273,9 @@ static char *filter(RAsmPluginSession *aps, ut64 addr, RFlag *f, RAnalHint *hint
 				bool lea = x86 && r_str_startswith (hdata, "lea") && (hdata[3] == ' ' || hdata[3] == 0x1b);
 				bool remove_brackets = false;
 				flag = p->flag_get (f, false, off);
-				if ((!flag || arm) && p->subrel_addr) {
+				const char *bracket = x86? strchr (hdata, '['): NULL;
+				const bool memory_operand = bracket && bracket < ptr && strchr (ptr, ']');
+				if ((!flag || arm) && p->subrel_addr && (!x86 || memory_operand)) {
 					remove_brackets = lea || (arm && p->subrel_addr);
 					flag2 = p->flag_get (f, false, p->subrel_addr);
 					if (!flag || arm) {
@@ -352,8 +323,9 @@ static char *filter(RAsmPluginSession *aps, ut64 addr, RFlag *f, RAnalHint *hint
 					char *flagname = label
 						? r_str_newf (".%s", label)
 						: strdup (f->realnames? flag->realname: flag->name);
+					size_t flag_len = strlen (flagname);
 					int maxflagname = p->maxflagnamelen;
-					if (maxflagname > 0 && strlen (flagname) > maxflagname) {
+					if (maxflagname > 0 && flag_len > maxflagname) {
 						char *doublelower = (char *)r_str_rstr (flagname, "__");
 						char *doublecolon = (char *)r_str_rstr (flagname, "::");
 						char *token = NULL;
@@ -371,10 +343,11 @@ static char *filter(RAsmPluginSession *aps, ut64 addr, RFlag *f, RAnalHint *hint
 							const char *lower = r_str_rstr (flagname, "_");
 							char *newstr = lower
 								? r_str_newf ("..%s", lower + 1)
-								: r_str_newf ("..%s", flagname + (strlen (flagname) - maxflagname));
+								: r_str_newf ("..%s", flagname + (flag_len - maxflagname));
 							free (flagname);
 							flagname = newstr;
 						}
+						flag_len = strlen (flagname);
 					}
 					const char *suffix = (ptr != ptr2)? ptr2: "";
 					char *spaced_suffix = NULL;
@@ -395,7 +368,6 @@ static char *filter(RAsmPluginSession *aps, ut64 addr, RFlag *f, RAnalHint *hint
 						}
 					}
 					if (p->subrel_addr && !banned && lea) { // TODO: use remove_brackets
-						int flag_len = strlen (flag->name);
 						char *ptr_end = str + strlen (hdata) + flag_len - 1;
 						char *ptr_right = ptr_end + 1, *ptr_left, *ptr_esc;
 						bool ansi_found = false;
@@ -455,18 +427,19 @@ static char *filter(RAsmPluginSession *aps, ut64 addr, RFlag *f, RAnalHint *hint
 					free (hdata);
 					return str;
 				}
-				if (p->subtail) { //  && off > UT32_MAX && addr > UT32_MAX)
-					if (off != UT64_MAX) {
-						if (off == addr) {
-							insert (ptr, "$$");
-						} else {
-							ut64 tail = r_num_tail_base (NULL, addr, off);
-							if (tail != UT64_MAX) {
-								char str[128];
-								snprintf (str, sizeof (str), "..%" PFMT64x, tail);
-								insert (ptr, str);
-							}
+				if (p->subtail && off != UT64_MAX) {
+					ut64 tail = (off == addr)? 0: r_num_tail_base (NULL, addr, off);
+					if (tail != UT64_MAX) {
+						char *num = (off == addr)? strdup ("$$"): r_str_newf ("..%" PFMT64x, tail);
+						const size_t at = ptr - hdata;
+						char *res = replace_number_token (hdata, ptr, ptr2, num);
+						if (res) {
+							free (hdata);
+							hdata = res;
+							ptr = hdata + at;
+							ptr2 = ptr + strlen (num);
 						}
+						free (num);
 					}
 				}
 			}
@@ -667,8 +640,7 @@ static char *filter(RAsmPluginSession *aps, ut64 addr, RFlag *f, RAnalHint *hint
 		}
 		ptr = ptr2;
 	}
-	free (hdata);
-	return NULL;
+	return hdata;
 }
 
 static char *apply_camel_syntax(const char *str) {

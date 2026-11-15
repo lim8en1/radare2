@@ -76,7 +76,8 @@ static bool checkEntrypointBuffer(RBuffer *b) {
 static bool check(RBinFile *bf, RBuffer *b) {
 	R_RETURN_VAL_IF_FAIL (b, false);
 	ut64 b_size = r_buf_size (b);
-	if (b_size <= 0x3d) {
+	// the DOS header is 0x1c bytes, the new exe header offset comes after it
+	if (b_size < 0x1c) {
 		return false;
 	}
 
@@ -90,10 +91,12 @@ static bool check(RBinFile *bf, RBuffer *b) {
 	}
 
 	// See if there is a new exe header.
-	ut16 new_exe_header_offset = r_buf_read_le16_at (b, 0x3c);
-	if (b_size > new_exe_header_offset + 2) {
-		if (knownHeaderBuffer (b, new_exe_header_offset)) {
-			return false;
+	if (b_size > 0x3d) {
+		ut16 new_exe_header_offset = r_buf_read_le16_at (b, 0x3c);
+		if (b_size > new_exe_header_offset + 2) {
+			if (knownHeaderBuffer (b, new_exe_header_offset)) {
+				return false;
+			}
 		}
 	}
 
@@ -191,27 +194,9 @@ static char *header(RBinFile *bf, int mode) {
 	return r_strbuf_drain (sb);
 }
 
-static RList *relocs(RBinFile *bf) {
+static RVecRBinReloc *relocs(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
-	const struct r_bin_mz_reloc_t *relocs = NULL;
-	int i;
-
-	RList *ret = r_list_newf (free);
-	if (!ret) {
-		return NULL;
-	}
-	if (!(relocs = r_bin_mz_get_relocs (bf->bo->bin_obj))) {
-		return ret;
-	}
-	for (i = 0; !relocs[i].last; i++) {
-		RBinReloc *rel = R_NEW0 (RBinReloc);
-		rel->type = R_BIN_RELOC_16;
-		rel->vaddr = relocs[i].vaddr;
-		rel->paddr = relocs[i].paddr;
-		r_list_append (ret, rel);
-	}
-	free ((void *)relocs);
-	return ret;
+	return r_bin_mz_get_relocs (bf->bo->bin_obj);
 }
 
 static RList* fields(RBinFile *bf) {

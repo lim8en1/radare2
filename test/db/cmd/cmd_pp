@@ -14,6 +14,7 @@ ppn 2
 pp?
 pp0?
 ppz
+s 0
 EOF
 EXPECT=<<EOF
 00000000
@@ -27,7 +28,7 @@ AAAA BAAA
 0000 1000 
 Usage: pp[0|1|2|4|8|a|d|f|n] [len]  print patterns
 | pp0 [len]      print buffer filled with zeros
-| pp1 [len]      print incremental byte pattern (honors lower bits of current address and block size)
+| pp1 [len]      incremental byte pattern (honors addr low bits, bsize)
 | pp2 [len]      print incremental word pattern
 | pp4 [len]      print incremental dword pattern
 | pp8 [len]      print incremental qword pattern
@@ -66,5 +67,19 @@ EXPECT=<<EOF
 0000010002000300
 0000000001000000
 00000000000000000100000000000000
+EOF
+RUN
+
+NAME=ppd rejects lengths over blocksize_max
+FILE=-
+CMDS=<<EOF
+ppd 0x100000010
+ppd 16
+EOF
+EXPECT=<<EOF
+41414142414143414144414145414146
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid length
 EOF
 RUN

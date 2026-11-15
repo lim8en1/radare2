@@ -25,7 +25,7 @@ extern RBinWrite r_bin_write_mach0;
 
 static bool rebase_buffer_callback2(void * context, RFixupEventDetails * event_details);
 static RBinInfo *info(RBinFile *bf);
-static RBuffer *swizzle_io_read(RBinFile *bf, struct MACH0_(obj_t) *obj, RIO *io);
+static RBuffer *rebase_buffer(struct MACH0_(obj_t) *obj);
 
 #define IS_PTR_AUTH(x) ((x & (1ULL << 63)) != 0)
 #define IS_PTR_BIND(x) ((x & (1ULL << 62)) != 0)
@@ -91,9 +91,8 @@ static bool load(RBinFile *bf, RBuffer *buf, ut64 laddr) {
 	struct MACH0_(obj_t) *mo = MACH0_(new_buf) (bf, buf, &opts);
 	if (mo) {
 		bf->bo->bin_obj = mo;
-		if (mo->chained_starts) {
-			RIO *io = bf->rbin->iob.io;
-			RBuffer *nb = swizzle_io_read (bf, mo, io);
+		if (MACH0_(has_fixup_chains) (mo)) {
+			RBuffer *nb = rebase_buffer (mo);
 			if (nb != bf->buf) {
 				r_unref (bf->buf);
 			}
@@ -137,18 +136,27 @@ static bool sections_vec(RBinFile *bf) {
 	return true;
 }
 
-static RBinAddr *newEntry(ut64 hpaddr, ut64 paddr, int type, int bits) {
+static RBinAddr *newEntry(RBinFile *bf, ut64 hpaddr, ut64 vaddr, int type, int bits) {
 	RBinAddr *ptr = R_NEW0 (RBinAddr);
-	ptr->paddr = paddr;
-	ptr->vaddr = paddr;
+	ptr->paddr = UT64_MAX;
+	ptr->vaddr = vaddr;
 	ptr->hpaddr = hpaddr;
 	ptr->bits = bits;
 	ptr->type = type;
 	// realign due to thumb
 	if (bits == 16 && ptr->vaddr & 1) {
 		// TODO add hint about thumb entrypoint
-		ptr->paddr--;
 		ptr->vaddr--;
+	}
+	struct MACH0_(obj_t) *mo = bf->bo->bin_obj;
+	RVecSegment *segments = MACH0_(get_segments_vec) (bf, mo);
+	RBinSection *segment;
+	R_VEC_FOREACH (segments, segment) {
+		if (segment->is_segment && ptr->vaddr >= segment->vaddr
+				&& ptr->vaddr - segment->vaddr < segment->size) {
+			ptr->paddr = segment->paddr + (ptr->vaddr - segment->vaddr);
+			break;
+		}
 	}
 	return ptr;
 }
@@ -180,8 +188,8 @@ static void process_constructors(RBinFile *bf, RList *ret, int bits, int limit) 
 			if (!buf) {
 				continue;
 			}
-			ut64 nread = r_buf_read_at (bf->buf, sec->paddr, buf, ss);
-			if (nread < sec->size) {
+			st64 nread = r_buf_read_at (bf->buf, sec->paddr - bf->bo->boffset, buf, ss);
+			if (nread != ss) {
 				R_LOG_ERROR ("process_constructors: cannot process section %s", sec->name);
 				free (buf);
 				continue;
@@ -192,7 +200,7 @@ static void process_constructors(RBinFile *bf, RList *ret, int bits, int limit) 
 						break;
 					}
 					ut32 addr32 = r_read_le32 (buf + i);
-					RBinAddr *ba = newEntry (sec->paddr + i, (ut64)addr32, type, bits);
+					RBinAddr *ba = newEntry (bf, sec->paddr + i, (ut64)addr32, type, bits);
 					r_list_append (ret, ba);
 				}
 			} else {
@@ -201,7 +209,7 @@ static void process_constructors(RBinFile *bf, RList *ret, int bits, int limit) 
 						break;
 					}
 					ut64 addr64 = r_read_le64 (buf + i);
-					RBinAddr *ba = newEntry (sec->paddr + i, addr64, type, bits);
+					RBinAddr *ba = newEntry (bf, sec->paddr + i, addr64, type, bits);
 					r_list_append (ret, ba);
 				}
 			}
@@ -230,7 +238,8 @@ static RList *entries(RBinFile *bf) {
 	RBinAddr *ptr = R_NEW0 (RBinAddr);
 	ptr->paddr = entry->offset + bo->boffset;
 	ptr->vaddr = entry->addr;
-	ptr->hpaddr = entry->haddr;
+	ptr->hpaddr = entry->haddr? entry->haddr + bo->boffset: 0;
+	ptr->hvaddr = entry->hvaddr;
 	ptr->bits = bits;
 	//realign due to thumb
 	if (bits == 16) {
@@ -315,28 +324,21 @@ static bool imports_vec(RBinFile *bf) {
 	return true;
 }
 
-static RList *relocs(RBinFile *bf) {
-	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
-	struct MACH0_(obj_t) *mo = bf->bo->bin_obj;
-	const RSkipList *relocs = MACH0_(load_relocs) (mo);
-	if (!relocs) {
-		return NULL;
-	}
-	RList *ret = r_list_newf ((RListFree)r_bin_reloc_free);
-
+// the load-time rows: every non-external reloc, then the chained fixups
+static void append_load_relocs(RBinFile *bf, RBinObject *bo, const RSkipList *relocs, RVecRBinReloc *ret) {
+	struct MACH0_(obj_t) *mo = bo->bin_obj;
 	RVecRBinImport *imports = mo->imports_loaded
 		? &mo->imports_cache
-		: &bf->bo->imports_vec;
+		: &bo->imports_vec;
 	RSkipListNode *it;
 	struct reloc_t *reloc;
 	r_skiplist_foreach (relocs, it, reloc) {
 		if (reloc->external) {
 			continue;
 		}
-		RBinReloc *ptr = R_NEW0 (RBinReloc);
+		RBinReloc *ptr = RVecRBinReloc_emplace_back (ret);
 		ptr->type = reloc->type;
 		ptr->ntype = reloc->ntype;
-		ptr->additive = 0;
 		RBinImport *imp = NULL;
 		if (reloc->name[0]) {
 			imp = import_from_name (bf->rbin, (char*) reloc->name, mo->imports_by_name);
@@ -349,24 +351,31 @@ static RList *relocs(RBinFile *bf) {
 		ptr->addend = reloc->addend;
 		ptr->vaddr = reloc->addr;
 		ptr->paddr = reloc->offset;
-		r_list_append (ret, ptr);
 	}
-	RVecRBinReloc *fixups = &mo->reloc_fixups;
-	if (!RVecRBinReloc_empty (fixups)) {
-		RBinReloc *r;
-
-		R_VEC_FOREACH (fixups, r) {
-			RBinReloc *ptr = R_NEW0 (RBinReloc);
-			ptr->type = R_BIN_RELOC_64;
-			ptr->ntype = r->ntype;
-			ut64 paddr = r->paddr + mo->baddr;
-			ptr->vaddr = paddr;
-			ptr->paddr = r->vaddr;
-			ptr->addend = r->vaddr;
-			r_list_append (ret, ptr);
+	RBinReloc *r;
+	R_VEC_FOREACH (&mo->reloc_fixups, r) {
+		ut64 vaddr;
+		if (!MACH0_(paddr_to_vaddr) (mo, r->paddr, &vaddr)) {
+			continue;
 		}
+		RBinReloc *ptr = RVecRBinReloc_emplace_back (ret);
+		ptr->type = r->type;
+		ptr->ntype = r->ntype;
+		ptr->vaddr = vaddr;
+		ptr->paddr = r->paddr;
+		ptr->addend = r->vaddr;
 	}
+}
 
+static RVecRBinReloc *relocs(RBinFile *bf) {
+	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
+	struct MACH0_(obj_t) *mo = bf->bo->bin_obj;
+	const RSkipList *relocs = MACH0_(load_relocs) (mo);
+	if (!relocs) {
+		return NULL;
+	}
+	RVecRBinReloc *ret = RVecRBinReloc_new ();
+	append_load_relocs (bf, bf->bo, relocs, ret);
 	return ret;
 }
 
@@ -490,10 +499,10 @@ static bool _patch_reloc(struct MACH0_(obj_t) *mo, RIOBind *iob, struct reloc_t 
 	return true;
 }
 
-static RList* patch_relocs(RBinFile *bf) {
+static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->rbin, NULL);
 
-	RList *ret = NULL;
+	RVecRBinReloc *ret = NULL;
 	RIOMap *g = NULL;
 	HtUU *relocs_by_sym = NULL;
 	RIODesc *gotr2desc = NULL;
@@ -504,6 +513,7 @@ static RList* patch_relocs(RBinFile *bf) {
 	if (!io || !io->desc) {
 		return NULL;
 	}
+	const int curfd = io->desc->fd;
 
 	RBinObject *obj = r_bin_cur_object (b);
 	if (!obj || !obj->bin_obj) {
@@ -546,12 +556,18 @@ static RList* patch_relocs(RBinFile *bf) {
 			if (count-- == 0) {
 				break;
 			}
-			ut64 paddr = r->paddr + mo->baddr;
-			r_write_ble64 (buf, r->vaddr, false);
-			iob->read_at (io, paddr, obuf, 8);
-			if (memcmp (buf, obuf, 8)) {
-				if (!iob->overlay_write_at (io, paddr, buf, 8)) {
-					R_LOG_ERROR ("write error at 0x%"PFMT64x, paddr);
+			ut64 vaddr;
+			if (!MACH0_(paddr_to_vaddr) (mo, r->paddr, &vaddr)) {
+				continue;
+			}
+			const int width = r->type / 8;
+			r_write_ble (buf, r->vaddr, false, r->type);
+			if (iob->read_at (io, vaddr, obuf, width) != width) {
+				continue;
+			}
+			if (memcmp (buf, obuf, width)) {
+				if (!iob->overlay_write_at (io, vaddr, buf, width)) {
+					R_LOG_ERROR ("write error at 0x%"PFMT64x, vaddr);
 				}
 			}
 		}
@@ -562,10 +578,14 @@ static RList* patch_relocs(RBinFile *bf) {
 		goto beach;
 	}
 
-	const int cdsz = obj->info ? obj->info->bits / 8 : 8;
+	const bool is64 = mo->hdr.magic == MH_MAGIC_64 || mo->hdr.magic == MH_CIGAM_64;
+	const int cdsz = is64 ? 8 : 4;
 
 	ut64 offset = 0;
 	RIOBank *bank = iob->bank_get (io, io->bank);
+	if (!bank) {
+		goto beach;
+	}
 	RListIter *iter;
 	RIOMapRef *mapref;
 	r_list_foreach (bank->maprefs, iter, mapref) {
@@ -595,7 +615,7 @@ static RList* patch_relocs(RBinFile *bf) {
 	}
 	gotr2map->name = strdup (".got.r2");
 
-	if (!(ret = r_list_newf ((RListFree)r_bin_reloc_free))) {
+	if (!(ret = RVecRBinReloc_new ())) {
 		goto beach;
 	}
 	if (!(relocs_by_sym = ht_uu_new0 ())) {
@@ -607,39 +627,44 @@ static RList* patch_relocs(RBinFile *bf) {
 		reloc = *ext_reloc_iter;
 		bool found = false;
 		ut64 sym_addr = ht_uu_find (relocs_by_sym, reloc->ord, &found);
-		if (!found || !sym_addr) {
+		const bool own_slot = !found || !sym_addr;
+		if (own_slot) {
 			sym_addr = vaddr;
-			ht_uu_insert (relocs_by_sym, reloc->ord, vaddr);
-			vaddr += cdsz;
 		}
-		if (!_patch_reloc (mo, iob, reloc, sym_addr)) {
+		// every reloc of a symbol patches to its slot, which is listed once, and
+		// a failed patch leaves the slot unclaimed for the next reloc of it
+		if (!_patch_reloc (mo, iob, reloc, sym_addr) || !own_slot) {
 			continue;
 		}
-		RBinReloc *ptr = R_NEW0 (RBinReloc);
-		ptr->type = reloc->type;
-		ptr->ntype = reloc->ntype;
-		ptr->additive = 0;
+		ht_uu_insert (relocs_by_sym, reloc->ord, sym_addr);
+		vaddr += cdsz;
 		RBinImport *imp = import_from_name (b, (char*) reloc->name, mo->imports_by_name);
 		if (R_LIKELY (imp)) {
+			RBinReloc *ptr = RVecRBinReloc_emplace_back (ret);
+			ptr->type = reloc->type;
+			ptr->ntype = reloc->ntype;
 			ptr->vaddr = sym_addr;
 			ptr->import = r_bin_import_clone (imp);
-			r_list_append (ret, ptr);
-		} else {
-			free (ptr);
 		}
 	}
-	if (r_list_empty (ret)) {
+	if (RVecRBinReloc_empty (ret)) {
 		goto beach;
 	}
+	// this vector replaces the whole table, so it carries the load-time rows
+	append_load_relocs (bf, obj, all_relocs, ret);
 	ht_uu_free (relocs_by_sym);
 	RVecExtReloc_fini (&ext_relocs);
-	// XXX r_io_desc_free (gotr2desc);
+	// io owns gotr2desc from here: its map serves the patched slots
 	return ret;
 
 beach:
 	RVecExtReloc_fini (&ext_relocs);
-	r_io_desc_free (gotr2desc);
-	r_list_free (ret);
+	if (gotr2desc) {
+		// open_at selected and mapped it, so close it and reselect the file
+		iob->fd_close (io, gotr2desc->fd);
+		iob->desc_use (io, curfd);
+	}
+	RVecRBinReloc_free (ret);
 	ht_uu_free (relocs_by_sym);
 	return NULL;
 }
@@ -709,9 +734,8 @@ static ut8 *rebase_buffer_chunk_ptr(RFixupRebaseContext *ctx, ut64 in_buf, ut32 
 	return ctx->chunk + chunk_off;
 }
 
-static RBuffer *swizzle_io_read(RBinFile *bf, struct MACH0_(obj_t) *obj, RIO *io) {
-	(void)bf;
-	R_RETURN_VAL_IF_FAIL (io && io->desc && io->desc->plugin, NULL);
+static RBuffer *rebase_buffer(struct MACH0_(obj_t) *obj) {
+	R_RETURN_VAL_IF_FAIL (obj && obj->b, NULL);
 	RFixupRebaseContext ctx = {0};
 	RBuffer *nb = r_buf_new_with_cache (obj->b, false);
 	if (!nb) {
@@ -735,16 +759,15 @@ static RBuffer *swizzle_io_read(RBinFile *bf, struct MACH0_(obj_t) *obj, RIO *io
 		return ob;
 	}
 	obj->b = ob;
-//	bf->buf = nb; // ???
 	return nb;
 }
 
-static void add_fixup(RVecRBinReloc *fixups, ut64 addr, ut64 value) {
+static void add_fixup(RVecRBinReloc *fixups, ut64 addr, ut64 value, ut32 psz) {
 	if (!fixups) {
 		return;
 	}
 	RBinReloc *r = RVecRBinReloc_emplace_back (fixups);
-	r->type = R_BIN_RELOC_64;
+	r->type = psz == 4? R_BIN_RELOC_32: R_BIN_RELOC_64;
 	r->vaddr = value;
 	r->paddr = addr;
 }
@@ -769,7 +792,7 @@ static bool rebase_buffer_callback2(void *context, RFixupEventDetails * event_de
 			}
 			memset (data, 0, psz);
 			ctx->chunk_dirty = true;
-			add_fixup (rflist, in_buf, 0);
+			add_fixup (rflist, in_buf, 0, psz);
 		}
 		break;
 	case R_FIXUP_EVENT_REBASE:
@@ -780,7 +803,7 @@ static bool rebase_buffer_callback2(void *context, RFixupEventDetails * event_de
 				return false;
 			}
 			ut64 v = event_details->ptr_value;
-			add_fixup (rflist, in_buf, v);
+			add_fixup (rflist, in_buf, v, psz);
 			r_write_ble (data, v, false, psz * 8);
 			ctx->chunk_dirty = true;
 		}
@@ -825,7 +848,7 @@ static bool load_resources(RBinFile *bf) {
 		}
 		resource->name = strdup (section->name);
 		resource->type = strdup (type);
-		resource->paddr = section->paddr;
+		resource->paddr = section->paddr + bf->bo->loadaddr;
 		resource->vaddr = section->vaddr;
 		resource->size = section->size;
 		resource->id = UT64_MAX;
@@ -841,8 +864,8 @@ static bool load_resources(RBinFile *bf) {
 		}
 		resource->name = strdup ("CodeSignature");
 		resource->type = strdup ("signature");
-		resource->paddr = mo->cs_paddr;
-		resource->vaddr = mo->cs_paddr;
+		resource->paddr = mo->cs_paddr + bf->bo->boffset + bf->bo->loadaddr;
+		resource->vaddr = resource->paddr;
 		resource->size = mo->cs_size;
 		resource->id = UT64_MAX;
 		resource->index = index++;
@@ -856,8 +879,8 @@ static bool load_resources(RBinFile *bf) {
 			}
 			resource->name = strdup ("Certificate");
 			resource->type = strdup ("certificate");
-			resource->paddr = mo->cert_paddr;
-			resource->vaddr = mo->cert_paddr;
+			resource->paddr = mo->cert_paddr + bf->bo->boffset + bf->bo->loadaddr;
+			resource->vaddr = resource->paddr;
 			resource->size = mo->cert_size;
 			resource->id = UT64_MAX;
 			resource->index = index++;
@@ -1165,11 +1188,12 @@ static RBinAddr *binsym(RBinFile *bf, int sym) {
 }
 
 static ut64 size(RBinFile *bf) {
+	RVecSegment *segments = MACH0_(get_segments_vec) (bf, bf->bo->bin_obj);
 	ut64 off = 0;
 	ut64 len = 0;
-	if (sections_vec (bf)) {
+	if (segments) {
 		RBinSection *section;
-		R_VEC_FOREACH (&bf->bo->sections_vec, section) {
+		R_VEC_FOREACH (segments, section) {
 			if (section->paddr > off) {
 				off = section->paddr;
 				len = section->size;
@@ -1178,6 +1202,75 @@ static ut64 size(RBinFile *bf) {
 	}
 	return off + len;
 }
+
+#endif
+
+// walk the compact unwind LSDA index and parse each referenced exception region
+static RVecRBinTrycatch *trycatch(RBinFile *bf) {
+	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
+	struct MACH0_(obj_t) *mo = bf->bo->bin_obj;
+	RVecRBinTrycatch *result = &mo->trycatch;
+	if (mo->trycatch_loaded) {
+		return result;
+	}
+	mo->trycatch_loaded = true;
+	RBinSection *section = NULL, *s;
+	R_VEC_FOREACH (&bf->bo->sections_vec, s) {
+		if (s->name && r_str_endswith (s->name, ".__unwind_info")) {
+			section = s;
+			break;
+		}
+	}
+	if (!section || section->size < 28 || section->size > ST32_MAX) {
+		return result;
+	}
+	ut8 *bytes = malloc (section->size);
+	ut64 offset = r_bin_file_get_buffer_offset (bf, section->paddr);
+	if (!bytes || r_buf_read_at (bf->buf, offset, bytes, section->size) != section->size) {
+		free (bytes);
+		return result;
+	}
+	const bool be = mo->big_endian;
+	ut32 version = r_read_ble32 (bytes, be);
+	ut32 index_offset = r_read_ble32 (bytes + 20, be);
+	ut32 index_count = r_read_ble32 (bytes + 24, be);
+	if (version != 1 || index_count < 2 || index_count > section->size / 12
+			|| index_offset > section->size - (index_count * 12)) {
+		free (bytes);
+		return result;
+	}
+	RBinLsdaParser *lp = r_bin_dwarf_lsda_new (bf, result);
+	if (!lp) {
+		free (bytes);
+		return result;
+	}
+	const ut64 base = baddr (bf);
+	// the index entries slice one sorted descriptor array, never walk back over it
+	ut32 walked = 0;
+	ut32 i;
+	for (i = 0; i + 1 < index_count; i++) {
+		const ut8 *index = bytes + index_offset + (i * 12);
+		ut32 lsda_offset = r_read_ble32 (index + 8, be);
+		ut32 next_lsda_offset = r_read_ble32 (index + 20, be);
+		if (lsda_offset < walked || lsda_offset > next_lsda_offset || next_lsda_offset > section->size
+				|| (next_lsda_offset - lsda_offset) % 8) {
+			continue;
+		}
+		walked = next_lsda_offset;
+		ut32 at;
+		for (at = lsda_offset; at < next_lsda_offset; at += 8) {
+			ut32 function_offset = r_read_ble32 (bytes + at, be);
+			ut32 lsda = r_read_ble32 (bytes + at + 4, be);
+			r_bin_dwarf_parse_lsda (lp, base + function_offset, base + lsda);
+		}
+	}
+	r_bin_dwarf_lsda_free (lp);
+	free (bytes);
+	RVecRBinTrycatch_shrink_to_fit (result);
+	return result;
+}
+
+#if !R_BIN_MACH064
 
 RBinPlugin r_bin_plugin_mach0 = {
 	.meta = {
@@ -1207,6 +1300,7 @@ RBinPlugin r_bin_plugin_mach0 = {
 	.patch_relocs = &patch_relocs,
 	.create = &create,
 	.classes = &classes,
+	.trycatch = &trycatch,
 	.write = &r_bin_write_mach0,
 };
 

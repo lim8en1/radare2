@@ -17,6 +17,9 @@
 #define R2R_ASAN 0
 #endif
 
+// valgrind makes a leak test 20-50x slower, so a native budget starves it
+#define R2R_LEAK_MIN_TIMEOUT_MS (120 * 1000)
+
 #if R2__WINDOWS__
 #include <windows.h>
 #else
@@ -431,6 +434,8 @@ R_API void r2r_subprocess_kill(R2RSubprocess *proc) {
 R_API void r2r_subprocess_stdin_write(R2RSubprocess *proc, const ut8 *buf, size_t buf_size) {
 	DWORD read;
 	WriteFile (proc->stdin_write, buf, buf_size, &read, NULL);
+	CloseHandle (proc->stdin_write);
+	proc->stdin_write = NULL;
 }
 
 R_API R2RProcessOutput *r2r_subprocess_drain(R2RSubprocess *proc) {
@@ -446,7 +451,9 @@ R_API R2RProcessOutput *r2r_subprocess_drain(R2RSubprocess *proc) {
 
 R_API void r2r_subprocess_free(R2RSubprocess *proc) {
 	if (R_LIKELY (proc)) {
-		CloseHandle (proc->stdin_write);
+		if (proc->stdin_write) {
+			CloseHandle (proc->stdin_write);
+		}
 		CloseHandle (proc->stdout_read);
 		CloseHandle (proc->stderr_read);
 		CloseHandle (proc->proc);
@@ -491,11 +498,29 @@ static RThreadLock *subprocs_mutex = NULL;
 static int sigchld_pipe[2];
 static RThread *sigchld_thread;
 
+static bool subprocess_pipe(int fds[2]) {
+	if (pipe (fds) == -1) {
+		return false;
+	}
+	if (fcntl (fds[0], F_SETFD, FD_CLOEXEC) == -1 || fcntl (fds[1], F_SETFD, FD_CLOEXEC) == -1) {
+		int saved_errno = errno;
+		close (fds[0]);
+		close (fds[1]);
+		fds[0] = fds[1] = -1;
+		errno = saved_errno;
+		return false;
+	}
+	return true;
+}
+
 static void handle_sigchld(int sig) {
+	int saved_errno = errno;
 	ut8 b = 1;
 	if (write (sigchld_pipe[1], &b, 1) != 1) {
+		errno = saved_errno;
 		return;
 	}
+	errno = saved_errno;
 }
 
 static void subprocs_remove(R2RSubprocess *proc) {
@@ -628,7 +653,7 @@ R_API bool r2r_subprocess_init(void) {
 	if (!subprocs_mutex) {
 		return false;
 	}
-	if (pipe (sigchld_pipe) == -1) {
+	if (!subprocess_pipe (sigchld_pipe)) {
 		r_sys_perror ("subprocess-init pipe");
 		r_th_lock_free (subprocs_mutex);
 		return false;
@@ -754,7 +779,7 @@ R_API R2RSubprocess *r2r_subprocess_start(
 	r_strbuf_reserve (&proc->out, 32768);
 	r_strbuf_reserve (&proc->err, 32768);
 #endif
-	if (pipe (proc->killpipe) == -1) {
+	if (!subprocess_pipe (proc->killpipe)) {
 		r_sys_perror ("subproc-start pipe");
 		goto error;
 	}
@@ -762,17 +787,13 @@ R_API R2RSubprocess *r2r_subprocess_start(
 		r_sys_perror ("subproc-start fcntl");
 		goto error;
 	}
-	/* Prevent these internal notif pipes from being inherited by children */
-	(void)fcntl (proc->killpipe[0], F_SETFD, FD_CLOEXEC);
-	(void)fcntl (proc->killpipe[1], F_SETFD, FD_CLOEXEC);
-
-	if (pipe (stdin_pipe) == -1) {
+	if (!subprocess_pipe (stdin_pipe)) {
 		r_sys_perror ("subproc-start pipe");
 		goto error;
 	}
 	proc->stdin_fd = stdin_pipe[1];
 
-	if (pipe (stdout_pipe) == -1) {
+	if (!subprocess_pipe (stdout_pipe)) {
 		r_sys_perror ("subproc-start pipe");
 		goto error;
 	}
@@ -782,7 +803,7 @@ R_API R2RSubprocess *r2r_subprocess_start(
 	}
 	proc->stdout_fd = stdout_pipe[0];
 
-	if (pipe (stderr_pipe) == -1) {
+	if (!subprocess_pipe (stderr_pipe)) {
 		r_sys_perror ("subproc-start pipe");
 		goto error;
 	}
@@ -921,7 +942,10 @@ R_API bool r2r_subprocess_wait(R2RSubprocess *proc, ut64 timeout_ms) {
 			if (now >= timeout_abs) {
 				break;
 			}
-			ut64 usec_diff = timeout_abs - r_time_now_mono ();
+			ut64 usec_diff = timeout_abs - now;
+			if (poll_child) {
+				usec_diff = R_MIN (usec_diff, 100000);
+			}
 			timeout_s.tv_sec = usec_diff / R_USEC_PER_SEC;
 			timeout_s.tv_usec = usec_diff % R_USEC_PER_SEC;
 			timeout = &timeout_s;
@@ -938,9 +962,7 @@ R_API bool r2r_subprocess_wait(R2RSubprocess *proc, ut64 timeout_ms) {
 			break;
 		}
 
-		bool timedout = true;
 		if (FD_ISSET (proc->stdout_fd, &rfds)) {
-			timedout = false;
 			char buf[4096];
 			ssize_t sz = read (proc->stdout_fd, buf, sizeof (buf));
 			if (sz < 0) {
@@ -953,7 +975,6 @@ R_API bool r2r_subprocess_wait(R2RSubprocess *proc, ut64 timeout_ms) {
 			}
 		}
 		if (FD_ISSET (proc->stderr_fd, &rfds)) {
-			timedout = false;
 			char buf[4096];
 			ssize_t sz = read (proc->stderr_fd, buf, sizeof (buf));
 			if (sz < 0) {
@@ -966,26 +987,16 @@ R_API bool r2r_subprocess_wait(R2RSubprocess *proc, ut64 timeout_ms) {
 			}
 		}
 		if (FD_ISSET (proc->killpipe[0], &rfds)) {
-			timedout = false;
 			child_dead = true;
 		}
 		if (!child_dead && (poll_child || r == 0)) {
 			child_dead = subprocess_try_wait (proc);
-			if (child_dead) {
-				timedout = false;
-			}
-		}
-		if (timedout) {
-			if (timeout_ms != UT64_MAX) {
-				break;
-			}
-			continue;
 		}
 	}
 	if (r < 0) {
 		r_sys_perror ("sp-wait select");
 	}
-	return child_dead;
+	return stdout_eof && stderr_eof && child_dead;
 }
 
 R_API void r2r_subprocess_kill(R2RSubprocess *proc) {
@@ -996,8 +1007,59 @@ R_API void r2r_subprocess_kill(R2RSubprocess *proc) {
 }
 
 R_API void r2r_subprocess_stdin_write(R2RSubprocess *proc, const ut8 *buf, size_t buf_size) {
-	if (write (proc->stdin_fd, buf, buf_size) != buf_size) {
-		// another ignored result
+	if (!buf_size) {
+		close (proc->stdin_fd);
+		proc->stdin_fd = -1;
+		return;
+	}
+	bool can_write = true;
+#if defined(F_SETNOSIGPIPE)
+	can_write = fcntl (proc->stdin_fd, F_SETNOSIGPIPE, 1) != -1;
+#elif !__wasi__
+	sigset_t blocked, previous, pending;
+	sigemptyset (&blocked);
+	sigaddset (&blocked, SIGPIPE);
+#if HAVE_PTHREAD
+	can_write = !pthread_sigmask (SIG_BLOCK, &blocked, &previous);
+#else
+	can_write = !sigprocmask (SIG_BLOCK, &blocked, &previous);
+#endif
+	bool already_pending = false;
+	if (can_write) {
+		sigpending (&pending);
+		already_pending = sigismember (&pending, SIGPIPE) == 1;
+	}
+#endif
+	if (can_write) {
+#if !defined(F_SETNOSIGPIPE) && !__wasi__
+		bool broken_pipe = false;
+#endif
+		while (buf_size) {
+			ssize_t written = write (proc->stdin_fd, buf, R_MIN (buf_size, ST32_MAX));
+			if (written > 0) {
+				buf += written;
+				buf_size -= written;
+			} else if (written < 0 && errno == EINTR) {
+				continue;
+			} else {
+#if !defined(F_SETNOSIGPIPE) && !__wasi__
+				broken_pipe = written < 0 && errno == EPIPE;
+#endif
+				break;
+			}
+		}
+#if !defined(F_SETNOSIGPIPE) && !__wasi__
+		// Consume only a SIGPIPE generated by this write before restoring the mask.
+		if (broken_pipe && !already_pending && !sigpending (&pending) && sigismember (&pending, SIGPIPE) == 1) {
+			int signal_number;
+			sigwait (&blocked, &signal_number);
+		}
+#if HAVE_PTHREAD
+		pthread_sigmask (SIG_SETMASK, &previous, NULL);
+#else
+		sigprocmask (SIG_SETMASK, &previous, NULL);
+#endif
+#endif
 	}
 	close (proc->stdin_fd);
 	proc->stdin_fd = -1;
@@ -1095,6 +1157,7 @@ static R2RProcessOutput *subprocess_runner(const char *file, const char *args[],
 	if (!proc) {
 		return NULL;
 	}
+	r2r_subprocess_stdin_write (proc, (const ut8 *)"", 0);
 	bool timeout = !r2r_subprocess_wait (proc, timeout_ms);
 	if (timeout) {
 		r2r_subprocess_kill (proc);
@@ -1117,6 +1180,15 @@ R_API void r2r_archs(R2RRunConfig *config) {
 	if (!config->rasm2_archs) {
 		config->rasm2_archs = strdup ("");
 	}
+	const char *version_argv[] = { "-v" };
+	out = subprocess_runner (config->r2_cmd, version_argv, R_ARRAY_SIZE (version_argv), NULL, NULL, 0, R_MIN (config->timeout_ms, 10000), NULL);
+	if (out && out->ret == 0 && out->out) {
+		const char *version = strstr (out->out, " cs:");
+		if (version) {
+			config->capstone_version = atoi (version + 4);
+		}
+	}
+	r2r_process_output_free (out);
 }
 
 #if R2__WINDOWS__
@@ -1201,7 +1273,7 @@ static const char **rlist_to_argv(RList *list, size_t *size) {
 	return arr;
 }
 
-static R2RProcessOutput *run_r2_test(R2RRunConfig *config, ut64 timeout_ms, int repeat, const char *cmds, RList *files, RList *extra_args, RList *extra_env, bool load_plugins, R2RCmdRunner runner, void *user) {
+static R2RProcessOutput *run_r2_test(R2RRunConfig *config, ut64 timeout_ms, const char *cmds, RList *files, RList *extra_args, RList *extra_env, bool load_plugins, R2RCmdRunner runner, void *user) {
 	RList *args = r_list_new ();
 	RList *envvars = r_list_new ();
 	RList *envvals = r_list_new ();
@@ -1210,6 +1282,7 @@ static R2RProcessOutput *run_r2_test(R2RRunConfig *config, ut64 timeout_ms, int 
 	r_list_append (args, (void *)"-escr.utf8=0");
 	r_list_append (args, (void *)"-escr.color=0");
 	r_list_append (args, (void *)"-escr.interactive=0");
+	r_list_append (args, (void *)"-elog.hints=0");
 
 	if (!load_plugins) {
 		r_list_append (args, (void *)"-NN");
@@ -1263,16 +1336,7 @@ static R2RProcessOutput *run_r2_test(R2RRunConfig *config, ut64 timeout_ms, int 
 	const char **envk = rlist_to_argv (envvars, &env_size);
 	const char **envv = rlist_to_argv (envvals, &env_size);
 
-	R2RProcessOutput *out = NULL;
-	if (repeat > 1) {
-		int rep = repeat;
-		while (rep-- > 0) {
-			r2r_process_output_free (out);
-			out = runner (config->r2_cmd, argv, args_size, envk, envv, env_size, timeout_ms, user);
-		}
-	} else {
-		out = runner (config->r2_cmd, argv, args_size, envk, envv, env_size, timeout_ms, user);
-	}
+	R2RProcessOutput *out = runner (config->r2_cmd, argv, args_size, envk, envv, env_size, timeout_ms, user);
 
 #if R2__WINDOWS__
 	free (wcmds);
@@ -1321,9 +1385,13 @@ R_API R2RProcessOutput *r2r_run_cmd_test(R2RRunConfig *config, R2RCmdTest *test,
 	if (test->env.value) {
 		extra_env = r_str_split_duplist (test->env.value, ";", true);
 	}
-	int repeat = test->repeat.value;
+	ut64 repeat = test->repeat.value;
 	const ut64 timeout_ms = test->timeout.set? test->timeout.value * 1000: config->timeout_ms;
-	R2RProcessOutput *out = run_r2_test (config, timeout_ms, repeat, test->cmds.value, files, extra_args, extra_env, test->load_plugins, runner, user);
+	R2RProcessOutput *out = NULL;
+	do {
+		r2r_process_output_free (out);
+		out = run_r2_test (config, timeout_ms, test->cmds.value, files, extra_args, extra_env, test->load_plugins, runner, user);
+	} while (repeat-- > 1 && r2r_check_cmd_test (out, test));
 	r_list_free (extra_args);
 	r_list_free (files);
 	r_list_free (extra_env);
@@ -1356,11 +1424,17 @@ R_API bool r2r_check_cmd_test(R2RProcessOutput *out, R2RCmdTest *test) {
 #define JQ_CMD "jq"
 
 R_API bool r2r_check_jq_available(void) {
-	const char *args[] = { "." };
+	char *jq_bin = r_file_path (JQ_CMD);
+	if (!jq_bin) {
+		return false;
+	}
+	free (jq_bin);
+
+	const char *args[] = { "empty" };
 	const char *invalid_json = "this is not json lol";
 	R2RSubprocess *proc = r2r_subprocess_start (JQ_CMD, args, 1, NULL, NULL, 0);
 	if (!proc) {
-		R_LOG_ERROR ("Cannot start subprocess");
+		R_LOG_ERROR ("Cannot start jq subprocess");
 		return false;
 	}
 	r2r_subprocess_stdin_write (proc, (const ut8 *)invalid_json, strlen (invalid_json));
@@ -1399,7 +1473,7 @@ R_API R2RProcessOutput *r2r_run_json_test(R2RRunConfig *config, R2RJsonTest *tes
 	RList *files = r_list_new ();
 	r_list_push (files, (void *)config->json_test_file);
 	// TODO: config->timeout_ms is already inside config, no need to pass it twice! chk other calls
-	R2RProcessOutput *ret = run_r2_test (config, config->timeout_ms, 1, test->cmd, files, NULL, NULL, test->load_plugins, runner, user);
+	R2RProcessOutput *ret = run_r2_test (config, config->timeout_ms, test->cmd, files, NULL, NULL, test->load_plugins, runner, user);
 	r_list_free (files);
 	return ret;
 }
@@ -1408,7 +1482,7 @@ R_API R2RProcessOutput *r2r_run_json_test_nofile(R2RRunConfig *config, R2RJsonTe
 	RList *files = r_list_new ();
 	r_list_push (files, "--");
 	// TODO: config->timeout_ms is already inside config, no need to pass it twice! chk other calls
-	R2RProcessOutput *ret = run_r2_test (config, config->timeout_ms, 1, test->cmd, files, NULL, NULL, test->load_plugins, runner, user);
+	R2RProcessOutput *ret = run_r2_test (config, config->timeout_ms, test->cmd, files, NULL, NULL, test->load_plugins, runner, user);
 	r_list_free (files);
 	return ret;
 }
@@ -1424,19 +1498,53 @@ R_API bool r2r_check_json_test(R2RProcessOutput *out, R2RJsonTest *test) {
 	if (!out || out->ret != 0 || !out->out || !out->err || out->timeout) {
 		return false;
 	}
-	const char *args[] = { "." };
+	const char *args[] = { "empty" };
 	bool ret = false;
 	if (r2r_empty_json_check (out)) {
 		R2RSubprocess *proc = r2r_subprocess_start (JQ_CMD, args, 1, NULL, NULL, 0);
+		if (!proc) {
+			return false;
+		}
 		r2r_subprocess_stdin_write (proc, (const ut8 *)out->out, strlen (out->out));
 		r2r_subprocess_wait (proc, UT64_MAX);
 		ret = proc->ret == 0;
 		r2r_subprocess_free (proc);
 	} else {
-		eprintf ("\n");
 		R_LOG_ERROR ("[XX] Empty json for %s", test->cmd);
 	}
 	return ret;
+}
+
+static void append_shell_arg(RStrBuf *buf, const char *arg) {
+	if (*arg && strspn (arg, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./:-") == strlen (arg)) {
+		r_strbuf_append (buf, arg);
+		return;
+	}
+#if R2__WINDOWS__
+	char *escaped = r_str_escape_sh (arg);
+	r_strbuf_appendf (buf, "\"%s\"", escaped);
+#else
+	char *escaped = r_str_replace (strdup (arg), "'", "'\\''", true);
+	r_strbuf_appendf (buf, "'%s'", escaped);
+#endif
+	free (escaped);
+}
+
+static R2RProcessOutput *run_asm(R2RRunConfig *config, RList *args, char **cmd) {
+	size_t args_size;
+	const char **argv = rlist_to_argv (args, &args_size);
+	RStrBuf buf;
+	r_strbuf_init (&buf);
+	append_shell_arg (&buf, config->rasm2_cmd);
+	size_t i;
+	for (i = 0; i < args_size; i++) {
+		r_strbuf_append (&buf, " ");
+		append_shell_arg (&buf, argv[i]);
+	}
+	*cmd = r_strbuf_drain_nofree (&buf);
+	R2RProcessOutput *out = subprocess_runner (config->rasm2_cmd, argv, args_size, NULL, NULL, 0, config->timeout_ms, NULL);
+	free (argv);
+	return out;
 }
 
 R_API R2RAsmTestOutput *r2r_run_asm_test(R2RRunConfig *config, R2RAsmTest *test) {
@@ -1471,16 +1579,11 @@ R_API R2RAsmTestOutput *r2r_run_asm_test(R2RRunConfig *config, R2RAsmTest *test)
 		r_list_append (args, offset_str);
 	}
 
-	size_t args_size;
 	if (test->mode & R2R_ASM_TEST_MODE_ASSEMBLE) {
 		r_list_append (args, (void *)test->disasm);
-		const char **argv = rlist_to_argv (args, &args_size);
-		R2RSubprocess *proc = r2r_subprocess_start (config->rasm2_cmd, argv, args_size, NULL, NULL, 0);
-		if (!r2r_subprocess_wait (proc, config->timeout_ms)) {
-			r2r_subprocess_kill (proc);
-			out->as_timeout = true;
-		} else if (proc->ret == 0) {
-			char *hex = r_strbuf_get (&proc->out);
+		out->as = run_asm (config, args, &out->as_cmd);
+		if (out->as && !out->as->timeout && !out->as->ret) {
+			const char *hex = out->as->out;
 			size_t hexlen = strlen (hex);
 			if (hexlen > 0) {
 				ut8 *bytes = malloc (hexlen);
@@ -1495,8 +1598,6 @@ R_API R2RAsmTestOutput *r2r_run_asm_test(R2RRunConfig *config, R2RAsmTest *test)
 				}
 			}
 		}
-		free (argv);
-		r2r_subprocess_free (proc);
 		r_list_pop (args);
 	}
 	if (test->mode & R2R_ASM_TEST_MODE_DISASSEMBLE) {
@@ -1505,18 +1606,10 @@ R_API R2RAsmTestOutput *r2r_run_asm_test(R2RRunConfig *config, R2RAsmTest *test)
 			if (hex) {
 				r_list_append (args, (void *)"-d");
 				r_list_append (args, hex);
-				const char **argv = rlist_to_argv (args, &args_size);
-				R2RSubprocess *proc = r2r_subprocess_start (config->rasm2_cmd, argv, args_size, NULL, NULL, 0);
-				if (!r2r_subprocess_wait (proc, config->timeout_ms)) {
-					r2r_subprocess_kill (proc);
-					out->disas_timeout = true;
-				} else if (proc->ret == 0) {
-					char *disasm = r_strbuf_drain_nofree (&proc->out);
-					r_str_trim (disasm);
-					out->disasm = disasm;
+				out->disas = run_asm (config, args, &out->disas_cmd);
+				if (out->disas && !out->disas->timeout && !out->disas->ret) {
+					out->disasm = r_str_trim_dup (out->disas->out);
 				}
-				free (argv);
-				r2r_subprocess_free (proc);
 				free (hex);
 			}
 		}
@@ -1533,7 +1626,7 @@ R_API bool r2r_check_asm_test(R2RAsmTestOutput *out, R2RAsmTest *test) {
 		return false;
 	}
 	if (test->mode & R2R_ASM_TEST_MODE_ASSEMBLE) {
-		if (!out->bytes || !test->bytes || out->bytes_size != test->bytes_size || out->as_timeout) {
+		if (!out->bytes || !test->bytes || out->bytes_size != test->bytes_size) {
 			return false;
 		}
 		if (memcmp (out->bytes, test->bytes, test->bytes_size)) {
@@ -1541,7 +1634,7 @@ R_API bool r2r_check_asm_test(R2RAsmTestOutput *out, R2RAsmTest *test) {
 		}
 	}
 	if (test->mode & R2R_ASM_TEST_MODE_DISASSEMBLE) {
-		if (!out->disasm || !test->disasm || out->disas_timeout) {
+		if (!out->disasm || !test->disasm) {
 			return false;
 		}
 		if (strcmp (out->disasm, test->disasm)) {
@@ -1555,6 +1648,10 @@ R_API void r2r_asm_test_output_free(R2RAsmTestOutput *out) {
 	if (out) {
 		free (out->disasm);
 		free (out->bytes);
+		free (out->as_cmd);
+		free (out->disas_cmd);
+		r2r_process_output_free (out->as);
+		r2r_process_output_free (out->disas);
 		free (out);
 	}
 }
@@ -1563,7 +1660,7 @@ R_API R2RProcessOutput *r2r_run_fuzz_test(R2RRunConfig *config, const char *file
 	const char *cmd = "iH;aaa";
 	RList *files = r_list_new ();
 	r_list_push (files, (void *)file);
-	R2RProcessOutput *ret = run_r2_test (config, config->timeout_ms, 1, cmd, files, NULL, NULL, false, runner, user);
+	R2RProcessOutput *ret = run_r2_test (config, config->timeout_ms, cmd, files, NULL, NULL, false, runner, user);
 	r_list_free (files);
 	return ret;
 }
@@ -1759,7 +1856,8 @@ R_API R2RProcessOutput *r2r_run_leak_test(R2RRunConfig *config, R2RCmdTest *test
 		extra_env = r_str_split_duplist (test->env.value, ";", true);
 	}
 
-	const ut64 timeout_ms = test->timeout.set? test->timeout.value * 1000: config->timeout_ms;
+	const ut64 want = test->timeout.set? test->timeout.value * 1000: config->timeout_ms;
+	const ut64 timeout_ms = R_MAX (want, R2R_LEAK_MIN_TIMEOUT_MS);
 
 	// Run with valgrind wrapping
 	R2RProcessOutput *out = run_r2_test_with_valgrind (config, timeout_ms, 1, test->cmds.value, files, extra_args, extra_env, test->load_plugins, runner, user);
@@ -1892,11 +1990,20 @@ static bool require_has(const char *require, const char *token) {
 	return false;
 }
 
-static bool require_check(const char *require) {
+static bool require_check(const char *require, int capstone_version) {
 	if (R_STR_ISEMPTY (require)) {
 		return true;
 	}
 	bool res = true;
+	if (require_has (require, "cs5")) {
+		res &= capstone_version == 5;
+	}
+	if (require_has (require, "cs6")) {
+		res &= capstone_version == 6;
+	}
+	if (require_has (require, "cs5+")) {
+		res &= capstone_version >= 5;
+	}
 	if (require_has (require, "gas")) {
 		char *as_bin = r_file_path ("as");
 		res &= (bool)as_bin;
@@ -1981,7 +2088,7 @@ static bool rasm2_has_arch(R2RRunConfig *config, const char *arch) {
 // Check cmd/leak test compatibility and early skip conditions
 static bool check_cmd_test_skip(R2RRunConfig *config, R2RCmdTest *cmd_test) {
 	const char *require = cmd_test->require.value;
-	if (!require_check (require)) {
+	if (!require_check (require, config->capstone_version)) {
 		R_LOG_WARN ("Skipping because of %s", require);
 		return true;
 	}
@@ -2012,7 +2119,7 @@ R_API R2RTestResultInfo *r2r_run_test(R2RRunConfig *config, R2RTest *test) {
 	case R2R_TEST_TYPE_CMD:
 		if (config->skip_cmd) {
 			success = true;
-			ret->run_failed = false;
+			ret->run_skipped = true;
 		} else {
 			R2RCmdTest *cmd_test = test->cmd_test;
 			if (check_cmd_test_skip (config, cmd_test)) {
@@ -2031,10 +2138,10 @@ R_API R2RTestResultInfo *r2r_run_test(R2RRunConfig *config, R2RTest *test) {
 	case R2R_TEST_TYPE_ASM:
 		if (config->skip_asm) {
 			success = true;
-			ret->run_failed = false;
+			ret->run_skipped = true;
 		} else {
 			R2RAsmTest *at = test->asm_test;
-			if (!rasm2_has_arch (config, at->arch)) {
+			if (!require_check (at->require, config->capstone_version) || !rasm2_has_arch (config, at->arch)) {
 				success = true;
 				ret->run_failed = false;
 				ret->run_skipped = true;
@@ -2042,30 +2149,15 @@ R_API R2RTestResultInfo *r2r_run_test(R2RRunConfig *config, R2RTest *test) {
 			}
 			R2RAsmTestOutput *out = r2r_run_asm_test (config, at);
 			success = r2r_check_asm_test (out, at);
-			const bool is_broken = at->mode & R2R_ASM_TEST_MODE_BROKEN;
-			if (!success && !is_broken) {
-				if (at->bytes_size < 1 || out->bytes_size < 1) {
-					eprintf ("\n" Color_RED "- %s" Color_RESET " # bytes_size = %d\n", at->disasm, (int)at->bytes_size);
-					eprintf (Color_GREEN "+ %s" Color_RESET " # bytes_size = %d\n", out->disasm, (int)out->bytes_size);
-				} else {
-					char *b0 = r_hex_bin2strdup (at->bytes, at->bytes_size);
-					char *b1 = r_hex_bin2strdup (out->bytes, out->bytes_size);
-					eprintf ("\n" Color_RED "- %s" Color_RESET " # %s\n", at->disasm, b0);
-					eprintf (Color_GREEN "+ %s" Color_RESET " # %s\n", out->disasm, b1);
-					free (b0);
-					free (b1);
-				}
-			}
-			// TODO: show more details of the failed assembled instruction
 			ret->asm_out = out;
-			ret->timeout = out->as_timeout || out->disas_timeout;
+			ret->timeout = (out->as && out->as->timeout) || (out->disas && out->disas->timeout);
 			ret->run_failed = !out;
 		}
 		break;
 	case R2R_TEST_TYPE_JSON:
 		if (config->skip_json) {
 			success = true;
-			ret->run_failed = false;
+			ret->run_skipped = true;
 		} else {
 			R2RJsonTest *json_test = test->json_test;
 			R2RProcessOutput *out = r2r_run_json_test (config, json_test, subprocess_runner, NULL);
@@ -2088,7 +2180,7 @@ R_API R2RTestResultInfo *r2r_run_test(R2RRunConfig *config, R2RTest *test) {
 	case R2R_TEST_TYPE_FUZZ:
 		if (config->skip_fuzz) {
 			success = true;
-			ret->run_failed = false;
+			ret->run_skipped = true;
 		} else {
 			R2RProcessOutput *out = r2r_run_fuzz_test (config, test->path, subprocess_runner, NULL);
 			success = r2r_check_fuzz_test (out);
@@ -2100,7 +2192,7 @@ R_API R2RTestResultInfo *r2r_run_test(R2RRunConfig *config, R2RTest *test) {
 	case R2R_TEST_TYPE_LEAK:
 		if (config->skip_leak) {
 			success = true;
-			ret->run_failed = false;
+			ret->run_skipped = true;
 		} else {
 			R2RCmdTest *cmd_test = test->cmd_test;
 			if (check_cmd_test_skip (config, cmd_test)) {

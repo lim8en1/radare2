@@ -58,8 +58,8 @@ ahi 10
 pd 1
 EOF
 EXPECT=<<EOF
-            [32m[7m0x00000000[0m      [33m48[36m81[36mec[33m48[36m06[32m..   [33msub[37m rsp[0m,[33m[33m [32m0x648[0m[0m
-            [32m[7m0x00000000[0m      [33m48[36m81[36mec[33m48[36m06[32m..   [33msub[37m rsp[0m,[33m[33m [32m1608[0m[0m
+            [32m[7m0x00000000[0m      [33m48[36m81[36mec[33m48[36m06[32m..[0m   [33msub[37m rsp[0m,[33m[33m [32m0x648[0m[0m
+            [32m[7m0x00000000[0m      [33m48[36m81[36mec[33m48[36m06[32m..[0m   [33msub[37m rsp[0m,[33m[33m [32m1608[0m[0m
 EOF
 RUN
 
@@ -462,4 +462,58 @@ cmp rax, 3
 '@0x10'ahie E
 [{"addr":0,"enum":"E"},{"addr":16,"enum":"E","nword":1}]
 EOF
+RUN
+
+NAME=Immediate base hints are exposed in instruction JSON without changing ESIL
+ARGS=-a x86 -b 64
+FILE=-
+CMDS=<<EOF
+wx bfffffffffc3
+af
+ahi 10
+pi 1
+aoj 1~{0.immbase}
+pdj 1~{0.immbase}
+agfj~{0.blocks[0].ops[0].immbase}
+aoj 1~{0.esil}
+ahi 10u
+aoj 1~{0.immbase}
+ahi1 16
+aoj 1~{0.nword}
+ahi-
+aoj 1~immbase~?
+pdj 1~immbase~?
+EOF
+EXPECT=<<EOF
+mov edi, -1
+10
+10
+10
+4294967295,rdi,=
+11
+1
+0
+0
+EOF
+RUN
+
+NAME=ahi numeric IPv4 base matches its letter alias
+FILE=-
+CMDS=<<EOF
+ahi 32
+ahi
+ahi i
+ahi
+ahi 31
+ahi
+ahi 36
+ahi
+EOF
+EXPECT=<<EOF
+32
+32
+31
+36
+EOF
+EXPECT_ERR=
 RUN

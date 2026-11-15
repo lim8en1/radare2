@@ -80,8 +80,9 @@ static const char *strip_prefix(const char *s) {
 /* Strip trailing "_<hex>" address suffixes from a derived name so that
  * "free_46b0" collapses to "free" when reused as a base name. */
 static void strip_addr_tail(char *name) {
-	for (;;) {
-		char *p = strrchr (name, '_');
+	char *end = name + strlen (name);
+	while (end > name) {
+		char *p = (char *)r_str_rchr (name, end - 1, '_');
 		if (!p || p == name) {
 			return;
 		}
@@ -94,6 +95,7 @@ static void strip_addr_tail(char *name) {
 			return;
 		}
 		*p = 0;
+		end = p;
 	}
 }
 
@@ -314,20 +316,14 @@ static void autoname_all(RAnal *anal) {
 		RAnalFunction *fcn;
 		bool changed = false;
 		r_list_foreach (anal->fcns, it, fcn) {
-			if (!r_str_startswith (fcn->name, "fcn.")
-				&& !r_str_startswith (fcn->name, "sym.func.")) {
-				continue;
-			}
 			char *name = autoname_fcn (anal, fcn, 0);
 			if (!name) {
 				continue;
 			}
-			char *cmd = r_str_newf ("fr %s %s", fcn->name, name);
-			anal->coreb.cmd (anal->coreb.core, cmd);
-			free (cmd);
-			free (fcn->name);
-			fcn->name = name;
-			changed = true;
+			if (r_anal_function_rename (fcn, name)) {
+				changed = true;
+			}
+			free (name);
 		}
 		if (!changed) {
 			break;
@@ -389,7 +385,7 @@ RAnalPlugin r_anal_plugin_autoname = {
 		.name = "autoname",
 		.author = "pancake",
 		.desc = "Score-based function autonaming from refs, strings and callers",
-		.license = "LGPL3",
+		.license = "LGPL-3.0-only",
 	},
 	.cmd = autonamecmd,
 };

@@ -3,6 +3,7 @@
 // R2R db/cmd/types
 
 #include <r_util.h>
+#include <sdb/ht_su.h>
 
 R_API bool r_type_set(Sdb *TDB, ut64 at, const char *field, ut64 val) {
 	const char *kind = sdb_const_getf (TDB, NULL, "link.%08" PFMT64x, at);
@@ -22,9 +23,81 @@ R_API bool r_type_set(Sdb *TDB, ut64 at, const char *field, ut64 val) {
 	return false;
 }
 
+static const char *const type_qualifiers[] = {
+	"const", "volatile", "restrict", "atomic", "_Atomic", NULL
+};
+
+static const char *type_skip_qualifiers(const char *R_NONNULL type) {
+	int i;
+	do {
+		type = r_str_trim_head_ro (type);
+		for (i = 0; type_qualifiers[i]; i++) {
+			size_t qlen = strlen (type_qualifiers[i]);
+			if (r_str_startswith (type, type_qualifiers[i]) && (!type[qlen] || IS_WHITESPACE (type[qlen]))) {
+				type += qlen;
+				break;
+			}
+		}
+	} while (type_qualifiers[i]);
+	return type;
+}
+
+static void type_trim_qualifiers(char *type) {
+	r_str_trim (type);
+	size_t len = strlen (type);
+	int i;
+	do {
+		for (i = 0; type_qualifiers[i]; i++) {
+			size_t qlen = strlen (type_qualifiers[i]);
+			if (len > qlen && IS_WHITESPACE (type[len - qlen - 1])
+					&& !strcmp (type + len - qlen, type_qualifiers[i])) {
+				type[len - qlen] = 0;
+				r_str_trim_tail (type);
+				len = strlen (type);
+				break;
+			}
+		}
+	} while (type_qualifiers[i]);
+}
+
+static bool type_format_is_pointer(const char *type) {
+	int depth = 0;
+	for (; *type; type++) {
+		if (*type == '<') {
+			depth++;
+		} else if (*type == '>' && depth > 0) {
+			depth--;
+		} else if (!depth && (*type == '*' || *type == '&')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static const char *type_aggregate_prefixed(const char *R_NONNULL type, const char **R_NONNULL name) {
+	const char *kind = r_str_startswith (type, "struct")? "struct": r_str_startswith (type, "union")? "union": NULL;
+	if (kind) {
+		size_t klen = strlen (kind);
+		if (IS_WHITESPACE (type[klen])) {
+			*name = r_str_trim_head_ro (type + klen);
+			return R_STR_ISNOTEMPTY (*name)? kind: NULL;
+		}
+	}
+	return NULL;
+}
+
 R_API RTypeKind r_type_kind(Sdb *TDB, const char *name) {
 	R_RETURN_VAL_IF_FAIL (TDB && R_STR_ISNOTEMPTY (name), -1);
-	const char *type = sdb_const_get (TDB, name, 0);
+	// a type may be spelled with qualifiers and its aggregate keyword; the sdb keys it bare
+	const char *bare = type_skip_qualifiers (name);
+	const char *inner = NULL;
+	if (type_aggregate_prefixed (bare, &inner)) {
+		bare = inner;
+	}
+	if (R_STR_ISEMPTY (bare)) {
+		return R_TYPE_INVALID;
+	}
+	const char *type = sdb_const_get (TDB, bare, 0);
 	if (type) {
 		if (!strcmp (type, "enum")) {
 			return R_TYPE_ENUM;
@@ -164,53 +237,176 @@ R_API char *r_type_enum_getbitfield(Sdb *TDB, const char *name, ut64 val) {
 	return r_strbuf_drain (sb);
 }
 
-static const char *const type_qualifiers[] = {
-	"const", "volatile", "restrict", "atomic", "_Atomic", NULL
+
+static bool type_ident_char(char c) {
+	return c == '_' || isalnum ((ut8)c);
+}
+
+// word-boundary match, so "long unsigned int" is unsigned but a "myunsigned_t" typedef is not
+static bool type_has_word(const char *R_NONNULL type, const char *R_NONNULL word) {
+	const size_t wlen = strlen (word);
+	const char *p = type;
+	while ((p = strstr (p, word))) {
+		if ((p == type || !type_ident_char (p[-1])) && !type_ident_char (p[wlen])) {
+			return true;
+		}
+		p += wlen;
+	}
+	return false;
+}
+
+static bool type_has_any_word(const char *R_NONNULL type, const char *const *R_NONNULL words) {
+	int i;
+	for (i = 0; words[i]; i++) {
+		if (type_has_word (type, words[i])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Bound on the typedef links one resolution follows. It is a work budget, not
+// the cycle test: a chain longer than this without a cycle is refused too.
+#define TYPEDEF_MAX_CHAIN 4096
+
+static inline const char *typedef_target(Sdb *R_NONNULL TDB, const char *R_NONNULL name) {
+	return sdb_const_getf (TDB, NULL, "typedef.%s", name);
+}
+
+// Follow typedef.<name> to the first name that is not a typedef. The links form
+// a functional graph, so Brent's algorithm finds a cycle exactly in O(chain)
+// lookups and O(1) memory; a cycle has no end, and resolves to NULL.
+R_API R_OWNED char *r_type_resolve_typedef(Sdb *R_NONNULL TDB, const char *R_NONNULL type) {
+	R_RETURN_VAL_IF_FAIL (TDB && type, NULL);
+	// a typedef may be spelled with qualifiers; the sdb keys it bare
+	const char *tortoise = type_skip_qualifiers (type);
+	const char *hare = typedef_target (TDB, tortoise);
+	int power = 1, lam = 1, links;
+	for (links = 1; hare && links <= TYPEDEF_MAX_CHAIN; links++) {
+		if (!strcmp (tortoise, hare)) {
+			R_LOG_DEBUG ("typedef %s is cyclic", type);
+			return NULL;
+		}
+		const char *next = typedef_target (TDB, hare);
+		if (!next) {
+			return strdup (hare);
+		}
+		if (power == lam) {
+			tortoise = hare;
+			power *= 2;
+			lam = 0;
+		}
+		hare = next;
+		lam++;
+	}
+	if (hare) {
+		R_LOG_DEBUG ("typedef %s is longer than %d links", type, TYPEDEF_MAX_CHAIN);
+	}
+	return NULL;
+}
+
+// floats are listed here because this answers "may i sign-extend a raw slot", not "may it be negative"
+static const char *const unsigned_type_words[] = {
+	"unsigned", "float", "double", NULL
 };
 
-static const char *type_skip_qualifiers(const char *R_NONNULL type) {
-	int i;
-	do {
-		type = r_str_trim_head_ro (type);
-		for (i = 0; type_qualifiers[i]; i++) {
-			size_t qlen = strlen (type_qualifiers[i]);
-			if (r_str_startswith (type, type_qualifiers[i]) && (!type[qlen] || IS_WHITESPACE (type[qlen]))) {
-				type += qlen;
-				break;
-			}
-		}
-	} while (type_qualifiers[i]);
-	return type;
+static const char *const signed_type_words[] = {
+	"signed", "short", "int", "long", // bare char signedness is per-ABI, so it stays unsigned here
+	"ssize_t", "ptrdiff_t", "off_t", "pid_t", "time_t", NULL
+};
+
+static bool type_name_is_signed(const char *R_NONNULL t) {
+	if (type_has_any_word (t, unsigned_type_words)) {
+		return false;
+	}
+	// intN_t and friends; their unsigned twins start with "u", so no word matches them
+	return type_has_any_word (t, signed_type_words)
+		|| (r_str_startswith (t, "int") && r_str_endswith (t, "_t"));
+}
+
+R_API bool r_type_is_signed(Sdb *R_NONNULL TDB, const char *R_NONNULL type) {
+	R_RETURN_VAL_IF_FAIL (TDB && type, false);
+	const char *base = type_skip_qualifiers (type);
+	char *resolved = r_type_resolve_typedef (TDB, base);
+	const char *t = type_skip_qualifiers (resolved? resolved: base);
+	const bool ret = !strchr (t, '*') && type_name_is_signed (t);
+	free (resolved);
+	return ret;
 }
 
 static bool type_kind_is_aggregate(const char *R_NONNULL kind) {
 	return !strcmp (kind, "struct") || !strcmp (kind, "union");
 }
 
-static const char *type_aggregate_prefixed(const char *R_NONNULL type, const char **R_NONNULL name) {
-	const char *kind = r_str_startswith (type, "struct")? "struct": r_str_startswith (type, "union")? "union": NULL;
-	if (kind) {
-		size_t klen = strlen (kind);
-		if (IS_WHITESPACE (type[klen])) {
-			*name = r_str_trim_head_ro (type + klen);
-			return R_STR_ISNOTEMPTY (*name)? kind: NULL;
-		}
-	}
-	return NULL;
+// the per-target type dbs carry the pointer width as the size of "char *"
+static ut64 type_ptr_bitsize(Sdb *R_NONNULL TDB) {
+	const ut64 bits = sdb_num_get (TDB, "type.char *.size", NULL);
+	return bits? bits: 32;
 }
 
-R_API ut64 r_type_get_bitsize(Sdb *R_NONNULL TDB, const char *R_NONNULL type) {
-	R_RETURN_VAL_IF_FAIL (TDB && type, 0);
-	/* Filter out qualifiers and the structure keyword if type looks like "struct mystruc" */
+// how many nested structs, unions or typedefs a measurement follows before giving up
+#define TYPE_CHAIN_MAX 32
+
+static bool type_array_parse(char *type, ut64 *elements) {
+	*elements = 1;
+	char *array = strchr (type, '[');
+	if (!array) {
+		return true;
+	}
+	const bool pointee = memchr (type, ')', array - type) && memchr (type, '*', array - type);
+	const char *extent = array;
+	while (*extent == '[') {
+		const char *number = r_str_trim_head_ro (extent + 1);
+		if (!isdigit ((ut8)*number)) {
+			return false;
+		}
+		char *end;
+		errno = 0;
+		ut64 count = strtoull (number, &end, 0);
+		extent = r_str_trim_head_ro (end);
+		if (errno == ERANGE || !count || *extent != ']'
+			|| (!pointee && r_mul_overflow (*elements, count, elements))) {
+			return false;
+		}
+		extent = r_str_trim_head_ro (extent + 1);
+	}
+	if (*extent && !(*extent == ')' && memchr (type, '(', array - type) && memchr (type, '*', array - type))) {
+		return false;
+	}
+	*array = 0;
+	r_str_trim (type);
+	return true;
+}
+
+// UT64_MAX means an aggregate reached itself; r_type_get_bitsize turns that into 0
+// sizes caches the aggregates measured in this walk so shared member types are measured once
+static ut64 type_bitsize(Sdb *TDB, const char *type, const char **chain, int depth, HtSU *sizes) {
+	if (depth >= TYPE_CHAIN_MAX) {
+		return UT64_MAX;
+	}
+	if (strchr (type, '[')) {
+		char *base = strdup (type);
+		if (!base) {
+			return 0;
+		}
+		ut64 elements, bits = 0;
+		if (type_array_parse (base, &elements)) {
+			type_trim_qualifiers (base);
+			bits = type_bitsize (TDB, base, chain, depth, sizes);
+			if (bits == UT64_MAX || r_mul_overflow (bits, elements, &bits)) {
+				bits = UT64_MAX;
+			}
+		}
+		free (base);
+		return bits;
+	}
 	const char *type_view = type_skip_qualifiers (type);
-	const char *tmptype = type_view;
+	if (strchr (type_view, '*')) {
+		return type_ptr_bitsize (TDB);
+	}
+	// a type may be spelled with its aggregate keyword, as in "struct mystruct"
 	const char *name = NULL;
-	if (type_aggregate_prefixed (tmptype, &name)) {
-		tmptype = name;
-	}
-	if ((strstr (type_view, "*(") || strstr (type_view, " *")) && strcmp (type_view, "char *")) {
-		return 32;
-	}
+	const char *tmptype = type_aggregate_prefixed (type_view, &name)? name: type_view;
 	const char *t = sdb_const_get (TDB, tmptype, 0);
 	if (!t) {
 		if (r_str_startswith (tmptype, "enum ")) {
@@ -222,7 +418,49 @@ R_API ut64 r_type_get_bitsize(Sdb *R_NONNULL TDB, const char *R_NONNULL type) {
 	if (!strcmp (t, "type")) {
 		return sdb_num_getf (TDB, NULL, "type.%s.size", tmptype); // returns size in bits
 	}
+	if (!strcmp (t, "func")) {
+		// Canonical function-pointer members carry the same marker under type.*.
+		const char *mt = sdb_const_getf (TDB, NULL, "type.%s", tmptype);
+		return mt && !strcmp (mt, "func")? type_ptr_bitsize (TDB): 0;
+	}
+	if (!strcmp (t, "enum")) {
+		const ut64 size = sdb_num_getf (TDB, NULL, "type.%s.size", tmptype);
+		return size? size: 32;
+	}
+	if (!strcmp (t, "typedef")) {
+		// a typedef is as wide as the type it names: recorded width first, else the alias
+		ut64 size = sdb_num_getf (TDB, NULL, "type.%s.size", tmptype);
+		if (size) {
+			return size; // returns size in bits
+		}
+		char *resolved = r_type_resolve_typedef (TDB, tmptype);
+		if (resolved) {
+			chain[depth] = tmptype;
+			size = type_bitsize (TDB, resolved, chain, depth + 1, sizes);
+			free (resolved);
+		}
+		return size;
+	}
 	if (!strcmp (t, "struct") || !strcmp (t, "union")) {
+		const ut64 recorded = sdb_num_getf (TDB, NULL, "type.%s.size", tmptype);
+		if (recorded) {
+			return recorded;
+		}
+		bool measured = false;
+		const ut64 known = ht_su_find (sizes, tmptype, &measured);
+		if (measured) {
+			return known;
+		}
+		int i;
+		for (i = 0; i < depth; i++) {
+			if (!strcmp (chain[i], tmptype)) {
+				return UT64_MAX;
+			}
+		}
+		if (depth >= TYPE_CHAIN_MAX) {
+			return UT64_MAX;
+		}
+		chain[depth] = tmptype;
 		const char *value = sdb_const_getf (TDB, NULL, "%s.%s", t, tmptype);
 		char *members = value? strdup (value): NULL;
 		char *next, *ptr = members;
@@ -235,7 +473,8 @@ R_API ut64 r_type_get_bitsize(Sdb *R_NONNULL TDB, const char *R_NONNULL type) {
 				}
 				char *query = r_str_newf ("%s.%s.%s", t, tmptype, name);
 				int elements = 0;
-				char *subtype = r_type_get_member (TDB, query, NULL, &elements);
+				ut64 offset = 0;
+				char *subtype = r_type_get_member (TDB, query, &offset, &elements);
 				free (query);
 				if (!subtype) {
 					break;
@@ -243,20 +482,45 @@ R_API ut64 r_type_get_bitsize(Sdb *R_NONNULL TDB, const char *R_NONNULL type) {
 				if (elements == 0) {
 					elements = 1;
 				}
-				if (!strcmp (t, "struct")) {
-					ret += r_type_get_bitsize (TDB, subtype) * elements;
-				} else {
-					ut64 sz = r_type_get_bitsize (TDB, subtype) * elements;
-					ret = sz > ret ? sz : ret;
-				}
+				const ut64 member = type_bitsize (TDB, subtype, chain, depth + 1, sizes);
 				free (subtype);
+				if (member == UT64_MAX) {
+					ret = UT64_MAX;
+					break;
+				}
+				ut64 end;
+				if (r_mul_overflow (member, (ut64)elements, &end)
+						|| r_mul_overflow (offset, (ut64)8, &offset)
+						|| r_add_overflow (offset, end, &end)) {
+					ret = UT64_MAX;
+					break;
+				}
+				ret = R_MAX (ret, end);
 				ptr = next;
 			} while (next);
 			free (members);
 		}
+		if (ret != UT64_MAX) {
+			ht_su_insert (sizes, tmptype, ret);
+		}
 		return ret;
 	}
 	return 0;
+}
+
+R_API ut64 r_type_get_bitsize(Sdb *R_NONNULL TDB, const char *R_NONNULL type) {
+	R_RETURN_VAL_IF_FAIL (TDB && type, 0);
+	char *normalized = strdup (type_skip_qualifiers (type));
+	if (!normalized) {
+		return 0;
+	}
+	type_trim_qualifiers (normalized);
+	const char *chain[TYPE_CHAIN_MAX];
+	HtSU *sizes = ht_su_new0 ();
+	const ut64 bits = type_bitsize (TDB, normalized, chain, 0, sizes);
+	ht_su_free (sizes);
+	free (normalized);
+	return bits == UT64_MAX? 0: bits;
 }
 
 static const char *type_aggregate_kind(Sdb *R_NONNULL TDB, const char *R_NONNULL type, const char **R_NONNULL name) {
@@ -276,10 +540,17 @@ static const char *type_aggregate_kind(Sdb *R_NONNULL TDB, const char *R_NONNULL
 	return NULL;
 }
 
-static char *type_get_memb(Sdb *R_NONNULL TDB, const char *R_NONNULL kind, const char *R_NONNULL type, int offset, const char *R_NONNULL path) {
+// seen holds the (kind, type, offset) already searched, overlapping union members share them
+static char *type_get_memb_at(Sdb *R_NONNULL TDB, const char *R_NONNULL kind, const char *R_NONNULL type, int offset, const char *R_NONNULL path, HtSU *seen, int depth) {
 	int i, next_offset = 0;
 
-	if (offset < 0) {
+	if (offset < 0 || depth >= TYPE_CHAIN_MAX) {
+		return NULL;
+	}
+	char *key = r_str_newf ("%s.%s.%d", kind, type, offset);
+	const bool fresh = ht_su_insert (seen, key, 1);
+	free (key);
+	if (!fresh) {
 		return NULL;
 	}
 	const char *value = sdb_const_getf (TDB, NULL, "%s.%s", kind, type);
@@ -337,7 +608,7 @@ static char *type_get_memb(Sdb *R_NONNULL TDB, const char *R_NONNULL kind, const
 			if (nested_kind) {
 				char *nested_path = r_str_newf ("%s.%s", path, name);
 				if (nested_path) {
-					res = type_get_memb (TDB, nested_kind, nested_name, offset - cur_offset, nested_path);
+					res = type_get_memb_at (TDB, nested_kind, nested_name, offset - cur_offset, nested_path, seen, depth + 1);
 					free (nested_path);
 				}
 				if (res) {
@@ -352,9 +623,16 @@ static char *type_get_memb(Sdb *R_NONNULL TDB, const char *R_NONNULL kind, const
 	return res;
 }
 
+static char *type_get_memb(Sdb *R_NONNULL TDB, const char *R_NONNULL kind, const char *R_NONNULL type, int offset) {
+	HtSU *seen = ht_su_new0 ();
+	char *res = type_get_memb_at (TDB, kind, type, offset, type, seen, 0);
+	ht_su_free (seen);
+	return res;
+}
+
 R_API char *r_type_get_struct_memb(Sdb *R_NONNULL TDB, const char *R_NONNULL type, int offset) {
 	R_RETURN_VAL_IF_FAIL (TDB && type, NULL);
-	return type_get_memb (TDB, "struct", type, offset, type);
+	return type_get_memb (TDB, "struct", type, offset);
 }
 
 // XXX this function is slow!
@@ -372,7 +650,7 @@ R_API RList *r_type_get_by_offset(Sdb *R_NONNULL TDB, ut64 offset) {
 		const char *vv = sdbkv_value (kv);
 		if (type_kind_is_aggregate (vv)
 			&& !r_str_startswith (kk, "struct.") && !r_str_startswith (kk, "union.")) {
-			char *res = type_get_memb (TDB, vv, kk, offset, kk);
+			char *res = type_get_memb (TDB, vv, kk, offset);
 			if (res) {
 				r_list_append (offtypes, res);
 			}
@@ -385,14 +663,9 @@ R_API RList *r_type_get_by_offset(Sdb *R_NONNULL TDB, ut64 offset) {
 #define TYPE_RANGE_BASE(x) ( (x) >> 16)
 
 static RList *types_range_list(Sdb *db, ut64 addr) {
-	RList *list = NULL;
 	ut64 base = TYPE_RANGE_BASE (addr);
 	const char *value = sdb_const_getf (db, NULL, "range.%" PFMT64x, base);
-	char *r = value? strdup (value): NULL;
-	if (r) {
-		list = r_str_split_list (r, " ", -1);
-	}
-	return list;
+	return value? r_str_split_duplist (value, " ", true): NULL;
 }
 
 static void types_range_del(Sdb *db, ut64 addr) {
@@ -429,12 +702,11 @@ R_API char *r_type_link_at(Sdb *TDB, ut64 addr) {
 			const char *link = sdb_const_getf (TDB, NULL, "link.%08" PFMT64x, laddr);
 			char *k = link? strdup (link): NULL;
 			if (k) {
-				char *res = r_type_get_struct_memb (TDB, k, delta);
-				if (res) {
-					free (k);
-					return res;
-				}
+				res = r_type_get_struct_memb (TDB, k, delta);
 				free (k);
+				if (res) {
+					break;
+				}
 			}
 		}
 	}
@@ -443,7 +715,7 @@ R_API char *r_type_link_at(Sdb *TDB, ut64 addr) {
 }
 
 R_API int r_type_set_link(Sdb *TDB, const char *type, ut64 addr) {
-	if (sdb_const_get (TDB, type, 0)) {
+	if (sdb_const_get (TDB, type, 0) || r_type_get_bitsize (TDB, type)) {
 		sdb_setf (TDB, type, 0, "link.%08" PFMT64x, addr);
 		types_range_add (TDB, addr);
 		return true;
@@ -500,6 +772,7 @@ static char *fmt_struct_union(Sdb *TDB, char *var, bool is_typedef) {
 	RStrBuf *fmt_sb = r_strbuf_new ("");
 	RStrBuf *vars_sb = r_strbuf_new ("");
 	int current_offset = 0;
+	bool complete = true;
 	for (n = 0; (p = sdb_array_get (TDB, nfields, n, NULL)); n++) {
 		char *struct_name = NULL;
 		const char *tfmt = NULL;
@@ -528,7 +801,7 @@ static char *fmt_struct_union(Sdb *TDB, char *var, bool is_typedef) {
 			const char *enum_name = NULL;
 			r_str_trim (type);
 			r_str_ncpy (type_name, type_skip_qualifiers (type), sizeof (type_name));
-			r_str_trim (type_name);
+			type_trim_qualifiers (type_name);
 			char *arr = strchr (type_name, '[');
 			if (arr) {
 				char *arr_end = strchr (arr + 1, ']');
@@ -562,8 +835,16 @@ static char *fmt_struct_union(Sdb *TDB, char *var, bool is_typedef) {
 			if (r_str_startswith (base_type, "type.")) {
 				base_type += 5;
 			}
+			// a member typed by a scalar typedef formats as the typedef's target
+			char *resolved_member = r_type_resolve_typedef (TDB, base_type);
+			if (resolved_member && !type_aggregate_kind (TDB, resolved_member, &(const char *){ NULL })) {
+				r_str_ncpy (type_name, type_skip_qualifiers (resolved_member), sizeof (type_name));
+				type_trim_qualifiers (type_name);
+				base_type = type_name;
+			}
+			free (resolved_member);
 			// Handle general pointers except for char *
-			if ((strstr (base_type, "*(") || strstr (base_type, " *")) && !r_str_startswith (base_type, "char *")) {
+			if (type_format_is_pointer (base_type) && strcmp (base_type, "char *") && strcmp (base_type, "char **")) {
 				isfp = true;
 			} else {
 				const char *aggregate_name = NULL;
@@ -582,8 +863,8 @@ static char *fmt_struct_union(Sdb *TDB, char *var, bool is_typedef) {
 							tfmt++;
 						}
 					} else {
-						if (r_str_startswith (base_type, "enum ")) {
-							enum_name = base_type + 5;
+						if (r_str_startswith (base_type, "enum ") || r_type_kind (TDB, base_type) == R_TYPE_ENUM) {
+							enum_name = r_str_startswith (base_type, "enum ")? base_type + 5: base_type;
 							snprintf (var3, sizeof (var3), "%.*s",
 									(int)(sizeof (var3) - 1), enum_name);
 							isEnum = true;
@@ -624,7 +905,10 @@ static char *fmt_struct_union(Sdb *TDB, char *var, bool is_typedef) {
 				isfp = true;
 				// function pointer
 			}
-			if (isHidden) {
+			if (!tfmt && !isfp) {
+				R_LOG_DEBUG ("Cannot format member '%s' of type '%s'", p, type);
+				complete = false;
+			} else if (isHidden) {
 				// For hidden fields, skip the bytes without displaying
 				// Use [N]. to skip N bytes (. skips 1 byte)
 				int skip_bytes = 0;
@@ -678,21 +962,22 @@ static char *fmt_struct_union(Sdb *TDB, char *var, bool is_typedef) {
 					r_strbuf_append (vars_sb, " ");
 				}
 				current_offset += fmt_type_size (tfmt, false, elements);
-			} else {
-#if 1
-				R_LOG_WARN ("Cannot resolve type '%s' assuming pointer", var3);
-				r_strbuf_append (fmt_sb, "p");
-				r_strbuf_appendf (vars_sb, "%s ", p);
-				current_offset += fmt_type_size (NULL, true, elements);
-#else
-				R_LOG_ERROR ("Cannot resolve type '%s'", var3);
-#endif
 			}
 			free (type);
+		} else {
+			complete = false;
 		}
 		free (p);
+		if (!complete) {
+			break;
+		}
 	}
 	free (fields);
+	if (!complete) {
+		r_strbuf_free (fmt_sb);
+		r_strbuf_free (vars_sb);
+		return NULL;
+	}
 	r_strbuf_append (fmt_sb, " ");
 	char *vars_s = r_strbuf_drain (vars_sb);
 	r_strbuf_append (fmt_sb, vars_s);
@@ -700,7 +985,9 @@ static char *fmt_struct_union(Sdb *TDB, char *var, bool is_typedef) {
 	return r_strbuf_drain (fmt_sb);
 }
 
-R_API char *r_type_format(Sdb *TDB, const char *t) {
+static char *type_format(Sdb *TDB, const char *t, int depth);
+
+static char *type_format_base(Sdb *TDB, const char *t, int depth) {
 	const char *kind = sdb_const_get (TDB, t, NULL);
 	if (!kind) {
 		return NULL;
@@ -736,8 +1023,59 @@ R_API char *r_type_format(Sdb *TDB, const char *t) {
 			}
 			return NULL;
 		}
+		// a typedef of a scalar formats as its target: typedef.size_t=uint64_t is a q
+		char *target = r_type_resolve_typedef (TDB, t);
+		char *fmt = target? type_format (TDB, target, depth + 1): NULL;
+		free (target);
+		return fmt;
 	}
 	return NULL;
+}
+
+static char *type_format(Sdb *TDB, const char *t, int depth) {
+	if (depth >= TYPE_CHAIN_MAX) {
+		return NULL;
+	}
+	char *base = strdup (type_skip_qualifiers (t));
+	if (!base) {
+		return NULL;
+	}
+	type_trim_qualifiers (base);
+	ut64 elements;
+	if (!type_array_parse (base, &elements)) {
+		free (base);
+		return NULL;
+	}
+	type_trim_qualifiers (base);
+	const char *name = NULL;
+	const char *bare = type_aggregate_prefixed (base, &name)? name: base;
+	char *fmt = type_format_base (TDB, bare, depth);
+	if (!fmt && type_format_is_pointer (bare)) {
+		fmt = strdup ("p");
+	}
+	if (fmt && elements > 1) {
+		const char *body = fmt;
+		if (isdigit ((ut8)*fmt) && *fmt != '0') {
+			char *end;
+			ut64 count = strtoull (fmt, &end, 10);
+			if (r_mul_overflow (elements, count, &elements)) {
+				free (fmt);
+				free (base);
+				return NULL;
+			}
+			body = end;
+		}
+		char *array_fmt = r_str_newf (*body == '0'? "[%" PFMT64u "]? (pf %s)": "%" PFMT64u "%s", elements, body);
+		free (fmt);
+		fmt = array_fmt;
+	}
+	free (base);
+	return fmt;
+}
+
+R_API char *r_type_format(Sdb *TDB, const char *t) {
+	R_RETURN_VAL_IF_FAIL (TDB && t, NULL);
+	return type_format (TDB, t, 0);
 }
 
 R_API void r_type_del(Sdb *TDB, const char *name) {
@@ -773,6 +1111,7 @@ R_API void r_type_del(Sdb *TDB, const char *name) {
 			free (p);
 		}
 		sdb_unset (TDB, elements_key, 0);
+		sdb_unsetf (TDB, 0, "type.%s.size", name);
 		sdb_unset (TDB, name, 0);
 		free (elements_key);
 	} else if (!strcmp (kind, "func")) {
@@ -809,10 +1148,11 @@ R_API void r_type_del(Sdb *TDB, const char *name) {
 	}
 }
 
-// Strip leading __ prefix for type database lookup
-// This allows __strcpy_chk to match strcpy_chk in the database
-static inline const char *trim_lodashes(const char *name) {
-	while (r_str_startswith (name, "__")) {
+// Strip leading __ prefix for type database lookup when the exact name
+// is not registered. This allows __strcpy_chk to match strcpy_chk
+static inline const char *trim_lodashes(Sdb *TDB, const char *name) {
+	while (r_str_startswith (name, "__") && !sdb_const_get (TDB, name, 0)
+		&& !sdb_const_getf (TDB, NULL, "func.%s.ret", name)) {
 		name += 2;
 	}
 	return name;
@@ -820,28 +1160,100 @@ static inline const char *trim_lodashes(const char *name) {
 
 // Function prototypes api
 R_API int r_type_func_exist(Sdb *TDB, const char *func_name) {
-	const char *fcn = sdb_const_get (TDB, trim_lodashes (func_name), 0);
+	const char *fcn = sdb_const_get (TDB, trim_lodashes (TDB, func_name), 0);
 	return fcn && !strcmp (fcn, "func");
 }
 
-R_API const char *r_type_func_ret(Sdb *TDB, const char *func_name) {
-	return sdb_const_getf (TDB, NULL, "func.%s.ret", trim_lodashes (func_name));
+R_API bool r_type_func_prototype_exist(Sdb *TDB, const char *func_name) {
+	R_RETURN_VAL_IF_FAIL (TDB && func_name, false);
+	const char *name = trim_lodashes (TDB, func_name);
+	const char *kind = sdb_const_get (TDB, name, 0);
+	// Argument recovery also writes func.*.args; only declarations have a kind or return type.
+	// struct stat overwrites stat=func, but the prototype under func.stat.* is still there
+	return (kind && !strcmp (kind, "func")) || sdb_const_getf (TDB, NULL, "func.%s.ret", name);
 }
 
-R_API int r_type_func_args_count(Sdb *TDB, const char *R_NONNULL func_name) {
-	return sdb_num_getf (TDB, NULL, "func.%s.args", trim_lodashes (func_name));
+R_API const char *r_type_func_ret(Sdb *TDB, const char *func_name) {
+	return sdb_const_getf (TDB, NULL, "func.%s.ret", trim_lodashes (TDB, func_name));
+}
+
+R_API bool r_type_func_args_count(Sdb *TDB, const char *name, int *argc) {
+	R_RETURN_VAL_IF_FAIL (TDB && name && argc, false);
+	while (true) {
+		const char *kind = sdb_const_get (TDB, name, 0);
+		// Recovered arguments alone do not declare a prototype; a struct may overwrite its kind.
+		if ((kind && !strcmp (kind, "func")) || sdb_const_getf (TDB, NULL, "func.%s.ret", name)) {
+			break;
+		}
+		if (kind || !r_str_startswith (name, "__")) {
+			return false;
+		}
+		name += 2;
+	}
+	const char *value = sdb_const_getf (TDB, NULL, "func.%s.args", name);
+	if (!value || !isdigit ((ut8)*value)) {
+		return false;
+	}
+	char *end;
+	ut64 count = strtoull (value, &end, 0);
+	if (*end || count > ST32_MAX) {
+		return false;
+	}
+	*argc = (int)count;
+	return true;
+}
+
+// Commas inside brackets or parentheses belong to the parameter's declarator
+static const char *func_arg_separator(const char *row) {
+	const char *separator = NULL;
+	int depth = 0;
+	const char *p;
+	for (p = row; *p; p++) {
+		if (*p == '[' || *p == '(') {
+			depth++;
+		} else if ((*p == ']' || *p == ')') && depth > 0) {
+			depth--;
+		} else if (*p == ',' && !depth) {
+			separator = p;
+		} else if (depth && (*p == '\'' || *p == '"')) {
+			const char quote = *p++;
+			while (*p && *p != quote) {
+				p += (*p == '\\' && p[1])? 2: 1;
+			}
+			if (!*p) {
+				break;
+			}
+		}
+	}
+	return (separator && !depth)? separator: strrchr (row, ',');
+}
+
+// __foo's recovered rows are not foo's: trim only to a declared prototype
+static const char *func_arg_row(Sdb *TDB, const char *func_name, int i) {
+	const bool trim = r_str_startswith (func_name, "__") && r_type_func_prototype_exist (TDB, func_name);
+	return sdb_const_getf (TDB, NULL, "func.%s.arg.%d", trim? trim_lodashes (TDB, func_name): func_name, i);
+}
+
+// *name points into the returned copy, so freeing the type frees both
+R_API R_OWNED char *r_type_func_arg_split(const char *R_NONNULL row, const char **name) {
+	if (name) {
+		*name = NULL;
+	}
+	R_RETURN_VAL_IF_FAIL (row, NULL);
+	char *type = strdup (row);
+	char *comma = type? (char *)func_arg_separator (type): NULL;
+	if (comma) {
+		*comma = 0;
+		if (name) {
+			*name = comma + 1;
+		}
+	}
+	return type;
 }
 
 R_API R_OWNED char *r_type_func_args_type(Sdb *TDB, const char *R_NONNULL func_name, int i) {
-	const char *value = sdb_const_getf (TDB, NULL, "func.%s.arg.%d", trim_lodashes (func_name), i);
-	char *ret = value? strdup (value): NULL;
-	if (ret) {
-		char *comma = strchr (ret, ',');
-		if (comma) {
-			*comma = 0;
-		}
-	}
-	return ret;
+	const char *value = func_arg_row (TDB, func_name, i);
+	return value? r_type_func_arg_split (value, NULL): NULL;
 }
 
 static const char *const argnames[10] = {
@@ -850,14 +1262,28 @@ static const char *const argnames[10] = {
 };
 
 R_API const char *r_type_func_args_name(Sdb *TDB, const char *R_NONNULL func_name, int i) {
-	const char *row = sdb_const_getf (TDB, NULL, "func.%s.arg.%d", trim_lodashes (func_name), i);
+	const char *row = func_arg_row (TDB, func_name, i);
 	if (row) {
-		const char *ret = strchr (row, ',');
+		const char *ret = func_arg_separator (row);
 		if (ret) {
 			return ret + 1;
 		}
 	}
 	return (i >= 0 && i < 10)? argnames[i]: "arg";
+}
+
+R_API bool r_type_func_is_variadic(Sdb *TDB, const char *R_NONNULL func_name, int argc) {
+	R_RETURN_VAL_IF_FAIL (TDB && func_name, false);
+	if (argc < 1) {
+		return false;
+	}
+	const char *row = func_arg_row (TDB, func_name, argc - 1);
+	if (!row) {
+		return false;
+	}
+	const char *comma = func_arg_separator (row);
+	// Current declarations store "..." in the name; older ones used the type.
+	return comma? !strcmp (comma + 1, "...") || (comma - row == 3 && !strncmp (row, "...", 3)): !strcmp (row, "...");
 }
 
 #define MIN_MATCH_LEN 4
@@ -967,10 +1393,10 @@ R_API R_OWNED char *r_type_func_guess(Sdb *TDB, const char *R_NONNULL func_name)
 	}
 
 	char *str_copy = strdup (str);
-	clean_function_name (str_copy);
 
 	// If we stripped dll_ prefix, try matching the cleaned name directly
 	if (dll_stripped) {
+		clean_function_name (str_copy);
 		result = type_func_try_guess (TDB, str_copy);
 	}
 	if (!result && *str_copy == '_') {
@@ -986,18 +1412,24 @@ R_API R_OWNED char *r_type_func_guess(Sdb *TDB, const char *R_NONNULL func_name)
 	return result;
 }
 
-R_API char *r_type_func_name(Sdb *types, const char *fname) {
-	const char *str = fname;
-	const char *name = fname;
-	if (r_type_func_exist (types, fname)) {
-		return strdup (fname);
+// walks name, then the last dotted component, then the fuzzy guesser; `key` returns the db key matched
+static char *type_func_lookup(Sdb *types, const char *fname, bool key) {
+	R_RETURN_VAL_IF_FAIL (types && fname, NULL);
+	if (r_type_func_prototype_exist (types, fname)) {
+		return strdup (key? trim_lodashes (types, fname): fname);
 	}
-	while ( (str = strchr (str, '.'))) {
-		str++;
-		name = str;
-	}
-	if (r_type_func_exist (types, name)) {
-		return strdup (name);
+	const char *dot = strrchr (fname, '.');
+	if (dot && r_type_func_prototype_exist (types, dot + 1)) {
+		return strdup (key? trim_lodashes (types, dot + 1): dot + 1);
 	}
 	return r_type_func_guess (types, fname);
+}
+
+R_API char *r_type_func_name(Sdb *types, const char *fname) {
+	return type_func_lookup (types, fname, false);
+}
+
+// same walk as r_type_func_name, but hands back the db key the match went through
+R_API char *r_type_func_key(Sdb *types, const char *fname) {
+	return type_func_lookup (types, fname, true);
 }

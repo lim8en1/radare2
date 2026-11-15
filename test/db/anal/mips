@@ -1,12 +1,18 @@
+# merged: gp-based ref
 NAME=mips hello ref anal
 FILE=bins/elf/analysis/mips-hello
 CMDS=<<EOF
 s sym.main
 aac
 afl~?
+?e --
+aae @entry0
+axt str.Hello_World
 EOF
 EXPECT=<<EOF
 1
+--
+(nofunc); str.Hello_World 0x805c4 [DATA:r--] addiu a0, v0, str.Hello_World
 EOF
 RUN
 
@@ -94,17 +100,6 @@ sym._dl_calloc (int32_t arg1, int32_t arg2);
 EOF
 RUN
 
-NAME=gp-based ref
-FILE=bins/elf/analysis/mips-hello
-CMDS=<<EOF
-aae @entry0
-axt str.Hello_World
-EOF
-EXPECT=<<EOF
-(nofunc); str.Hello_World 0x805c4 [DATA:r--] addiu a0, v0, str.Hello_World
-EOF
-RUN
-
 NAME=mips gp jmptbl uses gp base
 FILE=malloc://0x2000
 ARGS=-m 0x10000000
@@ -189,6 +184,7 @@ EOF
 RUN
 
 NAME=mips pseudo sw + 0
+REQUIRE=cs5
 FILE=malloc://32
 ARGS=-a mips -m 0x80100000
 CMDS=<<EOF
@@ -200,6 +196,23 @@ pd 1
 EOF
 EXPECT=<<EOF
             0x80100000      0000beaf       sw fp, (sp)
+            0x80100000      0000beaf       [sp + 0] = fp
+EOF
+RUN
+
+NAME=mips pseudo sw + 0 (cs6)
+REQUIRE=cs6
+FILE=malloc://32
+ARGS=-a mips -m 0x80100000
+CMDS=<<EOF
+e io.va=true
+wx 0000beaf
+pd 1
+e asm.pseudo=true
+pd 1
+EOF
+EXPECT=<<EOF
+            0x80100000      0000beaf       sw fp, 0(sp)
             0x80100000      0000beaf       [sp + 0] = fp
 EOF
 RUN
@@ -241,6 +254,20 @@ aoe 1~?pc,4,+,pc,:=
 EOF
 EXPECT=<<EOF
 1
+EOF
+RUN
+
+NAME=mips64 dneg dnegu esil
+FILE=malloc://16
+CMDS=<<EOF
+e asm.arch=mips
+e asm.bits=64
+wx 2e1003002f100300
+aoe 2
+EOF
+EXPECT=<<EOF
+0x00000000 v1,zero,-,v0,=
+0x00000004 v1,zero,-,v0,=
 EOF
 RUN
 
@@ -530,6 +557,7 @@ EOF
 RUN
 
 NAME=mips branch delay function detection #1.
+REQUIRE=cs5
 FILE=malloc://160
 ARGS=-m 0x8060b4f8
 CMDS=<<EOF
@@ -553,7 +581,7 @@ EXPECT=<<EOF
 0x8060b4f8      00000000   nop
 0x8060b4fc      00000000   nop
 (fcn) fcn.8060b500 80
-// void fcn.8060b500 (int32_t arg2, int32_t arg1);
+// void fcn.8060b500 (int32_t arg1, int32_t arg2);
 `- args(a0, a1)
 0x8060b500      002e0500   sll a1, a1, 0x18
 0x8060b504      032e0500   sra a1, a1, 0x18
@@ -576,7 +604,7 @@ EXPECT=<<EOF
 0x8060b548      0800e003   jr ra
 0x8060b54c      00000000   nop
 (fcn) fcn.8060b550 36
-// void fcn.8060b550 (int32_t arg2, int32_t arg1);
+// void fcn.8060b550 (int32_t arg1, int32_t arg2);
 `- args(a0, a1)
 0x8060b550      0000a290   lbu v0, (a1)
 0x8060b554      05004010   beqz v0, 0x8060b56c
@@ -589,7 +617,79 @@ EXPECT=<<EOF
 0x8060b570      000080a0   sb zero, (a0)
 0x8060b574      00000000   nop
 (fcn) fcn.8060b578 20
-// void fcn.8060b578 (int32_t arg2, int32_t arg1);
+// void fcn.8060b578 (int32_t arg1, int32_t arg2);
+`- args(a0, a1)
+0x8060b578      e0ffbd27   addiu sp, sp, -0x20
+0x8060b57c      542d180c   jal fcn.8060b550
+0x8060b580      00000000   nop
+0x8060b584      0800e003   jr ra
+0x8060b588      2000bd27   addiu sp, sp, 0x20
+0x8060b58c      00000000   nop
+EOF
+RUN
+
+NAME=mips branch delay function detection #1. (cs6)
+REQUIRE=cs6
+FILE=malloc://160
+ARGS=-m 0x8060b4f8
+CMDS=<<EOF
+e io.va=true
+e asm.cmt.calls=false
+e asm.bits=32
+e asm.arch=mips
+e asm.comments=0
+e anal.hasnext=1
+e anal.nopskip=1
+e asm.nbytes=4
+e asm.lines.bb=false
+e asm.lines.jmp=false
+e asm.lines.fcn=false
+s 0x8060b4f8
+wx 0000000000000000002e0500032e05000f00801021100000492d1808000082900800e003211080000000829007004010000000000016020003160200f8ff451000000000482d180801008424211000000800e003000000000000a290050040100100a524000082a00000a290552d1808010084240800e003000080a000000000e0ffbd27542d180c000000000800e0032000bd270000000000000000
+aa 2> /dev/null
+pd 38
+EOF
+EXPECT=<<EOF
+0x8060b4f8      00000000   nop
+0x8060b4fc      00000000   nop
+(fcn) fcn.8060b500 80
+// void fcn.8060b500 (int32_t arg1, int32_t arg2);
+`- args(a0, a1)
+0x8060b500      002e0500   sll a1, a1, 0x18
+0x8060b504      032e0500   sra a1, a1, 0x18
+0x8060b508      0f008010   beqz a0, 0x8060b548
+0x8060b50c      21100000   move v0, zero
+0x8060b510      492d1808   j 0x8060b524
+0x8060b514      00008290   lbu v0, 0(a0)
+0x8060b518      0800e003   jr ra
+0x8060b51c      21108000   move v0, a0
+0x8060b520      00008290   lbu v0, 0(a0)
+0x8060b524      07004010   beqz v0, 0x8060b544
+0x8060b528      00000000   nop
+0x8060b52c      00160200   sll v0, v0, 0x18
+0x8060b530      03160200   sra v0, v0, 0x18
+0x8060b534      f8ff4510   beq v0, a1, 0x8060b518
+0x8060b538      00000000   nop
+0x8060b53c      482d1808   j 0x8060b520
+0x8060b540      01008424   addiu a0, a0, 1
+0x8060b544      21100000   move v0, zero
+0x8060b548      0800e003   jr ra
+0x8060b54c      00000000   nop
+(fcn) fcn.8060b550 36
+// void fcn.8060b550 (int32_t arg1, int32_t arg2);
+`- args(a0, a1)
+0x8060b550      0000a290   lbu v0, 0(a1)
+0x8060b554      05004010   beqz v0, 0x8060b56c
+0x8060b558      0100a524   addiu a1, a1, 1
+0x8060b55c      000082a0   sb v0, 0(a0)
+0x8060b560      0000a290   lbu v0, 0(a1)
+0x8060b564      552d1808   j 0x8060b554
+0x8060b568      01008424   addiu a0, a0, 1
+0x8060b56c      0800e003   jr ra
+0x8060b570      000080a0   sb zero, 0(a0)
+0x8060b574      00000000   nop
+(fcn) fcn.8060b578 20
+// void fcn.8060b578 (int32_t arg1, int32_t arg2);
 `- args(a0, a1)
 0x8060b578      e0ffbd27   addiu sp, sp, -0x20
 0x8060b57c      542d180c   jal fcn.8060b550
@@ -665,6 +765,7 @@ EOF
 RUN
 
 NAME=capstone: mips branch delay function detection #1.
+REQUIRE=cs5
 FILE=malloc://160
 ARGS=-m 0x8060b4f8
 CMDS=<<EOF
@@ -689,7 +790,7 @@ EXPECT=<<EOF
 0x8060b4f8      00000000   nop
 0x8060b4fc      00000000   nop
 (fcn) fcn.8060b500 80
-// void fcn.8060b500 (int32_t arg2, int32_t arg1);
+// void fcn.8060b500 (int32_t arg1, int32_t arg2);
 `- args(a0, a1)
 0x8060b500      002e0500   sll a1, a1, 0x18
 0x8060b504      032e0500   sra a1, a1, 0x18
@@ -712,7 +813,7 @@ EXPECT=<<EOF
 0x8060b548      0800e003   jr ra
 0x8060b54c      00000000   nop
 (fcn) fcn.8060b550 36
-// void fcn.8060b550 (int32_t arg2, int32_t arg1);
+// void fcn.8060b550 (int32_t arg1, int32_t arg2);
 `- args(a0, a1)
 0x8060b550      0000a290   lbu v0, (a1)
 0x8060b554      05004010   beqz v0, 0x8060b56c
@@ -725,7 +826,80 @@ EXPECT=<<EOF
 0x8060b570      000080a0   sb zero, (a0)
 0x8060b574      00000000   nop
 (fcn) fcn.8060b578 20
-// void fcn.8060b578 (int32_t arg2, int32_t arg1);
+// void fcn.8060b578 (int32_t arg1, int32_t arg2);
+`- args(a0, a1)
+0x8060b578      e0ffbd27   addiu sp, sp, -0x20
+0x8060b57c      542d180c   jal fcn.8060b550
+0x8060b580      00000000   nop
+0x8060b584      0800e003   jr ra
+0x8060b588      2000bd27   addiu sp, sp, 0x20
+0x8060b58c      00000000   nop
+EOF
+RUN
+
+NAME=capstone: mips branch delay function detection #1. (cs6)
+REQUIRE=cs6
+FILE=malloc://160
+ARGS=-m 0x8060b4f8
+CMDS=<<EOF
+e io.va=true
+e asm.cmt.calls=false
+e anal.in=io.maps
+e asm.bits=32
+e asm.arch=mips
+e asm.comments=0
+e anal.hasnext=1
+e anal.nopskip=1
+e asm.nbytes=4
+e asm.lines.bb=false
+e asm.lines.jmp=false
+e asm.lines.fcn=false
+s 0x8060b4f8
+wx 0000000000000000002e0500032e05000f00801021100000492d1808000082900800e003211080000000829007004010000000000016020003160200f8ff451000000000482d180801008424211000000800e003000000000000a290050040100100a524000082a00000a290552d1808010084240800e003000080a000000000e0ffbd27542d180c000000000800e0032000bd270000000000000000
+aa 2> /dev/null
+pd 38
+EOF
+EXPECT=<<EOF
+0x8060b4f8      00000000   nop
+0x8060b4fc      00000000   nop
+(fcn) fcn.8060b500 80
+// void fcn.8060b500 (int32_t arg1, int32_t arg2);
+`- args(a0, a1)
+0x8060b500      002e0500   sll a1, a1, 0x18
+0x8060b504      032e0500   sra a1, a1, 0x18
+0x8060b508      0f008010   beqz a0, 0x8060b548
+0x8060b50c      21100000   move v0, zero
+0x8060b510      492d1808   j 0x8060b524
+0x8060b514      00008290   lbu v0, 0(a0)
+0x8060b518      0800e003   jr ra
+0x8060b51c      21108000   move v0, a0
+0x8060b520      00008290   lbu v0, 0(a0)
+0x8060b524      07004010   beqz v0, 0x8060b544
+0x8060b528      00000000   nop
+0x8060b52c      00160200   sll v0, v0, 0x18
+0x8060b530      03160200   sra v0, v0, 0x18
+0x8060b534      f8ff4510   beq v0, a1, 0x8060b518
+0x8060b538      00000000   nop
+0x8060b53c      482d1808   j 0x8060b520
+0x8060b540      01008424   addiu a0, a0, 1
+0x8060b544      21100000   move v0, zero
+0x8060b548      0800e003   jr ra
+0x8060b54c      00000000   nop
+(fcn) fcn.8060b550 36
+// void fcn.8060b550 (int32_t arg1, int32_t arg2);
+`- args(a0, a1)
+0x8060b550      0000a290   lbu v0, 0(a1)
+0x8060b554      05004010   beqz v0, 0x8060b56c
+0x8060b558      0100a524   addiu a1, a1, 1
+0x8060b55c      000082a0   sb v0, 0(a0)
+0x8060b560      0000a290   lbu v0, 0(a1)
+0x8060b564      552d1808   j 0x8060b554
+0x8060b568      01008424   addiu a0, a0, 1
+0x8060b56c      0800e003   jr ra
+0x8060b570      000080a0   sb zero, 0(a0)
+0x8060b574      00000000   nop
+(fcn) fcn.8060b578 20
+// void fcn.8060b578 (int32_t arg1, int32_t arg2);
 `- args(a0, a1)
 0x8060b578      e0ffbd27   addiu sp, sp, -0x20
 0x8060b57c      542d180c   jal fcn.8060b550
@@ -737,6 +911,7 @@ EOF
 RUN
 
 NAME=capstone: mips branch delay function detection #2.
+REQUIRE=cs5
 FILE=malloc://160
 ARGS=-m 0x8060b4f8
 CMDS=<<EOF
@@ -761,7 +936,7 @@ EXPECT=<<EOF
   0x8060b4f8      00000000   nop
   0x8060b4fc      00000000   nop
 / (fcn) fcn.8060b500 80
-// void fcn.8060b500 (int32_t arg2, int32_t arg1);
+// void fcn.8060b500 (int32_t arg1, int32_t arg2);
 | `- args(a0, a1)
 | 0x8060b500      002e0500   sll a1, a1, 0x18
 | 0x8060b504      032e0500   sra a1, a1, 0x18
@@ -784,7 +959,7 @@ EXPECT=<<EOF
 | 0x8060b548      0800e003   jr ra
 \ 0x8060b54c      00000000   nop
 / (fcn) fcn.8060b550 36
-// void fcn.8060b550 (int32_t arg2, int32_t arg1);
+// void fcn.8060b550 (int32_t arg1, int32_t arg2);
 | `- args(a0, a1)
 | 0x8060b550      0000a290   lbu v0, (a1)
 | 0x8060b554      05004010   beqz v0, 0x8060b56c
@@ -797,7 +972,80 @@ EXPECT=<<EOF
 \ 0x8060b570      000080a0   sb zero, (a0)
   0x8060b574      00000000   nop
 / (fcn) fcn.8060b578 20
-// void fcn.8060b578 (int32_t arg2, int32_t arg1);
+// void fcn.8060b578 (int32_t arg1, int32_t arg2);
+| `- args(a0, a1)
+| 0x8060b578      e0ffbd27   addiu sp, sp, -0x20
+| 0x8060b57c      542d180c   jal fcn.8060b550
+| 0x8060b580      00000000   nop
+| 0x8060b584      0800e003   jr ra
+\ 0x8060b588      2000bd27   addiu sp, sp, 0x20
+  0x8060b58c      00000000   nop
+EOF
+RUN
+
+NAME=capstone: mips branch delay function detection #2. (cs6)
+REQUIRE=cs6
+FILE=malloc://160
+ARGS=-m 0x8060b4f8
+CMDS=<<EOF
+e io.va=true
+e asm.cmt.calls=false
+e asm.bits=32
+e anal.in=io.maps
+e asm.arch=mips
+e asm.comments=0
+e anal.hasnext=1
+e anal.nopskip=1
+e asm.nbytes=4
+e asm.lines.bb=false
+e asm.lines.jmp=false
+e asm.lines.fcn=true
+s 0x8060b4f8
+wx 0000000000000000002e0500032e05000f00801021100000492d1808000082900800e003211080000000829007004010000000000016020003160200f8ff451000000000482d180801008424211000000800e003000000000000a290050040100100a524000082a00000a290552d1808010084240800e003000080a000000000e0ffbd27542d180c000000000800e0032000bd270000000000000000
+aa 2> /dev/null
+pd 38
+EOF
+EXPECT=<<EOF
+  0x8060b4f8      00000000   nop
+  0x8060b4fc      00000000   nop
+/ (fcn) fcn.8060b500 80
+// void fcn.8060b500 (int32_t arg1, int32_t arg2);
+| `- args(a0, a1)
+| 0x8060b500      002e0500   sll a1, a1, 0x18
+| 0x8060b504      032e0500   sra a1, a1, 0x18
+| 0x8060b508      0f008010   beqz a0, 0x8060b548
+| 0x8060b50c      21100000   move v0, zero
+| 0x8060b510      492d1808   j 0x8060b524
+| 0x8060b514      00008290   lbu v0, 0(a0)
+| 0x8060b518      0800e003   jr ra
+| 0x8060b51c      21108000   move v0, a0
+| 0x8060b520      00008290   lbu v0, 0(a0)
+| 0x8060b524      07004010   beqz v0, 0x8060b544
+| 0x8060b528      00000000   nop
+| 0x8060b52c      00160200   sll v0, v0, 0x18
+| 0x8060b530      03160200   sra v0, v0, 0x18
+| 0x8060b534      f8ff4510   beq v0, a1, 0x8060b518
+| 0x8060b538      00000000   nop
+| 0x8060b53c      482d1808   j 0x8060b520
+| 0x8060b540      01008424   addiu a0, a0, 1
+| 0x8060b544      21100000   move v0, zero
+| 0x8060b548      0800e003   jr ra
+\ 0x8060b54c      00000000   nop
+/ (fcn) fcn.8060b550 36
+// void fcn.8060b550 (int32_t arg1, int32_t arg2);
+| `- args(a0, a1)
+| 0x8060b550      0000a290   lbu v0, 0(a1)
+| 0x8060b554      05004010   beqz v0, 0x8060b56c
+| 0x8060b558      0100a524   addiu a1, a1, 1
+| 0x8060b55c      000082a0   sb v0, 0(a0)
+| 0x8060b560      0000a290   lbu v0, 0(a1)
+| 0x8060b564      552d1808   j 0x8060b554
+| 0x8060b568      01008424   addiu a0, a0, 1
+| 0x8060b56c      0800e003   jr ra
+\ 0x8060b570      000080a0   sb zero, 0(a0)
+  0x8060b574      00000000   nop
+/ (fcn) fcn.8060b578 20
+// void fcn.8060b578 (int32_t arg1, int32_t arg2);
 | `- args(a0, a1)
 | 0x8060b578      e0ffbd27   addiu sp, sp, -0x20
 | 0x8060b57c      542d180c   jal fcn.8060b550
@@ -809,6 +1057,7 @@ EOF
 RUN
 
 NAME=mips big endian strings, calls, etc. analysis
+REQUIRE=cs5
 FILE=bins/elf/analysis/mipsbe-ip
 CMDS=<<EOF
 s 0x00402088
@@ -828,14 +1077,43 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=mips big endian strings, calls, etc. analysis (cs6)
+REQUIRE=cs6
+FILE=bins/elf/analysis/mipsbe-ip
+CMDS=<<EOF
+s 0x00402088
+pd 10
+EOF
+EXPECT=<<EOF
+            0x00402088      8f84814c       lw a0, -main(gp)            ; [reloc.main:4]=0x402558 sym.main
+            0x0040208c      8fa50000       lw a1, 0(sp)
+            0x00402090      27a60004       addiu a2, sp, 4
+            0x00402094      2401fff8       addiu at, zero, -8
+            0x00402098      03a1e824       and sp, sp, at
+            0x0040209c      27bdffe0       addiu sp, sp, -0x20
+            0x004020a0      8f878230       lw a3, -sym._init(gp)       ; [reloc._init:4]=0x401ff4 sym._init
+            0x004020a4      8f888114       lw t0, -sym._fini(gp)       ; [reloc._fini:4]=0x41eca0 sym._fini
+            0x004020a8      afa80010       sw t0, 0x10(sp)
+            0x004020ac      afa20014       sw v0, 0x14(sp)
+EOF
+RUN
+
+# merged: aav without vinfun
 NAME=aac on mips be
 FILE=bins/elf/analysis/mipsbe-busybox
 CMDS=<<EOF
 aac
 afl~?
+?e --
+af @ 0x0040dea4
+e anal.vinfun=false
+aav
+pd 1 @ 0x0040decc~?andi
 EOF
 EXPECT=<<EOF
-1274
+1273
+--
+1
 EOF
 RUN
 
@@ -847,20 +1125,7 @@ aac
 afl~?
 EOF
 EXPECT=<<EOF
-10
-EOF
-RUN
-
-NAME=aav without vinfun
-FILE=bins/elf/analysis/mipsbe-busybox
-CMDS=<<EOF
-af @ 0x0040dea4
-e anal.vinfun=false
-aav
-pd 1 @ 0x0040decc~?andi
-EOF
-EXPECT=<<EOF
-1
+7
 EOF
 RUN
 
@@ -1249,5 +1514,417 @@ a:callargs-q 0x18
 EOF
 EXPECT=<<EOF
 int five("AA", "BB", "CC", "DD", "EE")
+EOF
+RUN
+
+# Instruction sequences from libminiupnpd.so in issue #8245; gp is above the map.
+NAME=mips BE gp-relative string xrefs in call delay slots
+FILE=malloc://0x18c68
+ARGS=-a mips -b 32 -e cfg.bigendian=true -e anal.gp=0x20a40
+CMDS=<<EOF
+wx 8f858028240400038f9980c40320f80924a575d0 @ 0x22e8
+wx 8f8580288f9980c40320f80924a57618 @ 0x2350
+wx 8f858028240400038f9980c40320f80924a57604 @ 0x23d4
+wx 00007430 @ 0x18b04
+wx 03e0000800000000 @ 0x7430
+wz Failed to open socket for receiving SSDP. EXITING @ 0x75d0
+wz socket(http): %m @ 0x7604
+wz setsockopt(http, SO_REUSEADDR): %m @ 0x7618
+aae 20 @ 0x22e8
+aae 16 @ 0x2350
+aae 20 @ 0x23d4
+axtq 0x75d0
+axtq 0x7604
+axtq 0x7618
+ax-*
+wx 00010000 @ 0x18a68
+wz relocated string @ 0x175d0
+aae 20 @ 0x22e8
+axtq 0x75d0~?
+axtq 0x175d0
+EOF
+EXPECT=<<EOF
+0x22f8
+0x23e4
+0x235c
+0
+0x22f8
+EOF
+RUN
+
+# Instruction sequence from goahead in issue #8245.
+NAME=mips LE gp-relative string xref with a nonzero GOT base
+FILE=malloc://0x94000
+ARGS=-a mips -b 32 -m 0x400000 -e anal.gp=0x49a520
+CMDS=<<EOF
+wx 2480868fe483998f987ac624 @ 0x404c34
+wx 00004400 @ 0x492544
+wz Cant read %s @ 0x447a98
+aae 12 @ 0x404c34
+axtq 0x447a98
+EOF
+EXPECT=<<EOF
+0x404c3c
+EOF
+RUN
+
+NAME=mips stack adjustments come only from sp-to-sp add immediates
+FILE=-
+ARGS=-a mips -b 32 -e asm.bytes=false -e asm.stackptr=true
+CMDS=<<EOF
+wx e0ffbd2700c0dd2721e8a803e0ffbd27e0ffa4270800e003
+pd 6
+e asm.cpu=micro
+wx f14fb04f504c114cae4f000c
+pd 6
+EOF
+EXPECT=<<EOF
+            0x00000000     0      addiu sp, sp, -0x20
+            0x00000004    32+     addiu sp, fp, -0x4000
+            0x00000008    32      addu sp, sp, t0
+            0x0000000c    32      addiu sp, sp, -0x20
+            0x00000010    64+     addiu a0, sp, -0x20
+            0x00000014    64      jr ra
+            0x00000000     0      addiusp -0x20
+            0x00000002    32+     addius5 sp, -8
+            0x00000004    40+     addius5 v0, -8
+            0x00000006    40      addiusp 0x20
+            0x00000008     8-     addius5 sp, 7
+            0x0000000a     1-     nop
+EOF
+RUN
+
+# Only a capstone v6 build tells IS_SP from == MIPS_REG_SP (it emits SP_64).
+NAME=mips 64-bit daddiu and daddi on sp adjust the stack
+FILE=-
+ARGS=-a mips -b 64 -e asm.bytes=false -e asm.stackptr=true
+CMDS=<<EOF
+wx e0ffbd67e0ffbd630800e003
+pd 3
+EOF
+EXPECT=<<EOF
+            0x00000000     0      daddiu sp, sp, -0x20
+            0x00000004    32+     daddi sp, sp, -0x20
+            0x00000008    64+     jr ra
+EOF
+RUN
+
+NAME=mips and marks a stack alignment only from sp and a mask register
+FILE=-
+ARGS=-a mips -b 32 -e asm.bytes=false -e asm.stackptr=true
+CMDS=<<EOF
+wx e0ffbd2724e8a10324e81d01f0ffbd3324e8a00324e8bd0324e8090124e81d002440a1030800e003
+pd 10
+wx 24e8bd030800e0030000000024e809010800e0030000000024e8a0030800e00300000000
+/gj and sp, sp, sp~{0.classes}
+/gj and sp, t0, t1~{0.classes}
+/gj and sp, sp, zero~{0.classes}
+EOF
+EXPECT=<<EOF
+            0x00000000     0      addiu sp, sp, -0x20
+            0x00000004    32=     and sp, sp, at
+            0x00000008    32=     and sp, t0, sp
+            0x0000000c    32      andi sp, sp, 0xfff0
+            0x00000010    32      and sp, sp, zero
+            0x00000014    32      and sp, sp, sp
+            0x00000018    32      and sp, t0, t1
+            0x0000001c    32      and sp, zero, sp
+            0x00000020    32      and t0, sp, at
+            0x00000024    32      jr ra
+["logic","nop"]
+["pivot","logic","nop"]
+["pivot","logic","nop"]
+EOF
+RUN
+
+NAME=mips.gnu 64-bit stack adjustments come only from sp-to-sp add immediates
+FILE=-
+ARGS=-a mips.gnu -b 64 -e asm.bytes=false -e asm.stackptr=true
+CMDS=<<EOF
+wx e0ffbd2700c0dd2700c0dd2300c0dd6700c0dd63e0ffbd23e0ffbd67e0ffbd630800e003
+pd 9
+EOF
+EXPECT=<<EOF
+            0x00000000     0      addiu sp, sp, -32
+            0x00000004    32+     addiu sp, s8, -16384
+            0x00000008    32      addi sp, s8, -16384
+            0x0000000c    32      daddiu sp, s8, -16384
+            0x00000010    32      daddi sp, s8, -16384
+            0x00000014    32      addi sp, sp, -32
+            0x00000018    64+     daddiu sp, sp, -32
+            0x0000001c    96+     daddi sp, sp, -32
+            0x00000020   128+     jr ra
+EOF
+RUN
+
+NAME=mips32 function analysis stops at invalid instructions (le)
+FILE=malloc://32
+ARGS=-a mips -b 32 -e cfg.bigendian=false
+CMDS=<<EOF
+wx 01000824295c8f3c020009240800e00300000000
+af
+afij~{0.size}
+EOF
+EXPECT=<<EOF
+8
+EOF
+RUN
+
+NAME=mips32 function analysis stops at invalid instructions (be)
+FILE=malloc://32
+ARGS=-a mips -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 240800013c8f5c292409000203e0000800000000
+af
+afij~{0.size}
+EOF
+EXPECT=<<EOF
+8
+EOF
+RUN
+
+NAME=mips64 function analysis stops at invalid instructions (le)
+FILE=malloc://32
+ARGS=-a mips -b 64 -e cfg.bigendian=false
+CMDS=<<EOF
+wx 01000824295c8f3c020009240800e00300000000
+af
+afij~{0.size}
+EOF
+EXPECT=<<EOF
+8
+EOF
+RUN
+
+NAME=mips64 function analysis stops at invalid instructions (be)
+FILE=malloc://32
+ARGS=-a mips -b 64 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 240800013c8f5c292409000203e0000800000000
+af
+afij~{0.size}
+EOF
+EXPECT=<<EOF
+8
+EOF
+RUN
+
+NAME=mips.gnu r5900 quadword instructions (le)
+FILE=malloc://32
+ARGS=-a mips.gnu -b 64 -e asm.cpu=r5900 -e cfg.bigendian=false
+CMDS=<<EOF
+wx 3000b37f2000b27f3000b37b2000b27b01000224
+pi 5
+EOF
+EXPECT=<<EOF
+sq s3, 48(sp)
+sq s2, 32(sp)
+lq s3, 48(sp)
+lq s2, 32(sp)
+li v0, 1
+EOF
+RUN
+
+NAME=mips.gnu r5900 quadword instructions (be)
+FILE=malloc://32
+ARGS=-a mips.gnu -b 64 -e asm.cpu=r5900 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 7fb300307fb200207bb300307bb2002024020001
+pi 5
+EOF
+EXPECT=<<EOF
+sq s3, 48(sp)
+sq s2, 32(sp)
+lq s3, 48(sp)
+lq s2, 32(sp)
+li v0, 1
+EOF
+RUN
+
+NAME=mips.gnu r5900 CPU selection does not leak into mips3
+FILE=malloc://32
+ARGS=-a mips.gnu -b 64 -e asm.cpu=mips3 -e cfg.bigendian=false
+CMDS=<<EOF
+wx 3000b37f
+e asm.cpu=mips3
+pi 1
+e asm.cpu=R5900
+pi 1
+e asm.cpu=mips3
+pi 1
+EOF
+EXPECT=<<EOF
+0x7fb30030
+sq s3, 48(sp)
+0x7fb30030
+EOF
+RUN
+
+NAME=mips j delay slot write hides forwarded arg
+FILE=malloc://512
+ARGS=-a mips -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 0800004000002025@0
+wx 2482000103e0000800000000@0x100
+af@0x100
+af@0
+afva@0x100
+afva@0
+?e WRAP
+afv@0
+EOF
+EXPECT=<<EOF
+WRAP
+EOF
+RUN
+
+NAME=mips j delay slot nop keeps forwarded arg
+FILE=malloc://512
+ARGS=-a mips -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 0800004000000000@0
+wx 2482000103e0000800000000@0x100
+af@0x100
+af@0
+afva@0x100
+afva@0
+?e WRAP
+afv@0
+EOF
+EXPECT=<<EOF
+WRAP
+arg int32_t arg1 @ a0
+EOF
+RUN
+
+NAME=mips jal delay slot write hides forwarded arg
+FILE=malloc://512
+ARGS=-a mips -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 0c0000400000202503e0000800000000@0
+wx 2482000103e0000800000000@0x100
+af@0x100
+af@0
+afva@0x100
+afva@0
+?e WRAP
+afv@0
+EOF
+EXPECT=<<EOF
+WRAP
+EOF
+RUN
+
+NAME=mips j delay slot arg move forwards only the source arg
+FILE=malloc://512
+ARGS=-a mips -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 0800004000802825@0
+wx 0085102103e0000800000000@0x100
+af@0x100
+af@0
+afva@0x100
+afva@0
+afv@0x100
+?e WRAP
+afv@0
+EOF
+EXPECT=<<EOF
+arg int32_t arg1 @ a0
+arg int32_t arg2 @ a1
+WRAP
+arg int32_t arg1 @ a0
+EOF
+RUN
+
+NAME=mips j uncounted delay slot write in a jump block hides forwarded arg
+FILE=malloc://512
+ARGS=-a mips -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 14a00002000000000800004000002025@0
+wx 2482000103e0000800000000@0x100
+af@0x100
+af@0
+afva@0x100
+afva@0
+?e WRAP
+afv@0
+EOF
+EXPECT=<<EOF
+WRAP
+EOF
+RUN
+
+NAME=mips j truncated delay slot keeps forwarded arg
+FILE=malloc://512
+ARGS=-a mips -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 14a00002000000000800004000002025@0
+wx 2482000103e0000800000000@0x100
+af@0x100
+afva@0x100
+af@0
+afu 0xe@0
+afb- 0xc@0
+afbj@0~{}~size
+afva@0
+?e WRAP
+afv@0
+EOF
+EXPECT=<<EOF
+    "size": 8,
+    "size": 6,
+WRAP
+arg int32_t arg1 @ a0
+EOF
+RUN
+
+NAME=mips j slot write after the block in the same map is not walked
+FILE=malloc://512
+ARGS=-a mips -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 14a00002000000000800004000002025@0
+wx 2482000103e0000800000000@0x100
+af@0x100
+afva@0x100
+af@0
+afu 0xc@0
+afbj@0~{}~size
+afva@0
+?e WRAP
+afv@0
+EOF
+EXPECT=<<EOF
+    "size": 8,
+    "size": 4,
+WRAP
+arg int32_t arg1 @ a0
+EOF
+RUN
+
+NAME=mips j slot write in a separate map after the block is not walked
+FILE=malloc://12
+ARGS=-a mips -b 32
+CMDS=<<EOF
+o malloc://4 0xc rwx
+o malloc://16 0x100 rwx
+e cfg.bigendian=true
+wx 14a000020000000008000040@0
+wx 00002025@0xc
+wx 2482000103e0000800000000@0x100
+af@0x100
+afva@0x100
+af@0
+afu 0xc@0
+afbj@0~{}~size
+afva@0
+?e WRAP
+afv@0
+EOF
+EXPECT=<<EOF
+    "size": 8,
+    "size": 4,
+WRAP
+arg int32_t arg1 @ a0
 EOF
 RUN

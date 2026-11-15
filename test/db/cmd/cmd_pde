@@ -80,11 +80,15 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: pdeqq arm
 NAME=pdeq arm
 FILE=bins/elf/analysis/hello-arm32
 CMDS=<<EOF
 e asm.bytes = false
 pdeq
+?e --
+e asm.bytes = false
+pdeqq
 EOF
 EXPECT=<<EOF
 0x000101c0   r15:
@@ -104,16 +108,7 @@ EXPECT=<<EOF
 0x00010194 ldr pc, [lr, 8]!
 0x00000000   cpsr:
 0x00000000 invalid
-EOF
-RUN
-
-NAME=pdeqq arm
-FILE=bins/elf/analysis/hello-arm32
-CMDS=<<EOF
-e asm.bytes = false
-pdeqq
-EOF
-EXPECT=<<EOF
+--
 push {r7, lr}
 add r7, sp, 0
 movw r0, 0x200
@@ -157,6 +152,7 @@ EOF
 RUN
 
 NAME=pde mips beql delay-slot layout
+REQUIRE=cs5
 FILE=malloc://12
 CMDS=<<EOF
 e asm.arch=mips
@@ -168,6 +164,24 @@ pde 3
 EOF
 EXPECT=<<EOF
 0x00000000      beql zero, zero, 8
+0x00000004      addiu sp, sp, -0x10
+0x00000008      nop
+EOF
+RUN
+
+NAME=pde mips beql delay-slot layout (cs6)
+REQUIRE=cs6
+FILE=malloc://12
+CMDS=<<EOF
+e asm.arch=mips
+e asm.bits=32
+e cfg.bigendian=true
+e asm.bytes=false
+wx 5000000127bdfff000000000
+pde 3
+EOF
+EXPECT=<<EOF
+0x00000000      beqzl zero, 8
 0x00000004      addiu sp, sp, -0x10
 0x00000008      nop
 EOF

@@ -3,6 +3,63 @@
 #include <r_anal_priv.h>
 #define DB anal->sdb_cc
 
+// Memoize repeated analysis lookups until the calling convention database changes.
+#define CC_SLOTS (R_ANAL_CC_MAXARG * 2)
+#define CC_ROLES 6
+
+typedef struct r_anal_cc_info_t {
+	const char *name;
+	int maxarg; // -1 until resolved
+	bool argc_dependent;
+	ut32 argloc_known; // one bit per CC_SLOTS entry
+	const char *argloc[CC_SLOTS];
+	const char *regset[2];
+	ut8 known;
+	int nroles;
+	char roles[CC_ROLES][8];
+	const char *roleloc[CC_ROLES];
+} RAnalCCInfo;
+
+static void cc_info_kv_free(HtPPKv *kv) {
+	free (kv->key);
+	free (kv->value);
+}
+
+R_IPI void r_anal_cc_cache_reset(RAnal *anal) {
+	RAnalPriv *priv = R_ANAL_PRIV (anal);
+	ht_pp_free (priv->cc_cache);
+	priv->cc_cache = NULL;
+	priv->cc_last = NULL;
+}
+
+static RAnalCCInfo *cc_info(RAnal *anal, const char *cc) {
+	RAnalPriv *priv = R_ANAL_PRIV (anal);
+	RAnalCCInfo *ci = priv->cc_last;
+	if (ci && (ci->name == cc || !strcmp (ci->name, cc))) {
+		return ci;
+	}
+	if (!priv->cc_cache) {
+		priv->cc_cache = ht_pp_new (NULL, cc_info_kv_free, NULL);
+		if (!priv->cc_cache) {
+			return NULL;
+		}
+	}
+	ci = ht_pp_find (priv->cc_cache, cc, NULL);
+	if (!ci) {
+		ci = R_NEW0 (RAnalCCInfo);
+		ci->name = r_str_constpool_get (&anal->constpool, cc);
+		ci->maxarg = -1;
+		ci->argc_dependent = r_str_startswith (cc, "dyncc:")
+			|| r_str_is_true (sdb_const_getf (DB, NULL, "cc.%s.revarg", cc));
+		if (!ci->name || !ht_pp_insert (priv->cc_cache, cc, ci)) {
+			free (ci);
+			return NULL;
+		}
+	}
+	priv->cc_last = ci;
+	return ci;
+}
+
 #define R_ANAL_DYNCC_NAME_SIZE 32
 #define R_ANAL_DYNCC_GROUP_SIZE 256
 #define R_ANAL_DYNCC_REGSET_SIZE 256
@@ -136,6 +193,9 @@ typedef struct r_anal_dyn_cc_t {
 	bool arg_tail;
 	RAnalDynCCLoc arg_tail_loc;
 	RAnalDynCCSlice arg_ref;
+	RAnalDynCCHomes fpargs[R_ANAL_CC_MAXARG];
+	int fparg_count;
+	RAnalDynCCSlice fparg_ref;
 	RAnalDynCCHomes rets[R_ANAL_CC_MAXARG];
 	int ret_count;
 	RAnalDynCCSlice ret_ref;
@@ -366,6 +426,33 @@ static bool dyncc_parse_homed_list(const char *s, const char *end, RAnalDynCC *d
 	return true;
 }
 
+static bool dyncc_parse_fpargs(const char *s, const char *end, RAnalDynCC *d) {
+	if (s == end || !dyncc_slice_empty (&d->fparg_ref) || d->fparg_count) {
+		return false;
+	}
+	if (dyncc_parse_ref_only (s, end, &d->fparg_ref)) {
+		return true;
+	}
+	while (s < end) {
+		const char *next = memchr (s, ',', end - s);
+		if (!next) {
+			next = end;
+		}
+		RAnalDynCCHomes homes[R_ANAL_CC_MAXARG] = {0};
+		int count = 0;
+		if (next == s || !dyncc_parse_homes (s, next, homes, &count)
+				|| d->fparg_count > R_ANAL_CC_MAXARG - count) {
+			return false;
+		}
+		int i;
+		for (i = 0; i < count; i++) {
+			d->fpargs[d->fparg_count++] = homes[i];
+		}
+		s = next < end? next + 1: next;
+	}
+	return true;
+}
+
 static bool dyncc_role_tag(char tag) {
 	switch (tag) {
 	case 'T':
@@ -465,6 +552,10 @@ static bool dyncc_parse_attrs(const char *s, const char *end, RAnalDynCC *d) {
 				return false;
 			}
 			if (!dyncc_set_slice (s, next, tag == 'C'? &d->clobbers: &d->preserves, R_ANAL_DYNCC_REGSET_SIZE)) {
+				return false;
+			}
+		} else if (tag == 'F') {
+			if (!dyncc_parse_fpargs (s, next, d)) {
 				return false;
 			}
 		} else if (!dyncc_set_role (d, tag, s, next)) {
@@ -571,6 +662,21 @@ static const char *dyncc_arg_home(RAnal *anal, const RAnalDynCC *d, int n, int h
 	return NULL;
 }
 
+static const char *dyncc_fparg_home(RAnal *anal, const RAnalDynCC *d, int n, int home) {
+	if (n < 0 || home < 0) {
+		return NULL;
+	}
+	if (!dyncc_slice_empty (&d->fparg_ref)) {
+		const char *refcc = dyncc_intern (anal, d->fparg_ref.p, d->fparg_ref.len);
+		return refcc? dyncc_from_static_loc (anal, r_anal_cc_argloc (anal, refcc, R_ANAL_CC_MAXARG + n, home, -1)): NULL;
+	}
+	if (n >= d->fparg_count) {
+		return NULL;
+	}
+	const RAnalDynCCHomes *homes = &d->fpargs[n];
+	return home < homes->home_count? dyncc_loc_name (anal, &homes->homes[home]): NULL;
+}
+
 static const RAnalDynCCRole *dyncc_role(const RAnalDynCC *d, char tag) {
 	int slot = dyncc_role_tag (tag)? dyncc_find_role (d, tag): -1;
 	return slot >= 0? &d->roles[slot]: NULL;
@@ -614,7 +720,8 @@ static bool dyncc_ref_exists(RAnal *anal, const RAnalDynCCSlice *ref) {
 }
 
 static bool dyncc_refs_exist(RAnal *anal, const RAnalDynCC *d) {
-	if (!dyncc_ref_exists (anal, &d->arg_ref) || !dyncc_ref_exists (anal, &d->ret_ref)) {
+	if (!dyncc_ref_exists (anal, &d->arg_ref) || !dyncc_ref_exists (anal, &d->fparg_ref)
+			|| !dyncc_ref_exists (anal, &d->ret_ref)) {
 		return false;
 	}
 	int i;
@@ -627,7 +734,7 @@ static bool dyncc_refs_exist(RAnal *anal, const RAnalDynCC *d) {
 }
 
 // the keys spelling a cc's argument and return layout, all invalidated by a redefinition
-static const char *cc_layout_keys[] = { "ret", "retn", "argn", "revarg", "pop", "shadow", NULL };
+static const char *cc_layout_keys[] = { "ret", "retn", "argn", "revarg", "pop", "shadow", "retmech", "stackalloc", "redzone", "clobber", "preserve", NULL };
 
 static void cc_unset_keys(Sdb *db, const char *name, const char **keys) {
 	RStrBuf sb;
@@ -648,6 +755,10 @@ static void cc_unset_slots(Sdb *db, const char *name) {
 		sdb_unset (db, r_strbuf_setf (&sb, "cc.%s.arg%d", name, i), 0);
 		sdb_unset (db, r_strbuf_setf (&sb, "cc.%s.ret%d", name, i), 0);
 	}
+	for (i = 0; i < R_ANAL_CC_MAXARG; i++) {
+		sdb_unset (db, r_strbuf_setf (&sb, "cc.%s.fparg%d", name, i), 0);
+		sdb_unset (db, r_strbuf_setf (&sb, "cc.%s.fpret%d", name, i), 0);
+	}
 	r_strbuf_fini (&sb);
 }
 
@@ -657,7 +768,7 @@ R_API void r_anal_cc_del(RAnal *anal, const char *name) {
 	if (dyncc_parse (name, &d)) {
 		return;
 	}
-	static const char *keys[] = { "self", "error", "clobber", "preserve", NULL };
+	static const char *keys[] = { "self", "error", NULL };
 	sdb_unset (DB, name, 0);
 	cc_unset_keys (DB, name, cc_layout_keys);
 	cc_unset_keys (DB, name, keys);
@@ -740,8 +851,12 @@ R_API bool r_anal_cc_once(RAnal *anal) {
 }
 
 R_API void r_anal_cc_reset(RAnal *anal) {
+	R_RETURN_IF_FAIL (anal);
 	R_CRITICAL_ENTER (anal);
+	// sdb_reset swaps the table without calling the hooks
+	R_ANAL_PRIV (anal)->cc_generation++;
 	sdb_reset (DB);
+	r_anal_cc_cache_reset (anal);
 	R_CRITICAL_LEAVE (anal);
 }
 
@@ -856,14 +971,21 @@ R_API bool r_anal_cc_exist(RAnal *anal, const char *cc) {
 	return (x != NULL) && !strcmp (x, "cc");
 }
 
-R_API const char *r_anal_cc_argloc(RAnal *anal, const char *cc, int n, int home, int argc) {
-	R_RETURN_VAL_IF_FAIL (anal && n >= 0 && home >= 0, NULL);
-	if (!cc) {
-		return NULL;
-	}
+static const char *cc_argloc(RAnal *anal, const char *cc, int n, int home, int argc) {
 	RAnalDynCC d;
 	if (dyncc_parse (cc, &d)) {
+		// the upper half of the fixed range addresses the fp register sequence
+		if (n >= R_ANAL_CC_MAXARG && n < R_ANAL_CC_MAXARG * 2) {
+			return dyncc_fparg_home (anal, &d, n - R_ANAL_CC_MAXARG, home);
+		}
 		return dyncc_arg_home (anal, &d, n, home, argc);
+	}
+	if (n >= R_ANAL_CC_MAXARG && n < R_ANAL_CC_MAXARG * 2) {
+		if (home > 0) {
+			return NULL;
+		}
+		const char *ret = sdb_const_getf (DB, NULL, "cc.%s.fparg%d", cc, n - R_ANAL_CC_MAXARG);
+		return ret? dyncc_from_static_loc (anal, ret): NULL;
 	}
 	if (home > 0) {
 		return NULL;
@@ -884,6 +1006,23 @@ R_API const char *r_anal_cc_argloc(RAnal *anal, const char *cc, int n, int home,
 	return ret? dyncc_from_static_loc (anal, ret): NULL;
 }
 
+R_API const char *r_anal_cc_argloc(RAnal *anal, const char *cc, int n, int home, int argc) {
+	R_RETURN_VAL_IF_FAIL (anal && n >= 0 && home >= 0, NULL);
+	if (!cc) {
+		return NULL;
+	}
+	RAnalCCInfo *ci = (home == 0 && n < CC_SLOTS)? cc_info (anal, cc): NULL;
+	if (!ci || (argc > 0 && ci->argc_dependent)) {
+		return cc_argloc (anal, cc, n, home, argc);
+	}
+	const ut32 bit = 1u << n;
+	if (!(ci->argloc_known & bit)) {
+		ci->argloc[n] = cc_argloc (anal, cc, n, 0, 0);
+		ci->argloc_known |= bit;
+	}
+	return ci->argloc[n];
+}
+
 // caller-reserved home space below the stack args (win64 shadow area)
 R_IPI int r_anal_cc_shadow(RAnal *anal, const char *convention) {
 	if (!convention) {
@@ -902,13 +1041,22 @@ R_IPI int r_anal_cc_shadow(RAnal *anal, const char *convention) {
 
 // bytes the call pushes before the stack args: one word unless the arch keeps the return address in a register
 R_IPI int r_anal_cc_raslot(RAnal *anal, int word) {
-	const bool ra_reg = r_reg_alias_getname (anal->reg, R_REG_ALIAS_LR)
-		|| r_reg_alias_getname (anal->reg, R_REG_ALIAS_RA);
-	return ra_reg? 0: word;
+	if (r_reg_alias_getname (anal->reg, R_REG_ALIAS_LR) || r_reg_alias_getname (anal->reg, R_REG_ALIAS_RA)) {
+		return 0;
+	}
+	// debug and gdb profiles define lr/ra without declaring the alias, so fall back to the name;
+	// a link register is at least pointer-sized, which keeps cosmac's 16-bit gpr "ra" out
+	RRegItem *ri = r_reg_get (anal->reg, "lr", -1);
+	if (!ri) {
+		ri = r_reg_get (anal->reg, "ra", -1);
+	}
+	const bool linked = ri && ri->size >= 32;
+	r_unref (ri);
+	return linked? 0: word;
 }
 
 // stack slot width: pointer-sized, refined by the first register argloc's width (thumb still passes 4-byte slots)
-R_IPI int r_anal_cc_wordsize(RAnal *anal, const char *cc) {
+R_API int r_anal_cc_wordsize(RAnal *anal, const char *cc) {
 	const int bits = anal->config->bits;
 	int word = bits <= 16? 2: bits > 32? 8: 4;
 	const char *place = NULL;
@@ -1014,39 +1162,118 @@ R_API bool r_anal_cc_argslot(RAnal *anal, const char *convention, int argno, int
 	return true;
 }
 
+// address of a stack slot; it wraps at the target pointer width, which config->bits overstates in thumb
+R_API ut64 r_anal_cc_argaddr(RAnal *anal, RReg *reg, const RAnalCCArgSlot *slot) {
+	R_RETURN_VAL_IF_FAIL (anal && reg && slot, 0);
+	const ut64 addr = r_reg_getv (reg, "SP") + slot->off;
+	return addr & r_num_bitmask (R_MIN (R_MAX (anal->config->bits, 32), 64));
+}
+
+static bool cc_readable_width(int sz) {
+	return sz == 1 || sz == 2 || sz == 4 || sz == 8;
+}
+
+// a slot with unmapped bytes reads back as io fill, which is not an argument value
+static bool cc_slot_mapped(RAnal *anal, ut64 addr, int size) {
+	RIOBind *iob = &anal->iob;
+	if (!iob->is_valid_offset) {
+		return true; // a binding without the predicate cannot answer, so trust the read
+	}
+	return iob->is_valid_offset (iob->io, addr, 0) && iob->is_valid_offset (iob->io, addr + size - 1, 0);
+}
+
 // concrete value of argument argno read from the given reg arena and, for stack slots, through anal->iob
-R_API bool r_anal_cc_argval(RAnal *anal, RReg *reg, const char *convention, int argno, int argc, bool incall, ut64 *out) {
+// width is the value size in bytes, 0 for the whole slot; a wider value spans the slots that follow
+R_API bool r_anal_cc_argval(RAnal *anal, RReg *reg, const char *convention, int argno, int argc, bool incall, int width, ut64 *out) {
 	R_RETURN_VAL_IF_FAIL (anal && reg && out, false);
 	RAnalCCArgSlot slot;
 	if (!r_anal_cc_argslot (anal, convention, argno, argc, incall, &slot)) {
 		return false;
 	}
 	if (slot.reg) {
-		*out = r_reg_getv (reg, slot.reg);
+		// a convention naming a register this arch lacks resolves to nothing, not to UT64_MAX
+		RRegItem *ri = r_reg_get (reg, slot.reg, -1);
+		if (!ri) {
+			return false;
+		}
+		*out = r_reg_get_value (reg, ri);
+		const int regsz = ri->size / 8;
+		r_unref (ri);
+		if (width > regsz && regsz >= 2 && regsz < 8) {
+			// a doubleword spans a register pair; BE pairs keep the high half in the first register
+			RAnalCCArgSlot hi;
+			if (!r_anal_cc_argslot (anal, convention, argno + 1, argc, incall, &hi) || !hi.reg) {
+				return false;
+			}
+			RRegItem *rh = r_reg_get (reg, hi.reg, -1);
+			if (!rh) {
+				return false;
+			}
+			const ut64 mate = r_reg_get_value (reg, rh);
+			r_unref (rh);
+			const int rbits = regsz * 8;
+			const ut64 mask = r_num_bitmask (rbits);
+			*out = R_ARCH_CONFIG_IS_BIG_ENDIAN (anal->config)
+				? ((*out & mask) << rbits) | (mate & mask)
+				: ((mate & mask) << rbits) | (*out & mask);
+		}
 		return true;
 	}
 	if (!anal->iob.read_at) {
 		return false;
 	}
+	const bool be = R_ARCH_CONFIG_IS_BIG_ENDIAN (anal->config);
+	const int slotsz = R_MIN (slot.size, 8);
+	int sz = (width > 0)? R_MIN (width, 8): slotsz;
+	if (!cc_readable_width (sz)) {
+		sz = slotsz; // r_read_ble only decodes power-of-two widths
+		if (!cc_readable_width (sz)) {
+			return false; // an odd slot width (a 40-bit register profile) has no value to read
+		}
+	}
+	ut64 addr = r_anal_cc_argaddr (anal, reg, &slot);
+	if (sz < slotsz && be) {
+		addr += slotsz - sz; // BE ABIs right-justify sub-word values in their slot
+	}
+	if (sz > slotsz && r_anal_cc_stack_rev (anal, convention)) {
+		addr -= sz - slotsz; // a reverse layout homes a wide value's first slot at its highest address
+	}
 	ut8 buf[8] = { 0 };
-	const int sz = R_MIN (slot.size, 8);
-	const ut64 addr = r_reg_getv (reg, "SP") + slot.off;
-	if (!anal->iob.read_at (anal->iob.io, addr, buf, sz)) {
+	if (!cc_slot_mapped (anal, addr, sz) || anal->iob.read_at (anal->iob.io, addr, buf, sz) != sz) {
 		return false;
 	}
-	*out = r_read_ble (buf, R_ARCH_CONFIG_IS_BIG_ENDIAN (anal->config), sz * 8);
+	*out = r_read_ble (buf, be, sz * 8);
 	return true;
 }
 
-R_API const char *r_anal_cc_roleloc(RAnal *anal, const char *convention, const char *role) {
-	R_RETURN_VAL_IF_FAIL (anal && convention && role, NULL);
+static const char *cc_roleloc(RAnal *anal, const char *convention, const char *role) {
 	RAnalDynCC d;
 	if (dyncc_parse (convention, &d)) {
 		return role[0] && !role[1]? dyncc_role_loc (anal, &d, role[0]): NULL;
 	}
 	const char *value = sdb_const_getf (DB, 0, "cc.%s.%s", convention, role);
-	const char *res = value? r_str_constpool_get (&anal->constpool, value): NULL;
-	return res;
+	return value? r_str_constpool_get (&anal->constpool, value): NULL;
+}
+
+R_API const char *r_anal_cc_roleloc(RAnal *anal, const char *convention, const char *role) {
+	R_RETURN_VAL_IF_FAIL (anal && convention && role, NULL);
+	RAnalCCInfo *ci = cc_info (anal, convention);
+	if (!ci) {
+		return cc_roleloc (anal, convention, role);
+	}
+	int i;
+	for (i = 0; i < ci->nroles; i++) {
+		if (!strcmp (ci->roles[i], role)) {
+			return ci->roleloc[i];
+		}
+	}
+	const char *loc = cc_roleloc (anal, convention, role);
+	if (ci->nroles < CC_ROLES && strlen (role) < sizeof (ci->roles[0])) {
+		r_str_ncpy (ci->roles[ci->nroles], role, sizeof (ci->roles[0]));
+		ci->roleloc[ci->nroles] = loc;
+		ci->nroles++;
+	}
+	return loc;
 }
 
 static void cc_set_roleloc(RAnal *anal, const char *convention, const char *role, const char *loc) {
@@ -1076,16 +1303,23 @@ R_API int r_anal_cc_max_arg(RAnal *anal, const char *cc) {
 	int i = 0;
 	R_RETURN_VAL_IF_FAIL (anal && DB && cc, 0);
 
+	RAnalCCInfo *ci = cc_info (anal, cc);
+	if (ci && ci->maxarg >= 0) {
+		return ci->maxarg;
+	}
 	RAnalDynCC d;
 	if (dyncc_parse (cc, &d)) {
-		return dyncc_max_arg (anal, &d);
-	}
-
-	for (i = 0; i < R_ANAL_CC_MAXARG; i++) {
-		const char *res = sdb_const_getf (DB, NULL, "cc.%s.arg%d", cc, i);
-		if (!res) {
-			break;
+		i = dyncc_max_arg (anal, &d);
+	} else {
+		for (i = 0; i < R_ANAL_CC_MAXARG; i++) {
+			const char *res = sdb_const_getf (DB, NULL, "cc.%s.arg%d", cc, i);
+			if (!res) {
+				break;
+			}
 		}
+	}
+	if (ci) {
+		ci->maxarg = i;
 	}
 	return i;
 }
@@ -1112,6 +1346,15 @@ R_API const char *r_anal_cc_ret(RAnal *anal, const char *convention, int n) {
 	return NULL;
 }
 
+// where a floating-point result comes back, beside the integer ret sequence
+R_API const char *r_anal_cc_fpret(RAnal *anal, const char *convention, int n) {
+	R_RETURN_VAL_IF_FAIL (anal && convention && n >= 0, NULL);
+	if (n >= R_ANAL_CC_MAXARG) {
+		return NULL;
+	}
+	return sdb_const_getf (DB, NULL, "cc.%s.fpret%d", convention, n);
+}
+
 R_IPI int r_anal_cc_stack_pop(RAnal *anal, const char *convention) {
 	R_RETURN_VAL_IF_FAIL (anal && convention, 0);
 	RAnalDynCC d;
@@ -1123,14 +1366,27 @@ R_IPI int r_anal_cc_stack_pop(RAnal *anal, const char *convention) {
 	return cc_parse_stack_pop (pop, &ret)? ret: 0;
 }
 
-static const char *cc_regset(RAnal *anal, const char *convention, const char *field) {
+R_IPI const char *r_anal_cc_regset(RAnal *anal, const char *convention, bool preserve) {
+	R_RETURN_VAL_IF_FAIL (anal && convention, NULL);
+	const ut8 known = 1u << preserve;
+	RAnalCCInfo *ci = cc_info (anal, convention);
+	if (ci && (ci->known & known)) {
+		return ci->regset[preserve];
+	}
+	const char *ret;
 	RAnalDynCC d;
 	if (dyncc_parse (convention, &d)) {
-		const RAnalDynCCSlice *slice = !strcmp (field, "clobber")? &d.clobbers: &d.preserves;
-		return dyncc_intern (anal, slice->p, slice->len);
+		const RAnalDynCCSlice *slice = preserve? &d.preserves: &d.clobbers;
+		ret = dyncc_intern (anal, slice->p, slice->len);
+	} else {
+		ret = sdb_const_getf (DB, NULL, "cc.%s.%s", convention, preserve? "preserve": "clobber");
+		ret = ret? r_str_constpool_get (&anal->constpool, ret): NULL;
 	}
-	const char *ret = sdb_const_getf (DB, NULL, "cc.%s.%s", convention, field);
-	return ret? r_str_constpool_get (&anal->constpool, ret): NULL;
+	if (ci) {
+		ci->regset[preserve] = ret;
+		ci->known |= known;
+	}
+	return ret;
 }
 
 static bool r_anal_cc_regset_contains(const char *regset, const char *reg);
@@ -1196,10 +1452,11 @@ static bool cc_location_range(const char *loc, const char **s, const char **end)
 	return true;
 }
 
-R_IPI bool r_anal_cc_location_uses(RAnal *anal, const char *loc, const char *reg) {
+R_API bool r_anal_cc_location_uses(RAnal *anal, const char *loc, const char *reg) {
 	R_RETURN_VAL_IF_FAIL (anal && loc && reg, false);
+	// profiles and convention tables can disagree on case
 	if (*loc && *loc != '{') {
-		return !strcmp (loc, reg);
+		return !r_str_casecmp (loc, reg);
 	}
 	const char *s, *end;
 	if (!cc_location_range (loc, &s, &end)) {
@@ -1210,7 +1467,7 @@ R_IPI bool r_anal_cc_location_uses(RAnal *anal, const char *loc, const char *reg
 		if (!name) {
 			return false;
 		}
-		if (!strcmp (name, reg)) {
+		if (!r_str_casecmp (name, reg)) {
 			return true;
 		}
 	}
@@ -1286,8 +1543,8 @@ R_API bool r_anal_cc_argclob(RAnal *anal, const char *caller_cc, int n, const ch
 	if (!loc) {
 		return false;
 	}
-	const char *clobbers = callee_cc? cc_regset (anal, callee_cc, "clobber"): NULL;
-	const char *preserves = callee_cc? cc_regset (anal, callee_cc, "preserve"): NULL;
+	const char *clobbers = callee_cc? r_anal_cc_regset (anal, callee_cc, false): NULL;
+	const char *preserves = callee_cc? r_anal_cc_regset (anal, callee_cc, true): NULL;
 	if (R_STR_ISNOTEMPTY (clobbers)) {
 		return r_anal_cc_location_in_regset (anal, loc, clobbers, false)
 			&& !r_anal_cc_location_in_regset (anal, loc, preserves, true);
@@ -1297,11 +1554,11 @@ R_API bool r_anal_cc_argclob(RAnal *anal, const char *caller_cc, int n, const ch
 
 R_API bool r_anal_cc_isclobber(RAnal *anal, const char *cc, const char *reg) {
 	R_RETURN_VAL_IF_FAIL (anal && cc && reg, false);
-	const char *clobbers = cc_regset (anal, cc, "clobber");
+	const char *clobbers = r_anal_cc_regset (anal, cc, false);
 	if (R_STR_ISEMPTY (clobbers) || !r_anal_cc_regset_contains (clobbers, reg)) {
 		return false;
 	}
-	const char *preserves = cc_regset (anal, cc, "preserve");
+	const char *preserves = r_anal_cc_regset (anal, cc, true);
 	return R_STR_ISEMPTY (preserves) || !r_anal_cc_regset_contains (preserves, reg);
 }
 
@@ -1328,5 +1585,5 @@ R_API void r_anal_set_syscc_default(RAnal *anal, const char *cc) {
 R_API const char *r_anal_cc_func(RAnal *anal, const char *func_name) {
 	R_RETURN_VAL_IF_FAIL (anal && func_name, NULL);
 	const char *cc = sdb_const_getf (anal->sdb_types, NULL, "func.%s.cc", func_name);
-	return cc ? cc : r_anal_cc_default (anal);
+	return cc && r_anal_cc_exist (anal, cc)? cc: r_anal_cc_default (anal);
 }

@@ -15,7 +15,7 @@ static RCoreHelpMessage help_msg_o = {
 	"o", "-1", "close file descriptor 1",
 	"o*", "[*]", "list opened files in r2 commands, show r2 script to set flag for each fd",
 	"o+", " [file]", "open a file in read-write mode",
-	"o++", " [file]", "create and open file in read-write mode (see ot and omr)",
+	"o++", " [file]", "create and open file in read-write mode (see ot/omr)",
 	"o-", "[?][#!*$.]", "close opened files",
 	"o.", "", "show current filename (or o.q/oq to get the fd)",
 	"o:", " [len]", "open a malloc://[len] copying the bytes from current offset", // XXX R2_590 - should be an alias for ':' no need for a malloc:// wrapper imho
@@ -34,7 +34,7 @@ static RCoreHelpMessage help_msg_o = {
 	"ot", " [file]", "same as `touch [file]`",
 	"oq", "[q]", "list all open files or show current fd 'oqq'",
 	"ox", " fd fdx", "exchange the descs of fd and fdx and keep the mapping",
-	"open", " [file]", "use system xdg-open/open on 'file'",
+	"open", " [file]", "open a file or URL with the system handler",
 	NULL
 };
 
@@ -42,7 +42,7 @@ static RCoreHelpMessage help_msg_on = {
 	"Usage: on[n+*]", "[file] ([addr] [rwx])", "Open file without parsing headers",
 	"on", " /bin/ls [addr] [perm] [vsize]", "map raw file at addr with vsize (no r_bin involved)",
 	"onn", " [file] ([rwx])", "open file without creating any map or parsing headers with rbin)",
-	"onnu", " [file] ([rwx])", "same as onn, but unique, will return previos fd if already opened",
+	"onnu", " [file] ([rwx])", "same as onn, but unique, will return previous fd if already opened",
 	"on+", " [file] ([rwx])", "open file in rw mode without parsing headers",
 	"on*", "", "list open files as r2 commands",
 	NULL
@@ -95,7 +95,7 @@ static RCoreHelpMessage help_msg_omb = {
 static RCoreHelpMessage help_msg_oba = {
 	"Usage: oba", "[addr] ([filename])", "Load bininfo and update flags",
 	"oba", " [addr]", "open bin info from the given address",
-	"oba", " [addr] [baddr]", "open file and load bin info at given address",
+	"oba", " [addr] [baddr]", "open file and load bin info at given address (bin.inmem reads it as a memory image)",
 	"oba", " [addr] [/abs/filename|base64:filename]", "open file and load bin info at given address",
 	NULL
 };
@@ -111,7 +111,7 @@ static RCoreHelpMessage help_msg_ob = {
 	"ob--", "", "delete the last binfile",
 	"ob.", " ([addr])", "show bfid at current address",
 	"ob=", "", "show ascii art table having the list of open files",
-	"oba", " [addr] [baddr]", "open file and load bin info at given address",
+	"oba", " [addr] [baddr]", "open file and load bin info at given address (bin.inmem reads it as a memory image)",
 	"oba", " [addr] [filename]", "open file and load bin info at given address",
 	"oba", " [addr]", "open bin info from the given address",
 	"obf", " ([file|base64:file])", "load bininfo for current file (useful for r2 -n)",
@@ -159,12 +159,12 @@ static RCoreHelpMessage help_msg_om = {
 	"omm", " [fd]", "create default map for given fd (omm `oq`)",
 	"omn", "[?] ([fd]) [name]", "manage map names",
 	"omo", "[j*]", "diff overlay map data (usually relocs)",
-	"omp", " [mapid] rwx", "change map rwx permissions (see dmp for debug)",
+	"omp", " [mapid] rwx", "change map rwx permissions (see dmp)",
 	"ompg", "[+-]rwx", "global change permissions for all maps",
 	"omr", "[?]", "reorder map priority",
 	"oms", " [mapid] [newsize]", "show or change size map with corresponding id, map size cannot be 0",
 	"omt", "[?]", "toggle map ties backward or forward",
-	"omu", " fd va sz pa rwx name", "same as `om` but checks for existance (u stands for uniq)",
+	"omu", " fd va sz pa rwx name", "same as `om` but checks for existence (u stands for uniq)",
 	"omv", "[?]", "move map to the given address",
 	// "om*", "", "list all maps in r2 commands format",
 	// "om,", " [query]", "list maps using table api",
@@ -301,34 +301,19 @@ static void cmd_oba(RCore *core, const char *input) {
 			R_LOG_ERROR ("Cannot oba open '%s'", r_str_trim_head_ro (filename));
 		} else if (encoded_filename) {
 			R_LOG_ERROR ("Cannot oba open decoded filename");
-		} else if (R_STR_ISNOTEMPTY (filename)) {
-			ut64 baddr = r_num_math (core->num, filename);
+		} else {
 			ut64 addr = r_num_math (core->num, input + 2); // mapaddr
+			ut64 baddr = R_STR_ISNOTEMPTY (filename)? r_num_math (core->num, filename): addr;
 			int fd = r_io_fd_get_current (core->io);
 			RIODesc *desc = r_io_desc_get (core->io, fd);
 			if (desc) {
 				RBinFileOptions opt;
 				r_bin_file_options_init (&opt, desc->fd, baddr, addr, rawstr);
+				opt.inmem = r_config_get_b (core->config, "bin.inmem");
 				opt.sz = oba_memsize (core->dbg, addr);
 				if (!opt.sz) {
-					opt.sz = 1024 * 1024;
-				}
-				r_bin_open_io (core->bin, &opt);
-				oba_finish_load (core);
-				r_core_cmd0 (core, ".is*");
-			} else {
-				R_LOG_ERROR ("No file to load bin from?");
-			}
-		} else {
-			ut64 addr = r_num_math (core->num, input + 2);
-			int fd = r_io_fd_get_current (core->io);
-			RIODesc *desc = r_io_desc_get (core->io, fd);
-			if (desc) {
-				RBinFileOptions opt;
-				r_bin_file_options_init (&opt, desc->fd, addr, addr, rawstr);
-				opt.sz = oba_memsize (core->dbg, addr);
-				if (!opt.sz) {
-					opt.sz = 1024 * 1024;
+					const ut64 desc_size = r_io_desc_size (desc);
+					opt.sz = (opt.inmem && addr < desc_size)? desc_size - addr: 1024 * 1024;
 				}
 				r_bin_open_io (core->bin, &opt);
 				oba_finish_load (core);
@@ -1082,6 +1067,13 @@ static void cmd_oma(RCore *core, const char *input) {
 	}
 }
 
+// a bank must reference a map once, so raise it instead of adding it again
+static void bank_map_top(RCore *core, ut32 mapid) {
+	if (!r_io_bank_map_priorize (core->io, core->io->bank, mapid)) {
+		r_io_bank_map_add_top (core->io, core->io->bank, mapid);
+	}
+}
+
 static void cmd_open_banks(RCore *core, int argc, char *argv[]) {
 	const char cmd = argv[0][1];
 	// the argument can be glued to the command ("ombaN") or passed apart ("omba N")
@@ -1108,7 +1100,7 @@ static void cmd_open_banks(RCore *core, int argc, char *argv[]) {
 		if (isdigit (arg[0])) {
 			int mapid = atoi (arg);
 			if (r_io_map_get (core->io, mapid)) {
-				r_io_bank_map_add_top (core->io, core->io->bank, mapid);
+				bank_map_top (core, mapid);
 			} else {
 				R_LOG_ERROR ("Invalid map id");
 			}
@@ -1149,7 +1141,7 @@ static void cmd_open_banks(RCore *core, int argc, char *argv[]) {
 				do {
 					RIOMap *map = r_id_storage_get (&core->io->maps, mapid);
 					if (map) {
-						r_io_bank_map_add_top (core->io, core->io->bank, map->id);
+						bank_map_top (core, map->id);
 					}
 				} while (r_id_storage_get_next (&core->io->maps, &mapid));
 			}
@@ -1158,7 +1150,7 @@ static void cmd_open_banks(RCore *core, int argc, char *argv[]) {
 	case '+': // "omb+ [name]"
 		if (isdigit (arg[0])) {
 			// add a map to the current bank (we cant name a bank with a number)
-			r_io_bank_map_add_top (core->io, core->io->bank, atoi (arg));
+			bank_map_top (core, atoi (arg));
 		} else {
 			RIOBank *bank = r_io_bank_new (arg);
 			if (bank) {
@@ -1218,7 +1210,7 @@ static void cmd_open_banks(RCore *core, int argc, char *argv[]) {
 				// list all the associated maps
 			} while (r_id_storage_get_next (&core->io->banks, &bank_id));
 		} else {
-			int id = r_num_get (NULL, argv[1]);
+			int id = r_num_math (core->num, argv[1]);
 			if (core->num->nc.errors == 0) {
 				if (!r_io_bank_use (core->io, id)) {
 					R_LOG_ERROR ("Cannot find bank by id %s", argv[1]);
@@ -1368,19 +1360,22 @@ static void cmd_open_map(RCore *core, const char *input) {
 			const char mode = input[2];
 			PJ *pj = NULL;
 			RIOOverlayForeach cb = overlay_print_diff_cb;
+			void *user = core; // the plain and the r2 callbacks take the core, the json one the pj
 			if (mode == '*') {
 				cb = overlay_print_diff_r2_cb;
 			} else if (mode == 'j') {
 				cb = overlay_print_diff_pj_cb;
 				pj = r_core_pj_new (core);
 				pj_a (pj);
+				user = pj;
 			} else if (mode == '?') {
 				r_cons_cmd_help_match (core->cons, help_msg_om, "omo", 0, true);
+				break;
 			} else if (mode) {
 				r_core_return_invalid_command (core, "omo", input[2]);
 				break;
 			}
-			r_io_bank_overlay_foreach (core->io, core->io->bank, cb, pj);
+			r_io_bank_overlay_foreach (core->io, core->io->bank, cb, user);
 			if (pj) {
 				pj_end (pj);
 				char *s = pj_drain (pj);
@@ -1699,8 +1694,9 @@ static void cmd_open_map(RCore *core, const char *input) {
 static bool reopen_in_malloc_cb(void *user, void *data, ut32 id) {
 	RIO *io = (RIO *)user;
 	RIODesc *desc = (RIODesc *)data;
+	RIODescInfo di = r_io_desc_info (desc);
 
-	if (r_io_desc_is_blockdevice (desc) || r_io_desc_is_dbg (desc)) {
+	if (di.blkdev || di.chrdev || di.isdbg) {
 		return true;
 	}
 
@@ -1744,34 +1740,29 @@ R_API void r_core_file_reopen_in_malloc(RCore *core) {
 	}
 }
 
-static RList *__save_old_sections(RCore *core) {
+static RVecRBinSection *__save_old_sections(RCore *core) {
 	RVecRBinSection *sections = r_bin_get_sections_vec (core->bin);
 	RBinSection *sec;
-	RList *old_sections = r_list_new ();
+	RVecRBinSection *old_sections = RVecRBinSection_new ();
 
-	// Return an empty list
+	// Return an empty vec
 	if (!sections) {
 		R_LOG_WARN ("No sections found, functions and flags won't be rebased");
 		return old_sections;
 	}
 
-	old_sections->free = (RListFree)r_bin_section_free;
 	R_VEC_FOREACH (sections, sec) {
-		RBinSection *old_sec = R_NEW0 (RBinSection);
-		if (!old_sec) {
-			break;
-		}
+		RBinSection *old_sec = RVecRBinSection_emplace_back (old_sections);
 		*old_sec = *sec;
 		old_sec->name = strdup (sec->name);
 		old_sec->format = NULL;
-		r_list_append (old_sections, old_sec);
 	}
 	return old_sections;
 }
 
 struct __rebase_struct {
 	RCore *core;
-	RList *old_sections;
+	RVecRBinSection *old_sections;
 	ut64 old_base;
 	ut64 diff;
 	int type;
@@ -1783,10 +1774,9 @@ struct __rebase_struct {
 static bool __rebase_flags(RFlagItem *fi, void *user) {
 	struct __rebase_struct *reb = user;
 	ut64 old_base = reb->old_base;
-	RListIter *it;
 	RBinSection *sec;
 	// Only rebase flags that were in the rebased sections, otherwise it will take too long
-	r_list_foreach (reb->old_sections, it, sec) {
+	R_VEC_FOREACH (reb->old_sections, sec) {
 		if (__is_inside_section (fi->addr, sec)) {
 			r_flag_set (reb->core->flags, fi->name, fi->addr + reb->diff, fi->size);
 			break;
@@ -1795,8 +1785,9 @@ static bool __rebase_flags(RFlagItem *fi, void *user) {
 	return true;
 }
 
-static void __rebase_everything(RCore *core, RList *old_sections, ut64 old_base) {
-	RListIter *it, *itit, *ititit;
+static void __rebase_everything(RCore *core, RVecRBinSection *old_sections, ut64 old_base) {
+	RListIter *it;
+	RAnalBlock **ititit;
 	RAnalFunction *fcn;
 	ut64 new_base = (core->bin->cur && core->bin->cur->bo)? core->bin->cur->bo->baddr_shift: 0;
 	RBinSection *old_section;
@@ -1806,7 +1797,7 @@ static void __rebase_everything(RCore *core, RList *old_sections, ut64 old_base)
 	}
 	// FUNCTIONS
 	r_list_foreach (core->anal->fcns, it, fcn) {
-		r_list_foreach (old_sections, itit, old_section) {
+		R_VEC_FOREACH (old_sections, old_section) {
 			if (!__is_inside_section (fcn->addr, old_section)) {
 				continue;
 			}
@@ -1814,7 +1805,8 @@ static void __rebase_everything(RCore *core, RList *old_sections, ut64 old_base)
 			r_anal_function_relocate (fcn, fcn->addr + diff);
 			RAnalBlock *bb;
 			ut64 new_sec_addr = new_base + old_section->vaddr;
-			r_list_foreach (fcn->bbs, ititit, bb) {
+			R_VEC_FOREACH (&fcn->bbs, ititit) {
+				bb = *ititit;
 				if (bb->addr >= new_sec_addr && bb->addr <= new_sec_addr + old_section->vsize) {
 					// Todo: Find better way to check if bb was already rebased
 					continue;
@@ -1874,7 +1866,7 @@ R_API void r_core_file_reopen_remote_debug(RCore *core, char *uri, ut64 addr) {
 	}
 
 	core->dbg->main_arena_resolved = false;
-	RList *old_sections = __save_old_sections (core);
+	RVecRBinSection *old_sections = __save_old_sections (core);
 	ut64 old_base = core->bin->cur->bo->baddr_shift;
 	int bits = core->rasm->config->bits;
 	r_config_set_i (core->config, "asm.bits", bits);
@@ -1889,7 +1881,7 @@ R_API void r_core_file_reopen_remote_debug(RCore *core, char *uri, ut64 addr) {
 		// if no baddr is defined, use the one provided by the file
 		if (addr == 0) {
 			desc = r_io_desc_get (core->io, file->fd);
-			if (desc->plugin->isdbg) {
+			if (r_io_desc_info (desc).isdbg) {
 				addr = r_debug_get_baddr (core->dbg, desc->name);
 			} else {
 				addr = r_bin_get_baddr (core->bin);
@@ -1898,14 +1890,14 @@ R_API void r_core_file_reopen_remote_debug(RCore *core, char *uri, ut64 addr) {
 		r_core_bin_load (core, uri, addr);
 	} else {
 		R_LOG_ERROR ("Cannot open remote %s", uri);
-		r_list_free (old_sections);
+		RVecRBinSection_free (old_sections);
 		return;
 	}
 	r_core_block_read (core);
 	if (r_config_get_i (core->config, "dbg.rebase")) {
 		__rebase_everything (core, old_sections, old_base);
 	}
-	r_list_free (old_sections);
+	RVecRBinSection_free (old_sections);
 	r_core_cmd0 (core, "sr PC");
 }
 
@@ -1919,7 +1911,7 @@ R_API void r_core_file_reopen_debug(RCore *core, const char *args) {
 
 	// Reopen the original file as read only since we can't open native debug while the
 	// file is open with write permissions
-	if (!(desc->plugin && desc->plugin->isdbg) && (desc->perm & R_PERM_W)) {
+	if (!r_io_desc_info (desc).isdbg && (desc->perm & R_PERM_W)) {
 		R_LOG_ERROR ("Cannot debug file (%s) with permissions set to 0x%x"
 			"Reopening the original file in read-only mode.\n", desc->name, desc->perm);
 		int fd = desc->fd;
@@ -1945,14 +1937,14 @@ R_API void r_core_file_reopen_debug(RCore *core, const char *args) {
 	}
 
 	core->dbg->main_arena_resolved = false;
-	RList *old_sections = __save_old_sections (core);
+	RVecRBinSection *old_sections = __save_old_sections (core);
 	ut64 old_base = (core->bin->cur && core->bin->cur->bo)? core->bin->cur->bo->baddr_shift: 0;
 	int bits = core->rasm->config->bits;
 	char *bin_abspath = r_file_abspath (binpath);
 	if (strstr (bin_abspath, "://")) {
 		free (bin_abspath);
 		free (binpath);
-		r_list_free (old_sections);
+		RVecRBinSection_free (old_sections);
 		return;
 	}
 	char *escaped_path = r_str_arg_escape (bin_abspath);
@@ -1960,12 +1952,14 @@ R_API void r_core_file_reopen_debug(RCore *core, const char *args) {
 	desc->uri = newfile;
 	desc->referer = NULL;
 	r_config_set_i (core->config, "asm.bits", bits);
-	r_config_set_b (core->config, "cfg.debug", true);
+	if (!r_config_get_b (core->config, "cfg.debug")) {
+		r_config_set_b (core->config, "cfg.debug", true);
+	}
 	r_core_file_reopen (core, newfile, 0, 2);
 	if (r_config_get_i (core->config, "dbg.rebase")) {
 		__rebase_everything (core, old_sections, old_base);
 	}
-	r_list_free (old_sections);
+	RVecRBinSection_free (old_sections);
 	r_core_cmd0 (core, "sr PC");
 	free (bin_abspath);
 	free (escaped_path);
@@ -2024,6 +2018,16 @@ static bool desc_list_cmds_cb2(void *user, void *data, ut32 id) {
 	return true;
 }
 
+static void desc_print_open(RPrint *p, RBinFile *bf, const char *uri, int perm) {
+	char *arg = r_str_r2arg (uri);
+	if (bf) {
+		r_print_printf (p, "o \"%s\" 0x%08"PFMT64x" %s\n", arg, bf->bo->baddr, r_str_rwx_i (perm));
+	} else {
+		r_print_printf (p, "onnu \"%s\" %s\n", arg, r_str_rwx_i (perm));
+	}
+	free (arg);
+}
+
 static bool desc_list_cmds_cb(void *user, void *data, ut32 id) {
 	RCore *core = (RCore *)user;
 	RPrint *p = core->print;
@@ -2033,28 +2037,29 @@ static bool desc_list_cmds_cb(void *user, void *data, ut32 id) {
 		if (r_config_get_b (core->config, "prj.files") && *r_config_get (core->config, "prj.name")) {
 			const char *buri = strstr (desc->uri, "://")? desc->uri: r_file_basename (desc->uri);
 			r_print_printf (p, "pushd %s/%s\n", r_config_get (core->config, "dir.projects"), r_config_get (core->config, "prj.name"));
-			r_print_printf (p, "o \"%s\" 0x%08"PFMT64x" %s\n", buri, bf->bo->baddr, r_str_rwx_i (desc->perm));
+			desc_print_open (p, bf, buri, desc->perm);
 			r_print_printf (p, "popd\n");
 		} else if (r_config_get_b (core->config, "prj.abspath") && !strstr (desc->uri, "://")) {
 			char *apath = r_file_abspath (desc->uri);
-			r_print_printf (p, "o \"%s\" 0x%08"PFMT64x" %s\n", r_str_get_fail (apath, desc->uri), bf->bo->baddr, r_str_rwx_i (desc->perm));
+			desc_print_open (p, bf, r_str_get_fail (apath, desc->uri), desc->perm);
 			free (apath);
 		} else {
-			r_print_printf (p, "o \"%s\" 0x%08"PFMT64x" %s\n", desc->uri, bf->bo->baddr, r_str_rwx_i (desc->perm));
+			desc_print_open (p, bf, desc->uri, desc->perm);
 		}
 	} else if (r_config_get_b (core->config, "prj.abspath") && !strstr (desc->uri, "://")) {
 		char *apath = r_file_abspath (desc->uri);
-		r_print_printf (p, "onnu %s %s\n", r_str_get_fail (apath, desc->uri), r_str_rwx_i (desc->perm));
+		desc_print_open (p, NULL, r_str_get_fail (apath, desc->uri), desc->perm);
 		free (apath);
 	} else {
-		r_print_printf (p, "onnu %s %s\n", desc->uri, r_str_rwx_i (desc->perm));
+		desc_print_open (p, NULL, desc->uri, desc->perm);
 	}
 	if (strstr (desc->uri, "null://")) {
 		// null descs dont want to be mapped
 		return true;
 	}
 
-	RVecRBinSection *list = r_bin_get_sections_vec (core->bin);
+	RVecRBinSection *list = bf? r_bin_file_get_sections_vec (bf): NULL;
+	const ut64 fdsize = r_io_desc_size (desc);
 	RList *maps = r_io_map_get_by_fd (core->io, desc->fd);
 	RListIter *iter;
 	RBinSection *sec;
@@ -2066,7 +2071,9 @@ static bool desc_list_cmds_cb(void *user, void *data, ut32 id) {
 			R_VEC_FOREACH (list, sec) {
 				if (sec->is_segment) {
 					have_segments = true;
-					if (sec->vaddr == map->itv.addr && sec->vsize == map->itv.size) {
+					ut64 psize = sec->paddr < fdsize? R_MIN (sec->size, fdsize - sec->paddr): 0;
+					if (sec->vaddr == map->itv.addr && R_MIN (sec->vsize, psize) == map->itv.size
+							&& sec->paddr == map->delta) {
 						map_from_bin = true;
 						break;
 					}
@@ -2183,56 +2190,43 @@ static int cmd_ooi(RCore *r, const char *file, ut64 baseaddr) {
 }
 
 
-static bool cmd_onn(RCore *core, const char* input) {
-	const char *arg0 = input;
-	while (*arg0 && *arg0 != ' ') {
-		arg0++;
-	}
-	arg0 = r_str_trim_head_ro (arg0);
-	if (!*arg0) {
+static bool cmd_onn(RCore *core, const char *input) {
+	const char *args = strchr (input, ' ');
+	int argc = 0;
+	char **argv = args? r_str_argv (args, &argc): NULL;
+	if (argc < 1 || argc > 2) {
 		r_cons_cmd_help_match (core->cons, help_msg_on, "onn", 0, false);
+		r_str_argv_free (argv);
 		return false;
 	}
-	char *ptr = r_str_trim_dup (arg0);
-	int perms = R_PERM_R;
-	char *arg_perm = strchr (ptr, ' ');
-	if (arg_perm) {
-		*arg_perm++ = 0;
-		arg0 = ptr;
-		perms = r_str_rwx (arg_perm);
-		if (perms < 0) {
-			R_LOG_WARN ("Invalid permissions string");
-			perms = 0;
+	int perms = argc == 2? r_str_rwx (argv[1]): R_PERM_R;
+	if (perms < 0) {
+		R_LOG_WARN ("Invalid permissions string");
+		perms = 0;
+	}
+	if (r_str_startswith (argv[0], "base64:")) {
+		char *decoded = (char *)sdb_decode (argv[0] + 7, NULL);
+		if (decoded) {
+			free (argv[0]);
+			argv[0] = decoded;
 		}
 	}
-	Onn on = {arg0, NULL, core};
-	ut64 addr = 0LL;
-	// check if file is opened already
+	Onn on = {argv[0], NULL, core};
 	if (r_str_startswith (input, "nnu")) {
 		r_id_storage_foreach (&core->io->files, find_desc_by_name, &on);
 		if (on.desc) {
 			core->io->desc = on.desc;
+			r_str_argv_free (argv);
 			return true;
 		}
 	}
-
-	RIODesc *desc = r_io_open_at (core->io, ptr, perms, 0644, addr);
-	if (!desc || desc->fd == -1) {
-		R_LOG_ERROR ("Cannot onn open file '%s'", ptr);
-		free (ptr);
-		return false;
+	RIODesc *desc = r_io_open_nomap (core->io, argv[0], perms, 0644);
+	bool ok = desc && desc->fd != -1;
+	if (!ok) {
+		R_LOG_ERROR ("Cannot onn open file '%s'", argv[0]);
 	}
-	RList *maps = r_io_map_get_by_fd (core->io, desc->fd);
-	if (maps) {
-		RIOMap *map;
-		RListIter *iter;
-		r_list_foreach (maps, iter, map) {
-			r_io_map_del (core->io, map->id);
-		}
-		r_list_free (maps);
-	}
-	free (ptr);
-	return true;
+	r_str_argv_free (argv);
+	return ok;
 }
 
 static int cmd_on(RCore *core, int argc, char *argv[]) {
@@ -2345,7 +2339,10 @@ static int cmd_open(void *data, const char *input) {
 			r_core_bin_set_arch_bits (core, filename, arch, bits);
 			RBinFile *file = NULL;
 			if (filename) {
-				file = r_bin_file_find_by_name (core->bin, filename);
+				file = r_bin_cur (core->bin);
+				if (!file || !file->file || strcmp (file->file, filename)) {
+					file = r_bin_file_find_by_name (core->bin, filename);
+				}
 				if (!file) {
 					R_LOG_ERROR ("Cannot find file %s", filename);
 				}
@@ -2455,22 +2452,8 @@ static int cmd_open(void *data, const char *input) {
 				{
 					const char *sp = strchr (input, ' ');
 					if (sp) {
-						char *epath = r_str_escape_sh (sp + 1);
-						if (epath) {
-#if R2__WINDOWS__
-							r_sys_cmdf ("start \"%s\"", epath);
-#else
-							if (r_file_exists ("/usr/bin/xdg-open")) {
-								r_sys_cmdf ("xdg-open \"%s\"", epath);
-							} else if (r_file_exists ("/usr/local/bin/xdg-open")) {
-								r_sys_cmdf ("xdg-open \"%s\"", epath);
-							} else if (r_file_exists ("/usr/bin/open")) {
-								r_sys_cmdf ("open \"%s\"", epath);
-							} else {
-								R_LOG_ERROR ("Unknown open tool. Cannot find xdg-open");
-							}
-#endif
-							free (epath);
+						if (!r_sys_open (sp + 1, NULL, false)) {
+							R_LOG_ERROR ("Cannot open '%s' with a system handler", sp + 1);
 						}
 					} else {
 						r_cons_cmd_help_match (core->cons, help_msg_o, "open", 0, true);
@@ -2942,7 +2925,7 @@ static int cmd_open(void *data, const char *input) {
 						// Backup the baddr and sections that were already rebased to
 						// revert the rebase after the debug session is closed
 						ut64 orig_baddr = core->bin->cur->bo->baddr_shift;
-						RList *orig_sections = __save_old_sections (core);
+						RVecRBinSection *orig_sections = __save_old_sections (core);
 
 						r_core_cmd0 (core, "ob-*");
 						r_io_close_all (core->io);
@@ -2951,7 +2934,7 @@ static int cmd_open(void *data, const char *input) {
 
 						r_core_block_read (core);
 						__rebase_everything (core, orig_sections, orig_baddr);
-						r_list_free (orig_sections);
+						RVecRBinSection_free (orig_sections);
 						free (file);
 					} else {
 						R_LOG_WARN ("Nothing to do");

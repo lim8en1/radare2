@@ -1,4 +1,4 @@
-/* radare - LGPL - Copyright 2009-2025 - pancake */
+/* radare - LGPL - Copyright 2009-2026 - pancake */
 
 #include <r_core.h>
 #include "../../libr/bin/format/pdb/pdb_downloader.h"
@@ -15,7 +15,7 @@ typedef struct {
 static Rabin2Env env[] = {
 	{ "R2_NOPLUGINS", "                      # same as r2 -N. Dont load shared plugins" },
 	{ "RABIN2_ARGS", "                      # ignore cli and use these program arguments" },
-	{ "RABIN2_CHARSET", "e cfg.charset         # set default value charset for -z strings" },
+	{ "RABIN2_CHARSET", "e bin.charset         # set default charset for -z strings" },
 	// TODO { "RABIN2_MACHO_CODESIGN",	"" },
 	{ "RABIN2_STRALIGN", "e bin.str.align       # only accept aligned strings (default=0)" },
 	{ "RABIN2_DEBASE64", "e bin.str.debase64    # try to debase64 all strings" },
@@ -42,14 +42,15 @@ static Rabin2Env env[] = {
 	{ "RABIN2_VERBOSE", "e bin.verbose         # show debugging messages from the parser" },
 };
 
-static void rabin_show_env(bool show_desc);
+static void rabin_show_env(RCons *cons, bool show_desc);
+static void rabin_core_fini(RCore *core, RCons *core_cons);
 
-static int rabin_show_help(int line) {
-	printf ("Usage: rabin2 [-AcdeEghHiIjJlLMqrRsSuvVxzZ] [-@ at] [-a arch] [-b bits] [-B addr]\n"
+static int rabin_show_help(RCons *cons, int line) {
+	r_cons_printf (cons, "Usage: rabin2 [-AcdeEghHiIjJlLMqrRsSuvVxzZ] [-@ at] [-a arch] [-b bits] [-B addr]\n"
 	"              [-C F:C:D] [-f str] [-m addr] [-n str] [-N m:M] [-P[-P] pdb]\n"
 	"              [-o str] [-O help] [-k query] [-D lang mangledsymbol] file\n");
 	if (line != 1) {
-		printf (
+		r_cons_printf (cons,
 			" -@ [addr]       show section, symbol or import at addr\n"
 			" -A              list sub-binaries and their arch-bits pairs\n"
 			" -a [arch]       set arch (x86, arm, .. or <arch>_<bits>)\n"
@@ -110,8 +111,8 @@ static int rabin_show_help(int line) {
 			" -Z              guess size of binary program\n");
 	}
 	if (line == 2) {
-		printf ("Environment:\n");
-		rabin_show_env (true);
+		r_cons_printf (cons, "Environment:\n");
+		rabin_show_env (cons, true);
 	}
 	return 1;
 }
@@ -128,10 +129,14 @@ static char *stdin_gets(Rabin2State *state) {
 	return strdup (state->stdin_buf);
 }
 
-static void __sdb_prompt(Rabin2State *state, Sdb *sdb) {
+static void __sdb_prompt(RCons *cons, Rabin2State *state, Sdb *sdb) {
 	char *line;
 	for (; (line = stdin_gets (state));) {
-		sdb_query (sdb, line);
+		char *out = sdb_querys (sdb, NULL, 0, line);
+		if (out) {
+			r_cons_print (cons, out);
+			free (out);
+		}
 		free (line);
 	}
 }
@@ -152,7 +157,7 @@ static bool isBinopHelp(const char *op) {
 	return false;
 }
 
-static bool extract_binobj(const RBinFile *bf, RBinXtrData *data, int idx) {
+static bool extract_binobj(RCons *cons, const RBinFile *bf, RBinXtrData *data, int idx) {
 	ut64 bin_size = data? data->size: 0;
 	ut8 *bytes;
 	const char *xtr_type = "";
@@ -210,7 +215,7 @@ static bool extract_binobj(const RBinFile *bf, RBinXtrData *data, int idx) {
 		R_LOG_ERROR ("extract failed %s", outfile);
 		res = false;
 	} else {
-		printf ("%s created (%" PFMT64d ")\n", outfile, bin_size);
+		r_cons_printf (cons, "%s created (%" PFMT64d ")\n", outfile, bin_size);
 		res = true;
 	}
 
@@ -221,7 +226,7 @@ static bool extract_binobj(const RBinFile *bf, RBinXtrData *data, int idx) {
 	return res;
 }
 
-static int rabin_extract(RBin *bin, int all) {
+static int rabin_extract(RCons *cons, RBin *bin, int all) {
 	RBinXtrData *data = NULL;
 	int res = false;
 	RBinFile *bf = r_bin_cur (bin);
@@ -233,7 +238,7 @@ static int rabin_extract(RBin *bin, int all) {
 		int idx = 0;
 		RListIter *iter;
 		r_list_foreach (bf->xtr_data, iter, data) {
-			res = extract_binobj (bf, data, idx++);
+			res = extract_binobj (cons, bf, data, idx++);
 			if (!res) {
 				break;
 			}
@@ -243,7 +248,7 @@ static int rabin_extract(RBin *bin, int all) {
 		if (!data) {
 			return res;
 		}
-		res = extract_binobj (bf, data, 0);
+		res = extract_binobj (cons, bf, data, 0);
 	}
 	return res;
 }
@@ -253,7 +258,7 @@ static bool rabin_extract_resources(RBin *bin, const char *output) {
 	return bf && r_bin_file_extract_resources (bf, output);
 }
 
-static int rabin_dump_symbols(RBin *bin, int len) {
+static int rabin_dump_symbols(RCons *cons, RBin *bin, int len) {
 	RVecRBinSymbol *symbols = r_bin_get_symbols_vec (bin);
 	if (!symbols) {
 		return false;
@@ -262,9 +267,9 @@ static int rabin_dump_symbols(RBin *bin, int len) {
 	RBinSymbol *symbol;
 	int olen = len;
 	R_VEC_FOREACH (symbols, symbol) {
-		if (symbol->size && (olen > symbol->size || !olen)) {
-			len = symbol->size;
-		} else if (!symbol->size && !olen) {
+		if (symbol->attr.size && (olen > symbol->attr.size || !olen)) {
+			len = symbol->attr.size;
+		} else if (!symbol->attr.size && !olen) {
 			len = 32;
 		} else {
 			len = olen;
@@ -281,7 +286,7 @@ static int rabin_dump_symbols(RBin *bin, int len) {
 		if (r_buf_read_at (bin->cur->buf, symbol->paddr, buf, len) == len) {
 			r_hex_bin2str (buf, len, ret);
 			const char *name = r_bin_name_tostring (symbol->name);
-			printf ("%s %s\n", name, ret);
+			r_cons_printf (cons, "%s %s\n", name, ret);
 		} else {
 			R_LOG_ERROR ("Cannot read from buffer");
 		}
@@ -291,7 +296,7 @@ static int rabin_dump_symbols(RBin *bin, int len) {
 	return true;
 }
 
-static bool __dumpSections(RBin *bin, const char *scnname, const char *output, const char *file, bool raw) {
+static bool __dumpSections(RCons *cons, RBin *bin, const char *scnname, const char *output, const char *file, bool raw) {
 	RBinSection *section;
 	RVecRBinSection *sections = r_bin_get_sections_vec (bin);
 	if (!sections || RVecRBinSection_empty (sections)) {
@@ -331,12 +336,12 @@ static bool __dumpSections(RBin *bin, const char *scnname, const char *output, c
 			r_file_dump (output, buf, ss, 0);
 		} else {
 			if (raw) {
-				if (write (1, buf, ss) != ss) {
+				if (!r_cons_write (cons, buf, ss)) {
 					R_LOG_WARN ("write truncated");
 				}
 			} else {
 				r_hex_bin2str (buf, ss, ret);
-				printf ("%s\n", ret);
+				r_cons_printf (cons, "%s\n", ret);
 			}
 		}
 		free (buf);
@@ -390,7 +395,7 @@ static int rabin_do_operation(RCons *cons, RBin *bin, const char *op, int rad, c
 		case 's':
 			{
 				ut64 a = ptr2? r_num_math (NULL, ptr2): 0;
-				if (!rabin_dump_symbols (bin, a)) {
+				if (!rabin_dump_symbols (cons, bin, a)) {
 					goto error;
 				}
 			}
@@ -399,7 +404,7 @@ static int rabin_do_operation(RCons *cons, RBin *bin, const char *op, int rad, c
 			if (!ptr2) {
 				goto _rabin_do_operation_error;
 			}
-			if (!__dumpSections (bin, ptr2, output, file, rad)) {
+			if (!__dumpSections (cons, bin, ptr2, output, file, rad)) {
 				goto error;
 			}
 			break;
@@ -413,13 +418,35 @@ static int rabin_do_operation(RCons *cons, RBin *bin, const char *op, int rad, c
 		}
 		switch (*ptr) {
 		case 'l':
-			if (!ptr2 || !r_bin_wr_addlib (bin, ptr2)) {
+			if (!ptr2 || !*ptr2 || !r_bin_wr_addlib (bin, ptr2)) {
+				R_LOG_ERROR ("Cannot add library (unsupported format or layout, or invalid name)");
 				goto error;
 			}
 			rc = r_bin_wr_output (bin, output);
 			break;
 		default:
 			goto _rabin_do_operation_error;
+		}
+		break;
+	case 'w':
+		if (!ptr || !ptr2 || !*ptr2) {
+			goto _rabin_do_operation_error;
+		}
+		if (!strcmp (ptr, "weak")) {
+			rc = r_bin_wr_lib_weak (bin, ptr2, true);
+		} else if (!strcmp (ptr, "strong")) {
+			rc = r_bin_wr_lib_weak (bin, ptr2, false);
+		} else if (!strcmp (ptr, "symweak")) {
+			rc = r_bin_wr_symbol_weak (bin, ptr2, true);
+		} else if (!strcmp (ptr, "symstrong")) {
+			rc = r_bin_wr_symbol_weak (bin, ptr2, false);
+		} else {
+			goto _rabin_do_operation_error;
+		}
+		if (rc) {
+			rc = r_bin_wr_output (bin, output);
+		} else {
+			R_LOG_ERROR ("Cannot change weak binding (unsupported, missing, or ambiguous name)");
 		}
 		break;
 	case 'R':
@@ -465,17 +492,23 @@ static int rabin_do_operation(RCons *cons, RBin *bin, const char *op, int rad, c
 		}
 		break;
 	case 'r':
-		r_bin_wr_scn_resize (bin, ptr, r_num_math (NULL, ptr2));
-		rc = r_bin_wr_output (bin, output);
+		if (!ptr || !ptr2 || !*ptr2) {
+			goto _rabin_do_operation_error;
+		}
+		rc = r_bin_wr_scn_resize (bin, ptr, r_num_math (NULL, ptr2)) != UT64_MAX && r_bin_wr_output (bin, output);
 		break;
 	case 'p':
 	case 'P':
 		{
+			if (!ptr || !ptr2 || !*ptr2) {
+				goto _rabin_do_operation_error;
+			}
 			int perms = (int)r_num_math (NULL, ptr2);
 			if (perms < 1) {
 				perms = r_str_rwx (ptr2);
 				if (perms < 0) {
 					R_LOG_ERROR ("Invalid permissions string (%s)", ptr2);
+					goto error;
 				}
 			}
 			if (arg[0] == 'P') {
@@ -499,20 +532,20 @@ static int rabin_do_operation(RCons *cons, RBin *bin, const char *op, int rad, c
 		R_LOG_ERROR ("Unknown operation. use -O help");
 		goto error;
 	}
-	if (!rc) {
-		R_LOG_ERROR ("Cannot dump :(");
+	if (!rc && arg[0] != 'w') {
+		R_LOG_ERROR ("Cannot perform operation");
 	}
 	free (arg);
-	return true;
+	return rc;
 error:
 	free (arg);
 	return false;
 }
 
-static bool rabin_show_srcline(RBin *bin, ut64 at) {
+static bool rabin_show_srcline(RCons *cons, RBin *bin, ut64 at) {
 	char *srcline;
 	if (at != UT64_MAX && (srcline = r_bin_addrline_tostring (bin, at, 1))) {
-		printf ("%s\n", srcline);
+		r_cons_printf (cons, "%s\n", srcline);
 		free (srcline);
 		return true;
 	}
@@ -567,7 +600,7 @@ static bool __lib_bin_demangle_dt(RLibPlugin *pl, void *user, void *data) {
 	return true;
 }
 
-static char *__demangleAs(RBin *bin, int type, const char *file) {
+static char *__demangleAs(RBin *bin, RBinLanguage type, const char *file) {
 	const char *name = NULL;
 	switch (type) {
 	case R_BIN_LANG_CXX: name = "cxx"; break;
@@ -585,36 +618,40 @@ static char *__demangleAs(RBin *bin, int type, const char *file) {
 	return r_bin_demangle_plugin (bin, name, file);
 }
 
-static void list_plugins(RBin *bin, const char *plugin_name, PJ *pj, int rad) {
+static void list_plugins(RCore *core, const char *plugin_name, PJ *pj, int rad) {
 	int format = (rad == R_MODE_JSON)? 'j': rad? 'q'
 						: 0;
-	bin->cb_printf = (PrintfCallback)printf;
 	if (R_STR_ISNOTEMPTY (plugin_name)) {
-		r_bin_list_plugin (bin, plugin_name, pj, format);
+		r_core_list_bin_plugin (core, plugin_name, pj, format);
 	} else {
-		r_bin_list (bin, pj, format);
+		r_core_list_bin (core, pj, format);
 	}
 }
 
-static void rabin_env_print(const char *name) {
+static void rabin_env_print(RCons *cons, const char *name) {
 	char *value = r_sys_getenv (name);
-	printf ("%s\n", R_STR_ISNOTEMPTY (value)? value: "");
+	r_cons_printf (cons, "%s\n", R_STR_ISNOTEMPTY (value)? value: "");
 	free (value);
 }
 
-static void rabin_show_env(bool show_desc) {
+static void rabin_show_env(RCons *cons, bool show_desc) {
 	int id = 0;
 	for (id = 0; id < (sizeof (env) / sizeof (env[0])); id++) {
 		if (show_desc) {
-			printf ("%s\t%s\n", env[id].name, env[id].desc);
+			r_cons_printf (cons, "%s\t%s\n", env[id].name, env[id].desc);
 		} else {
-			printf ("%s=", env[id].name);
-			rabin_env_print (env[id].name);
+			r_cons_printf (cons, "%s=", env[id].name);
+			rabin_env_print (cons, env[id].name);
 		}
 	}
 }
 
-R_API int r_main_rabin2(int argc, const char **argv) {
+static void rabin_core_fini(RCore *core, RCons *core_cons) {
+	core->cons = core_cons;
+	r_core_fini (core);
+}
+
+static int rabin2_main(RCons *cons, int argc, const char **argv) {
 	Rabin2State state = { 0 };
 	const char *name = NULL;
 	const char *file = NULL;
@@ -628,7 +665,7 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 	char *create = NULL;
 	bool va = true;
 	ut64 action = R_BIN_REQ_UNK;
-	char *tmp, *ptr, *arch_name = NULL;
+	char *tmp, *arch_name = NULL;
 	const char *arch = NULL;
 	const char *forcebin = NULL;
 	const char *chksum = NULL;
@@ -643,10 +680,12 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 
 	r_core_init (&core);
 	RBin *bin = core.bin;
-	RCons *cons = core.cons;
+	RCons *core_cons = core.cons;
+	core.cons = cons;
 
 	state.stdin_buf = malloc (STDIN_BUF_SIZE);
 	if (!state.stdin_buf) {
+		rabin_core_fini (&core, core_cons);
 		return 1;
 	}
 
@@ -692,7 +731,7 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 		free (tmp);
 	}
 	if ((tmp = r_sys_getenv ("RABIN2_CHARSET"))) {
-		r_config_set (core.config, "cfg.charset", tmp);
+		r_config_set (core.config, "bin.charset", tmp);
 		free (tmp);
 	}
 	if ((tmp = r_sys_getenv ("RABIN2_LANG"))) {
@@ -702,7 +741,7 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 	if (r_sys_getenv_asbool ("RABIN2_VERBOSE")) {
 		r_config_set_b (core.config, "bin.verbose", true);
 	}
-	r_config_set_b (core.config, "bin.demangle.trylib", r_sys_getenv_asbool ("RABIN2_DEMAN_TRYLIB"));
+	r_config_set_b (core.config, "bin.demangle.trylib", r_sys_getenv_asbool ("RABIN2_DEMANGLE_TRYLIB"));
 	r_config_set_b (core.config, "bin.demangle", r_sys_getenv_asbool ("RABIN2_DEMANGLE"));
 	if ((tmp = r_sys_getenv ("RABIN2_MAXSTRBUF"))) {
 		r_config_set (core.config, "bin.str.maxbuf", tmp);
@@ -744,8 +783,8 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 	int help = 0;
 	r_getopt_init (&opt, argc, argv, "DjJ:gAf:F:a:B:G:b:cC:k:K:dD:Mm:n:N:@:isSVIHeEulRwO:o:pPqQrTtvLhxXzZy");
 	if (argc == 2 && !strcmp (argv[1], "-J")) {
-		rabin_show_env (false);
-		r_core_fini (&core);
+		rabin_show_env (cons, false);
+		rabin_core_fini (&core, core_cons);
 		free (state.stdin_buf);
 		return 0;
 	}
@@ -833,8 +872,8 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 		case 'Z': set_action (R_BIN_REQ_SIZE); break;
 		case 'I': set_action (R_BIN_REQ_INFO); break;
 		case 'J':
-			rabin_env_print (opt.arg);
-			r_core_fini (&core);
+			rabin_env_print (cons, opt.arg);
+			rabin_core_fini (&core, core_cons);
 			free (state.stdin_buf);
 			return 0;
 		case 'H':
@@ -885,24 +924,28 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 				bin->options.show_codesign = true;
 			}
 			if (isBinopHelp (op)) {
-				printf ("Usage: iO [expression]:\n"
+				r_cons_printf (cons, "Usage: iO [expression]:\n"
 				" e/0x8048000       change entrypoint\n"
 				" d/s/1024          dump symbols\n"
 				" d/S/.text         dump section\n"
 				" r/.data/1024      resize section\n"
 				" R                 remove RPATH\n"
-				" a/l/libfoo.dylib  add library\n"
+				" a/l/LIBRARY      add ELF DT_NEEDED or Mach-O LC_LOAD_DYLIB\n"
+				" w/weak//usr/lib/libfoo.dylib    make Mach-O dylib load weak\n"
+				" w/strong//usr/lib/libfoo.dylib  make Mach-O dylib load required\n"
+				" w/symweak/NAME    make an ELF or Mach-O import weak\n"
+				" w/symstrong/NAME  restore a required ELF or Mach-O import\n"
 				" p/.data/rwx       change section permissions\n"
 				" P/LOAD0/rwx       change segment permissions (elf: LOAD0, GNU_STACK, PHDR, ...; mach-o: __TEXT, __DATA, ...)\n"
 				" c                 show Codesign data\n"
 				" C                 show LDID entitlements\n");
-				r_core_fini (&core);
+				rabin_core_fini (&core, core_cons);
 				free (state.stdin_buf);
 				return 0;
 			}
 			if (opt.ind == argc) {
 				R_LOG_ERROR ("Missing filename");
-				r_core_fini (&core);
+				rabin_core_fini (&core, core_cons);
 				free (state.stdin_buf);
 				return 1;
 			}
@@ -911,9 +954,9 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 		case 'p': va = false; break;
 		case 'r': rad = true; break;
 		case 'v':
-			r_core_fini (&core);
+			rabin_core_fini (&core, core_cons);
 			free (state.stdin_buf);
-			return r_main_version_print ("rabin2", 0);
+			return r_main_version_print (cons, "rabin2", 0);
 		case 'L':
 			set_action (R_BIN_REQ_LISTPLUGINS);
 			break;
@@ -944,10 +987,12 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 			name = opt.arg;
 			break;
 		case 'N':
-			tmp = strchr (opt.arg, ':');
-			r_config_set (core.config, "bin.str.min", opt.arg);
-			if (tmp) {
-				r_config_set (core.config, "bin.str.max", tmp + 1);
+			{
+				const char *colon = strchr (opt.arg, ':');
+				r_config_set (core.config, "bin.str.min", opt.arg);
+				if (colon) {
+					r_config_set (core.config, "bin.str.max", colon + 1);
+				}
 			}
 			break;
 		case 'h':
@@ -959,10 +1004,10 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 		}
 	}
 	if (help) {
-		r_core_fini (&core);
+		rabin_core_fini (&core, core_cons);
 		free (create);
 		free (state.stdin_buf);
-		return rabin_show_help (help > 1? 2: 0);
+		return rabin_show_help (cons, help > 1? 2: 0);
 	}
 	core.io->va = va;
 
@@ -970,6 +1015,7 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 	if (rad == R_MODE_JSON) {
 		pj = r_core_pj_new (&core);
 		if (!pj) {
+			rabin_core_fini (&core, core_cons);
 			free (state.stdin_buf);
 			return 1;
 		}
@@ -980,35 +1026,37 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 		if (opt.ind < argc) {
 			plugin_name = argv[opt.ind];
 		}
-		list_plugins (bin, plugin_name, pj, rad);
+		list_plugins (&core, plugin_name, pj, rad);
 		if (rad == R_MODE_JSON) {
 			r_cons_println (cons, pj_string (pj));
-			r_cons_flush (cons);
 			pj_free (pj);
 		}
-		r_core_fini (&core);
+		r_cons_flush (cons);
+		rabin_core_fini (&core, core_cons);
 		free (state.stdin_buf);
 		return 0;
 	}
 
 	if (do_demangle) {
 		char *res = NULL;
-		int type = R_BIN_LANG_NONE;
+		RBinLanguage type = R_BIN_LANG_NONE;
 		if (!*do_demangle || !strcmp (do_demangle, "?") || !strcmp (do_demangle, "help")) {
-			r_bin_demangle_list (core.bin);
-			r_cons_flush (core.cons);
-			r_core_fini (&core);
+			char *s = r_bin_demangle_list (core.bin);
+			r_cons_print (cons, s);
+			free (s);
+			r_cons_flush (cons);
+			rabin_core_fini (&core, core_cons);
 			free (state.stdin_buf);
 			return 0;
 		}
 		if ((argc - opt.ind) < 2) {
-			r_core_fini (&core);
+			rabin_core_fini (&core, core_cons);
 			free (state.stdin_buf);
-			return rabin_show_help (0);
+			return rabin_show_help (cons, 0);
 		}
 		file = argv[opt.ind + 1];
 		type = r_bin_demangle_type (do_demangle);
-		bin->options.demangle_trylib = (type == R_BIN_LANG_SWIFT && r_sys_getenv_asbool ("RABIN2_DEMAN_TRYLIB"));
+		bin->options.demangle_trylib = type == R_BIN_LANG_SWIFT && r_config_get_b (core.config, "bin.demangle.trylib");
 		if (!strcmp (file, "-")) {
 			for (;;) {
 				char *s = stdin_gets (&state);
@@ -1019,14 +1067,14 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 				res = __demangleAs (bin, type, s);
 				if (!res) {
 					R_LOG_ERROR ("Unknown lang to demangle. Use: cxx, ibmxl, msvc, dlang, rust, pascal, java, objc, swift");
-					r_core_fini (&core);
+					rabin_core_fini (&core, core_cons);
 					free (state.stdin_buf);
 					return 1;
 				}
 				if (R_STR_ISNOTEMPTY (res)) {
-					printf ("%s\n", res);
+					r_cons_printf (cons, "%s\n", res);
 				} else if (*s) {
-					printf ("%s\n", s);
+					r_cons_printf (cons, "%s\n", s);
 				}
 				R_FREE (res);
 				free (s);
@@ -1035,16 +1083,16 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 		} else {
 			res = __demangleAs (bin, type, file);
 			if (R_STR_ISNOTEMPTY (res)) {
-				printf ("%s\n", res);
+				r_cons_printf (cons, "%s\n", res);
 				free (res);
-				r_core_fini (&core);
+				rabin_core_fini (&core, core_cons);
 				free (state.stdin_buf);
 				return 0;
 			}
-			printf ("%s\n", file);
+			r_cons_printf (cons, "%s\n", file);
 		}
 		free (res);
-		r_core_fini (&core);
+		rabin_core_fini (&core, core_cons);
 		free (state.stdin_buf);
 		return 1;
 	}
@@ -1052,24 +1100,24 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 
 	if (file && !*file) {
 		R_LOG_ERROR ("Cannot open empty path");
-		r_core_fini (&core);
+		rabin_core_fini (&core, core_cons);
 		free (state.stdin_buf);
 		return 1;
 	}
 
 	if (!query) {
 		if (action & R_BIN_REQ_HELP || action == R_BIN_REQ_UNK || !file) {
-			r_core_fini (&core);
+			rabin_core_fini (&core, core_cons);
 			free (state.stdin_buf);
-			return rabin_show_help (0);
+			return rabin_show_help (cons, 0);
 		}
 	}
-	if (arch) {
-		ptr = strchr (arch, '_');
-		if (ptr) {
-			*ptr = '\0';
-			bits = r_num_math (NULL, ptr + 1);
-		}
+	char arch_buf[32];
+	const char *arch_bits = arch? strchr (arch, '_'): NULL;
+	if (arch_bits) {
+		r_str_ncpy (arch_buf, arch, R_MIN (sizeof (arch_buf), arch_bits - arch + 1));
+		arch = arch_buf;
+		bits = r_num_math (NULL, arch_bits + 1);
 	}
 	if (action & R_BIN_REQ_CREATE) {
 		// TODO: move in a function outside
@@ -1079,7 +1127,7 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 		char *p2, *p = strchr (create, ':');
 		if (!p) {
 			R_LOG_ERROR ("Invalid format for -C flag. Use 'format:code:data (in hexpairs)");
-			r_core_fini (&core);
+			rabin_core_fini (&core, core_cons);
 			free (state.stdin_buf);
 			return 1;
 		}
@@ -1099,7 +1147,7 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 		}
 		code = malloc (strlen (p) + 1);
 		if (!code) {
-			r_core_fini (&core);
+			rabin_core_fini (&core, core_cons);
 			free (state.stdin_buf);
 			return 1;
 		}
@@ -1120,7 +1168,7 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 		} else {
 			R_LOG_ERROR ("Cannot create binary for this format '%s'", create);
 		}
-		r_core_fini (&core);
+		rabin_core_fini (&core, core_cons);
 		free (state.stdin_buf);
 		return 0;
 	}
@@ -1131,36 +1179,44 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 
 	if (!file) {
 		R_LOG_ERROR ("Missing file");
-		r_core_fini (&core);
+		rabin_core_fini (&core, core_cons);
 		free (state.stdin_buf);
 		return 1;
 	}
 
 	if (R_STR_ISNOTEMPTY (file) && action & R_BIN_REQ_DLOPEN) {
 #if R2__UNIX__ && HAVE_FORK
-		int child = r_sys_fork ();
+		int child = r_sandbox_check (R_SANDBOX_GRAIN_EXEC)? r_sys_fork (): -1;
 		if (child == -1) {
-			r_core_fini (&core);
+			rabin_core_fini (&core, core_cons);
 			free (state.stdin_buf);
 			return 1;
 		}
-		if (child == 0) {
+		if (child > 0) {
+			int status;
+			int waited;
+			do {
+				waited = waitpid (child, &status, 0);
+			} while (waited == -1 && errno == EINTR);
+			rabin_core_fini (&core, core_cons);
 			free (state.stdin_buf);
-			return waitpid (child, NULL, 0);
+			return waited == child && WIFEXITED (status)? WEXITSTATUS (status): 1;
 		}
 #endif
 		void *addr = r_lib_dl_open (file, false);
+		int rc = addr? 0: 1;
 		if (addr) {
 			R_LOG_INFO ("%s is loaded at 0x%" PFMT64x, file, (ut64) (size_t) (addr));
 			r_lib_dl_close (addr);
-			r_core_fini (&core);
-			free (state.stdin_buf);
-			return 0;
+		} else {
+			R_LOG_ERROR ("Cannot open the '%s' library", file);
 		}
-		R_LOG_ERROR ("Cannot open the '%s' library", file);
-		r_core_fini (&core);
+#if R2__UNIX__ && HAVE_FORK
+		r_sys_exit (rc, true);
+#endif
+		rabin_core_fini (&core, core_cons);
 		free (state.stdin_buf);
-		return 0;
+		return rc;
 	}
 	if (action & R_BIN_REQ_PACKAGE) {
 		RList *files = r_list_newf (NULL);
@@ -1171,14 +1227,14 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 		if (opt.ind + 3 > argc) {
 			R_LOG_ERROR ("Usage: rabin2 -X [fat|zip] foo.zip a b c");
 			free (state.stdin_buf);
-			r_core_fini (&core);
+			rabin_core_fini (&core, core_cons);
 			return 1;
 		}
 
-		eprintf ("FMT %s\n", format);
-		eprintf ("PKG %s\n", file);
+		R_LOG_INFO ("FMT %s", format);
+		R_LOG_INFO ("PKG %s", file);
 		for (i = opt.ind + 2; i < argc; i++) {
-			eprintf ("ADD %s\n", argv[i]);
+			R_LOG_INFO ("ADD %s", argv[i]);
 			r_list_append (files, (void *)argv[i]);
 		}
 		RBuffer *buf = r_bin_package (core.bin, format, file, files);
@@ -1190,7 +1246,7 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 				rc = 1;
 			}
 		}
-		r_core_fini (&core);
+		rabin_core_fini (&core, core_cons);
 		r_list_free (files);
 		free (state.stdin_buf);
 		return rc;
@@ -1201,13 +1257,13 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 			fd = r_io_fd_get_current (core.io);
 			if (fd == -1) {
 				R_LOG_ERROR ("Cannot open file '%s'", file);
-				r_core_fini (&core);
+				rabin_core_fini (&core, core_cons);
 				free (state.stdin_buf);
 				return 1;
 			}
 		} else {
 			R_LOG_ERROR ("Cannot open file '%s'", file);
-			r_core_fini (&core);
+			rabin_core_fini (&core, core_cons);
 			free (state.stdin_buf);
 			return 1;
 		}
@@ -1227,7 +1283,7 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 		// but we have yet the chance that this file is a fat binary
 		if (!bin->cur || !bin->cur->xtr_data) {
 			R_LOG_ERROR ("Cannot open file");
-			r_core_fini (&core);
+			rabin_core_fini (&core, core_cons);
 			free (state.stdin_buf);
 			return 1;
 		}
@@ -1242,8 +1298,10 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 		RBinFile *bf = r_bin_cur (core.bin);
 		if (bf) {
 			bf->strmode = rad;
-			RVecRBinString *strings = r_bin_dump_strings (bf, bin->options.minstrlen, bf->rawstr);
-			RVecRBinString_free (strings);
+			RStrBuf output = {0};
+			r_bin_dump_strings (bf, bin->options.minstrlen, bf->rawstr, &output);
+			r_cons_write (cons, r_strbuf_get (&output), r_strbuf_length (&output));
+			r_strbuf_fini (&output);
 		}
 	}
 	if (query) {
@@ -1252,12 +1310,16 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 			r_cons_flush (cons);
 		} else {
 			if (!strcmp (query, "-")) {
-				__sdb_prompt (&state, bin->cur->sdb);
+				__sdb_prompt (cons, &state, bin->cur->sdb);
 			} else {
-				sdb_query (bin->cur->sdb, query);
+				char *query_out = sdb_querys (bin->cur->sdb, NULL, 0, query);
+				if (query_out) {
+					r_cons_print (cons, query_out);
+					free (query_out);
+				}
 			}
 		}
-		r_core_fini (&core);
+		rabin_core_fini (&core, core_cons);
 		free (state.stdin_buf);
 		return 0;
 	}
@@ -1273,7 +1335,6 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 		} \
 	}
 	core.bin = bin;
-	bin->cb_printf = r_cons_gprintf; // XXX deprecate
 	filter.addr = at;
 	filter.name = name;
 	core.cons->context->is_interactive = false;
@@ -1283,11 +1344,11 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 	}
 	// List fatmach0 sub-binaries, etc
 	if (action & R_BIN_REQ_LISTARCHS || ((arch || bits || arch_name) && !r_bin_select (bin, arch, bits, arch_name))) {
-		if (rad == R_MODE_SIMPLEST || rad == R_MODE_SIMPLE) {
-			r_bin_list_archs (bin, pj, NULL, 'q');
-		} else {
-			r_bin_list_archs (bin, pj, NULL, (rad == R_MODE_JSON)? 'j': 1);
-		}
+		int arch_mode = (rad == R_MODE_SIMPLEST || rad == R_MODE_SIMPLE)? 'q'
+			: (rad == R_MODE_JSON)? 'j': 1;
+		char *output = r_bin_list_archs (bin, pj, NULL, arch_mode);
+		r_cons_print (cons, output);
+		free (output);
 		free (arch_name);
 	}
 	if (action & R_BIN_REQ_PDB_DWNLD) {
@@ -1322,6 +1383,9 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 	run_action ("entries", R_BIN_REQ_ENTRIES, R_CORE_BIN_ACC_ENTRIES);
 	run_action ("initfini", R_BIN_REQ_INITFINI, R_CORE_BIN_ACC_INITFINI);
 	run_action ("main", R_BIN_REQ_MAIN, R_CORE_BIN_ACC_MAIN);
+	if ((action & R_BIN_REQ_IMPORTS) && rad == R_MODE_JSON) {
+		r_core_bin_info (&core, R_CORE_BIN_ACC_INFO, NULL, R_MODE_SET, va, NULL, NULL);
+	}
 	run_action ("imports", R_BIN_REQ_IMPORTS, R_CORE_BIN_ACC_IMPORTS);
 	run_action ("classes", R_BIN_REQ_CLASSES, R_CORE_BIN_ACC_CLASSES);
 	run_action ("symbols", R_BIN_REQ_SYMBOLS, R_CORE_BIN_ACC_SYMBOLS);
@@ -1341,11 +1405,12 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 	run_action ("size", R_BIN_REQ_SIZE, R_CORE_BIN_ACC_SIZE);
 	run_action ("versioninfo", R_BIN_REQ_VERSIONINFO, R_CORE_BIN_ACC_VERSIONINFO);
 	run_action ("signature", R_BIN_REQ_SIGNATURE, R_CORE_BIN_ACC_SIGNATURE);
+	run_action ("trycatch", R_BIN_REQ_TRYCATCH, R_CORE_BIN_ACC_TRYCATCH);
 	run_action ("types", R_BIN_REQ_TYPES, R_CORE_BIN_ACC_TYPES);
 	run_action ("hashes", R_BIN_REQ_HASHES, R_CORE_BIN_ACC_HASHES);
 	run_action ("sections mapping", R_BIN_REQ_SECTIONS_MAPPING, R_CORE_BIN_ACC_SECTIONS_MAPPING);
 	if (action & R_BIN_REQ_SRCLINE) {
-		rabin_show_srcline (bin, at);
+		rabin_show_srcline (cons, bin, at);
 	}
 	if (action & R_BIN_REQ_EXTRACT) {
 		const bool extract_sections = action & R_BIN_REQ_SECTIONS;
@@ -1363,7 +1428,7 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 		}
 		if (!extract_sections && !extract_segments && !extract_resources) {
 			if (bf && bf->xtr_data) {
-				if (!rabin_extract (bin, (!arch && !arch_name && !bits))) {
+				if (!rabin_extract (cons, bin, (!arch && !arch_name && !bits))) {
 					retval = 1;
 				}
 			} else {
@@ -1373,7 +1438,9 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 		}
 	}
 	if (op && action & R_BIN_REQ_OPERATION) {
-		rabin_do_operation (cons, bin, op, rad, output, file);
+		if (!rabin_do_operation (cons, bin, op, rad, output, file)) {
+			retval = 1;
+		}
 	}
 	if (pj) {
 		pj_end (pj);
@@ -1382,9 +1449,17 @@ R_API int r_main_rabin2(int argc, const char **argv) {
 
 	pj_free (pj);
 	r_cons_flush (cons);
-	r_core_fini (&core);
-	r_syscmd_popalld ();
+	rabin_core_fini (&core, core_cons);
 	free (state.stdin_buf);
 
 	return retval;
 }
+R_API int r_main_rabin2(int argc, const char **argv) {
+	bool own_cons;
+	RCons *cons = r_main_cons_init (&own_cons);
+	bool interactive = r_cons_is_interactive (cons);
+	int ret = rabin2_main (cons, argc, argv);
+	cons->context->is_interactive = interactive;
+	return r_main_cons_fini (cons, own_cons, ret);
+}
+

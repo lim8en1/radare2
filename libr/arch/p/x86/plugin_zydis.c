@@ -11,6 +11,16 @@
 #include <Zydis.h>
 #endif
 
+/* Zydis 5 replaced mem.disp.has_displacement with mem.disp.size. ZYDIS_VERSION
+ * cannot be used here because 4.1.0 defines it as `(ZyanU64)0x...`, and that
+ * cast makes any `#if` comparison a preprocessor syntax error. Key off a macro
+ * that only 5.x defines instead (ZYDIS_ATTRIB_HAS_REX2 came with APX). */
+#if defined(ZYDIS_ATTRIB_HAS_REX2)
+#define HAS_MEM_DISP(op) ((op)->mem.disp.size != 0)
+#else
+#define HAS_MEM_DISP(op) ((op)->mem.disp.has_displacement)
+#endif
+
 #define ZYDIS_MAX_INSN_SIZE 16
 
 typedef struct plugin_data_t {
@@ -72,6 +82,7 @@ static bool zydis_configure(PluginData *pd, RArchConfig *cfg) {
 	ZydisFormatterSetProperty (&pd->formatter, ZYDIS_FORMATTER_PROP_FORCE_SIZE, ZYAN_TRUE);
 	ZydisFormatterSetProperty (&pd->formatter, ZYDIS_FORMATTER_PROP_HEX_UPPERCASE, ZYAN_FALSE);
 	ZydisFormatterSetProperty (&pd->formatter, ZYDIS_FORMATTER_PROP_ADDR_PADDING_ABSOLUTE, ZYDIS_PADDING_DISABLED);
+	ZydisFormatterSetProperty (&pd->formatter, ZYDIS_FORMATTER_PROP_DISP_PADDING, ZYDIS_PADDING_DISABLED);
 	ZydisFormatterSetProperty (&pd->formatter, ZYDIS_FORMATTER_PROP_FORCE_RELATIVE_RIPREL, ZYAN_TRUE);
 	return true;
 }
@@ -146,13 +157,13 @@ static bool is_mem_abs(const ZydisDecodedOperand *op) {
 	return op && op->type == ZYDIS_OPERAND_TYPE_MEMORY
 		&& op->mem.base == ZYDIS_REGISTER_NONE
 		&& op->mem.index == ZYDIS_REGISTER_NONE
-		&& op->mem.disp.has_displacement;
+		&& HAS_MEM_DISP (op);
 }
 
 static bool is_mem_riprel(const ZydisDecodedOperand *op) {
 	return op && op->type == ZYDIS_OPERAND_TYPE_MEMORY
 		&& (op->mem.base == ZYDIS_REGISTER_RIP || op->mem.base == ZYDIS_REGISTER_EIP)
-		&& op->mem.disp.has_displacement;
+		&& HAS_MEM_DISP (op);
 }
 
 static int cond_x86_zydis(ZydisMnemonic mnemonic) {
@@ -316,7 +327,7 @@ static void set_mem_ref(RAnalOp *op, const ZydisDecodedInstruction *insn, const 
 		op->ptr = op->addr + insn->length + mop->mem.disp.value;
 	} else if (is_mem_abs (mop)) {
 		op->ptr = mop->mem.disp.value;
-	} else if (mop->mem.disp.has_displacement) {
+	} else if (HAS_MEM_DISP (mop)) {
 		op->disp = mop->mem.disp.value;
 	}
 	if (mop->mem.base != ZYDIS_REGISTER_NONE) {
@@ -497,7 +508,7 @@ static char *memaddr_esil(const ZydisDecodedInstruction *insn, const ZydisDecode
 		append_esil_mem_component (sb, &count, index, false);
 		free (index);
 	}
-	if (op->mem.disp.has_displacement && op->mem.disp.value) {
+	if (HAS_MEM_DISP (op) && op->mem.disp.value) {
 		const st64 disp = op->mem.disp.value;
 		char *d = r_str_newf ("0x%"PFMT64x, (ut64)R_ABS (disp));
 		append_esil_mem_component (sb, &count, d, disp < 0);
@@ -1128,7 +1139,7 @@ static void set_op_type(RArchSession *as, RAnalOp *op, const ZydisDecodedInstruc
 				&& is_sp_reg (op0->reg.value)
 				&& is_sp_reg (op1->mem.base)
 				&& op1->mem.index == ZYDIS_REGISTER_NONE
-				&& op1->mem.disp.has_displacement) {
+				&& HAS_MEM_DISP (op1)) {
 			op->stackop = R_ANAL_STACK_INC;
 			op->stackptr = op1->mem.disp.value;
 		}
@@ -1453,8 +1464,11 @@ static void set_shift_esil(RAnalOp *op, const ZydisDecodedInstruction *insn, con
 	char *dst_r = operand_esil (insn, op0, op->addr, 0, NULL, NULL);
 	if (src && dst && dst_r && bitsize) {
 		if (!strcmp (shiftop, ">>") || !strcmp (shiftop, "ASR")) {
+			// sign-extend at the operand width so a narrow memory load keeps its sign
+			r_strf_var (sar, 32, "%u,SWAP,~,ASR", bitsize);
+			const char *shop = !strcmp (shiftop, "ASR")? sar: shiftop;
 			esilprintf (op, "0,cf,:=,1,%s,-,1,<<,%s,&,?{,1,cf,:=,},%s,%s,%s,%s,$z,zf,:=,$p,pf,:=,%u,$s,sf,:=",
-				src, dst_r, src, dst_r, shiftop, dst, bitsize - 1);
+				src, dst_r, src, dst_r, shop, dst, bitsize - 1);
 		} else if (!strcmp (shiftop, "<<")) {
 			char *dst_s = operand_esil (insn, op0, op->addr, 1, "<<", NULL);
 			ut64 sign = bitsize == 64? UT64_MAX ^ (UT64_MAX >> 1): 1ULL << (bitsize - 1);
@@ -1805,6 +1819,20 @@ static void anop_esil(RArchSession *as, RAnalOp *op, const ZydisDecodedInstructi
 	case ZYDIS_MNEMONIC_ENDBR64:
 		esilprintf (op, ",");
 		break;
+	case ZYDIS_MNEMONIC_FYL2X:
+	case ZYDIS_MNEMONIC_FYL2XP1:
+		esilprintf (op,
+			"st1,st0,%s,F*,st1,=,"
+			"st1,st0,=,st2,st1,=,st3,st2,=,st4,st3,=,"
+			"st5,st4,=,st6,st5,=,st7,st6,=",
+			insn->mnemonic == ZYDIS_MNEMONIC_FYL2XP1? "LOG2P1": "LOG2");
+		break;
+	case ZYDIS_MNEMONIC_F2XM1:
+		esilprintf (op, "st0,EXP2M1,st0,=");
+		break;
+	case ZYDIS_MNEMONIC_FSCALE:
+		esilprintf (op, "st1,st0,FSCALE,st0,=");
+		break;
 	case ZYDIS_MNEMONIC_MOV:
 	case ZYDIS_MNEMONIC_MOVAPS:
 	case ZYDIS_MNEMONIC_MOVUPS:
@@ -2118,7 +2146,7 @@ static void anop_esil(RArchSession *as, RAnalOp *op, const ZydisDecodedInstructi
 			const ut64 retaddr = op->addr + op->size;
 			ut8 thunk[4] = {0};
 			RBin *bin = as->arch->binb.bin;
-			if (bin && bin->iob.read_at && bin->iob.read_at (bin->iob.io, target, thunk, sizeof (thunk))) {
+			if (bin && bin->iob.read_at && bin->iob.read_at (bin->iob.io, target, thunk, sizeof (thunk)) == sizeof (thunk)) {
 				if (thunk[0] == 0x8b && thunk[3] == 0xc3
 						&& (thunk[1] & 0xc7) == 4
 						&& (thunk[2] & 0x3f) == 0x24) {
@@ -2127,7 +2155,7 @@ static void anop_esil(RArchSession *as, RAnalOp *op, const ZydisDecodedInstructi
 					break;
 				}
 			}
-			if (target == retaddr && bin && bin->iob.read_at && bin->iob.read_at (bin->iob.io, retaddr, thunk, 1)) {
+			if (target == retaddr && bin && bin->iob.read_at && bin->iob.read_at (bin->iob.io, retaddr, thunk, 1) == 1) {
 				if (thunk[0] >= 0x58 && thunk[0] <= 0x5f) {
 					esilprintf (op, "0x%"PFMT64x",%s,=", retaddr, reg32_to_name (thunk[0] - 0x58));
 					break;

@@ -1,3 +1,11 @@
+NAME=rabin2 import signatures use the target types
+FILE=bins/pe/imports.exe
+CMDS=!!rabin2 -ij ${R2_FILE}~{imports[0].sig}
+EXPECT=<<EOF
+true
+EOF
+RUN
+
 NAME=baddr ==
 FILE=bins/elf/analysis/hello-linux-x86_64
 CMDS=!rabin2 -qe ${R2_FILE};!rabin2 -B 0x400000 -qe ${R2_FILE}
@@ -76,7 +84,6 @@ FILE=bins/elf/analysis/hello-linux-x86_64
 CMDS=!rabin2 -k ${R2_FILE}
 EXPECT=
 EXPECT_ERR=<<EOF
-WARN: Relocs has not been applied. Please use `-e bin.relocs.apply=true` or `-e bin.cache=true` next time
 ERROR: Missing file
 EOF
 RUN
@@ -284,7 +291,7 @@ NAME=rabin2 -G 0x1000 -rs fatmach0
 FILE=bins/mach0/fatmach0-3true
 CMDS=!!rabin2 -G 0x1000 -rs ${R2_FILE}~f ~?
 EXPECT=<<EOF
-3
+2
 EOF
 RUN
 
@@ -300,21 +307,19 @@ NAME=rabin2 -G 0x1000 -e fatmach0
 FILE=bins/mach0/fatmach0-3true
 CMDS=!rabin2 -G 0x1000 -e ${R2_FILE}
 EXPECT=<<EOF
-paddr      vaddr       phaddr     vhaddr     type
--------------------------------------------------
-0x00001ef8 0x100000ef8 0x00000570 ---------- program
+paddr      vaddr       phaddr     vhaddr      type
+--------------------------------------------------
+0x00001ef8 0x100000ef8 0x00000570 0x100000570 program
 EOF
 RUN
 
 NAME=rabin2 -e fatmach0
-BROKEN=1
 FILE=bins/mach0/fatmach0-3true
 CMDS=!rabin2 -e ${R2_FILE}
 EXPECT=<<EOF
-[Entrypoints]
-vaddr=0x100000ef8 paddr=0x00001ef8 baddr=0x100000000 laddr=0x00001000 haddr=0x00000570 type=program
-
-1 entrypoints
+paddr      vaddr       phaddr     vhaddr      type
+--------------------------------------------------
+0x00001ef8 0x100000ef8 0x00001570 0x100000570 program
 EOF
 RUN
 
@@ -324,19 +329,17 @@ CMDS=!rabin2 -G 0x5000 -e ${R2_FILE}
 EXPECT=<<EOF
 paddr      vaddr      phaddr     vhaddr     type
 ------------------------------------------------
-0x00005f44 0x00001f44 0x00000420 ---------- program
+0x00005f44 0x00001f44 0x00000420 0x00001420 program
 EOF
 RUN
 
 NAME=rabin2 -a x86 -b 32 -e fatmach0
-BROKEN=1
 FILE=bins/mach0/fatmach0-3true
 CMDS=!rabin2 -a x86 -b 32 -e ${R2_FILE}
 EXPECT=<<EOF
-[Entrypoints]
-vaddr=0x00001f44 paddr=0x00005f44 baddr=0x00001000 laddr=0x00005000 haddr=0x00000420 type=program
-
-1 entrypoints
+paddr      vaddr      phaddr     vhaddr     type
+------------------------------------------------
+0x00005f44 0x00001f44 0x00005420 0x00001420 program
 EOF
 RUN
 
@@ -346,16 +349,17 @@ CMDS=!rabin2 -B 0x2000000 -G 0x1000 -e ${R2_FILE}
 EXPECT=<<EOF
 paddr      vaddr      phaddr     vhaddr     type
 ------------------------------------------------
-0x00001ef8 0x02000ef8 0x00000570 ---------- program
+0x00001ef8 0x02000ef8 0x00000570 0x02000570 program
 EOF
 RUN
 
-NAME=TODO: test on pie fatmach0
-BROKEN=1
+NAME=rabin2 -B 0x2000000 -e fatmach0 without load address
 FILE=bins/mach0/fatmach0-3true
-CMDS=!rabin2 -B 0x2000000 -G 0x1000 -e ${R2_FILE}
+CMDS=!rabin2 -B 0x2000000 -e ${R2_FILE}
 EXPECT=<<EOF
-???
+paddr      vaddr      phaddr     vhaddr     type
+------------------------------------------------
+0x00001ef8 0x02000ef8 0x00001570 0x02000570 program
 EOF
 RUN
 
@@ -365,12 +369,14 @@ CMDS=!rabin2 -B 0x2000000 -e ${R2_FILE}
 EXPECT=<<EOF
 paddr      vaddr      phaddr     vhaddr     type
 ------------------------------------------------
-0x00007f34 0x02007f34 0x00000468 ---------- program
+0x00007f34 0x02007f34 0x00000468 0x02000468 program
 EOF
 RUN
 
+# rabin2 reads x86_32 here, r2 x86_64: the two tables differ on purpose
 NAME=rabin2 -a x86 -b 32 -i fatmach0
 FILE=bins/mach0/fatmach0-3true
+ARGS=-a x86 -b 64
 CMDS=<<EOF
 !rabin2 -a x86 -b 32 -i ${R2_FILE}
 ii
@@ -385,7 +391,7 @@ nth vaddr       bind type lib name
 ----------------------------------
 0   0x100000f40 NONE FUNC     exit
 1   ----------  NONE FUNC     dyld_stub_binder
-[{"ordinal":0,"bind":"NONE","type":"FUNC","name":"exit","plt":4294971200},{"ordinal":1,"bind":"NONE","type":"FUNC","name":"dyld_stub_binder"}]
+[{"ordinal":0,"bind":"NONE","type":"FUNC","sig":true,"name":"exit","plt":4294971200},{"ordinal":1,"bind":"NONE","type":"FUNC","sig":false,"name":"dyld_stub_binder"}]
 EOF
 RUN
 
@@ -891,16 +897,18 @@ NAME=rabin2 -c
 FILE=bins/java/test.class
 CMDS=!rabin2 -c ${R2_FILE}
 EXPECT=<<EOF
-0x00000000 [0x000008f9 - 0x00000b99]    672 java class 0 test :: groovy/lang/Script
-0x000008f9 java   method   0      <init>
-0x0000092e java   method   1      <init>
-0x0000096e java   method   2      main
-0x000009ae java   method   3      run
-0x00000aba java   method   4      $getStaticMetaClass
-0x00000afb java   method   5      $createCallSiteArray_1
-0x00000b6a java   method   6      $createCallSiteArray
-0x00000b99 java   method   7      $getCallSiteArray
-0x000008d1 java      var   0 ps   __$stMC
+0x00000000 [0x000008f9 - 0x00000bc1]    712 java class 0 test :: groovy/lang/Script
+0x000008f9 java   method   0 pC   <init>
+0x0000092e java   method   1 pC   <init>
+0x0000096e java   method   2 psg  main
+0x000009ae java   method   3 p    run
+0x00000aba java   method   4 rh   $getStaticMetaClass
+0x00000afb java   method   5 Psh  $createCallSiteArray_1
+0x00000b6a java   method   6 Psh  $createCallSiteArray
+0x00000b99 java   method   7 Psh  $getCallSiteArray
+0x000008c9 java    field   0 Psh  $staticClassInfo
+0x000008d1 java    field   1 psh  __$stMC
+0x000008d9 java    field   2 Psh  $callSiteArray
 EOF
 RUN
 
@@ -908,7 +916,7 @@ NAME=rabin2 -cq
 FILE=bins/java/test.class
 CMDS=!rabin2 -cq ${R2_FILE}
 EXPECT=<<EOF
-0x00000000 [0x000008f9 - 0x00000b99] java test groovy/lang/Script
+0x00000000 [0x000008f9 - 0x00000bc1] java test groovy/lang/Script
 EOF
 RUN
 
@@ -1422,3 +1430,55 @@ EXPECT=<<EOF
 RABIN2_RESRAW=
 EOF
 RUN
+
+NAME=rabin2 -O invalid arguments (#15449)
+FILE=bins/elf/analysis/x86-helloworld-gcc
+CMDS=<<EOF
+!rabin2 -O r ${R2_FILE}
+!rabin2 -O r/.data ${R2_FILE}
+!rabin2 -O p ${R2_FILE}
+!rabin2 -O p/.data ${R2_FILE}
+!rabin2 -O p/.data/foo -o /dev/null ${R2_FILE}
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Unknown operation. use -O help
+ERROR: Unknown operation. use -O help
+ERROR: Unknown operation. use -O help
+ERROR: Unknown operation. use -O help
+ERROR: Invalid permissions string (foo)
+EOF
+RUN
+
+NAME=rabin2 -O section resize and permissions (#15449)
+FILE=bins/elf/analysis/x86-helloworld-gcc
+CMDS=<<EOF
+rmrf .tmp/rabin2-mod
+!rabin2 -O r/.data/1024 -o .tmp/rabin2-mod ${R2_FILE} 2>/dev/null
+!rabin2 -S .tmp/rabin2-mod | grep '\.data$'
+!rabin2 -O p/.data/rwx -o .tmp/rabin2-mod ${R2_FILE}
+!rabin2 -S .tmp/rabin2-mod | grep '\.data$'
+rmrf .tmp/rabin2-mod
+EOF
+EXPECT=<<EOF
+24  0x000006ac  0x400 0x080496ac  0x400 -rw- 0x3   PROGBITS    .data
+24  0x000006ac    0x8 0x080496ac    0x8 -rwx 0x7   PROGBITS    .data
+EOF
+RUN
+
+NAME=rabin2 -O cross-endian ELF rejection (#15449)
+FILE=bins/elf/hello.ppc
+CMDS=<<EOF
+!rabin2 -O r/.data/8 -o /dev/null ${R2_FILE}
+!rabin2 -O p/.data/rwx -o /dev/null ${R2_FILE}
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Cross-endian ELF section resizing is not supported
+ERROR: Cannot perform operation
+ERROR: Cross-endian ELF section permission patching is not supported
+ERROR: Cannot patch section '.data' permissions (unsupported or not found)
+ERROR: Cannot perform operation
+EOF
+RUN
+
+
+

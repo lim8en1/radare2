@@ -14,18 +14,22 @@ DEBUG: [core.bin] (section .init_array) Cd 8[1] @ 0x403e10
 DEBUG: [core.bin] (section .fini_array) Cd 8[1] @ 0x403e18
 DEBUG: [core.bin] (section .dynamic) Cd 8[58] @ 0x403e20
 DEBUG: [core.bin] (section .got) Cd 8[2] @ 0x403ff0
-WARN: [core.bin] Relocs has not been applied. Please use `-e bin.relocs.apply=true` or `-e bin.cache=true` next time
 DEBUG: [core.bin] Cannot resolve symbol address __libc_start_main
-DEBUG: [core.bin] Cannot resolve symbol address __libc_start_main
-DEBUG: [core.bin] Cannot resolve symbol address __gmon_start__
 DEBUG: [core.bin] Cannot resolve symbol address __gmon_start__
 EOF
 RUN
 
+# merged: ELF: sym.main
 NAME=ELF: main
 FILE=bins/elf/analysis/main
-CMDS=?v main
+CMDS=<<EOF
+?v main
+?e --
+?v sym.main
+EOF
 EXPECT=<<EOF
+0x400506
+--
 0x400506
 EOF
 RUN
@@ -62,14 +66,6 @@ FILE=-
 ARGS=-B 0x200000
 CMDS=!rabin2 -qMB 0x200000 bins/elf/analysis/main
 EXPECT=2098438
-RUN
-
-NAME=ELF: sym.main
-FILE=bins/elf/analysis/main
-CMDS=?v sym.main
-EXPECT=<<EOF
-0x400506
-EOF
 RUN
 
 NAME=ELF: pie main

@@ -1,10 +1,11 @@
 NAME=strcpy lowerdashes
 FILE=bins/mach0/strcpy-overflow
 CMDS=<<EOF
+e pdc.optimize=false
 af;pdc~strcp
 EOF
 EXPECT=<<EOF
-        sym.imp.__strcpy_chk () // char *__strcpy_chk("", -1, -1)
+    x0 = __strcpy_chk ("", x1, 32)
 EOF
 RUN
 
@@ -26,7 +27,7 @@ union Str {
   char str0[5];
   char str1[11];
 };
-pf 0[5]z[11]z str0 str1
+'pf 0[5]z[11]z str0 str1
 Str
  str0 : 0x00000000 = "hello"
  str1 : 0x00000000 = "hello world"
@@ -45,7 +46,7 @@ tu Str
 .tu Str
 EOF
 EXPECT=<<EOF
-pf 0[5]z? str0 (PadStr)str1
+'pf 0[5]z? str0 (PadStr)str1
  str0 : 0x00000000 = "hello"
  str1 : 
                 struct<PadStr>
@@ -66,8 +67,32 @@ EOF
 EXPECT=<<EOF
 Bar
 Foo
-pf d a
-pf zd hello world
+'pf d a
+'pf zd hello world
+EOF
+RUN
+
+NAME=td tcc anonymous struct in typedef field names are not format strings
+FILE=--
+CMDS=<<EOF
+e types.plugin=tcc
+'td typedef struct { int a.%p.%p; char b[4]; } T;
+tk~typedef.T
+'td typedef struct { int a.b; char c[4]; } U;
+tk~typedef.U
+EOF
+EXPECT=<<EOF
+typedef.U=struct
+typedef.U.a.b=int32_t,0,0
+typedef.U.a.b.meta=0
+typedef.U.c=char,4,4
+typedef.U.c.meta=4
+typedef.U.fields=a.b,c
+<string>:1: error: ',' expected (got "%")
+<string>:1: error: ';' expected (got "p.")
+<string>:1: error: bracket expected
+<string>:1: error: '}' expected (got "%")
+<string>:1: error: declaration expected
 EOF
 RUN
 
@@ -84,7 +109,7 @@ ts~Foo
 EOF
 EXPECT=<<EOF
 Foo
-pf d a
+'pf d a
 --
 EOF
 RUN
@@ -146,6 +171,36 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=exact function type link overrides name lookup
+FILE=-
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+wx c3
+af
+afn fallback_signature
+'td int fallback_signature(int fallback);
+'td char linked_signature(char linked);
+afs
+tl linked_signature = 0
+afs
+afn renamed_signature
+afs
+tl- 0
+afs
+'td struct NotAFunction { int value; };
+tl NotAFunction = 0
+afs
+EOF
+EXPECT=<<EOF
+int fallback_signature (int fallback);
+char fallback_signature (char linked);
+char renamed_signature (char linked);
+int renamed_signature (int fallback);
+int renamed_signature (int fallback);
+EOF
+RUN
+
 NAME=List type links
 CMDS=<<EOF
 tl int = 0x4
@@ -178,6 +233,20 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=List type links as json
+CMDS=<<EOF
+tl int = 0x4
+w test @ 0x10
+tl char * = 0x10
+tlj
+tllj
+EOF
+EXPECT=<<EOF
+{"types":[{"0x00000004":"int"},{"0x00000010":"char *"}]}
+{"types":[{"int":[{"type":"d","offset":4,"value":0}]},{"char *":[{"type":"z","offset":16,"value":"test"}]}]}
+EOF
+RUN
+
 NAME=jni and SoP
 FILE=bins/elf/libverifyPass.so
 CMDS=<<EOF
@@ -207,11 +276,42 @@ EXPECT=<<EOF
 | 0x0000100e      d358           ldr r3, [r2, r3]                      ; JNINativeInterface.GetStringLength
 | 0x00001012      019a           ldr r2, [var_13ch]                    ; JNINativeInterface.reserved0
 | 0x00001066      d258           ldr r2, [r2, r3]                      ; JNINativeInterface.NewStringUTF
+| 0x00001078      439a           ldr r2, [var_34h]                     ; JNINativeInterface.reserved0
 | 0x00001114      d258           ldr r2, [r2, r3]                      ; JNINativeInterface.NewStringUTF
+| 0x00001128      1a68           ldr r2, [r3]                          ; JNINativeInterface.reserved0
 | 0x0000112e      d258           ldr r2, [r2, r3]                      ; JNINativeInterface.NewStringUTF
-| 0x00001144      4b9a           ldr r2, [JNINativeInterface]
+| 0x00001144      4b9a           ldr r2, [JNINativeInterface]          ; JNINativeInterface.reserved0
 | 0x00001148      9a42           cmp r2, r3                            ; JNINativeInterface.reserved0
-12
+14
+EOF
+RUN
+
+NAME=tcc: quote as last byte after an error
+FILE=malloc://32
+CMDS=<<EOF
+-e types.plugin=tcc
+af+ 0 f
+afb+ 0 0 16
+'CF #define A '' "
+EOF
+EXPECT=<<EOF
+<string>:1: error: empty character constant
+<string>:1: error: missing terminating " character
+EOF
+RUN
+
+NAME=tcc: string literal in a define
+FILE=malloc://32
+CMDS=<<EOF
+-e types.plugin=tcc
+af+ 0 f
+afb+ 0 0 16
+'CF #define S "x y"
+'CF int f(int a, char *s);
+afs
+EOF
+EXPECT=<<EOF
+int32_t f (int32_t a, char *s);
 EOF
 RUN
 
@@ -232,8 +332,6 @@ int8_t
 long
 long long
 short
-size_t
-uid_t
 uint16_t
 uint32_t
 uint64_t
@@ -251,9 +349,10 @@ CMDS=<<EOF
 t int
 t-*
 t int
+s 0
 EOF
 EXPECT=<<EOF
-pf d
+'pf d
 EOF
 EXPECT_ERR=<<EOF
 ERROR: Cannot find 'int' type
@@ -432,9 +531,11 @@ t~char,double,float,int,long,short,size,uid,void # basic universal types
 t~addr,date,dox,name
 ts~addr,date,dox,name
 t addr
+s 0
 EOF
 EXPECT_ERR=<<EOF
 ERROR: cpp: your compiler doesn't have support to my API
+ERROR: Cannot parse C type declarations
 ERROR: Cannot find 'addr' type
 EOF
 EXPECT=<<EOF
@@ -451,8 +552,6 @@ int8_t
 long
 long long
 short
-size_t
-uid_t
 uint16_t
 uint32_t
 uint64_t
@@ -486,8 +585,6 @@ int8_t
 long
 long long
 short
-size_t
-uid_t
 uint16_t
 uint32_t
 uint64_t
@@ -504,7 +601,7 @@ dox
 dox_t
 name
 name_t
-pf [127]z[40]zi street city zip
+'pf [127]z[40]zi street city zip
 EOF
 RUN
 
@@ -592,7 +689,7 @@ ts foo
 .ts foo
 EOF
 EXPECT=<<EOF
-pf d? x (bar)moo
+'pf d? x (bar)moo
    x : 0x00000000 = 0x00000000
  moo : 
                 struct<bar>
@@ -610,7 +707,7 @@ ts foo
 .ts foo
 EOF
 EXPECT=<<EOF
-pf d[2]? x (bar)moo
+'pf d[2]? x (bar)moo
    x : 0x00000000 = 0x00000000
  moo : 
 [
@@ -696,11 +793,12 @@ afv~arg
 afv~arg
 EOF
 EXPECT=<<EOF
-int main (int argc, char **argv);
+int main (int argc, char **argv, char **envp);
 tn main
 afc amd64
 afvr rdi argc int
 afvr rsi argv char **
+afvr rdx envp char **
 
 original
 arg int argc @ rdi
@@ -709,6 +807,7 @@ deleted
 recovered from signature
 arg int argc @ rdi
 arg char ** argv @ rsi
+arg char ** envp @ rdx
 EOF
 RUN
 
@@ -766,6 +865,20 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=tpv accepts safe formats and rejects command separators
+FILE=-
+CMDS=<<EOF
+tpv int32_t @ 42
+'tk type.int32_t="d;?e TYPE_FORMAT_MARKER"
+tpv int32_t
+EOF
+EXPECT=<<EOF
+0x0000002a = 0x0000002a
+| tpv <type> [@addr]  show offset formatted for given type
+EOF
+EXPECT_ERR=
+RUN
+
 NAME=aht and arm
 FILE=-
 CMDS=<<EOF
@@ -802,6 +915,20 @@ EXPECT=<<EOF
             0x00000000      08007fac       sw ra, foo.c(v1)
             0x00000004      04005380       lb s3, foo.b(v0)
             0x00000008      0800538c       lw s3, foo.c(v0)
+EOF
+RUN
+
+NAME=aht on an arm64 paired load takes the first slot
+FILE=malloc://16
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 408440a9
+'td struct foo {int a; int b; int c;};
+aht foo.c
+pd 1
+EOF
+EXPECT=<<EOF
+            0x00000000      408440a9       ldp x0, x1, [x2, foo.c]
 EOF
 RUN
 
@@ -903,6 +1030,111 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=aat counts a stack frame of 8 KiB or more
+FILE=malloc://1024
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 4881ec083000008b442404c3
+af
+aeim
+ar rip=0x0b
+'td struct foo {int a; int b;};
+tl foo=0x178000
+aat
+afv
+EOF
+EXPECT=<<EOF
+var struct var_4h @ rsp+0x4
+EOF
+RUN
+
+NAME=aat counts a stack frame under 8 KiB
+FILE=malloc://1024
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 4881ec001f00008b442404c3
+af
+aeim
+ar rip=0x0b
+'td struct foo {int a; int b;};
+tl foo=0x178000
+aat
+afv
+EOF
+EXPECT=<<EOF
+var struct var_4h @ rsp+0x4
+EOF
+RUN
+
+NAME=aat does not link a struct below a large stack frame
+FILE=malloc://1024
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 4881ec083000008b442404c3
+af
+aeim
+ar rip=0x0b
+'td struct foo {int a; int b;};
+tl foo=0x174ff8
+aat
+afv
+EOF
+EXPECT=<<EOF
+var int32_t var_4h @ rsp+0x4
+EOF
+RUN
+
+NAME=aat uses the restored SP after large and small frame epilogues
+FILE=malloc://1024
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 4881ec083000008b4424044881c408300000c3
+af
+aeim
+ar rip=0x12
+ar rsp=0x178000
+'td struct foo {int a; int b;};
+# Large frame: match the local below the restored SP.
+tl foo=0x174ff8
+aat
+afv
+tl- 0x174ff8
+af-*
+af
+ar rip=0x12
+ar rsp=0x178000
+# Large frame: reject a link at the restored SP.
+tl foo=0x178000
+aat
+afv
+tl- 0x178000
+af-*
+wx 4881ec001f00008b4424044881c4001f0000c3
+af
+ar rip=0x12
+ar rsp=0x178000
+# Small frame: match the local below the restored SP.
+tl foo=0x176100
+aat
+afv
+tl- 0x176100
+af-*
+af
+ar rip=0x12
+ar rsp=0x178000
+# Small frame: reject a link at the restored SP.
+tl foo=0x178000
+aat
+afv
+EOF
+EXPECT=<<EOF
+var struct var_4h @ rsp+0x4
+var int32_t var_4h @ rsp+0x4
+var struct var_4h @ rsp+0x4
+var int32_t var_4h @ rsp+0x4
+EOF
+RUN
+
 NAME=Comments and var in struct offset propagation
 FILE=bins/elf/struct_sample
 CMDS=<<EOF
@@ -962,7 +1194,7 @@ pd 1
 EOF
 EXPECT=<<EOF
 Books
-pf 0[50]z[50]z[100]z title author subject
+'pf 0[50]z[50]z[100]z title author subject
 var union Books @ rbp-0x70
 |           0x000006d2      488d4590       lea rax, [Books]
 EOF
@@ -978,7 +1210,7 @@ ts foo
 .ts foo
 EOF
 EXPECT=<<EOF
-pf d[4].pz x fp b
+'pf d[4].pz x fp b
   x : 0x00000000 = 0x00000000
  fp : 0x00000008 = (qword)0x0000000000000000
   b : 0x00000010 = "\x05hello"
@@ -993,7 +1225,7 @@ CMDS=<<EOF
 ts pointer
 EOF
 EXPECT=<<EOF
-pf zp y obj
+'pf zp y obj
 EOF
 RUN
 
@@ -1181,9 +1413,9 @@ tk~typedef.A=,typedef.B=,typedef.C=,struct.A,struct.B,struct.C
 ts~A,B,C,D
 EOF
 EXPECT=<<EOF
-pf f num
-pf dF num num2
-pf c ch
+'pf f num
+'pf dF num num2
+'pf c ch
 ----
 struct.A=num
 struct.A.num=float,0,0
@@ -1220,8 +1452,8 @@ tk~^struct.0,struct.1,struct.2,struct.3
 ts~^0,1,2,3,A,B
 EOF
 EXPECT=<<EOF
-pf f num
-pf c ch
+'pf f num
+'pf c ch
 
 
 A
@@ -1275,6 +1507,7 @@ var size_t var_1ch @ rbp-0x1c
 EOF
 RUN
 
+# merged: types afs [before]
 NAME=General type propgation
 FILE=bins/elf/hello_world
 CMDS=<<EOF
@@ -1282,6 +1515,10 @@ aa
 s main
 aaft
 afv
+?e --
+s main
+af
+tk~func.main
 EOF
 EXPECT=<<EOF
 var char * dest @ rbp-0x8
@@ -1289,6 +1526,12 @@ var char * s2 @ rbp-0x10
 var char * src @ rbp-0x18
 var size_t size @ rbp-0x1c
 var size_t var_20h @ rbp-0x20
+--
+func.main.arg.0=int,argc
+func.main.arg.1=char **,argv
+func.main.arg.2=char **,envp
+func.main.args=3
+func.main.ret=int
 EOF
 RUN
 
@@ -1301,7 +1544,7 @@ aaft
 afv
 EOF
 EXPECT=<<EOF
-arg char ** argv @ esp+0x44
+arg int argc @ esp+0x44
 var int32_t var_8h @ ebp-0x8
 var char * dest @ ebp-0xc
 var size_t size @ ebp-0x10
@@ -1443,8 +1686,8 @@ afv~sign
 afv~uint
 EOF
 EXPECT=<<EOF
-var signed int64_t var_30h @ rbp-0x30
-var signed int64_t var_34h @ rbp-0x34
+var signed int var_30h @ rbp-0x30
+var signed int var_34h @ rbp-0x34
 var uint32_t var_28h @ rbp-0x28
 EOF
 RUN
@@ -1601,7 +1844,7 @@ afv
 EOF
 EXPECT=<<EOF
 var int64_t canary @ rbp-0x8
-var int64_t var_11h @ rbp-0x11
+var int32_t var_11h @ rbp-0x11
 EOF
 RUN
 
@@ -1637,7 +1880,7 @@ aaft
 afv
 EOF
 EXPECT=<<EOF
-var uint32_t canary @ rbp-0x8
+var uint64_t canary @ rbp-0x8
 EOF
 RUN
 
@@ -1674,8 +1917,8 @@ var char * var_18h @ rbp-0x18
 var char * s @ rbp-0x20
 var FILE * stream @ rbp-0x28
 var uint32_t var_2ch @ rbp-0x2c
-var signed int64_t var_30h @ rbp-0x30
-var int64_t var_34h @ rbp-0x34
+var signed int var_30h @ rbp-0x30
+var int32_t var_34h @ rbp-0x34
 EOF
 RUN
 
@@ -1703,16 +1946,16 @@ var char * src @ rbp-0x1490
 var char * var_1498h @ rbp-0x1498
 var char * s @ rbp-0x14a0
 var char * var_14a8h @ rbp-0x14a8
-var int64_t var_14ach @ rbp-0x14ac
+var int32_t var_14ach @ rbp-0x14ac
 var uint32_t var_14b0h @ rbp-0x14b0
 var uint32_t var_14b4h @ rbp-0x14b4
 var pid_t pid @ rbp-0x14b8
-var int64_t var_14bch @ rbp-0x14bc
-var signed int64_t var_14c0h @ rbp-0x14c0
-var int64_t var_14c4h @ rbp-0x14c4
-var int64_t options @ rbp-0x14c8
+var int32_t var_14bch @ rbp-0x14bc
+var signed int var_14c0h @ rbp-0x14c0
+var int32_t var_14c4h @ rbp-0x14c4
+var int32_t var_14c8h @ rbp-0x14c8
 var int64_t wstatus @ rbp-0x14cc
-var int64_t var_14d4h @ rbp-0x14d4
+var int32_t var_14d4h @ rbp-0x14d4
 var char ** var_14e0h @ rbp-0x14e0
 arg signed int arg1 @ rdi
 arg char * arg2 @ rsi
@@ -1722,27 +1965,27 @@ var char * var_20h @ rbp-0x20
 var char * var_28h @ rbp-0x28
 var char * s @ rbp-0x30
 var char * s1 @ rbp-0x38
-var uint32_t var_40h @ rbp-0x40
+var uint64_t var_40h @ rbp-0x40
 var char * var_48h @ rbp-0x48
 var char * var_50h @ rbp-0x50
 var char * var_58h @ rbp-0x58
 var char * var_60h @ rbp-0x60
-var int64_t var_64h @ rbp-0x64
-var int64_t var_68h @ rbp-0x68
-var int64_t var_6ch @ rbp-0x6c
-var int64_t var_70h @ rbp-0x70
-var int64_t var_74h @ rbp-0x74
-var int64_t var_78h @ rbp-0x78
-var int64_t var_7ch @ rbp-0x7c
-var int64_t var_80h @ rbp-0x80
-var int64_t var_84h @ rbp-0x84
-var int64_t var_88h @ rbp-0x88
-var int64_t var_8ch @ rbp-0x8c
-var int64_t var_90h @ rbp-0x90
-var int64_t var_94h @ rbp-0x94
-var int64_t var_98h @ rbp-0x98
+var int32_t var_64h @ rbp-0x64
+var int32_t var_68h @ rbp-0x68
+var int32_t var_6ch @ rbp-0x6c
+var int32_t var_70h @ rbp-0x70
+var int32_t var_74h @ rbp-0x74
+var int32_t var_78h @ rbp-0x78
+var int32_t var_7ch @ rbp-0x7c
+var int32_t var_80h @ rbp-0x80
+var int32_t var_84h @ rbp-0x84
+var int32_t var_88h @ rbp-0x88
+var int32_t var_8ch @ rbp-0x8c
+var int32_t var_90h @ rbp-0x90
+var int32_t var_94h @ rbp-0x94
+var int32_t var_98h @ rbp-0x98
 var uint32_t var_9ch @ rbp-0x9c
-var signed int64_t var_a0h @ rbp-0xa0
+var signed int var_a0h @ rbp-0xa0
 var signed int var_a4h @ rbp-0xa4
 var char * str @ rbp-0xb0
 EOF
@@ -1761,16 +2004,16 @@ EXPECT=<<EOF
 arg int argc @ r0
 arg char ** argv @ r1
 var uint32_t v5 @ sp+0x0
-var char * option @ fp-0xc
-var int32_t var_14h @ fp-0x10
+var char * dest @ fp-0xc
+var pid_t var_14h @ fp-0x10
 var int32_t var_18h @ fp-0x14
-var char * options @ fp-0x18
+var char * var_1ch @ fp-0x18
 var char * s @ fp-0x1c
-var char * var_24h @ fp-0x20
+var char * c @ fp-0x20
 var int32_t var_28h @ fp-0x24
 var char * src @ fp-0x28
 var int32_t var_30h @ fp-0x2c
-var char * v4 @ fp-0x30
+var char * v2 @ fp-0x30
 var pid_t pid @ fp-0x34
 var int32_t var_3ch @ fp-0x38
 var int32_t var_40h @ fp-0x3c
@@ -1839,10 +2082,10 @@ EXPECT=<<EOF
 var char * var_8h @ rbp-0x8
 var long int var_10h @ rbp-0x10
 var char * var_18h @ rbp-0x18
-var int64_t var_1ch @ rbp-0x1c
+var int32_t var_1ch @ rbp-0x1c
 var uint32_t var_20h @ rbp-0x20
-var signed int64_t var_24h @ rbp-0x24
-var int64_t var_25h @ rbp-0x25
+var signed int var_24h @ rbp-0x24
+var int8_t var_25h @ rbp-0x25
 EOF
 RUN
 
@@ -1858,9 +2101,9 @@ EXPECT=<<EOF
 arg int argc @ rdi
 arg char ** argv @ rsi
 arg char ** envp @ rdx
-var int64_t var_4h @ rbp-0x4
+var int32_t var_4h @ rbp-0x4
 var void * var_10h @ rbp-0x10
-var int64_t var_14h @ rbp-0x14
+var int32_t var_14h @ rbp-0x14
 var char ** var_20h @ rbp-0x20
 var char ** var_28h @ rbp-0x28
 EOF
@@ -1882,10 +2125,10 @@ s sym.range_or
 pd 1~4h
 EOF
 EXPECT=<<EOF
-|           ; var signed int64_t var_4h  { > 0xa } @ rbp-0x4
-|           ; var signed int64_t var_14h  { > 0x0 && <= 0x9 } @ rbp-0x14
-|           ; var signed int64_t var_4h  { > 0x64 && <= 0xc7 } @ rbp-0x4
-|           ; var signed int64_t var_4h  { > 0xff && <= 0x12b || > 0x14 && <= 0x31 || > 0x6f && <= 0xdd } @ rbp-0x4
+|           ; var signed int var_4h  { > 0xa } @ rbp-0x4
+|           ; var signed int var_14h  { > 0x0 && <= 0x9 } @ rbp-0x14
+|           ; var signed int var_4h  { > 0x64 && <= 0xc7 } @ rbp-0x4
+|           ; var signed int var_4h  { > 0xff && <= 0x12b || > 0x14 && <= 0x31 || > 0x6f && <= 0xdd } @ rbp-0x4
 EOF
 RUN
 
@@ -1927,22 +2170,6 @@ struct.s1.size=int,4,0
 EOF
 RUN
 
-NAME=types afs [before]
-FILE=bins/elf/hello_world
-CMDS=<<EOF
-s main
-af
-tk~func.main
-EOF
-EXPECT=<<EOF
-func.main.arg.0=int,argc
-func.main.arg.1=char **,argv
-func.main.arg.2=char **,envp
-func.main.args=3
-func.main.ret=int
-EOF
-RUN
-
 NAME=types afs [after]
 FILE=bins/elf/hello_world
 CMDS=<<EOF
@@ -1979,6 +2206,7 @@ char type (int a, char **b);
 EOF
 RUN
 
+# merged: afs sym.imp.*; types afs [before] 2
 NAME=afs fcnname with dots
 FILE=bins/elf/hello_world
 CMDS=<<EOF
@@ -1988,23 +2216,71 @@ afs
 afs
 'afs char foo.bar(int a, ...);
 afs
+?e --
+s sym.imp.strlen
+af
+afs
+?e --
+aaa
+s main
+afs
+afsj~{}
+s sym.imp.strcpy
+afs
+afsj~{}
 EOF
 EXPECT=<<EOF
 void entry0 (int64_t arg1);
 void foo.bar ();
 char foo.bar (int a, ...);
-EOF
-RUN
-
-NAME=afs sym.imp.*
-FILE=bins/elf/hello_world
-CMDS=<<EOF
-s sym.imp.strlen
-af
-afs
-EOF
-EXPECT=<<EOF
-size_t strlen (const char *s);
+--
+size_t sym.imp.strlen (const char *s);
+--
+int main (int argc, char **argv, char **envp);
+{
+  "name": "main",
+  "noreturn": false,
+  "ret": "int",
+  "callconv": "amd64",
+  "argc": 3,
+  "args": [
+    {
+      "name": "argc",
+      "type": "int",
+      "cc": "rdi"
+    },
+    {
+      "name": "argv",
+      "type": "char **",
+      "cc": "rsi"
+    },
+    {
+      "name": "envp",
+      "type": "char **",
+      "cc": "rdx"
+    }
+  ]
+}
+char * sym.imp.strcpy (char *dest, const char *src);
+{
+  "name": "sym.imp.strcpy",
+  "noreturn": false,
+  "ret": "char *",
+  "callconv": "amd64",
+  "argc": 2,
+  "args": [
+    {
+      "name": "dest",
+      "type": "char *",
+      "cc": "rdi"
+    },
+    {
+      "name": "src",
+      "type": "const char *",
+      "cc": "rsi"
+    }
+  ]
+}
 EOF
 RUN
 
@@ -2031,26 +2307,54 @@ tn-*
 tn
 EOF
 EXPECT=<<EOF
+cxa_bad_cast
 err
 errc
+ZSt9terminatev
 RtlRaiseException
+cxa_bad_typeid
+cxa_call_unexpected
+Unwind_Resume
 FreeLibraryAndExitThread
+objc_exception_rethrow
+cxa_throw_bad_array_new_length
+std::terminate__
 ExitProcess
+cxa_throw
 FatalExit
+Unwind_SjLj_Resume
+objc_exception_throw
 RaiseException
 errx
 ExitThread
+cxa_end_cleanup
 8
+cxa_pure_virtual
+cxa_rethrow
 0x8
+cxa_bad_cast
 err
 errc
+ZSt9terminatev
 RtlRaiseException
+cxa_bad_typeid
+cxa_call_unexpected
+Unwind_Resume
 FreeLibraryAndExitThread
+objc_exception_rethrow
+cxa_throw_bad_array_new_length
+std::terminate__
 ExitProcess
+cxa_throw
 FatalExit
+Unwind_SjLj_Resume
+objc_exception_throw
 RaiseException
 errx
 ExitThread
+cxa_end_cleanup
+cxa_pure_virtual
+cxa_rethrow
 EOF
 RUN
 
@@ -2065,14 +2369,78 @@ t foo
 tu* foo
 EOF
 EXPECT=<<EOF
-pf.foo 0dc a b
+'pf.foo 0dc a b
 'tk foo=union
 'tk union.foo=a,b
 'tk union.foo.a=int,0,0
 'tk union.foo.b=char,0,0
-pf 0dc a b
-pf.foo 0dc a b
+'pf 0dc a b
+'pf.foo 0dc a b
 EOF
+RUN
+
+NAME=Struct format exports keep command separators literal
+FILE=malloc://32
+CMDS=<<EOF
+'tk evil=struct
+'tk struct.evil="a;f injected"
+'tk struct.evil.a;f injected=int,0,0
+t evil
+ts evil
+.t evil > /dev/null
+.ts evil > /dev/null
+ts. evil > /dev/null
+.ts* evil
+pf.evil > /dev/null
+f~injected
+EOF
+EXPECT=<<EOF
+'pf d a;f injected
+'pf d a;f injected
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Union format exports keep command separators literal
+FILE=malloc://32
+CMDS=<<EOF
+'tk evil=union
+'tk union.evil="a;f injected"
+'tk union.evil.a;f injected=int,0,0
+t evil
+tu evil
+.t evil > /dev/null
+.tu evil > /dev/null
+tu. evil > /dev/null
+.tu* evil
+pf.evil > /dev/null
+f~injected
+EOF
+EXPECT=<<EOF
+'pf 0d a;f injected
+'pf 0d a;f injected
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Type format exports keep command substitutions literal
+FILE=malloc://32
+CMDS=<<EOF
+'tk evil=type
+'tk type.evil="d a`f injected`"
+t evil
+.t evil > /dev/null
+f~injected
+'tk type.evil="d a$(f injected)"
+t evil
+.t evil > /dev/null
+f~injected
+EOF
+EXPECT=<<EOF
+'pf d a`f injected`
+'pf d a$(f injected)
+EOF
+EXPECT_ERR=
 RUN
 
 NAME=td uint64_t
@@ -2118,27 +2486,33 @@ txf fcn.00011b90
 ?e =
 txt size_t
 ?e =
-txt size_t *
+txt mbstate_t *
 EOF
 EXPECT=<<EOF
 int64_t
-uint32_t
+uint8_t
 char *
+int16_t
+int8_t
 int
 char **
 =
 int64_t
 char *
 uint32_t
+int32_t
+uint64_t
+uint8_t
 size_t
 void *
 mbstate_t *
 wint_t
-size_t *
+int8_t
 =
 fcn.0000f770
 fcn.00011b90
 fcn.00010010
+fcn.00014d50
 fcn.0000e780
 fcn.0000c0f0
 =
@@ -2211,68 +2585,9 @@ false
 EOF
 RUN
 
-NAME=types afs [before] 2
-FILE=bins/elf/hello_world
-CMDS=<<EOF
-aaa
-s main
-afs
-afsj~{}
-s sym.imp.strcpy
-afs
-afsj~{}
-EOF
-EXPECT=<<EOF
-int main (int argc, char **argv, char **envp);
-{
-  "name": "main",
-  "noreturn": false,
-  "ret": "int",
-  "callconv": "amd64",
-  "argc": 3,
-  "args": [
-    {
-      "name": "argc",
-      "type": "int",
-      "cc": "rdi"
-    },
-    {
-      "name": "argv",
-      "type": "char **",
-      "cc": "rsi"
-    },
-    {
-      "name": "envp",
-      "type": "char **",
-      "cc": "rdx"
-    }
-  ]
-}
-char * strcpy (char *dest, const char *src);
-{
-  "name": "sym.imp.strcpy",
-  "noreturn": false,
-  "ret": "char *",
-  "callconv": "amd64",
-  "argc": 2,
-  "args": [
-    {
-      "name": "dest",
-      "type": "char *",
-      "cc": "rdi"
-    },
-    {
-      "name": "src",
-      "type": "const char *",
-      "cc": "rsi"
-    }
-  ]
-}
-EOF
-RUN
-
 NAME=typedef stuff
 FILE=--
+ARGS=-e asm.os=linux
 CMDS=<<EOF
 'td typedef int Number;
 tt
@@ -2282,10 +2597,67 @@ t Number
 EOF
 EXPECT=<<EOF
 Number
+gid_t
+off64_t
+off_t
+pid_t
+size_t
+ssize_t
+time_t
+uid_t
 int
 Number=typedef
 typedef.Number=int
-pf d
+'pf d
+EOF
+RUN
+
+NAME=ts stops at a typedef cycle
+FILE=--
+CMDS=<<EOF
+tk aa=typedef
+tk typedef.aa=bb
+tk bb=typedef
+tk typedef.bb=aa
+ts aa
+tss aa
+tk cc=typedef
+tk typedef.cc=cc
+ts cc
+tss cc
+'td typedef int t1;
+'td typedef t1 t2;
+ts t2
+EOF
+EXPECT=<<EOF
+0
+0
+'pf d
+EOF
+RUN
+
+NAME=ts follows a typedef chain longer than any depth bound to its end
+FILE=--
+CMDS=<<EOF
+'td typedef int t0;
+'td typedef t0 t1;
+'td typedef t1 t2;
+'td typedef t2 t3;
+'td typedef t3 t4;
+'td typedef t4 t5;
+'td typedef t5 t6;
+'td typedef t6 t7;
+'td typedef t7 t8;
+'td typedef t8 t9;
+'td typedef t9 t10;
+ts t10
+ts t8
+tss t10
+EOF
+EXPECT=<<EOF
+'pf d
+'pf d
+4
 EOF
 RUN
 
@@ -2373,30 +2745,15 @@ var char ** ptr @ rbp-0x18
 EOF
 RUN
 
+# merged: a:tp config rollback can be enabled; a:tp preserves variable after rollback
 NAME=a:tp config rollback default off
 FILE=bins/elf/double_ptr
 CMDS=<<EOF
 e types.rollback
-EOF
-EXPECT=<<EOF
-false
-EOF
-RUN
-
-NAME=a:tp config rollback can be enabled
-FILE=bins/elf/double_ptr
-CMDS=<<EOF
+?e --
 e types.rollback=true
 e types.rollback
-EOF
-EXPECT=<<EOF
-true
-EOF
-RUN
-
-NAME=a:tp preserves variable after rollback
-FILE=bins/elf/double_ptr
-CMDS=<<EOF
+?e --
 aa
 e types.rollback=true
 s main
@@ -2404,6 +2761,10 @@ a:tp
 afv~ptr
 EOF
 EXPECT=<<EOF
+false
+--
+true
+--
 var char ** ptr @ rbp-0x18
 EOF
 RUN
@@ -2450,7 +2811,7 @@ a:tp
 afv~var_18h
 EOF
 EXPECT=<<EOF
-var uint32_t var_18h @ rbp-0x18
+var uint64_t var_18h @ rbp-0x18
 EOF
 RUN
 
@@ -2486,7 +2847,7 @@ EOF
 EXPECT=<<EOF
 {
   "name": "NSString",
-  "format": "pxzd p0 p1 str len",
+  "format": "pqzd p0 p1 str len",
   "fields": [
     {
       "name": "p0",
@@ -2570,7 +2931,7 @@ to bins/other/visibility_test.h
 ts PadStr
 CMDS
 EXPECT=<<EXPECT
-pf [6].[11]z str1
+'pf [6].[11]z str1
 EXPECT
 RUN
 
@@ -2636,7 +2997,7 @@ to bins/other/packed_test.h
 ts packed
 CMDS
 EXPECT=<<EXPECT
-pf cdc a b c
+'pf cdc a b c
 EXPECT
 RUN
 
@@ -2647,7 +3008,7 @@ to bins/other/packed_test.h
 ts normal
 CMDS
 EXPECT=<<EXPECT
-pf c[3].dc a b c
+'pf c[3].dc a b c
 EXPECT
 RUN
 
@@ -2707,6 +3068,37 @@ EXPECT=<<EXPECT
 EXPECT
 RUN
 
+NAME=tcc malformed preprocessor directives do not crash or hang
+FILE=--
+CMDS=<<CMDS
+-e types.plugin=tcc
+'td #pragma pack(3)
+'td #line 1 2
+'td #else
+'td #endif
+'td /* unterminated comment
+'td #if #"stale"
+'td int a[*1];
+'td struct ok { char a; int b; }
+tk ~struct.ok=
+CMDS
+EXPECT=<<EXPECT
+struct.ok=a,b
+<string>:1: error: invalid pack pragma
+<string>: error: #line
+<string>:1: error: #else without matching #if
+<string>:1: error: #endif without matching #if
+<string>:1: error: unexpected end of file in comment
+<string>:1: error: declaration expected
+<string>:1: error: identifier5 expected
+<string>:1: error: constant expression expected
+<string>:1: error: missing #endif
+<string>:1: error: declaration expected
+<string>:1: error: pointer expected
+<string>:1: error: declaration expected
+EXPECT
+RUN
+
 NAME=tsv struct with offsets
 FILE=--
 CMDS=<<EOF
@@ -2731,7 +3123,7 @@ EXPECT=<<EOF
 0x00000000 union bar {
 0x00000000   int a;
 0x00000000   short b;
-0x00000000 };
+0x00000004 };
 EOF
 RUN
 
@@ -2759,7 +3151,7 @@ EXPECT=<<EOF
 0x00000000 union value {
 0x00000000   int i;
 0x00000000   float f;
-0x00000000 };
+0x00000004 };
 EOF
 RUN
 
@@ -2968,8 +3360,8 @@ struct tpl {
   pair<int, char> p;
 };
 0x00000000 struct tpl {
-0x00000000   pair<int, char> p;
-0x00000001 };
+0x00000008   pair<int, char> p;
+0x00000008 };
 EOF
 RUN
 
@@ -2991,7 +3383,7 @@ union utpl {
 0x00000000 union utpl {
 0x00000000   pair<int, char> p[4];
 0x00000000   int32_t q;
-0x00000000 };
+0x00000004 };
 EOF
 RUN
 
@@ -3011,7 +3403,7 @@ ts outer
 EOF
 EXPECT=<<EOF
 12
-pf ?[4].d (pair<int, char>)p x
+'pf ?[4].d (pair<int, char>)p x
 EOF
 RUN
 
@@ -3245,7 +3637,7 @@ aaft
 afv @ 0
 EOF2
 EXPECT=<<EOF2
-arg uint32_t arg1 @ rdi
+arg uint64_t arg1 @ rdi
 var void * p @ rbp-0x8
 EOF2
 RUN
@@ -3272,8 +3664,532 @@ aaft
 afv @ 0
 EOF2
 EXPECT=<<EOF2
-arg uint32_t arg1 @ rdi
+arg uint64_t arg1 @ rdi
 var void * f @ rbp-0x8
+EOF2
+RUN
+
+NAME=aaft homes leading float-class parameters on the float registers
+FILE=malloc://512
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa sub rsp, 0x20 @ 4
+wx f20f1045f8 @ 8
+wx f20f104df0 @ 13
+wa call 0x100 @ 18
+wa leave @ 23
+wa ret @ 24
+wa ret @ 0x100
+af+ 0x100 sq
+afb+ 0x100 0x100 1
+af @ 0
+td typedef double mydouble;
+td double sq(const double a, mydouble b);
+tk func.sq.cc=amd64
+aaft
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var double a @ rbp-0x8
+var mydouble b @ rbp-0x10
+EOF2
+RUN
+
+NAME=aaft homes a float parameter declared without an arity key
+FILE=malloc://512
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa sub rsp, 0x20 @ 4
+wa mov rdi, qword [rbp - 8] @ 8
+wx f20f1045f0 @ 12
+wa call 0x100 @ 17
+wa leave @ 22
+wa ret @ 23
+wa ret @ 0x100
+af+ 0x100 sq
+afb+ 0x100 0x100 1
+af @ 0
+tk sq=func
+tk func.sq.arg.0=double,x
+aaft
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var int64_t var_8h @ rbp-0x8
+var double x @ rbp-0x10
+EOF2
+RUN
+
+NAME=aaft homes an integer after a float on the first integer register
+FILE=malloc://512
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa sub rsp, 0x30 @ 4
+wx f20f1045f8 @ 8
+wa mov rsi, qword [rbp - 0x10] @ 13
+wa mov rdi, qword [rbp - 0x18] @ 17
+wa call 0x100 @ 21
+wa leave @ 26
+wa ret @ 27
+wa ret @ 0x100
+af+ 0x100 f3
+afb+ 0x100 0x100 1
+af @ 0
+td int f3(double a, int b);
+tk func.f3.cc=amd64
+aaft
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var double a @ rbp-0x8
+var int64_t var_10h @ rbp-0x10
+var int64_t b @ rbp-0x18
+EOF2
+RUN
+
+NAME=aaft homes every argument of a mixed prototype on its own class
+FILE=malloc://512
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa sub rsp, 0x30 @ 4
+wa mov rdi, qword [rbp - 8] @ 8
+# movsd xmm0, qword [rbp - 0x10]
+wx f20f1045f0 @ 12
+wa mov rsi, qword [rbp - 0x18] @ 17
+wa mov rdx, qword [rbp - 0x20] @ 21
+wa call 0x100 @ 25
+wa leave @ 30
+wa ret @ 31
+wa ret @ 0x100
+af+ 0x100 mixed
+afb+ 0x100 0x100 1
+af @ 0
+"td struct S {long x;};"
+"td enum nar { N_A = 1 };"
+td typedef enum nar Nar;
+td void mixed(struct S *p, double d, bool flag, Nar e);
+tk func.mixed.cc=amd64
+aaft
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var struct S * p @ rbp-0x8
+var double d @ rbp-0x10
+var bool flag @ rbp-0x18
+var Nar e @ rbp-0x20
+EOF2
+RUN
+
+NAME=aaft counts integer and float registers apart in an interleaved prototype
+FILE=malloc://512
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa sub rsp, 0x30 @ 4
+# movsd xmm0, qword [rbp - 8]
+wx f20f1045f8 @ 8
+wa mov rdi, qword [rbp - 0x10] @ 13
+# movsd xmm1, qword [rbp - 0x18]
+wx f20f104de8 @ 17
+wa mov rsi, qword [rbp - 0x20] @ 22
+wa mov rdx, qword [rbp - 0x28] @ 26
+wa call 0x100 @ 30
+wa leave @ 35
+wa ret @ 36
+wa ret @ 0x100
+af+ 0x100 interleave
+afb+ 0x100 0x100 1
+af @ 0
+td int interleave(double a, int b, double c);
+tk func.interleave.cc=amd64
+aaft
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var double a @ rbp-0x8
+var int64_t b @ rbp-0x10
+var double c @ rbp-0x18
+var int64_t var_20h @ rbp-0x20
+var int64_t var_28h @ rbp-0x28
+EOF2
+RUN
+
+NAME=aaft keeps the positional homes for a struct returned by value
+FILE=malloc://512
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa sub rsp, 0x30 @ 4
+# movsd xmm0, qword [rbp - 8]
+wx f20f1045f8 @ 8
+wa mov rsi, qword [rbp - 0x10] @ 13
+wa mov rdi, qword [rbp - 0x18] @ 17
+wa call 0x100 @ 21
+wa leave @ 26
+wa ret @ 27
+wa ret @ 0x100
+af+ 0x100 byval
+afb+ 0x100 0x100 1
+af @ 0
+"td struct R {long x; long y; long z;};"
+td int byval(double a, int b);
+tk func.byval.ret=struct R
+tk func.byval.cc=amd64
+aaft
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var double a @ rbp-0x8
+var int64_t b @ rbp-0x10
+var int64_t var_18h @ rbp-0x18
+EOF2
+RUN
+
+NAME=aaft stops counting at an enum wider than a word
+FILE=malloc://512
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa sub rsp, 0x30 @ 4
+# movsd xmm0, qword [rbp - 8]
+wx f20f1045f8 @ 8
+wa mov rdi, qword [rbp - 0x10] @ 13
+wa mov rsi, qword [rbp - 0x18] @ 17
+wa mov rdx, qword [rbp - 0x20] @ 21
+wa call 0x100 @ 25
+wa leave @ 30
+wa ret @ 31
+wa ret @ 0x100
+af+ 0x100 wideenum
+afb+ 0x100 0x100 1
+af @ 0
+"td enum wide { W_A = 1 };"
+tk type.wide.size=128
+td int wideenum(double a, enum wide e, long c);
+tk func.wideenum.cc=amd64
+aaft
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var double a @ rbp-0x8
+var int64_t var_10h @ rbp-0x10
+var enum wide e @ rbp-0x18
+var long c @ rbp-0x20
+EOF2
+RUN
+
+NAME=aaft homes a format string float vararg on the first float register
+FILE=malloc://1024
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wz %lf %s @ 0x200
+fs strings
+f str.fmt 7 @ 0x200
+fs *
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa sub rsp, 0x30 @ 4
+wa lea rdi, [rip + 0x1f1] @ 8
+# movsd xmm0, qword [rbp - 8]
+wx f20f1045f8 @ 15
+wa mov rsi, qword [rbp - 0x10] @ 20
+wa mov al, 1 @ 24
+wa call 0x100 @ 26
+wa leave @ 31
+wa ret @ 32
+wa ret @ 0x100
+af+ 0x100 printf
+afb+ 0x100 0x100 1
+af @ 0
+tk func.printf.cc=amd64
+aaft
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var double var_8h @ rbp-0x8
+var char * var_10h @ rbp-0x10
+EOF2
+RUN
+
+NAME=aaft keeps a scanf conversion on the integer registers
+FILE=malloc://1024
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wz %f %s @ 0x200
+fs strings
+f str.fmt 6 @ 0x200
+fs *
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa sub rsp, 0x30 @ 4
+wa lea rdi, [rip + 0x1f1] @ 8
+wa mov rsi, qword [rbp - 8] @ 15
+wa mov rdx, qword [rbp - 0x10] @ 19
+wa call 0x100 @ 23
+wa leave @ 28
+wa ret @ 29
+wa ret @ 0x100
+af+ 0x100 scanf
+afb+ 0x100 0x100 1
+af @ 0
+tk func.scanf.cc=amd64
+aaft
+afv @ 0~var_10h
+EOF2
+EXPECT=<<EOF2
+var char * var_10h @ rbp-0x10
+EOF2
+RUN
+
+NAME=aaft spills a float vararg to the first stack slot and keeps the integer registers
+FILE=malloc://2048
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wz %f%f%f%f%f%f%f%f%f%s @ 0x300
+fs strings
+f str.fmt 21 @ 0x300
+fs *
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa sub rsp, 0x40 @ 4
+wa lea rdi, [rip + 0x2f1] @ 8
+wa mov rsi, qword [rbp - 8] @ 15
+wa mov rax, qword [rbp - 0x20] @ 19
+wa mov qword [rsp], rax @ 23
+wa mov al, 8 @ 27
+wa call 0x100 @ 29
+wa leave @ 34
+wa ret @ 35
+wa ret @ 0x100
+af+ 0x100 printf
+afb+ 0x100 0x100 1
+af @ 0
+tk func.printf.cc=amd64
+aaft
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var char * var_8h @ rbp-0x8
+var float var_20h @ rbp-0x20
+EOF2
+RUN
+
+NAME=aaft keeps the float registers once the integer ones run out
+FILE=malloc://1024
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wz %d%d%d%d%d%d%lf @ 0x200
+fs strings
+f str.fmt 15 @ 0x200
+fs *
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa sub rsp, 0x30 @ 4
+wa lea rdi, [rip + 0x1f1] @ 8
+# movsd xmm0, qword [rbp - 8]
+wx f20f1045f8 @ 15
+wa mov al, 1 @ 20
+wa call 0x100 @ 22
+wa leave @ 27
+wa ret @ 28
+wa ret @ 0x100
+af+ 0x100 printf
+afb+ 0x100 0x100 1
+af @ 0
+tk func.printf.cc=amd64
+aaft
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var double var_8h @ rbp-0x8
+EOF2
+RUN
+
+NAME=aft homes a leading float on a reverse stack convention
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF2
+k anal/cc/pasfp=cc
+k anal/cc/cc.pasfp.argn=stack_rev
+k anal/cc/cc.pasfp.fparg0=xmm0
+k anal/cc/cc.pasfp.ret0=rax
+e anal.cc=pasfp
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa sub rsp, 0x20 @ 4
+# movsd xmm0, qword [rbp - 8]
+wx f20f1045f8 @ 8
+wa mov rax, qword [rbp - 0x10] @ 13
+wa mov qword [rsp], rax @ 17
+wa call 0x100 @ 21
+wa leave @ 26
+wa ret @ 27
+wa ret @ 0x100
+af+ 0x100 revstack
+afb+ 0x100 0x100 1
+af @ 0
+td void revstack(double a, int b);
+tk func.revstack.cc=pasfp
+aft @ 0
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var double a @ rbp-0x8
+var int64_t b @ rbp-0x10
+EOF2
+RUN
+
+NAME=aft stops counting at an integer spelling wider than a register
+FILE=malloc://512
+ARGS=-a x86 -b 32
+CMDS=<<EOF2
+k anal/cc/hfcall=cc
+k anal/cc/cc.hfcall.arg0=ecx
+k anal/cc/cc.hfcall.arg1=edx
+k anal/cc/cc.hfcall.arg2=ebx
+k anal/cc/cc.hfcall.argn=stack
+k anal/cc/cc.hfcall.fparg0=xmm0
+k anal/cc/cc.hfcall.ret0=eax
+e anal.cc=hfcall
+wa push ebp @ 0
+wa mov ebp, esp @ 1
+wa sub esp, 0x20 @ 3
+wa mov ecx, dword [ebp - 8] @ 6
+wa mov edx, dword [ebp - 0xc] @ 9
+wa mov ebx, dword [ebp - 0x14] @ 12
+wa call 0x100 @ 15
+wa leave @ 20
+wa ret @ 21
+wa ret @ 0x100
+af+ 0x100 wideint
+afb+ 0x100 0x100 1
+af @ 0
+td void wideint(unsigned long long a, float b, int c);
+tk func.wideint.cc=hfcall
+aft @ 0
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var uint64_t a @ ebp-0x8
+var float b @ ebp-0xc
+var int32_t c @ ebp-0x14
+EOF2
+RUN
+
+NAME=aaft leaves a long double parameter on the integer sequence
+FILE=malloc://512
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa sub rsp, 0x20 @ 4
+wa mov rdi, qword [rbp - 8] @ 8
+wx f20f1045f0 @ 12
+wa call 0x100 @ 17
+wa leave @ 22
+wa ret @ 23
+wa ret @ 0x100
+af+ 0x100 sq
+afb+ 0x100 0x100 1
+af @ 0
+td double sq(long double x);
+tk func.sq.cc=amd64
+aaft
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var long double x @ rbp-0x8
+var int64_t var_10h @ rbp-0x10
+EOF2
+RUN
+
+NAME=aaft keeps the integer sequence for a cc with no float sequence
+FILE=malloc://512
+ARGS=-a x86 -b 64 -e anal.cc=ms
+CMDS=<<EOF2
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa sub rsp, 0x20 @ 4
+wa mov rcx, qword [rbp - 8] @ 8
+wx f20f1045f0 @ 12
+wa call 0x100 @ 17
+wa leave @ 22
+wa ret @ 23
+wa ret @ 0x100
+af+ 0x100 sq
+afb+ 0x100 0x100 1
+af @ 0
+td double sq(double x);
+tk func.sq.cc=ms
+aaft
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var double x @ rbp-0x8
+var int64_t var_10h @ rbp-0x10
+EOF2
+RUN
+
+NAME=aaft keeps the integer sequence for a grouped float location
+FILE=malloc://512
+ARGS=-a arm -b 64 -e anal.cc=arm64
+CMDS=<<EOF2
+wa sub sp, sp, 0x20 @ 0
+wa ldr x0, [sp, 8] @ 4
+wx e00b40fd @ 8
+wa bl 0x100 @ 12
+wx ff830091 @ 16
+wa ret @ 20
+wa ret @ 0x100
+af+ 0x100 sq
+afb+ 0x100 0x100 4
+af @ 0
+td double sq(double x);
+tk func.sq.cc=arm64
+aaft
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var double x @ sp+0x8
+var int64_t var_10h @ sp+0x10
+EOF2
+RUN
+
+NAME=aaft keeps the integer sequence for a stack-spelled float location
+FILE=malloc://512
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa sub rsp, 0x20 @ 4
+wa mov rdi, qword [rbp - 8] @ 8
+wx f20f1045f0 @ 12
+wa call 0x100 @ 17
+wa leave @ 22
+wa ret @ 23
+wa ret @ 0x100
+af+ 0x100 sq
+afb+ 0x100 0x100 1
+afc dyncc:rdi,rsi:rax!F^0 @ 0x100
+af @ 0
+td double sq(double x);
+aaft
+afv @ 0
+EOF2
+EXPECT=<<EOF2
+var double x @ rbp-0x8
+var int64_t var_10h @ rbp-0x10
 EOF2
 RUN
 
@@ -3281,8 +4197,8 @@ NAME=aaft float and double facts from parallel branches meet to double
 FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF2
-wx 554889e54883ec2085ff7424488b7df8e84b000000eb39 @ 0
-wx 488b7df8e837000000eb15 @ 0x30
+wx 554889e54883ec2085ff74240f1245f8e84b000000eb39 @ 0
+wx 0f1245f8e837000000eb15 @ 0x30
 wx c9c3 @ 0x50
 wx c3 @ 0x60
 wx c3 @ 0x70
@@ -3301,6 +4217,103 @@ var double v @ rbp-0x8
 EOF2
 RUN
 
+NAME=aft frees the first integer register for a caller's leading double
+FILE=malloc://512
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa mov rax, qword [rdi + 8] @ 4
+wa call rax @ 8
+wa leave @ 10
+wa ret @ 11
+af @ 0
+afn c @ 0
+afvt arg1 "struct S *" @ 0
+td int cb(int v);
+tk S=struct
+tk struct.S=x,fp
+tk struct.S.x=int,0,0
+tk struct.S.fp=cb,8,0
+td void c(double a, struct S *p);
+aei
+aeim
+aft @ 0
+afv @ 0
+?e calllink
+tk calllink.00000008
+EOF2
+EXPECT=<<EOF2
+arg struct S * arg1 @ rdi
+calllink
+cb
+EOF2
+RUN
+
+NAME=aft frees the first integer register for a leading double without afvt
+FILE=malloc://512
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa mov rax, qword [rdi + 8] @ 4
+wa call rax @ 8
+wa leave @ 10
+wa ret @ 11
+af @ 0
+afn c @ 0
+td int cb(int v);
+tk S=struct
+tk struct.S=x,fp
+tk struct.S.x=int,0,0
+tk struct.S.fp=cb,8,0
+td void c(double a, struct S *p);
+aei
+aeim
+aft @ 0
+afv @ 0
+?e calllink
+tk calllink.00000008
+EOF2
+EXPECT=<<EOF2
+arg int64_t arg1 @ rdi
+calllink
+cb
+EOF2
+RUN
+
+NAME=aft keeps the first integer register for a caller's leading long
+FILE=malloc://512
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+CMDS=<<EOF2
+wa push rbp @ 0
+wa mov rbp, rsp @ 1
+wa mov rax, qword [rdi + 8] @ 4
+wa call rax @ 8
+wa leave @ 10
+wa ret @ 11
+af @ 0
+afn c @ 0
+afvt arg1 "struct S *" @ 0
+td int cb(int v);
+tk S=struct
+tk struct.S=x,fp
+tk struct.S.x=int,0,0
+tk struct.S.fp=cb,8,0
+td void c(long a, struct S *p);
+aei
+aeim
+aft @ 0
+afv @ 0
+?e calllink
+tk calllink.00000008
+EOF2
+EXPECT=<<EOF2
+arg struct S * arg1 @ rdi
+calllink
+EOF2
+RUN
+
 NAME=aft types a memset stack local from the stated object size
 FILE=malloc://256
 ARGS=-a x86 -b 64 -e types.sizes=true
@@ -3316,6 +4329,453 @@ afv
 EOF
 EXPECT=<<EOF
 var uint8_t [136] var_88h @ rbp-0x88
+EOF
+RUN
+
+NAME=aft recovers a string split across adjacent stack stores
+FILE=malloc://256
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec2048b8414141414141414148ba4242424242424200488945e0488955e8488d45e04889c7e850000000c9c3 @ 0
+wx c3 @ 0x80
+af @ 0x80
+afn puts @ 0x80
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+afvx
+pd 1 @ 0x20
+aft
+afv
+EOF
+EXPECT=<<EOF
+var char [16] s @ rbp-0x20
+afvR
+         s  0x24
+afvW
+         s  0x1c,0x20
+|           0x00000020      488955e8       mov qword [s[8]], rdx
+var char [16] s @ rbp-0x20
+EOF
+RUN
+
+NAME=aft does not merge unterminated adjacent stack locals
+FILE=malloc://256
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec2048b8414141414141414148ba4242424242424242488945e0488955e8488d45e04889c7e850000000c9c3 @ 0
+wx c3 @ 0x80
+af @ 0x80
+afn puts @ 0x80
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+EOF
+EXPECT=<<EOF
+var int64_t var_18h @ rbp-0x18
+var char * s @ rbp-0x20
+EOF
+RUN
+
+NAME=aft recovers a stack string passed by a direct lea
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec3048b8414141414141414148ba4242424242424200488945e0488955e8488d7de0e8d3000000c9c3 @ 0
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+pd 1 @ 32
+EOF
+EXPECT=<<EOF
+var char [16] s @ rbp-0x20
+|           0x00000020      488955e8       mov qword [s[8]], rdx
+EOF
+RUN
+
+NAME=aft includes string initialization after address materialization
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec30488d7de048b8414141414141414148ba4242424242424200488945e0488955e8e8d3000000c9c3 @ 0
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+EOF
+EXPECT=<<EOF
+var char [16] s @ rbp-0x20
+EOF
+RUN
+
+NAME=aft sees a terminator overwritten between lea and call
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec3048b8414141414141414148ba4242424242424200488945e0488955e8488d45e04889c7c645ef42e8cc000000c9c3 @ 0
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+EOF
+EXPECT=<<EOF
+var int8_t var_11h @ rbp-0x11
+var int64_t var_18h @ rbp-0x18
+var char * s @ rbp-0x20
+EOF
+RUN
+
+NAME=aft sees a store starting before the stack string
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec3048b8414141414141414148ba4242424242424200488945e0488955e8488d45e04889c748b84141414101010101488945dce8c2000000c9c3 @ 0
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+EOF
+EXPECT=<<EOF
+var int64_t var_18h @ rbp-0x18
+var char * s @ rbp-0x20
+var int64_t var_24h @ rbp-0x24
+EOF
+RUN
+
+NAME=aft decodes the overlapping part of a supported store
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec3048b8414141414141414148ba4242424242424200488945e0488955e8488d7de048b84141414143434343488945dce8c5000000c9c3 @ 0
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+EOF
+EXPECT=<<EOF
+var char [16] s @ rbp-0x20
+var int64_t var_24h @ rbp-0x24
+EOF
+RUN
+
+NAME=aft invalidates string evidence overwritten by a wide store
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec3048b8414141414141414148ba4242424242424200488945e0488955e8488d45e04889c7f30f7f45dce8cb000000c9c3 @ 0
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+EOF
+EXPECT=<<EOF
+arg double arg1 @ xmm0
+var int64_t var_18h @ rbp-0x18
+var char * s @ rbp-0x20
+var double var_24h @ rbp-0x24
+EOF
+RUN
+
+NAME=aft accepts a short whitespace string beside another local
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec30c745e061090d00c745e441414141488d7de0e8e1000000c9c3 @ 0
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+EOF
+EXPECT=<<EOF
+var int32_t var_1ch @ rbp-0x1c
+var char [4] s @ rbp-0x20
+EOF
+RUN
+
+NAME=aft accepts a string terminated by a traced zero store
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec3048c745e80000000048b8414109410d410a41488945e0488d7de0e8d9000000c9c3 @ 0
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+EOF
+EXPECT=<<EOF
+var char [9] s @ rbp-0x20
+EOF
+RUN
+
+NAME=aft preserves SP-relative string indices across stack adjustments
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 4883ec3048b8414141414141414148ba424242424242420048894424084883ec104889542420488d7c2418e8d00000004883c440c3 @ 0
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+afvx
+pd 1 @ 24
+pd 1 @ 33
+aft
+afv
+EOF
+EXPECT=<<EOF
+var char [16] s @ rsp+0x18
+afvR
+         s  0x26
+afvW
+         s  0x18,0x21
+|           0x00000018      4889442408     mov qword [s], rax
+|           0x00000021      4889542420     mov qword [s[8]], rdx
+var char [16] s @ rsp+0x18
+EOF
+RUN
+
+NAME=aft recovers a stack string from a char local without a prior fact
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec3048b8414141414141414148ba4242424242424200488945e0488955e8488d45e04889c7e8d0000000c9c3 @ 0
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+afvt var_20h char
+aft
+afv
+EOF
+EXPECT=<<EOF
+var char [16] s @ rbp-0x20
+EOF
+RUN
+
+NAME=aft requires a char pointer parameter for stack strings
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec3048b8414141414141414148ba4242424242424200488945e0488955e8488d7de0e8d3000000c9c3 @ 0
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(void *s);
+af @ 0
+aft
+afv
+EOF
+EXPECT=<<EOF
+var int64_t var_18h @ rbp-0x18
+var int64_t s @ rbp-0x20
+EOF
+RUN
+
+NAME=aft keeps a proven char array above later pointer evidence
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec3048b8414141414141414148ba4242424242424200488945e0488955e8488d7de0e8d3000000488d45e04889c7e8d7000000c9c3 @ 0
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+wx c3 @ 0x110
+af @ 0x110
+afn other @ 0x110
+'td int other(char **s);
+aft
+afv
+EOF
+EXPECT=<<EOF
+var char [16] s @ rbp-0x20
+EOF
+RUN
+
+NAME=aft records a new stack array fact for subsequent parallel meets
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec3085ff742748b8414141414141414148ba4242424242424200488945e0488955e8488d7de0e8cf000000eb0c488d45e04889c7e8d1000000c9c3 @ 0
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+afvt var_20h char
+wx c3 @ 0x110
+af @ 0x110
+afn other @ 0x110
+'td int other(char **s);
+aft
+afv
+EOF
+EXPECT=<<EOF
+arg int64_t arg1 @ rdi
+var char ** s @ rbp-0x20
+EOF
+RUN
+
+NAME=aft does not combine stack stores from non-monotonic sibling blocks
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec3085ff7414eb7200000000000000000000000000000000000048b84141414141414141488945e0488d7de0e8c9000000eb67000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000048b84242424242424200488945e8eb1000000000000000000000000000000000c9c3
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+EOF
+EXPECT=<<EOF
+arg int64_t arg1 @ rdi
+var int64_t var_18h @ rbp-0x18
+var char s @ rbp-0x20
+EOF
+RUN
+
+NAME=aft enlarges a reused stack string and preserves its new accesses
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec30c745e041414100488d7de0e8e800000048b84141414141414141488945e048b84242424242424200488945e8488d7de0e8c3000000c745e041414100488d7de0e8b3000000c9c3
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+afvx
+pd 1 @ 0x30
+aft
+afv
+EOF
+EXPECT=<<EOF
+var char [16] s @ rbp-0x20
+afvR
+         s  0xf,0x34,0x44
+afvW
+         s  0x8,0x22,0x30,0x3d
+|           0x00000030      488945e8       mov qword [s[8]], rax
+var char [16] s @ rbp-0x20
+EOF
+RUN
+
+NAME=aft merges different stack string lengths in a diamond
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec3085ff7412c745e041414100488d7de0e8e4000000eb2548b84141414141414141488945e048b84242424242424200488945e8488d7de0e8bd000000c9c3
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+aft
+afv
+EOF
+EXPECT=<<EOF
+arg int64_t arg1 @ rdi
+var char [16] s @ rbp-0x20
+arg int64_t arg1 @ rdi
+var char [16] s @ rbp-0x20
+EOF
+RUN
+
+NAME=aft merges different stack string lengths with reversed branches
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec3085ff742748b84141414141414141488945e048b84242424242424200488945e8488d7de0e8cf000000eb10c745e041414100488d7de0e8bd000000c9c3
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+aft
+afv
+EOF
+EXPECT=<<EOF
+arg int64_t arg1 @ rdi
+var char [16] s @ rbp-0x20
+arg int64_t arg1 @ rdi
+var char [16] s @ rbp-0x20
+EOF
+RUN
+
+NAME=aft requires a traced terminator instead of initial stack zeroes
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec30c745e041414141488d7de0e8e8000000c9c3
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+EOF
+EXPECT=<<EOF
+var char s @ rbp-0x20
+EOF
+RUN
+
+NAME=aft keeps unwritten gaps between stack stores
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e54883ec30c745e041414141c745e842424200488d7de0e8e1000000c9c3
+wx c3 @ 0x100
+af @ 0x100
+afn puts @ 0x100
+'td int puts(const char *s);
+af @ 0
+aft
+afv
+EOF
+EXPECT=<<EOF
+var int32_t var_18h @ rbp-0x18
+var char s @ rbp-0x20
 EOF
 RUN
 
@@ -3371,7 +4831,7 @@ aft
 afv
 EOF
 EXPECT=<<EOF
-var int64_t s @ rbp-0x88
+var int32_t s @ rbp-0x88
 EOF
 RUN
 
@@ -3408,5 +4868,1395 @@ afv~var_88h
 EOF
 EXPECT=<<EOF
 var uint8_t [136] var_88h @ rbp-0x88
+EOF
+RUN
+
+NAME=single block function with the state restore enabled
+FILE=malloc://64
+ARGS=-a x86 -b 64 -e types.bbstate=true
+CMDS=<<EOF
+wx 488b3ee808000000c3909090909090904889f8c3
+af @ 0x10
+af @ 0
+afvt arg1 char **
+s 0
+aaft
+afv @ 0x10
+EOF
+EXPECT=<<EOF
+arg char * arg1 @ rdi
+EOF
+RUN
+
+NAME=a loop body value does not survive the header that overwrites it
+FILE=malloc://128
+ARGS=-a x86 -b 64 -e types.sizes=true
+CMDS=<<EOF
+wx 554889e54883ec20ba0400000085ff740aba00010000ebf0909090488d7de031f6e81a000000c9c3
+wx c3 @ 0x40
+af+ 0x40 memset
+afb+ 0x40 0x40 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_20h
+EOF
+EXPECT=<<EOF
+var int64_t var_20h @ rbp-0x20
+EOF
+RUN
+
+NAME=a sibling branch size does not leak into a call on another path
+FILE=malloc://128
+ARGS=-a x86 -b 64 -e types.sizes=true
+CMDS=<<EOF
+wx 554889e54883ec2085ff740cba00010000eb149090909090488d7de031f6e81d000000eb029090c9c3
+wx c3 @ 0x40
+af+ 0x40 memset
+afb+ 0x40 0x40 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv
+EOF
+EXPECT=<<EOF
+arg int64_t arg1 @ rdi
+arg size_t n @ rdx
+var int64_t s @ rbp-0x20
+EOF
+RUN
+
+NAME=disabling the per-block state restore keeps the inherited sibling branch state
+FILE=malloc://128
+ARGS=-a x86 -b 64 -e types.sizes=true -e types.bbstate=false
+CMDS=<<EOF
+wx 554889e54883ec2085ff740cba00010000eb149090909090488d7de031f6e81d000000eb029090c9c3
+wx c3 @ 0x40
+af+ 0x40 memset
+afb+ 0x40 0x40 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_20h
+EOF
+EXPECT=<<EOF
+var uint8_t [256] var_20h @ rbp-0x20
+EOF
+RUN
+
+NAME=a loop body value the header never touches survives after the loop
+FILE=malloc://128
+ARGS=-a x86 -b 64 -e types.sizes=true
+CMDS=<<EOF2
+wx 554889e54883ec20ba0400000085ff7407ba00010000ebf5488d7de031f6e81d000000c9c3
+wx c3 @ 0x40
+af+ 0x40 memset
+afb+ 0x40 0x40 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_20h
+EOF2
+EXPECT=<<EOF2
+var uint8_t [256] var_20h @ rbp-0x20
+EOF2
+RUN
+
+NAME=disabling bbstate keeps the loop body value after the loop
+FILE=malloc://128
+ARGS=-a x86 -b 64 -e types.sizes=true -e types.bbstate=false
+CMDS=<<EOF2
+wx 554889e54883ec20ba0400000085ff7407ba00010000ebf5488d7de031f6e81d000000c9c3
+wx c3 @ 0x40
+af+ 0x40 memset
+afb+ 0x40 0x40 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_20h
+EOF2
+EXPECT=<<EOF2
+var uint8_t [256] var_20h @ rbp-0x20
+EOF2
+RUN
+
+NAME=a header rewriting the same value still overrides the loop body
+FILE=malloc://128
+ARGS=-a x86 -b 64 -e types.sizes=true
+CMDS=<<EOF2
+wx 554889e54883ec20ba04000000ba0400000085ff7407ba00010000ebf0488d7de031f6e818000000c9c3
+wx c3 @ 0x40
+af+ 0x40 memset
+afb+ 0x40 0x40 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_20h
+EOF2
+EXPECT=<<EOF2
+var int64_t var_20h @ rbp-0x20
+EOF2
+RUN
+
+NAME=loop arm state does not leak into the sibling arm
+FILE=malloc://128
+ARGS=-a x86 -b 64 -e types.sizes=true
+CMDS=<<EOF2
+wx 554889e54883ec2085ff7407ba00010000ebf5488d7de031f6e822000000ebe8
+wx c3 @ 0x40
+af+ 0x40 memset
+afb+ 0x40 0x40 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv
+EOF2
+EXPECT=<<EOF2
+arg int64_t arg1 @ rdi
+arg size_t n @ rdx
+var int64_t s @ rbp-0x20
+EOF2
+RUN
+
+NAME=a restored block reads its own branch stack writes
+FILE=malloc://256
+ARGS=-a x86 -b 64 -e types.sizes=true -e types.bbstate=true
+CMDS=<<EOF2
+# entry sets size 0x100 in edx and 0x30 at rbp-0x10; the sibling branch lowers both to 0x40 and returns; the join memsets with the register size, then with the reloaded stack size
+wx 554889e54883ec70ba0001000048c745f03000000085ff750eba4000000048c745f040000000c3488d7de031f6e84e000000488d7da031f6488b55f0e83f000000c9c3
+wx c3 @ 0x80
+af+ 0x80 memset
+afb+ 0x80 0x80 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_
+EOF2
+EXPECT=<<EOF2
+var uint8_t [256] var_20h @ rbp-0x20
+var uint8_t [48] var_60h @ rbp-0x60
+EOF2
+RUN
+
+NAME=disabling the state restore takes registers and stack from the same block
+FILE=malloc://256
+ARGS=-a x86 -b 64 -e types.sizes=true -e types.bbstate=false
+CMDS=<<EOF2
+# entry sets size 0x100 in edx and 0x30 at rbp-0x10; the sibling branch lowers both to 0x40 and returns; the join memsets with the register size, then with the reloaded stack size
+wx 554889e54883ec70ba0001000048c745f03000000085ff750eba4000000048c745f040000000c3488d7de031f6e84e000000488d7da031f6488b55f0e83f000000c9c3
+wx c3 @ 0x80
+af+ 0x80 memset
+afb+ 0x80 0x80 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_
+EOF2
+EXPECT=<<EOF2
+var uint8_t [64] var_20h @ rbp-0x20
+var uint8_t [64] var_60h @ rbp-0x60
+EOF2
+RUN
+
+NAME=a slot tracked before the dirty-byte cap is still rewound
+FILE=malloc://256
+ARGS=-a x86 -b 64 -e types.sizes=true -e types.bbstate=true
+CMDS=<<EOF2
+# entry stores 0x30 at rbp-8, then rep stosb runs the dirty bytes past the cap; the sibling lowers it to 0x40; the join reloads it
+wx 554889e54881ec0012000048c745f830000000488dbd00eeffffb90011000031c0f3aa85ff750948c745f840000000c3488b55f8488d7de031f6e841000000c9c3
+wx c3 @ 0x80
+af+ 0x80 memset
+afb+ 0x80 0x80 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_20h
+EOF2
+EXPECT=<<EOF2
+var uint8_t [48] var_20h @ rbp-0x20
+EOF2
+RUN
+
+NAME=a slot first written past the dirty-byte cap is not rewound
+FILE=malloc://256
+ARGS=-a x86 -b 64 -e types.sizes=true -e types.bbstate=true
+CMDS=<<EOF2
+# rep stosb leaves 0xff9 dirty bytes, so the entry's qword store of 0x30 at rbp-8 crosses the cap and is dropped whole; the sibling lowers it to 0x40; the join reloads the sibling's value
+wx 554889e54881ec00120000488dbd00eeffffb9f10f000031c0f3aa48c745f83000000085ff750948c745f840000000c3488b55f8488d7de031f6e841000000c9c3
+wx c3 @ 0x80
+af+ 0x80 memset
+afb+ 0x80 0x80 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_20h
+EOF2
+EXPECT=<<EOF2
+var uint8_t [64] var_20h @ rbp-0x20
+EOF2
+RUN
+
+NAME=a store straddling the stack map edge is restored in its mapped part
+FILE=malloc://256
+ARGS=-a x86 -b 64 -e types.sizes=true -e types.bbstate=true
+CMDS=<<EOF2
+# rbp+0xc is the last dword of the stack map, so the qword store is clipped; the sibling lowers it to 0x40 and the join reloads the dword
+wx 554889e54883ec7048c7450c3000000085ff750948c7450c40000000c38b550c488d7da031f6e855000000c9c3
+wx c3 @ 0x80
+af+ 0x80 memset
+afb+ 0x80 0x80 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_
+EOF2
+EXPECT=<<EOF2
+var uint8_t [48] var_60h @ rbp-0x60
+EOF2
+RUN
+
+NAME=a slot first written by a sibling block is rewound to zero at the join
+FILE=malloc://256
+ARGS=-a x86 -b 64 -e types.sizes=true -e types.bbstate=true
+CMDS=<<EOF2
+# the entry never writes rbp-0x10; only the returning sibling stores 0x40 there
+wx 554889e54883ec70ba0001000085ff750eba4000000048c745f040000000c3488d7de031f6e856000000488d7da031f6488b55f0e847000000c9c3
+wx c3 @ 0x80
+af+ 0x80 memset
+afb+ 0x80 0x80 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_
+EOF2
+EXPECT=<<EOF2
+var uint8_t [256] var_20h @ rbp-0x20
+EOF2
+RUN
+
+NAME=a restored block keeps the pointer type its own lineage stored
+FILE=malloc://256
+ARGS=-a x86 -b 64 -e asm.os=android -e types.bbstate=true
+CMDS=<<EOF2
+# entry calls GetEnv(&env) at rbp-0x10; the returning sibling overwrites the slot with 1; the join loads env->functions->FindClass and calls it
+wx 554889e54883ec70488d75f0e86f00000085ff750948c745f001000000c3488b45f0488b00488b4030ffd0c9c3
+wx c3 @ 0x80
+af+ 0x80 JNIInvokeInterface.GetEnv
+afb+ 0x80 0x80 1
+af @ 0
+s 0
+aft
+pd 6 @ 0x1e~call
+EOF2
+EXPECT=<<EOF2
+|           0x00000029      ffd0           call rax                    ; jclass JNINativeInterface.FindClass(JNIEnv *env, const char *name)
+EOF2
+RUN
+
+NAME=a restored block drops the pointer type a sibling block stored
+FILE=malloc://256
+ARGS=-a x86 -b 64 -e asm.os=android -e types.bbstate=true
+CMDS=<<EOF2
+# entry zeroes rbp-0x10; the returning sibling calls GetEnv(&env) with rsi=rbp-0x10; the join loads env->functions->FindClass and calls it
+wx 554889e54883ec7048c745f00000000085ff750a488d75f0e863000000c3488b45f0488b00488b4030ffd0c9c3
+wx c3 @ 0x80
+af+ 0x80 JNIInvokeInterface.GetEnv
+afb+ 0x80 0x80 1
+af @ 0
+s 0
+aft
+pd 6 @ 0x1e~call
+EOF2
+EXPECT=<<EOF2
+|           0x00000029      ffd0           call rax
+EOF2
+RUN
+
+NAME=a loop exit keeps the memory the loop wrote
+FILE=malloc://256
+ARGS=-a x86 -b 64 -e types.sizes=true -e types.bbstate=true
+CMDS=<<EOF2
+# linear emulation runs the body once, so the exit reloads 0x10, not 0x40
+wx 554889e54883ec3048c745f80000000048837df8407d07488345f810ebf2488b55f8488d7de031f6e813000000c9c3
+wx c3 @ 0x40
+af+ 0x40 memset
+afb+ 0x40 0x40 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_20h
+EOF2
+EXPECT=<<EOF2
+var uint8_t [16] var_20h @ rbp-0x20
+EOF2
+RUN
+
+NAME=a header byte write keeps the rest of the body's register value
+FILE=malloc://128
+ARGS=-a x86 -b 64 -e types.sizes=true
+CMDS=<<EOF2
+wx 554889e54883ec20ba05000000b20485ff7404b601ebf6488d7de031f6e81e000000c9c3
+wx c3 @ 0x40
+af+ 0x40 memset
+afb+ 0x40 0x40 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_20h
+EOF2
+EXPECT=<<EOF2
+var uint8_t [260] var_20h @ rbp-0x20
+EOF2
+RUN
+
+NAME=a loop header containing a call keeps its clobbered state at the exit
+FILE=malloc://128
+ARGS=-a x86 -b 64 -e types.sizes=true
+CMDS=<<EOF2
+wx 554889e54883ec20e83300000085c07407ba00010000ebf0488d7de031f6e825000000c9c3
+wx c3 @ 0x40
+wx c3 @ 0x48
+af+ 0x40 readfd
+afb+ 0x40 0x40 1
+af+ 0x48 memset
+afb+ 0x48 0x48 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv
+EOF2
+EXPECT=<<EOF2
+var int64_t s @ rbp-0x20
+EOF2
+RUN
+
+NAME=a loop header containing a call keeps the stack the body wrote at the exit
+FILE=malloc://256
+ARGS=-a x86 -b 64 -e types.sizes=true -e types.bbstate=true
+CMDS=<<EOF2
+# entry stores 0x30 at rbp-8, the body lowers it to 0x10; the exit reloads it for memset
+wx 554889e54883ec3048c745f830000000e82b00000085c0740a48c745f810000000ebed488b55f8488d7de031f6e816000000c9c3
+wx c3 @ 0x40
+wx c3 @ 0x48
+af+ 0x40 readfd
+afb+ 0x40 0x40 1
+af+ 0x48 memset
+afb+ 0x48 0x48 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_20h
+EOF2
+EXPECT=<<EOF2
+var uint8_t [16] var_20h @ rbp-0x20
+EOF2
+RUN
+
+NAME=a foreign loop's state does not reach another loop's exit
+FILE=malloc://128
+ARGS=-a x86 -b 64 -e types.sizes=true
+CMDS=<<EOF2
+wx 554889e54883ec2085ff741485f675f885c97404c9c39090ba00010000ebf190488d7de031f6e815000000c9c3
+wx c3 @ 0x40
+af+ 0x40 memset
+afb+ 0x40 0x40 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv
+EOF2
+EXPECT=<<EOF2
+arg int64_t arg1 @ rdi
+arg int64_t arg2 @ rsi
+arg size_t n @ rdx
+arg int64_t arg4 @ rcx
+var int64_t s @ rbp-0x20
+EOF2
+RUN
+
+NAME=ppc64be header carry bit is restored at the loop exit
+FILE=malloc://128
+ARGS=-a ppc -b 64 -e cfg.bigendian=true -e types.sizes=true
+CMDS=<<EOF2
+wx f821ffa138a0007f392000013529ffff4182000c300900004bfffff47ca52914f8010028386100283880000048000015382100604e800020
+wx 4e800020 @ 0x40
+af+ 0x40 memset
+afb+ 0x40 0x40 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_28h
+EOF2
+EXPECT=<<EOF2
+var uint8_t [255] var_28h @ r1+0x28
+EOF2
+RUN
+
+NAME=ppc64be loop body value survives after the loop
+FILE=malloc://128
+ARGS=-a ppc -b 64 -e cfg.bigendian=true -e types.sizes=true
+CMDS=<<EOF2
+wx f821ffa138a000042f890000419e000c38a001004bfffff4f801002838610028388000004800001d382100604e800020
+wx 4e800020 @ 0x40
+af+ 0x40 memset
+afb+ 0x40 0x40 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_28h
+EOF2
+EXPECT=<<EOF2
+var uint8_t [256] var_28h @ r1+0x28
+EOF2
+RUN
+
+NAME=arm64 loop body value survives after the loop
+FILE=malloc://128
+ARGS=-a arm -b 64 -e types.sizes=true
+CMDS=<<EOF2
+wx ffc300d1ff0b00f91f0000716000005402208052fdffff17e04300910100805208000094c0035fd6
+wx c0035fd6 @ 0x40
+af+ 0x40 memset
+afb+ 0x40 0x40 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_10h
+EOF2
+EXPECT=<<EOF2
+var uint8_t [256] var_10h @ sp+0x10
+EOF2
+RUN
+
+NAME=an arm64 word write in the header overrides the loop body
+FILE=malloc://128
+ARGS=-a arm -b 64 -e types.sizes=true
+CMDS=<<EOF2
+wx ffc300d1ff0b00f9820080521f0000716000005402208052fcffff17e04300910100805207000094c0035fd6
+wx c0035fd6 @ 0x40
+af+ 0x40 memset
+afb+ 0x40 0x40 1
+'td void *memset(void *s, int c, size_t n);
+af @ 0
+s 0
+aft
+afv~var_10h
+EOF2
+EXPECT=<<EOF2
+var int64_t var_10h @ sp+0x10
+EOF2
+RUN
+
+NAME=td keeps the pointer with the type in function pointer members
+FILE=-
+CMDS=<<EOF
+'td struct S { int (*cb)(int *n, char *s); };
+tk~func.S
+EOF
+EXPECT=<<EOF
+func.S.cb=n,s
+func.S.cb.arg.0=int *,n
+func.S.cb.arg.1=char *,s
+func.S.cb.args=2
+func.S.cb.cc=cdecl
+func.S.cb.ret=int
+EOF
+RUN
+
+NAME=td stores an empty parameter list as zero arguments
+FILE=-
+CMDS=<<EOF
+'td int voidfn(void);
+'td int spacedfn( );
+tk~func.voidfn
+tk~func.spacedfn
+EOF
+EXPECT=<<EOF
+func.voidfn.args=0
+func.voidfn.cc=cdecl
+func.voidfn.ret=int
+func.spacedfn.args=0
+func.spacedfn.cc=cdecl
+func.spacedfn.ret=int
+EOF
+RUN
+
+NAME=td stores a void parameter list on a member as zero arguments
+FILE=-
+ARGS=-b 64
+CMDS=<<EOF
+'td struct A2 { float (*m)(void); void *x; };
+tk~func.A2
+tss A2.m
+tss A2
+EOF
+EXPECT=<<EOF
+func.A2.m.args=0
+func.A2.m.cc=cdecl
+func.A2.m.ret=float
+8
+16
+EOF
+RUN
+
+NAME=tss reports the target word size for pointers
+FILE=-
+ARGS=-b 64
+CMDS=<<EOF
+tss int *
+tss void *
+tss int
+EOF
+EXPECT=<<EOF
+8
+8
+4
+EOF
+RUN
+
+NAME=an array of pointers uses the target word size as its stride
+FILE=malloc://64
+ARGS=-a x86 -b 64 -e asm.sub.var=true
+CMDS=<<EOF
+wx 48890424488944240848894424104889442418c3
+af
+"afvt arg_8h int *[4]"
+pdf~mov
+EOF
+EXPECT=<<EOF
+|           0x00000000      48890424       mov qword [rsp], rax
+|           0x00000004      4889442408     mov qword [arg_8h], rax
+|           0x00000009      4889442410     mov qword [arg_8h[1]], rax
+|           0x0000000e      4889442418     mov qword [arg_8h[2]], rax
+EOF
+RUN
+
+NAME=td stores the variadic slot in the canonical ,... form
+FILE=-
+CMDS=<<EOF
+'td int myvarfn(const char *fmt, ...);
+tk~func.myvarfn
+EOF
+EXPECT=<<EOF
+func.myvarfn=fmt,...
+func.myvarfn.arg.0=const char *,fmt
+func.myvarfn.arg.1=,...
+func.myvarfn.args=2
+func.myvarfn.cc=cdecl
+func.myvarfn.ret=int
+EOF
+RUN
+
+NAME=td parses function pointer parameters in prototypes
+FILE=-
+CMDS=<<EOF
+'td void once(void (*cb)(int));
+'td int apply(int (*fn)(int, int), int seed);
+'td void qual(void (* const q)(int));
+tk~func.once
+tk~func.apply
+tk~func.qual
+EOF
+EXPECT=<<EOF
+func.once=cb
+func.once.arg.0=void (*)(int),cb
+func.once.args=1
+func.once.cc=cdecl
+func.once.ret=void
+func.apply=fn,seed
+func.apply.arg.0=int (*)(int, int),fn
+func.apply.arg.1=int,seed
+func.apply.args=2
+func.apply.cc=cdecl
+func.apply.ret=int
+func.qual=q
+func.qual.arg.0=void (*)(int),q
+func.qual.args=1
+func.qual.cc=cdecl
+func.qual.ret=void
+EOF
+RUN
+
+NAME=td keeps a nested function pointer argument in one slot
+FILE=-
+CMDS=<<EOF
+'td struct N { int (*cb)(int (*inner)(int, int), char c); };
+tk~func.N
+EOF
+EXPECT=<<EOF
+func.N.cb=inner,c
+func.N.cb.arg.0=int (*)(int, int),inner
+func.N.cb.arg.1=char,c
+func.N.cb.args=2
+func.N.cb.cc=cdecl
+func.N.cb.ret=int
+EOF
+RUN
+
+NAME=reanalysis drops the stale higher arg keys of a previously wider function
+FILE=bins/elf/pltrel/add.so
+CMDS=<<EOF
+s sym.add2
+af
+tk func.sym.add2.arg.2=int,stale2
+tk func.sym.add2.arg.3=int,stale3
+tk func.sym.add2.args=4
+af-
+af
+k anal/types/func.sym.add2.args
+k anal/types/func.sym.add2.arg.1
+k anal/types/func.sym.add2.arg.2
+k anal/types/func.sym.add2.arg.3
+EOF
+EXPECT=<<EOF
+2
+int64_t,arg2
+EOF
+RUN
+
+NAME=DWARF struct member needing sdb sanitization survives the save round-trip
+FILE=bins/elf/dwarf2_many_comp_units.elf
+ARGS=-e bin.dbginfo=true
+CMDS=<<EOF
+tk struct.Bird
+tk struct.Bird._vptr_Bird
+tsc Bird
+EOF
+EXPECT=<<EOF
+_vptr_Bird
+int (**)(...),2,0
+struct Bird {
+  int (**)(...) _vptr_Bird;
+};
+EOF
+RUN
+
+NAME=struct and union members are sized with the target pointer width
+FILE=-
+ARGS=-b 64
+CMDS=<<EOF
+'td struct VB { void *a; void *b; };
+'td struct AR { char *p[4]; int n; };
+'td union U { void *p; int n; };
+tss struct VB
+tss struct AR
+tss union U
+EOF
+EXPECT=<<EOF
+16
+36
+8
+EOF
+RUN
+
+NAME=struct size follows the target word size
+FILE=-
+ARGS=-b 16
+CMDS=<<EOF
+'td struct VB { void *a; void *b; };
+tss char *
+tss struct VB
+EOF
+EXPECT=<<EOF
+2
+4
+EOF
+RUN
+
+NAME=Windows fixed-width integer aliases resolve in CIL binaries
+FILE=bins/cil/hello.exe
+CMDS=<<EOF
+k anal/types/LONG
+k anal/types/type.LONG
+k anal/types/type.LONG.size
+k anal/types/ULONG
+k anal/types/type.ULONG
+k anal/types/type.ULONG.size
+k anal/types/ULONGLONG
+k anal/types/type.ULONGLONG
+k anal/types/type.ULONGLONG.size
+k anal/types/u_long
+k anal/types/type.u_long
+k anal/types/type.u_long.size
+tss l_timeval
+tsj l_timeval
+EOF
+EXPECT=<<EOF
+type
+d
+32
+type
+d
+32
+type
+q
+64
+type
+d
+32
+8
+{"name":"l_timeval","format":"dd tv_sec tv_usec","fields":[{"name":"tv_sec","type":"LONG","offset":0,"size":4},{"name":"tv_usec","type":"LONG","offset":4,"size":4}]}
+EOF
+RUN
+
+NAME=pd shows the instruction under a function typelink without a format
+FILE=malloc://8
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 9090c3
+'td int foo(int x);
+tl foo = 0
+pd 2
+EOF
+EXPECT=<<EOF
+            0x00000000      90             nop
+            0x00000001      90             nop
+EOF
+RUN
+
+NAME=C11 aligned_alloc returns the allocation
+FILE=-
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+tk~aligned_alloc
+tfc aligned_alloc
+EOF
+EXPECT=<<EOF
+aligned_alloc=func
+func.aligned_alloc.arg.0=size_t,alignment
+func.aligned_alloc.arg.1=size_t,size
+func.aligned_alloc.args=2
+func.aligned_alloc.ret=void *
+void * aligned_alloc (size_t alignment, size_t size);
+EOF
+RUN
+
+NAME=posix and glibc prototypes
+FILE=-
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+e asm.os=linux
+tf lseek~func.lseek.ret=
+tf stat~func.stat.arg.1
+tf fdopen~ret
+tf lseek64~ret
+tf errno_location~ret
+tf ctype_b_loc~ret
+tf fprintf_chk~func.fprintf_chk.arg.3
+tf longjmp_chk~noreturn
+tf signal~func.signal.ret
+EOF
+EXPECT=<<EOF
+func.lseek.ret=off_t
+func.stat.arg.1=void *,buf
+func.fdopen.ret=file*
+func.lseek64.ret=off64_t
+func.errno_location.ret=int *
+func.ctype_b_loc.ret=const unsigned short **
+func.fprintf_chk.arg.3=,...
+func.longjmp_chk.noreturn=true
+func.signal.ret=void *
+EOF
+RUN
+
+NAME=GLib string and utility prototypes
+FILE=bins/elf/gnome-extensions
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+tfc g_strcmp0
+tfc g_str_equal
+tfc g_strdup
+tfc g_strsplit
+tfc g_strdup_printf
+tfc g_strdup_vprintf
+tfc g_strconcat
+tfc g_string_new
+tfc g_string_append_printf
+tfc g_utf8_validate
+tfc g_malloc_n
+tfc g_memdup
+tfc g_memdup2
+tfc g_shell_parse_argv
+tfc g_file_get_contents
+EOF
+EXPECT=<<EOF
+int g_strcmp0 (const char * str1, const char * str2);
+gboolean g_str_equal (gconstpointer v1, gconstpointer v2);
+gchar * g_strdup (const gchar * str);
+gchar ** g_strsplit (const gchar * string, const gchar * delimiter, gint max_tokens);
+gchar * g_strdup_printf (const gchar * format, ...);
+gchar * g_strdup_vprintf (const gchar * format, va_list args);
+gchar * g_strconcat (const gchar * string1, ...);
+GString * g_string_new (const gchar * init);
+void g_string_append_printf (GString * string, const gchar * format, ...);
+gboolean g_utf8_validate (const gchar * str, gssize max_len, const gchar ** end);
+gpointer g_malloc_n (gsize n_blocks, gsize n_block_bytes);
+gpointer g_memdup (gconstpointer mem, guint byte_size);
+gpointer g_memdup2 (gconstpointer mem, gsize byte_size);
+gboolean g_shell_parse_argv (const gchar * command_line, gint * argcp, gchar *** argvp, GError ** error);
+gboolean g_file_get_contents (const gchar * filename, gchar ** contents, gsize * length, GError ** error);
+EOF
+RUN
+
+NAME=GLib types follow the active binary
+FILE=bins/elf/gnome-extensions
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+tk g_strcmp0~?
+tk g_object_get_data~?
+tk g_file_copy~?
+o bins/elf/ls
+tk g_strcmp0~?
+tk g_object_get_data~?
+tk g_file_copy~?
+ob 0
+tk g_strcmp0~?
+tk g_object_get_data~?
+tk g_file_copy~?
+EOF
+EXPECT=<<EOF
+1
+1
+1
+0
+0
+0
+1
+1
+1
+EOF
+RUN
+
+NAME=GLib scalar types follow target pointer width
+FILE=bins/elf/gnome-extensions
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+tss gboolean
+tss gsize
+tss gssize
+tss gpointer
+tss GStrv
+tss gunichar
+tss gunichar2
+tss GType
+tss GCallback
+tss GClosureNotify
+e asm.bits=32
+tss gboolean
+tss gsize
+tss gssize
+tss gpointer
+tss GStrv
+tss gunichar
+tss gunichar2
+tss GType
+tss GCallback
+tss GClosureNotify
+EOF
+EXPECT=<<EOF
+4
+8
+8
+8
+8
+4
+2
+8
+8
+8
+4
+4
+4
+4
+4
+4
+2
+4
+4
+4
+EOF
+RUN
+
+NAME=GLib prototypes survive target OS changes
+FILE=bins/elf/gnome-extensions
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+tf g_strcmp0~func.g_strcmp0.ret=
+e asm.os=windows
+tf g_strcmp0~func.g_strcmp0.ret=
+e asm.os=macos
+tf g_strcmp0~func.g_strcmp0.ret=
+e asm.os=android
+tf g_strcmp0~func.g_strcmp0.ret=
+te GNormalizeMode 3
+te GFileTest 16
+EOF
+EXPECT=<<EOF
+func.g_strcmp0.ret=int
+func.g_strcmp0.ret=int
+func.g_strcmp0.ret=int
+func.g_strcmp0.ret=int
+G_NORMALIZE_ALL_COMPOSE
+G_FILE_TEST_EXISTS
+EOF
+RUN
+
+NAME=GLib imported functions use built-in prototypes
+FILE=bins/elf/gnome-extensions
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+af @ sym.imp.g_strcmp0
+afsq @ sym.imp.g_strcmp0
+af @ sym.imp.g_strdup
+afsq @ sym.imp.g_strdup
+af @ sym.imp.g_object_get_data
+afsq @ sym.imp.g_object_get_data
+af @ sym.imp.g_file_new_for_path
+afsq @ sym.imp.g_file_new_for_path
+EOF
+EXPECT=<<EOF
+int sym.imp.g_strcmp0 (const char *str1, const char *str2);
+gchar * sym.imp.g_strdup (const gchar *str);
+gpointer sym.imp.g_object_get_data (GObject *object, const gchar *key);
+GFile * sym.imp.g_file_new_for_path (const char *path);
+EOF
+RUN
+
+NAME=GLib collection and variant imports have prototypes
+FILE=bins/elf/gnome-extensions
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+tfc g_hash_table_new_full
+tfc g_option_context_parse
+tfc g_variant_dict_lookup
+tfc g_ptr_array_sort
+EOF
+EXPECT=<<EOF
+GHashTable * g_hash_table_new_full (GHashFunc hash_func, GEqualFunc key_equal_func, GDestroyNotify key_destroy_func, GDestroyNotify value_destroy_func);
+gboolean g_option_context_parse (GOptionContext * context, gint * argc, gchar *** argv, GError ** error);
+gboolean g_variant_dict_lookup (GVariantDict * dict, const gchar * key, const gchar * format_string, ...);
+void g_ptr_array_sort (GPtrArray * array, GCompareFunc compare_func);
+EOF
+RUN
+
+NAME=GObject data and signal imports have prototypes
+FILE=bins/elf/gnome-extensions
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+tfc g_object_get_data
+tfc g_object_set_data_full
+tfc g_object_ref
+tfc g_signal_connect_data
+tfc g_object_new
+tt GClosureNotify
+tt GDestroyNotify
+EOF
+EXPECT=<<EOF
+gpointer g_object_get_data (GObject * object, const gchar * key);
+void g_object_set_data_full (GObject * object, const gchar * key, gpointer data, GDestroyNotify destroy);
+gpointer g_object_ref (gpointer object);
+gulong g_signal_connect_data (gpointer instance, const gchar * detailed_signal, GCallback c_handler, gpointer data, GClosureNotify destroy_data, GConnectFlags connect_flags);
+gpointer g_object_new (GType object_type, const gchar * first_property_name, ...);
+void (*)(gpointer, GClosure *)
+void (*)(gpointer)
+EOF
+RUN
+
+NAME=GIO file and IPC imports have prototypes
+FILE=bins/elf/gnome-extensions
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+tfc g_file_copy
+tfc g_dbus_proxy_call_sync
+tfc g_subprocess_new
+tfc g_unix_input_stream_new
+tfc g_desktop_app_info_get_string
+tss GBusType
+tss GConnectFlags
+EOF
+EXPECT=<<EOF
+gboolean g_file_copy (GFile * source, GFile * destination, GFileCopyFlags flags, GCancellable * cancellable, GFileProgressCallback progress_callback, gpointer progress_callback_data, GError ** error);
+GVariant * g_dbus_proxy_call_sync (GDBusProxy * proxy, const gchar * method_name, GVariant * parameters, GDBusCallFlags flags, gint timeout_msec, GCancellable * cancellable, GError ** error);
+GSubprocess * g_subprocess_new (GSubprocessFlags flags, GError ** error, const gchar * argv0, ...);
+GInputStream * g_unix_input_stream_new (gint fd, gboolean close_fd);
+char * g_desktop_app_info_get_string (GDesktopAppInfo * info, const char * key);
+4
+4
+EOF
+RUN
+
+NAME=Indexed type loads include transitive dependencies
+FILE=bins/elf/gnome-extensions
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+t-*
+tol types-gio
+tk g_strcmp0
+tk g_object_get_data
+tk g_file_copy
+EOF
+EXPECT=<<EOF
+func
+func
+func
+EOF
+RUN
+
+NAME=Indexed type loads reject path traversal
+FILE=bins/elf/gnome-extensions
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+tol types-../types
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+WARN: Invalid type database name 'types-../types'
+EOF
+RUN
+
+NAME=a function keeps its prototype when a struct tag shares its name
+FILE=malloc://64
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+tk func.stat.ret=int
+tk func.stat.args=2
+tk func.stat.arg.0=const char *,path
+tk func.stat.arg.1=void *,buf
+tk stat=struct
+tk struct.stat=st_dev,st_ino
+af+ 0 sym.imp.stat
+afb+ 0 0 10
+afsq @ 0
+EOF
+EXPECT=<<EOF
+int sym.imp.stat (const char *path, void *buf);
+EOF
+RUN
+
+NAME=DWARF type formats keep scalar encodings and recognize vtable pointers
+FILE=bins/elf/dwarf2_many_comp_units.elf
+ARGS=-e bin.dbginfo=true
+CMDS=<<EOF_CMDS
+tk type.int
+ts Bird
+EOF_CMDS
+EXPECT=<<EOF_EXPECT
+d
+'pf [2].p _vptr_Bird
+EOF_EXPECT
+RUN
+
+NAME=C++ qualified members and function pointers have valid formats
+FILE=-
+ARGS=-b 64
+CMDS=<<EOF_CMDS
+t-*
+'tk bool=type
+'tk type.bool=b
+'tk int=type
+'tk type.int=d
+'tk char *=type
+'tk type.char *=z
+'tk Mode=enum
+'tk enum.Mode=Zero
+'tk enum.Mode.Zero=0
+'tk Alias=typedef
+'tk typedef.Alias=const int volatile
+'tk Qualified=struct
+'tk struct.Qualified=flag,value,mode,alias
+'tk struct.Qualified.flag=volatile bool const,0,0
+'tk struct.Qualified.value=int const volatile,1,0
+'tk struct.Qualified.mode=Mode const,5,0
+'tk struct.Qualified.alias=Alias const,9,0
+'tk Pointers=struct
+'tk struct.Pointers=vtable,callback,ptr,ref,rref,text
+'tk struct.Pointers.vtable=int (**)(),0,0
+'tk struct.Pointers.callback=void (*)(),8,0
+'tk struct.Pointers.ptr=int*,16,0
+'tk struct.Pointers.ref=Object &,24,0
+'tk struct.Pointers.rref=Object &&,32,0
+'tk struct.Pointers.text=const char *,40,0
+ts Qualified
+ts Pointers
+EOF_CMDS
+EXPECT=<<EOF_EXPECT
+'pf bdEd flag value (Mode)mode alias
+'pf pppppz vtable callback ptr ref rref text
+EOF_EXPECT
+RUN
+
+NAME=JSON type listings retain fields without inventing formats for incomplete types
+FILE=-
+CMDS=<<EOF_CMDS
+t-*
+'tk Incomplete=struct
+'tk struct.Incomplete=value
+'tk struct.Incomplete.value=Missing,0,0
+'tk IncompleteUnion=union
+'tk union.IncompleteUnion=value
+'tk union.IncompleteUnion.value=Missing,0,0
+tsj
+tuj
+EOF_CMDS
+EXPECT=<<EOF_EXPECT
+[{"name":"Incomplete","fields":[{"name":"value","type":"Missing","offset":0,"size":1}]}]
+[{"name":"IncompleteUnion","fields":[{"name":"value","type":"Missing","offset":0,"size":1}]}]
+EOF_EXPECT
+RUN
+
+NAME=Empty enums produce valid JSON in single and complete listings
+FILE=-
+CMDS=<<EOF
+t-*
+tk Empty=enum
+tk Full=enum
+tk enum.Full=Zero,One
+tk enum.Full.Zero=0
+tk enum.Full.One=1
+tk Last=enum
+tej
+tej Empty
+tej Full
+tej Last
+EOF
+EXPECT=<<EOF
+{"Empty":{},"Full":{"Zero":0,"One":1},"Last":{}}
+{"name":"Empty","values":{}}
+{"name":"Full","values":{"Zero":0,"One":1}}
+{"name":"Last","values":{}}
+EOF
+RUN
+
+NAME=Signed access inference preserves fixed-width stack variables
+FILE=malloc://128
+ARGS=-a x86 -b 64
+CMDS=<<EOF_CMDS
+wx 554889e54883ec200fbe45ff0fbf45fc486345f8488b45f04883f8007c00c9c3
+af
+aaft
+afv
+EOF_CMDS
+EXPECT=<<EOF_EXPECT
+var int8_t var_1h @ rbp-0x1
+var int16_t var_4h @ rbp-0x4
+var signed int var_8h @ rbp-0x8
+var int64_t var_10h @ rbp-0x10
+EOF_EXPECT
+RUN
+
+NAME=struct JSON and views preserve canonical aligned member offsets
+FILE=--
+ARGS=-b 64
+CMDS=<<EOF
+'td struct rea_vfs_prefix { int iVersion; int szOsFile; int mxPathname; void *pNext; const char *zName; void *pAppData; };
+tsj rea_vfs_prefix
+tss rea_vfs_prefix
+tsv rea_vfs_prefix
+EOF
+EXPECT=<<EOF
+{"name":"rea_vfs_prefix","format":"ddd[4].pzp iVersion szOsFile mxPathname pNext zName pAppData","fields":[{"name":"iVersion","type":"int","offset":0,"size":4},{"name":"szOsFile","type":"int","offset":4,"size":4},{"name":"mxPathname","type":"int","offset":8,"size":4},{"name":"pNext","type":"void *","offset":16,"size":8},{"name":"zName","type":"const char *","offset":24,"size":8},{"name":"pAppData","type":"void *","offset":32,"size":8}]}
+40
+0x00000000 struct rea_vfs_prefix {
+0x00000000   int iVersion;
+0x00000004   int szOsFile;
+0x00000008   int mxPathname;
+0x00000010   void *pNext;
+0x00000018   const char *zName;
+0x00000020   void *pAppData;
+0x00000028 };
+EOF
+RUN
+
+NAME=struct member array extents retain alignment gaps
+FILE=--
+ARGS=-b 64
+CMDS=<<EOF
+'td struct rea_layout { char tag; int values[3]; long long end; };
+tsj rea_layout
+tss rea_layout
+EOF
+EXPECT=<<EOF
+{"name":"rea_layout","format":"c[3].[3]dq tag values end","fields":[{"name":"tag","type":"char","offset":0,"size":1},{"name":"values","type":"int","offset":4,"size":12,"array_size":3},{"name":"end","type":"long long","offset":16,"size":8}]}
+24
+EOF
+RUN
+
+NAME=aggregate size uses maximum canonical member extent and rejects overflow
+FILE=--
+CMDS=<<EOF
+tk rea_gap=struct
+tk struct.rea_gap=a,b
+tk struct.rea_gap.a=int,16,0
+tk struct.rea_gap.b=int,4,0
+tss rea_gap
+tk rea_union=union
+tk union.rea_union=c,q
+tk union.rea_union.c=char,0,0
+tk union.rea_union.q=long long,0,0
+tss rea_union
+tk struct.rea_gap.a=int,18446744073709551615,0
+tss rea_gap
+EOF
+EXPECT=<<EOF
+20
+8
+0
+EOF
+RUN
+
+NAME=tcc skipped include must not pop the include stack
+FILE=-
+CMDS=<<EOF
+e types.plugin=tcc
+'td #include "/x_overflow.h"
+'td #include "/missing.h"
+'td struct foo { int x; };
+ts foo
+?e done
+EOF
+EXPECT=<<EOF
+'pf d x
+done
+EOF
+RUN
+
+NAME=td ignores an eleventh attribute on one line
+FILE=--
+CMDS=<<CMDS
+'td struct s { int x; /// @a @b @c @d @e @f @g @h @i @j @k }
+tk ~struct.s
+?e done
+CMDS
+EXPECT=<<EXPECT
+done
+EXPECT
+RUN
+
+NAME=td forward declaration attributes do not leak into the next type
+FILE=--
+CMDS=<<CMDS
+'td struct a __attribute__((x)); struct a __attribute__((x)); struct b { int y; };
+tk~struct.b
+CMDS
+EXPECT=<<EXPECT
+struct.b=y
+struct.b.y=int,0,0
+EXPECT
+RUN
+
+NAME=tss measures nested empty aggregates sharing member types once
+FILE=--
+TIMEOUT=10
+CMDS=<<EOF
+'td union L0 {char z[0];};
+'td union L1 {union L0 a; union L0 b; union L0 c; union L0 d;};
+'td union L2 {union L1 a; union L1 b; union L1 c; union L1 d;};
+'td union L3 {union L2 a; union L2 b; union L2 c; union L2 d;};
+'td union L4 {union L3 a; union L3 b; union L3 c; union L3 d;};
+'td union L5 {union L4 a; union L4 b; union L4 c; union L4 d;};
+'td union L6 {union L5 a; union L5 b; union L5 c; union L5 d;};
+'td union L7 {union L6 a; union L6 b; union L6 c; union L6 d;};
+'td union L8 {union L7 a; union L7 b; union L7 c; union L7 d;};
+'td union L9 {union L8 a; union L8 b; union L8 c; union L8 d;};
+'td union L10 {union L9 a; union L9 b; union L9 c; union L9 d;};
+'td union L11 {union L10 a; union L10 b; union L10 c; union L10 d;};
+'td union L12 {union L11 a; union L11 b; union L11 c; union L11 d;};
+'td union L13 {union L12 a; union L12 b; union L12 c; union L12 d;};
+'td union L14 {union L13 a; union L13 b; union L13 c; union L13 d;};
+'td union L15 {union L14 a; union L14 b; union L14 c; union L14 d;};
+'td struct S0 {char z[0];};
+'td struct S1 {struct S0 a; struct S0 b; struct S0 c; struct S0 d;};
+'td struct S2 {struct S1 a; struct S1 b; struct S1 c; struct S1 d;};
+'td struct S3 {struct S2 a; struct S2 b; struct S2 c; struct S2 d;};
+'td struct S4 {struct S3 a; struct S3 b; struct S3 c; struct S3 d;};
+'td struct S5 {struct S4 a; struct S4 b; struct S4 c; struct S4 d;};
+'td struct S6 {struct S5 a; struct S5 b; struct S5 c; struct S5 d;};
+'td struct S7 {struct S6 a; struct S6 b; struct S6 c; struct S6 d;};
+'td struct S8 {struct S7 a; struct S7 b; struct S7 c; struct S7 d;};
+'td struct S9 {struct S8 a; struct S8 b; struct S8 c; struct S8 d;};
+'td struct S10 {struct S9 a; struct S9 b; struct S9 c; struct S9 d;};
+'td struct S11 {struct S10 a; struct S10 b; struct S10 c; struct S10 d;};
+'td struct S12 {struct S11 a; struct S11 b; struct S11 c; struct S11 d;};
+'td struct S13 {struct S12 a; struct S12 b; struct S12 c; struct S12 d;};
+'td struct S14 {struct S13 a; struct S13 b; struct S13 c; struct S13 d;};
+'td struct S15 {struct S14 a; struct S14 b; struct S14 c; struct S14 d;};
+k anal/types/type.L15.size~?
+tss L15
+tss S15
+EOF
+EXPECT=<<EOF
+0
+1
+172
+EOF
+RUN
+
+NAME=aaft on chained backward jumps keeps the loop map linear
+FILE=malloc://16384
+ARGS=-a x86 -b 64 -e types.bbstate=true
+CMDS=<<EOF
+# 8000 jumps to the previous instruction: every block heads a loop holding the rest of the chain
+wx 9090
+wow 75fc @ 2!16000
+wx c3 @ 16002
+af
+aaft
+afi~^size
+afb~?
+EOF
+EXPECT=<<EOF
+size: 16003
+8002
+EOF
+RUN
+
+NAME=@aligned attribute on field before a function pointer field
+FILE=--
+CMDS=<<CMDS
+'td struct bar { char gap; int val __attribute__((__aligned__(8))); }; struct cow { void (*fp)(int); };
+tk ~struct.bar
+CMDS
+EXPECT=<<EXPECT
+struct.bar=gap,val
+struct.bar.gap=char,0,0
+struct.bar.val=int,8,0
+struct.bar.val.@.aligned=8
+EXPECT
+RUN
+
+NAME=srandom returns nothing
+FILE=-
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+tk func.srandom.ret
+tfc srandom
+EOF
+EXPECT=<<EOF
+void
+void srandom (uint32_t seed);
 EOF
 RUN

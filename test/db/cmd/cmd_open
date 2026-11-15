@@ -1,5 +1,5 @@
 NAME=m1slice
-ARGS=-a x86
+ARGS=-a x86 -b 64
 FILE=bins/mach0/ls-m1
 CMDS=<<EOF
 pd 2
@@ -11,9 +11,9 @@ EXPECT=<<EOF
             ;-- func.100003c0c:
             0x100003c0c      55             push rbp
             0x100003c0d      4889e5         mov rbp, rsp
-paddr      vaddr       phaddr     vhaddr     type
--------------------------------------------------
-0x00007c0c 0x100003c0c 0x00000658 ---------- program
+paddr      vaddr       phaddr     vhaddr      type
+--------------------------------------------------
+0x00007c0c 0x100003c0c 0x00004658 0x100000658 program
 EOF
 RUN
 
@@ -34,6 +34,7 @@ ok
 EOF
 RUN
 
+# fat-pin: exempt -a arm.v35 names a plugin, not an arch: xtr_metadata_match never matches it, so the slice comes from the host; REQUIRE keeps it off hosts without v35
 NAME=m1slice.v35
 ARGS=-a arm.v35
 FILE=bins/mach0/ls-m1
@@ -48,18 +49,14 @@ EXPECT=<<EOF
             ;-- func.100003a90:
             0x100003a90      7f2303d5       pacibsp
             0x100003a94      fc6fbaa9       stp x28, x27, [sp,  -0x60]!
-paddr      vaddr       phaddr     vhaddr     type
--------------------------------------------------
-0x0001ba90 0x100003a90 0x00000600 ---------- program
+paddr      vaddr       phaddr     vhaddr      type
+--------------------------------------------------
+0x0001ba90 0x100003a90 0x00018600 0x100000600 program
 EOF
 RUN
 
-## XXX this test was assuming arch was arm when trying an unexistent plugin
-## XXX the reason to mark this as broken is because the mess to get it to
-## XXX work with asm/arch/anal is too much for something that will change soon
-NAME=m1slice.v35
-ARGS=-a arm.404
-BROKEN=1
+NAME=m1slice arm
+ARGS=-a arm -b 64
 FILE=bins/mach0/ls-m1
 CMDS=<<EOF
 pd 2
@@ -71,10 +68,27 @@ EXPECT=<<EOF
             ;-- func.100003a90:
             0x100003a90      7f2303d5       pacibsp
             0x100003a94      fc6fbaa9       stp x28, x27, [sp, -0x60]!
-[Entrypoints]
-vaddr=0x100003a90 paddr=0x0001ba90 haddr=0x00000600 type=program
+paddr      vaddr       phaddr     vhaddr      type
+--------------------------------------------------
+0x0001ba90 0x100003a90 0x00018600 0x100000600 program
+EOF
+RUN
 
-1 entrypoints
+# fat-pin: exempt tests the fallback itself: -a arm with the host's bits forced to 32 by asm.bits must still land on the arm64 slice
+NAME=m1slice arm with 32-bit host default
+ARGS=-e asm.bits=32 -a arm
+FILE=bins/mach0/ls-m1
+CMDS=<<EOF
+iI~^arch
+iI~^bits
+?v entry0
+p8 8 @ entry0
+EOF
+EXPECT=<<EOF
+arch     arm
+bits     64
+0x100003a90
+7f2303d5fc6fbaa9
 EOF
 RUN
 
@@ -123,14 +137,15 @@ RUN
 
 NAME=om=
 FILE=bins/mach0/mac-ls2
-BROKEN=1
 CMDS=om=
 EXPECT=<<EOF
 
-0*  0x100000000 ################-------------- 0x100005000 r-x   3     fmap.TEXT
-1   0x100005000 ---------------####----------- 0x100006000 r--   3     fmap.DATA
-2   0x100006000 ------------------############ 0x10000a000 r--   3     fmap.LINKEDIT
-=>  0x1000011e8 ------------------------------ 0x1000012e8             
+0*  0x100000000 ################-------------- 0x100005000 r-x   3     fmap.__TEXT
+1   0x100005000 ---------------####----------- 0x100006000 r--   3     fmap.__DATA
+2   0x100006000 ------------------###########- 0x100009730 r--   3     fmap.__LINKEDIT
+3   0x100009730 ----------------------------## 0x10000a000 r--   4     mmap.__LINKEDIT
+=>  0x1000011e8 ------------------------------ 0x1000012e8
+
 EOF
 RUN
 
@@ -164,6 +179,51 @@ EOF
 EXPECT=<<EOF
 2
 1
+EOF
+RUN
+
+NAME=oom preserves descriptor data and fd
+FILE=bins/elf/ls-focal
+ARGS=-n -e io.va=false
+CMDS=<<EOF
+p8 4
+op
+oom
+o~malloc?
+op
+p8 4
+wx 41424344
+p8 4
+oom
+o~malloc?
+p8 4
+EOF
+EXPECT=<<EOF
+7f454c46
+3
+1
+3
+7f454c46
+41424344
+1
+41424344
+EOF
+RUN
+
+NAME=oom preserves URI descriptors
+FILE=hex://01020304
+ARGS=-nw
+CMDS=<<EOF
+oom
+oj~{[0].uri}
+p8 4
+wx aabb @ 2
+p8 4
+EOF
+EXPECT=<<EOF
+hex://01020304
+01020304
+0102aabb
 EOF
 RUN
 
@@ -232,24 +292,19 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: oo+ 10
 NAME=oob 10
 FILE=bins/elf/analysis/hello-linux-x86_64
 CMDS=<<EOF
 10oob
 pi 1
-EOF
-EXPECT=<<EOF
-xor ebp, ebp
-EOF
-RUN
-
-NAME=oo+ 10
-FILE=bins/elf/analysis/hello-linux-x86_64
-CMDS=<<EOF
+?e --
 10oo+
 pi 1
 EOF
 EXPECT=<<EOF
+xor ebp, ebp
+--
 xor ebp, ebp
 EOF
 RUN
@@ -271,10 +326,10 @@ EXPECT=<<EOF
 0xf00000
 paddr      vaddr      phaddr     vhaddr     type
 ------------------------------------------------
-0x00001058 0x00f01058 0x00000648 ---------- program
+0x00001058 0x00f01058 0x00000648 0x00f00648 program
 554889e5415741564155
 ffffffffffffffffffff
-0x00001058 0x00f01058 0x00000648 ---------- program
+0x00001058 0x00f01058 0x00000648 0x00f00648 program
 EOF
 RUN
 
@@ -336,6 +391,62 @@ EOF
 EXPECT=<<EOF
 x86
 mach0
+EOF
+RUN
+
+NAME=oba rejects malformed macho kernelcache load command
+FILE=malloc://41
+ARGS=-n -w
+CMDS=<<EOF
+e log.quiet=true
+wx cffaedfe0c0000010000000002000000ffffff7f00000000000020000000000000000000000000000000
+oba 0
+?e ok
+EOF
+EXPECT=<<EOF
+ok
+EOF
+RUN
+
+NAME=oba kernelcache with mistyped _PrelinkInfoDictionary
+FILE=malloc://0x1000
+ARGS=-n -w
+CMDS=<<EOF
+e log.quiet=true
+wx cffaedfe0c00000100000000020000000500000030030000000020000000000019000000480000005f5f544558540000000000000000000000400007f0ffffff0004000000000000000000000000000000040000000000000700000005000000000000000000000019000000980000005f5f5052454c494e4b5f54455854000000440007f0ffffff000100000000000000040000000000000001000000000000070000000500000001000000000000005f5f74657874000000000000000000005f5f5052454c494e4b5f54455854000000440007f0ffffff00010000000000000004 @ 0x0
+wx 19000000980000005f5f5052454c494e4b5f44415441000000450007f0ffffff000100000000000000050000000000000001000000000000070000000500000001000000000000005f5f64617461000000000000000000005f5f5052454c494e4b5f44415441000000450007f0ffffff00010000000000000005 @ 0x100
+wx 19000000980000005f5f5052454c494e4b5f494e464f000000480007f0ffffff800000000000000000080000000000008000000000000000070000000500000001000000000000005f5f696e666f000000000000000000005f5f5052454c494e4b5f494e464f000000480007f0ffffff80000000000000000008 @ 0x198
+wx 05000000200100000600000044 @ 0x230
+wx 440007f0ffffff @ 0x341
+wx 3c646963743e3c6b65793e5f5072656c696e6b496e666f44696374696f6e6172793c2f6b65793e3c696e74656765723e30783133333731333337313030303c2f696e74656765723e3c2f646963743e @ 0x800
+oba 0
+?e integer
+ob-*
+wx 3c646963743e3c6b65793e5f5072656c696e6b496e666f44696374696f6e6172793c2f6b65793e3c61727261793e3c696e74656765723e30783133333731333337313030303c2f696e74656765723e3c2f61727261793e3c2f646963743e @ 0x800
+oba 0
+?e array of integers
+EOF
+EXPECT=<<EOF
+integer
+array of integers
+EOF
+RUN
+
+NAME=oba kernelcache with an IOKit class that is its own parent
+FILE=malloc://0x4000
+ARGS=-n -w
+CMDS=<<EOF
+e log.quiet=true
+wx cffaedfe0c000001000000000c0000000500000028020000000000000000000019000000980000005f5f5052454c494e4b5f494e464f000000470007f0ffffff000100000000000000070000000000000001000000000000070000000500000001000000000000005f5f696e666f000000000000000000005f5f5052454c494e4b5f494e464f000000470007f0ffffff0000000000000000000700000000000000000000000000000000000000000000000000000000000019000000980000005f5f5052454c494e4b5f54455854000000480007f0ffffff000100000000000000080000000000000001000000000000070000000500000001000000000000005f5f74657874000000000000000000005f5f5052454c494e4b5f54455854000000480007f0ffffff1000000000000000000800000000000000000000000000000000000000000000000000000000000019000000980000005f5f5052454c494e4b5f44415441000000490007f0ffffff000100000000000000090000000000000001000000000000070000000500000001000000000000005f5f64617461000000000000000000005f5f5052454c494e4b5f44415441000000490007f0ffffff10000000000000000009000000000000000000000000000000000000000000000000000000000000350000803000000000500007f0ffffff00100000000000002000000000000000636f6d2e6578616d706c652e6f6e6500350000803000000000500007f0ffffff00100000000000002000000000000000636f6d2e6578616d706c652e74776f @ 0x0
+wx cffaedfe0c000001000000000b0000000200000030010000000000000000000019000000980000005f5f544558545f45584543000000000000600007f0ffffff000200000000000000200000000000000002000000000000070000000500000001000000000000005f5f74657874000000000000000000005f5f544558545f45584543000000000000600007f0ffffff0002000000000000002000000000000000000000000000000000000000000000000000000000000019000000980000005f5f444154415f434f4e53540000000000700007f0ffffff000400000000000000300000000000000004000000000000070000000500000001000000000000005f5f6d6f645f696e69745f66756e63005f5f444154415f434f4e53540000000000700007f0ffffff08000000000000000030 @ 0x1000
+wx 000000b0000008910100009021000491020000b0420008910308805210000094080000b008010c9108410091c0035fd6 @ 0x2000
+wx 4d79436c617373 @ 0x2100
+wx 00600007f0ffffff @ 0x3000
+oba 0
+ic~MyClass?
+EOF
+EXPECT=<<EOF
+2
 EOF
 RUN
 
@@ -513,8 +624,24 @@ CMDS=<<EOF
 o -
 o-*
 o~?
+om~?
+o-*
+on malloc://4
+wx 11223344
+p8 4
+o-*
+on malloc://4
+p8 4
+o--
+o~?
+om~?
 EOF
 EXPECT=<<EOF
+0
+0
+11223344
+00000000
+0
 0
 EOF
 RUN
@@ -605,12 +732,12 @@ oa x86 64 bins/elf/ls
 oa x86 64 nonfile
 oa x86 
 EOF
-EXPECT=<<EOF
-More than one file is opened, specify the filename
-Cannot find file nonfile
-Missing argument
+EXPECT=
+EXPECT_ERR=<<EOF
+INFO: More than one file is opened, you must specify the filename
+ERROR: Cannot find file nonfile
+ERROR: Missing argument
 EOF
-BROKEN=1
 RUN
 
 NAME=ob *
@@ -639,12 +766,29 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=ob-* drops the current file name
+FILE=bins/elf/analysis/x86-simple
+CMDS=<<EOF
+ob-*
+iddi x
+?e done
+ob
+o bins/elf/analysis/x86-simple
+is~?
+EOF
+EXPECT=<<EOF
+done
+2
+EOF
+RUN
+
 NAME=obf
 FILE=--
 CMDS=<<EOF
 # pwd
 obf ./bins/mach0/test-arm32
 is~?
+e asm.arch=x86
 obf ./bins/mach0/ls-m1
 is~?
 ob 1
@@ -657,11 +801,11 @@ ob
 EOF
 EXPECT=<<EOF
 7
-137
+136
 7
 arch     arm
 baddr    0x4000
-binsz    65536
+binsz    49388
 bintype  mach0
 bits     32
 canary   false
@@ -689,10 +833,25 @@ subsys   darwin
 va       true
 -- o
  4 - r-- 0x00003f14 null://16148
+ 5 - r-- 0x000023a0 null://9120
 -- ob
-- 0 3 arm-32 ba:0x00000000 sz:65536 ./bins/mach0/test-arm32
-* 1 3 arm-32 ba:0x00004000 sz:65536 ./bins/mach0/test-arm32
+- 0 3 arm-32 ba:0x00000000 sz:49388 ./bins/mach0/test-arm32
+* 1 3 arm-32 ba:0x00004000 sz:49388 ./bins/mach0/test-arm32
 - 2 3 x86-64 ba:0x100000000 sz:72800 ./bins/mach0/ls-m1
+EOF
+RUN
+
+NAME=o* recognizes file maps of zero-padded Mach-O segments
+FILE=bins/mach0/ls-m1
+ARGS=-a x86 -b64
+CMDS=<<EOF
+om~?
+o*~^om
+om~?
+EOF
+EXPECT=<<EOF
+4
+4
 EOF
 RUN
 
@@ -777,4 +936,65 @@ EXPECT=<<EOF2
 1
 32
 EOF2
+RUN
+
+NAME=obr after aa drops the cached class methods
+FILE=bins/mach0/objc-employee
+CMDS=<<EOF2
+aa
+obr 0x10000
+af-*
+aa
+afl~method.Employee?
+EOF2
+EXPECT=<<EOF2
+13
+EOF2
+RUN
+
+NAME=obr after aa drops the cached symbols
+FILE=bins/java/Hello.class
+CMDS=<<EOF2
+aa
+obr 0x10000
+af-*
+aa
+afl~?
+EOF2
+EXPECT=<<EOF2
+11
+EOF2
+RUN
+
+NAME=obr keeps bin/cur/info alive across o--
+FILE=bins/elf/ls
+CMDS=<<EOF2
+obr 0x10000
+iI~baddr
+k bin/cur/info/elf.relro
+o--
+k bin/cur/info/elf.relro
+o bins/elf/ls
+k bin/cur/info/elf.relro
+EOF2
+EXPECT=<<EOF2
+baddr    0x10000
+full
+full
+full
+EOF2
+RUN
+
+NAME=o* encodes uris that would inject commands
+FILE=--
+CMDS=<<EOF
+onn base64:bWFsbG9jOi8vMTYiOz9lIFBXTkVEOyM=
+o*
+.o*
+o
+EOF
+EXPECT=<<EOF
+onnu "base64:bWFsbG9jOi8vMTYiOz9lIFBXTkVEOyM=" rw-
+ 3 * rw- 0x00000010 malloc://16";?e PWNED;#
+EOF
 RUN

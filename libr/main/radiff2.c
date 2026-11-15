@@ -44,6 +44,14 @@ enum {
 };
 
 typedef struct {
+	RCore *core;
+	const ut8 *buf;
+	ut64 size;
+	ut64 offset;
+	ut64 cursor;
+} RadiffDisasm;
+
+typedef struct {
 	ut64 gdiff_start;
 	bool zignatures;
 	const char *file;
@@ -59,6 +67,9 @@ typedef struct {
 	int gmode;
 	bool disasm;
 	bool pdc;
+	RadiffDisasm disasm_a;
+	RadiffDisasm disasm_b;
+	RDiffOp disasm_pending;
 	bool quiet;
 	RCore *core;
 	const char *arch;
@@ -72,10 +83,13 @@ typedef struct {
 	ut64 baddr;
 	bool thready;
 	RCons *cons;
+	bool own_cons;
 	ut64 offset_a;
 	ut64 offset_b;
 	ut64 length_a;
 	ut64 length_b;
+	const ut8 *bufa_end;
+	const ut8 *bufb_end;
 } RadiffOptions;
 
 static RCore *opencore(RadiffOptions *ro, const char *f) {
@@ -91,7 +105,7 @@ static RCore *opencore(RadiffOptions *ro, const char *f) {
 	r_config_set_b (c->config, "scr.interactive", false);
 	r_list_foreach (ro->evals, iter, e) {
 		char *res = r_config_eval (c->config, e, false, NULL);
-		r_cons_println (c->cons, res);
+		r_cons_print (c->cons, res);
 		free (res);
 	}
 	if (ro->arch) {
@@ -114,12 +128,15 @@ static RCore *opencore(RadiffOptions *ro, const char *f) {
 			r_core_free (c);
 			return NULL;
 		}
-		(void)r_core_bin_load (c, NULL, baddr);
+		if (!r_core_bin_load (c, NULL, baddr)) {
+			r_core_free (c);
+			return NULL;
+		}
 		(void)r_core_bin_update_arch_bits (c);
 
 		// force PA mode when working with raw bins
 		RVecRBinSection *sections = r_bin_get_sections_vec (c->bin);
-		if (!sections || RVecRBinSection_empty (sections)) {
+		if (r_bin_cur (c->bin) && (!sections || RVecRBinSection_empty (sections))) {
 			r_config_set_i (c->config, "io.va", false);
 		}
 		if (ro->analysis_level) {
@@ -149,16 +166,13 @@ static RCore *opencore(RadiffOptions *ro, const char *f) {
 	return c;
 }
 
-static void readstr(char *s, int sz, const ut8 *buf, int len) {
-	*s = 0;
-	const int last = R_MIN (len, sz);
-	if (last > 0) {
-		s[sz - 1] = 0;
-		while (*s == '\n') {
-			s++;
-		}
-		r_str_ncpy (s, (char *)buf, last);
-	}
+// text from the change up to the next NUL, without reading past the buffer
+static char *diff_context(const ut8 *buf, int len, const ut8 *end) {
+	const int max = (end && buf < end)? (int)R_MIN (end - buf, ST32_MAX): len;
+	char *s = r_str_ndup ((const char *)buf, max);
+	char *e = s? r_str_escape (s): NULL;
+	free (s);
+	return e;
 }
 
 static int cb_xpatch(RDiff *d, void *user, RDiffOp *op) {
@@ -179,10 +193,128 @@ static int cb_xpatch(RDiff *d, void *user, RDiffOp *op) {
 	return 0;
 }
 
+static ut64 disasm_address(RadiffOptions *ro, RadiffDisasm *dis, ut64 off) {
+	ut64 paddr = dis->offset + off;
+	RBinObject *obj = r_bin_cur_object (dis->core->bin);
+	RBinSection *section = obj? r_bin_get_section_at (obj, paddr, false): NULL;
+	if (ro->useva && section) {
+		return r_bin_get_vaddr (dis->core->bin, paddr,
+			section->vaddr + paddr - section->paddr) + ro->baddr;
+	}
+	return paddr + ro->baddr;
+}
+
+static void disasm_range(RadiffOptions *ro, RadiffDisasm *dis, ut64 *off, ut32 *len) {
+	if (!*len || *off >= dis->size) {
+		return;
+	}
+	ut64 end = *off + R_MIN ((ut64)*len, dis->size - *off);
+	ut64 start = 0;
+	ut64 paddr = dis->offset + *off;
+	RBinObject *obj = r_bin_cur_object (dis->core->bin);
+	RBinSection *section = obj? r_bin_get_section_at (obj, paddr, false): NULL;
+	if (section && section->paddr > dis->offset) {
+		start = section->paddr - dis->offset;
+	}
+	// Symbols provide instruction boundaries without analyzing the whole file.
+	ut64 addr = disasm_address (ro, dis, *off);
+	r_flag_space_push (dis->core->flags, R_FLAGS_FS_SYMBOLS);
+	RFlagItem *flag = r_flag_get_at (dis->core->flags, addr - ro->baddr, true);
+	if (flag) {
+		ut64 flag_addr = flag->addr + ro->baddr;
+		if (flag_addr <= addr && addr - flag_addr <= *off - start) {
+			start = *off - (addr - flag_addr);
+		}
+	}
+	r_flag_space_pop (dis->core->flags);
+	if (dis->cursor >= start && dis->cursor <= *off) {
+		start = dis->cursor;
+	}
+	ut64 cursor = start;
+	while (cursor < end) {
+		RAnalOp insn;
+		r_asm_set_pc (dis->core->rasm, addr + cursor - *off);
+		int size = r_asm_disassemble (dis->core->rasm, &insn,
+			dis->buf + cursor, R_MIN (dis->size - cursor, ST32_MAX));
+		r_anal_op_fini (&insn);
+		size = R_MIN (R_MAX (size, 1), dis->size - cursor);
+		if (cursor <= *off) {
+			start = cursor;
+		}
+		dis->cursor = cursor;
+		cursor += size;
+	}
+	*off = start;
+	*len = cursor - start;
+}
+
+static void disasm_print(RadiffOptions *ro, RadiffDisasm *dis, ut64 off, ut32 len, bool added) {
+	const char *prefix = added? "+": "-";
+	const char *color = ro->quiet? "": added? Color_GREEN: Color_RED;
+	ut64 end = off + len;
+	ut64 addr = disasm_address (ro, dis, off);
+	r_cons_printf (ro->cons, "%s%s%s 0x%08" PFMT64x "  ", prefix, prefix, prefix,
+		dis->offset + off + ro->baddr);
+	ut64 i;
+	for (i = off; i < end; i++) {
+		r_cons_printf (ro->cons, "%02x", dis->buf[i]);
+	}
+	r_cons_newline (ro->cons);
+	while (off < end) {
+		RAnalOp insn;
+		r_asm_set_pc (dis->core->rasm, addr);
+		int size = r_asm_disassemble (dis->core->rasm, &insn,
+			dis->buf + off, R_MIN (end - off, ST32_MAX));
+		r_cons_printf (ro->cons, "%s%s 0x%08" PFMT64x "  %s%s\n", color,
+			prefix, addr, r_str_get (insn.mnemonic), ro->quiet? "": Color_RESET);
+		r_anal_op_fini (&insn);
+		size = R_MIN (R_MAX (size, 1), end - off);
+		off += size;
+		addr += size;
+	}
+}
+
+static void disasm_flush(RadiffOptions *ro) {
+	RDiffOp *op = &ro->disasm_pending;
+	if (op->a_buf) {
+		disasm_print (ro, &ro->disasm_a, op->a_off, op->a_len, false);
+		disasm_print (ro, &ro->disasm_b, op->b_off, op->b_len, true);
+		op->a_buf = NULL;
+	}
+}
+
+static void disasm_diff(RadiffOptions *ro, RDiffOp *op) {
+	if (!ro->disasm_a.core) {
+		ro->disasm_a.core = opencore (ro, ro->file);
+	}
+	if (!ro->disasm_b.core) {
+		ro->disasm_b.core = opencore (ro, ro->file2);
+	}
+	if (!ro->disasm_a.core || !ro->disasm_b.core) {
+		return;
+	}
+	RDiffOp expanded = *op;
+	// the disassembler works on buffer offsets
+	expanded.a_off -= ro->disasm_a.offset;
+	expanded.b_off -= ro->disasm_b.offset;
+	disasm_range (ro, &ro->disasm_a, &expanded.a_off, &expanded.a_len);
+	disasm_range (ro, &ro->disasm_b, &expanded.b_off, &expanded.b_len);
+	RDiffOp *pending = &ro->disasm_pending;
+	if (pending->a_buf && expanded.a_off <= pending->a_off + pending->a_len
+			&& expanded.b_off <= pending->b_off + pending->b_len) {
+		pending->a_len = R_MAX (pending->a_off + pending->a_len,
+			expanded.a_off + expanded.a_len) - pending->a_off;
+		pending->b_len = R_MAX (pending->b_off + pending->b_len,
+			expanded.b_off + expanded.b_len) - pending->b_off;
+	} else {
+		disasm_flush (ro);
+		*pending = expanded;
+	}
+}
+
 static int cb(RDiff *d, void *user, RDiffOp *op) {
 	int i;
 	RadiffOptions *ro = (RadiffOptions *)user;
-	char s[256] = { 0 };
 	if (ro->showcount) {
 		ro->count++;
 		return 1;
@@ -191,70 +323,59 @@ static int cb(RDiff *d, void *user, RDiffOp *op) {
 	case 'U': // 'U' in theory never handled here
 	case 'u':
 		if (op->a_len > 0) {
-			readstr (s, sizeof (s), op->a_buf, op->a_len);
-			if (*s) {
-				if (!ro->quiet) {
-					printf (Color_RED);
-				}
-				printf ("-0x%08" PFMT64x ":", op->a_off + ro->baddr);
-				int len = op->a_len; // R_MIN (op->a_len, strlen (op->a_buf));
-				for (i = 0; i < len; i++) {
-					printf ("%02x ", op->a_buf[i]);
-				}
-				if (!ro->quiet) {
-					char *p = r_str_escape ((const char *)op->a_buf);
-					printf (" \"%s\"", p);
-					free (p);
-					printf (Color_RESET);
-				}
-				printf ("\n");
+			if (!ro->quiet) {
+				printf (Color_RED);
 			}
+			printf ("-0x%08" PFMT64x ":", op->a_off + ro->baddr);
+			for (i = 0; i < op->a_len; i++) {
+				printf ("%02x ", op->a_buf[i]);
+			}
+			if (!ro->quiet) {
+				char *p = diff_context (op->a_buf, op->a_len, ro->bufa_end);
+				printf (" \"%s\"", r_str_get (p));
+				free (p);
+				printf (Color_RESET);
+			}
+			printf ("\n");
 		}
 		if (op->b_len > 0) {
-			readstr (s, sizeof (s), op->b_buf, op->b_len);
-			if (*s) {
-				if (!ro->quiet) {
-					printf (Color_GREEN);
-				}
-				printf ("+0x%08" PFMT64x ":", op->b_off + ro->baddr);
-				for (i = 0; i < op->b_len; i++) {
-					printf ("%02x ", op->b_buf[i]);
-				}
-				if (!ro->quiet) {
-					char *p = r_str_escape ((const char *)op->b_buf);
-					printf (" \"%s\"", p);
-					free (p);
-					printf (Color_RESET);
-				}
-				printf ("\n");
+			if (!ro->quiet) {
+				printf (Color_GREEN);
 			}
+			printf ("+0x%08" PFMT64x ":", op->b_off + ro->baddr);
+			for (i = 0; i < op->b_len; i++) {
+				printf ("%02x ", op->b_buf[i]);
+			}
+			if (!ro->quiet) {
+				char *p = diff_context (op->b_buf, op->b_len, ro->bufb_end);
+				printf (" \"%s\"", r_str_get (p));
+				free (p);
+				printf (Color_RESET);
+			}
+			printf ("\n");
 		}
-		break;
+		return 1;
 	case 'r':
 		if (ro->disasm) {
 			R_LOG_WARN ("r2cmds (-r) + disasm (-D) is not yet implemented");
 		}
-		if (op->a_len == op->b_len) {
+		// address in A after the bytes inserted or removed so far
+		const ut64 addr = op->a_off + ro->delta + ro->baddr;
+		if (op->a_len != op->b_len) {
+			if (op->a_len > 0) {
+				printf ("r-%d @ 0x%08" PFMT64x "\n", op->a_len, addr);
+			}
+			if (op->b_len > 0) {
+				printf ("r+%d @ 0x%08" PFMT64x "\n", op->b_len, addr);
+			}
+			ro->delta += (int)op->b_len - (int)op->a_len;
+		}
+		if (op->b_len > 0) {
 			printf ("wx ");
 			for (i = 0; i < op->b_len; i++) {
 				printf ("%02x", op->b_buf[i]);
 			}
-			printf (" @ 0x%08" PFMT64x "\n", op->b_off + ro->baddr);
-		} else {
-			if (op->a_len > 0) {
-				printf ("r-%d @ 0x%08" PFMT64x "\n",
-					op->a_len, op->a_off + ro->delta + ro->baddr);
-			}
-			if (op->b_len > 0) {
-				printf ("r+%d @ 0x%08" PFMT64x "\n",
-					op->b_len, op->b_off + ro->delta + ro->baddr);
-				printf ("wx ");
-				for (i = 0; i < op->b_len; i++) {
-					printf ("%02x", op->b_buf[i]);
-				}
-				printf (" @ 0x%08" PFMT64x "\n", op->b_off + ro->delta + ro->baddr);
-			}
-			ro->delta += (op->b_off - op->a_off);
+			printf (" @ 0x%08" PFMT64x "\n", addr);
 		}
 		return 1;
 	case 'j':
@@ -276,71 +397,18 @@ static int cb(RDiff *d, void *user, RDiffOp *op) {
 	case 0:
 	default:
 		if (ro->disasm) {
-			int i;
-			printf ("--- 0x%08" PFMT64x "  ", op->a_off + ro->baddr);
-			if (!ro->core) {
-				ro->core = opencore (ro, ro->file);
-			}
-			for (i = 0; i < op->a_len; i++) {
-				printf ("%02x", op->a_buf[i]);
-			}
-			printf ("\n");
-			if (ro->core) {
-				int len = R_MAX (4, op->a_len);
-				RAsmCode *ac = r_asm_mdisassemble (ro->core->rasm, op->a_buf, len);
-				char *acbufasm = strdup (ac->assembly);
-				if (ro->quiet) {
-					char *bufasm = r_str_prefix_all (acbufasm, "- ");
-					printf ("%s\n", bufasm);
-					free (bufasm);
-				} else {
-					char *bufasm = r_str_prefix_all (acbufasm, Color_RED "- ");
-					printf ("%s" Color_RESET, bufasm);
-					free (bufasm);
-				}
-				free (acbufasm);
-				r_asm_code_free (ac);
-			}
-		} else {
-			printf ("0x%08" PFMT64x " ", op->a_off + ro->baddr);
-			for (i = 0; i < op->a_len; i++) {
-				printf ("%02x", op->a_buf[i]);
-			}
+			disasm_diff (ro, op);
+			return 1;
 		}
-		if (ro->disasm) {
-			int i;
-			printf ("+++ 0x%08" PFMT64x "  ", op->b_off + ro->baddr);
-			if (!ro->core) {
-				ro->core = opencore (ro, ro->file);
-			}
-			for (i = 0; i < op->b_len; i++) {
-				printf ("%02x", op->b_buf[i]);
-			}
-			printf ("\n");
-			if (ro->core) {
-				int len = R_MAX (4, op->b_len);
-				RAsmCode *ac = r_asm_mdisassemble (ro->core->rasm, op->b_buf, len);
-				char *acbufasm = strdup (ac->assembly);
-				if (ro->quiet) {
-					char *bufasm = r_str_prefix_all (acbufasm, "+ ");
-					printf ("%s\n", bufasm);
-					free (bufasm);
-					free (acbufasm);
-				} else {
-					char *bufasm = r_str_prefix_all (acbufasm, Color_GREEN "+ ");
-					printf ("%s\n" Color_RESET, bufasm);
-					free (bufasm);
-					free (acbufasm);
-				}
-				// r_asm_code_free (ac);
-			}
-		} else {
-			printf (" => ");
-			for (i = 0; i < op->b_len; i++) {
-				printf ("%02x", op->b_buf[i]);
-			}
-			printf (" 0x%08" PFMT64x "\n", op->b_off + ro->baddr);
+		printf ("0x%08" PFMT64x " ", op->a_off + ro->baddr);
+		for (i = 0; i < op->a_len; i++) {
+			printf ("%02x", op->a_buf[i]);
 		}
+		printf (" => ");
+		for (i = 0; i < op->b_len; i++) {
+			printf ("%02x", op->b_buf[i]);
+		}
+		printf (" 0x%08" PFMT64x "\n", op->b_off + ro->baddr);
 		return 1;
 	}
 	return 0;
@@ -356,80 +424,14 @@ void print_bytes(const void *p, size_t len, bool big_endian) {
 	}
 }
 
+#include "radiff2_gdiff.inc.c"
+
 static int bcb(RDiff *d, void *user, RDiffOp *op) {
 	RadiffOptions *ro = user;
-	ut64 offset_diff = op->a_off - ro->gdiff_start;
-	ut8 opcode;
-	ut16 USAddr = 0;
-	int IAddr = 0;
-	ut8 UCLen = 0;
 	ut16 USLen = 0;
 	int ILen = 0;
 
-	// we copy from gdiff_start to a_off
-	if (offset_diff > 0) {
-
-		// size for the position
-		if (ro->gdiff_start <= USHRT_MAX) {
-			opcode = 249;
-			USAddr = (unsigned short)ro->gdiff_start;
-		} else if (ro->gdiff_start <= INT_MAX) {
-			opcode = 252;
-			IAddr = (int)ro->gdiff_start;
-		} else {
-			opcode = 255;
-		}
-
-		// size for the length
-		if (opcode != 255 && offset_diff <= UCHAR_MAX) {
-			UCLen = (unsigned char)offset_diff;
-		} else if (opcode != 255 && offset_diff <= USHRT_MAX) {
-			USLen = (unsigned short)offset_diff;
-			opcode += 1;
-		} else if (opcode != 255 && offset_diff <= INT_MAX) {
-			ILen = (int)offset_diff;
-			opcode += 2;
-		} else if (offset_diff > INT_MAX) {
-			int times = offset_diff / INT_MAX;
-			int max = INT_MAX;
-			size_t i;
-			for (i = 0; i < times; i++) {
-				print_bytes (&opcode, sizeof (opcode), true);
-				// XXX this is overflowingly wrong
-				// XXX print_bytes (&gdiff_start + i * max, sizeof (gdiff_start), true);
-				print_bytes (&max, sizeof (max), true);
-			}
-		}
-
-		// print opcode for COPY
-		print_bytes (&opcode, sizeof (opcode), true);
-
-		// print position for COPY
-		if (opcode <= 251) {
-			print_bytes (&USAddr, sizeof (USAddr), true);
-		} else if (opcode < 255) {
-			print_bytes (&IAddr, sizeof (IAddr), true);
-		} else {
-			print_bytes (&ro->gdiff_start, sizeof (ro->gdiff_start), true);
-		}
-
-		// print length for COPY
-		switch (opcode) {
-		case 249:
-		case 252:
-			print_bytes (&UCLen, sizeof (UCLen), true);
-			break;
-		case 250:
-		case 253:
-			print_bytes (&USLen, sizeof (USLen), true);
-			break;
-		case 251:
-		case 254:
-		case 255:
-			print_bytes (&ILen, sizeof (ILen), true);
-			break;
-		}
-	}
+	gdiff_copy (ro->gdiff_start, op->a_off);
 
 	// we append data
 	if (op->b_len <= 246) {
@@ -466,7 +468,7 @@ static int bcb(RDiff *d, void *user, RDiffOp *op) {
 		print_bytes (&remain_size, sizeof (remain_size), true);
 	}
 	print_bytes (op->b_buf, op->b_len, false);
-	ro->gdiff_start = op->b_off + op->b_len;
+	ro->gdiff_start = op->a_off + op->a_len;
 	return 0;
 }
 
@@ -946,44 +948,23 @@ static ut8 *get_strings(RCore *c, int *len) {
 		}
 	}
 	RBinString *old = NULL;
-	ut8 *buf, *ptr;
-
 	RVecRBinStringPtr_sort (&list, bs_ptr_cmp);
 
-	*len = 0;
-
+	// length counts characters, not the bytes in string
+	RStrBuf *sb = r_strbuf_new ("");
 	RBinString **it;
-	R_VEC_FOREACH (&list, it) {
-		str = *it;
-		if (!old || (old && bs_cmp (old, str) != 0)) {
-			*len += str->length + 1;
-			old = str;
-		}
-	}
-
-	ptr = buf = malloc (*len + 1);
-	if (!ptr) {
-		RVecRBinStringPtr_fini (&list);
-		return NULL;
-	}
-
-	old = NULL;
-
 	R_VEC_FOREACH (&list, it) {
 		str = *it;
 		if (old && bs_cmp (old, str) == 0) {
 			continue;
 		}
-		memcpy (ptr, str->string, str->length);
-		ptr += str->length;
-		*ptr++ = '\n';
+		r_strbuf_append (sb, str->string);
+		r_strbuf_append (sb, "\n");
 		old = str;
 	}
-	*ptr = 0;
-
-	*len = strlen ((const char *)buf);
+	*len = r_strbuf_length (sb);
 	RVecRBinStringPtr_fini (&list);
-	return buf;
+	return (ut8 *)r_strbuf_drain (sb);
 }
 
 static char *get_graph_commands(RCore *c, ut64 off) {
@@ -992,12 +973,11 @@ static char *get_graph_commands(RCore *c, ut64 off) {
 	ctx->is_html = false;
 	r_cons_push (c->cons);
 	r_core_anal_graph (c, off, R_CORE_ANAL_GRAPHBODY | R_CORE_ANAL_GRAPHDIFF | R_CORE_ANAL_STAR);
-	const char *static_str = r_cons_get_buffer (c->cons, NULL);
-	char *retstr = strdup (r_str_get (static_str));
+	char *retstr = r_cons_drain (c->cons, NULL);
 	r_cons_pop (c->cons);
 	r_cons_echo (c->cons, NULL);
 	ctx->is_html = tmp_html;
-	return retstr;
+	return retstr? retstr: strdup ("");
 }
 
 static void __generate_graph(RCore *c, ut64 off) {
@@ -1086,10 +1066,7 @@ static void radiff_options_init(RadiffOptions *ro) {
 	ro->evals = r_list_newf (NULL);
 	ro->mode = MODE_DIFF;
 	ro->gmode = GRAPH_DEFAULT_MODE;
-	ro->cons = r_cons_singleton ();
-	if (!ro->cons) {
-		ro->cons = r_cons_new ();
-	}
+	ro->cons = r_main_cons_init (&ro->own_cons);
 	ro->offset_a = 0;
 	ro->offset_b = 0;
 	ro->length_a = UT64_MAX;
@@ -1099,8 +1076,10 @@ static void radiff_options_init(RadiffOptions *ro) {
 static void radiff_options_fini(RadiffOptions *ro) {
 	r_list_free (ro->runcmd);
 	r_list_free (ro->evals);
+	r_core_free (ro->disasm_a.core);
+	r_core_free (ro->disasm_b.core);
 	r_core_free (ro->core);
-	r_cons_free (ro->cons);
+	r_main_cons_fini (ro->cons, ro->own_cons, 0);
 }
 
 static void fileobj(RadiffOptions *ro, const char *ro_file, const ut8 *buf, size_t sz) {
@@ -1349,6 +1328,14 @@ static RThreadFunctionRet thready_core(RThread *th) {
 	return false;
 }
 
+static void parse_num_pair(const char *arg, ut64 *a, ut64 *b) {
+	const char *colon = strchr (arg, ':');
+	char *first = colon? r_str_ndup (arg, colon - arg): NULL;
+	*a = r_num_math (NULL, first? first: arg);
+	*b = colon? r_num_math (NULL, colon + 1): *a;
+	free (first);
+}
+
 R_API int r_main_radiff2(int argc, const char **argv) {
 	RadiffOptions ro;
 	const char *columnSort = NULL;
@@ -1433,33 +1420,13 @@ R_API int r_main_radiff2(int argc, const char **argv) {
 			}
 			break;
 		case 'l':
-			{
-				char *p = strchr (opt.arg, ':');
-				if (p) {
-					*p = 0;
-					ro.length_a = r_num_math (NULL, opt.arg);
-					ro.length_b = r_num_math (NULL, p + 1);
-				} else {
-					ro.length_a = r_num_math (NULL, opt.arg);
-					ro.length_b = ro.length_a;
-				}
-			}
+			parse_num_pair (opt.arg, &ro.length_a, &ro.length_b);
 			break;
 		case 'n':
 			ro.showcount = true;
 			break;
 		case 'o':
-			{
-				char *p = strchr (opt.arg, ':');
-				if (p) {
-					*p = 0;
-					ro.offset_a = r_num_math (NULL, opt.arg);
-					ro.offset_b = r_num_math (NULL, p + 1);
-				} else {
-					ro.offset_a = r_num_math (NULL, opt.arg);
-					ro.offset_b = ro.offset_a;
-				}
-			}
+			parse_num_pair (opt.arg, &ro.offset_a, &ro.offset_b);
 			break;
 		case 'O': // move to options
 			ro.diffops = true;
@@ -1504,7 +1471,7 @@ R_API int r_main_radiff2(int argc, const char **argv) {
 			ro.quiet = true;
 			break;
 		case 'v':
-			return r_main_version_print ("radiff2", 0);
+			return r_main_version_print (NULL, "radiff2", 0);
 		case 'V':
 			ro.verbose = true;
 			break;
@@ -1758,7 +1725,7 @@ R_API int r_main_radiff2(int argc, const char **argv) {
 
 	switch (ro.mode) {
 	case MODE_XPATCH:
-		d = r_diff_new ();
+		d = r_diff_new_from (ro.offset_a, ro.offset_b);
 		r_diff_set_delta (d, delta);
 		r_cons_printf (ro.cons, "--- %s\n", ro.file);
 		r_cons_printf (ro.cons, "+++ %s\n", ro.file2);
@@ -1785,7 +1752,8 @@ R_API int r_main_radiff2(int argc, const char **argv) {
 	case MODE_DIFF_METHODS:
 	case MODE_DIFF_CLASSES:
 	case MODE_DIFF_IMPORTS:
-		d = r_diff_new ();
+		// only the raw byte diff works on the -o slices
+		d = (ro.mode == MODE_DIFF)? r_diff_new_from (ro.offset_a, ro.offset_b): r_diff_new ();
 		r_diff_set_delta (d, delta);
 		if (ro.diffmode == 'j') {
 			pj_o (ro.pj);
@@ -1802,6 +1770,7 @@ R_API int r_main_radiff2(int argc, const char **argv) {
 			R_UNUSED_RESULT (write (1, "\xd1\xff\xd1\xff\x04", 5));
 		}
 		if (ro.diffmode == 'U') {
+			r_diff_set_labels (d, ro.file, ro.file2);
 			char *res = r_diff_buffers_unified (d, bufa, (int)sza, bufb, (int)szb);
 			if (res) {
 				printf ("%s", res);
@@ -1819,8 +1788,17 @@ R_API int r_main_radiff2(int argc, const char **argv) {
 				r_cons_printf (ro.cons, "%s\n", res);
 				free (res);
 			} else {
+				ro.disasm_a.buf = bufa;
+				ro.disasm_a.size = sza;
+				ro.disasm_a.offset = d->off_a;
+				ro.disasm_b.buf = bufb;
+				ro.disasm_b.size = szb;
+				ro.disasm_b.offset = d->off_b;
+				ro.bufa_end = bufa + sza;
+				ro.bufb_end = bufb + szb;
 				r_diff_buffers (d, bufa, (ut32)sza, bufb, (ut32)szb);
-				// r_diff_buffers_delta (d, bufa, (ut32)sza, bufb, (ut32)szb);
+				disasm_flush (&ro);
+				r_cons_flush (ro.cons);
 			}
 		}
 		if (ro.diffmode == 'j') {

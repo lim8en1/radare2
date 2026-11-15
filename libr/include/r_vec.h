@@ -159,11 +159,7 @@ extern "C" {
 
 // Overflow-safe realloc wrapper (like reallocarray)
 static inline void *r_vec_realloc(void *ptr, size_t nmemb, size_t size) {
-	size_t total;
-	if (r_mul_overflow (nmemb, size, &total)) {
-		return NULL;
-	}
-	return realloc (ptr, total);
+	return r_array_resize (ptr, nmemb, size);
 }
 
 // Overflow-safe capacity growth (returns 0 on overflow)
@@ -467,7 +463,7 @@ static inline size_t r_vec_grow(size_t capacity) {
 					copy_fn (dst, src); \
 				} \
 			} \
-		} else { \
+		} else if (num_values > 0) { \
 			memcpy (vec->_end, values->_start, num_values * sizeof (type)); \
 			vec->_end += num_values; \
 		} \

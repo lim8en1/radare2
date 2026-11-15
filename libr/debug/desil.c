@@ -156,7 +156,7 @@ static int exprmatchreg(RDebug *dbg, const char *regname, const char *expr) {
 		ret = 1;
 	} else {
 #define CURVAL 0){}r_str_trim (s);if (!strcmp (regname,s) && regval
-		ut64 regval = r_debug_reg_get_err (dbg, regname, NULL, NULL);
+		ut64 regval = r_debug_reg_get_err (dbg, regname, NULL);
 		if (exprtoken (dbg, s, ">=", &p)) {
 			if (CURVAL >= r_num_math (dbg->num, p))
 				ret = 1;
@@ -233,7 +233,10 @@ R_API bool r_debug_esil_stepi(RDebug *d) {
 
 	r_debug_reg_sync (dbg, R_REG_TYPE_GPR, false);
 	Gopc = r_debug_reg_get (dbg, "PC");
-	dbg->iob.read_at (dbg->iob.io, Gopc, obuf, sizeof (obuf));
+	const int nread = dbg->iob.read_at (dbg->iob.io, Gopc, obuf, sizeof (obuf));
+	if (nread < 1) {
+		return false;
+	}
 
 	//dbg->iob.read_at (dbg->iob.io, npc, buf, sizeof (buf));
 
@@ -254,7 +257,7 @@ R_API bool r_debug_esil_stepi(RDebug *d) {
 		// npc = r_debug_reg_get (dbg, dbg->reg->name[R_REG_ALIAS_PC]);
 	}
 
-	if (r_anal_op (dbg->anal, &op, Gopc, obuf, sizeof (obuf), R_ARCH_OP_MASK_ESIL)) {
+	if (r_anal_op (dbg->anal, &op, Gopc, obuf, nread, R_ARCH_OP_MASK_ESIL)) {
 		if (esilbreak_check_pc (dbg, Gopc)) {
 			R_LOG_WARN ("STOP AT 0x%08"PFMT64x, Gopc);
 			ret = 0;
@@ -344,10 +347,12 @@ R_API void r_debug_esil_watch_reset(RDebug *dbg) {
 	EWPS = NULL;
 }
 
-R_API void r_debug_esil_watch_list(RDebug *dbg) {
+R_API R_OWNED char *r_debug_esil_watch_list(RDebug *dbg) {
 	EsilBreak *ew;
 	RListIter *iter;
+	RStrBuf *sb = r_strbuf_new ("");
 	r_list_foreach (EWPS, iter, ew) {
-		dbg->cb_printf ("de %s %c %s\n", r_str_rwx_i (ew->rwx), ew->dev, ew->expr);
+		r_strbuf_appendf (sb, "de %s %c %s\n", r_str_rwx_i (ew->rwx), ew->dev, ew->expr);
 	}
+	return r_strbuf_drain (sb);
 }

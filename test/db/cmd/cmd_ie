@@ -5,9 +5,7 @@ CMDS=<<EOF
 ie
 EOF
 EXPECT=
-EXPECT_ERR=<<EOF
-WARN: Relocs has not been applied. Please use `-e bin.relocs.apply=true` or `-e bin.cache=true` next time
-EOF
+EXPECT_ERR=
 RUN
 
 NAME=iee preinit
@@ -79,9 +77,7 @@ CMDS=ie=
 EXPECT=<<EOF
 paddr=0x00000f50 vaddr=0x00000f50 haddr=0x00000018 vhaddr=0x00000018 type=program
 EOF
-EXPECT_ERR=<<EOF
-WARN: Relocs has not been applied. Please use `-e bin.relocs.apply=true` or `-e bin.cache=true` next time
-EOF
+EXPECT_ERR=
 RUN
 
 NAME=auto entry (log.level test)
@@ -127,22 +123,23 @@ DEBUG: add dt.dyn.entry tag=16 value=0x00000000
 DEBUG: add dt.dyn.entry tag=30 value=0x00000002
 DEBUG: (section .dynsym) Cd 4[244] @ 0xb4
 DEBUG: RCoreCallAt(0x000000b4): Cd 4[244]
-DEBUG: (cannot find opening [) in (244])
 DEBUG: (section .dynstr) Css 674 @ 0x484
 DEBUG: RCoreCallAt(0x00000484): Css 674
 DEBUG: (section .hash) Cd 4[100] @ 0x728
 DEBUG: RCoreCallAt(0x00000728): Cd 4[100]
-DEBUG: (cannot find opening [) in (100])
 DEBUG: (section .rel.plt) Cd 4[98] @ 0x940
 DEBUG: RCoreCallAt(0x00000940): Cd 4[98]
-DEBUG: (cannot find opening [) in (98])
 DEBUG: (section .dynamic) Cd 4[48] @ 0x12000
 DEBUG: RCoreCallAt(0x00012000): Cd 4[48]
-DEBUG: (cannot find opening [) in (48])
 DEBUG: (section .got) Cd 4[56] @ 0x2fdd8
 DEBUG: RCoreCallAt(0x0002fdd8): Cd 4[56]
-DEBUG: (cannot find opening [) in (56])
-WARN: Relocs has not been applied. Please use `-e bin.relocs.apply=true` or `-e bin.cache=true` next time
+DEBUG: Naming fixup reloc with string Linux_version_3.4.0_
+DEBUG: Naming fixup reloc with string Linux_version_3.4.0_722276
+DEBUG: Naming fixup reloc with string Linux_version_3.4.0_481100
+DEBUG: Naming fixup reloc with string Linux_version_3.4.0_636608
+DEBUG: Naming fixup reloc with string Linux_version_3.4.0_660648
+DEBUG: Naming fixup reloc with string Linux_version_3.4.0_257432
+DEBUG: Naming fixup reloc with string Ubuntu
 DEBUG: RCoreCmd: =!
 DEBUG: RCoreCmd: ieq
 DEBUG: RCoreCmd: ie
@@ -161,8 +158,31 @@ paddr      vaddr      phaddr     vhaddr     type
 ------------------------------------------------
 0x00000d28 0x00000d28 0x00000018 0x00000018 program
 EOF
-EXPECT_ERR=<<EOF
-WARN: Relocs has not been applied. Please use `-e bin.relocs.apply=true` or `-e bin.cache=true` next time
+EXPECT_ERR=
+RUN
+
+NAME=entry stated over a NOBITS .text (separate debuginfo)
+FILE=bins/elf/libc-2.26-debug.so
+CMDS=<<EOF
+ie
+s
+EOF
+EXPECT=<<EOF
+paddr      vaddr      phaddr     vhaddr     type
+------------------------------------------------
+---------- 0x000212e0 0x00000018 0x00000018 program
+0x212e0
+EOF
+RUN
+
+NAME=entry stated over a NOBITS .text keeps no file offset under a load address
+FILE=bins/elf/libc-2.26-debug.so
+ARGS=-m 0x100000
+CMDS=ie
+EXPECT=<<EOF
+paddr      vaddr      phaddr     vhaddr     type
+------------------------------------------------
+---------- 0x001212e0 0x00000018 0x00100018 program
 EOF
 RUN
 

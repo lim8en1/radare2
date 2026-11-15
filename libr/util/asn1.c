@@ -7,8 +7,8 @@
 
 #include <r_util.h>
 
-static ut32 asn1_ber_indefinite(const ut8 *buffer, ut32 length) {
-	if (!buffer || length < 3) {
+static ut32 asn1_ber_indefinite(const ut8 *buffer, ut32 length, int depth) {
+	if (!buffer || length < 3 || depth > ASN1_MAX_DEPTH) {
 		return 0;
 	}
 	const ut8 *next = buffer + 2;
@@ -19,7 +19,7 @@ static ut32 asn1_ber_indefinite(const ut8 *buffer, ut32 length) {
 		}
 		if (next[0] == 0x80 && (next[-1] & ASN1_FORM) == FORM_CONSTRUCTED) {
 			next--;
-			int sz = asn1_ber_indefinite (next, end - next);
+			int sz = asn1_ber_indefinite (next, end - next, depth + 1);
 			if (sz < 1) {
 				break;
 			}
@@ -53,7 +53,7 @@ static RASN1Object *asn1_parse_header(const ut8 *buffer_base, const ut8 *buffer,
 		// Check for indefinite length.
 		if (length8) {
 			// Length over 6 bytes is not allowed.
-			if (length8 > length - 1 || length8 > 6) {
+			if (length8 > length - 2 || length8 > 6) {
 				R_LOG_DEBUG ("ASN.1: length error");
 				goto out_error;
 			}
@@ -72,7 +72,7 @@ static RASN1Object *asn1_parse_header(const ut8 *buffer_base, const ut8 *buffer,
 			if (length < 3) {
 				goto out_error;
 			}
-			length64 = asn1_ber_indefinite (obj->sector, length - 2);
+			length64 = asn1_ber_indefinite (obj->sector, length - 2, 0);
 		}
 		obj->length = (ut32)length64;
 	} else {
@@ -83,7 +83,7 @@ static RASN1Object *asn1_parse_header(const ut8 *buffer_base, const ut8 *buffer,
 	// Calculate headerlength before BITSTRING adjustment
 	obj->headerlength = obj->sector - initial_pos;
 	if (obj->tag == TAG_BITSTRING) {
-		if (obj->length > 0) {
+		if (obj->length > 0 && obj->sector < buffer + length) {
 			obj->length--;
 			obj->bitlength = obj->length * 8 - obj->sector[0];
 			obj->sector++; // real sector starts + 1
@@ -126,8 +126,11 @@ static ut32 asn1_count_objects(const ut8 *buffer, ut32 length) {
 	return counter;
 }
 
-// should be internal -- rename object to message imho
-R_API RASN1Object *r_asn1_object_parse(const ut8 *buffer_base, const ut8 *buffer, ut32 length, int fmtmode) {
+static RASN1Object *asn1_object_parse(const ut8 *buffer_base, const ut8 *buffer, ut32 length, int fmtmode, int depth) {
+	if (depth > ASN1_MAX_DEPTH) {
+		R_LOG_DEBUG ("ASN.1: nested deeper than %d levels", ASN1_MAX_DEPTH);
+		return NULL;
+	}
 	RASN1Object *object = asn1_parse_header (buffer_base, buffer, length);
 	if (object && (object->form == FORM_CONSTRUCTED)) {
 		const ut8 *next = object->sector;
@@ -155,7 +158,7 @@ R_API RASN1Object *r_asn1_object_parse(const ut8 *buffer_base, const ut8 *buffer
 			}
 			ut32 i;
 			for (i = 0; next >= buffer && next < end && i < count; i++) {
-				RASN1Object *inner = r_asn1_object_parse (buffer_base, next, end - next, fmtmode);
+				RASN1Object *inner = asn1_object_parse (buffer_base, next, end - next, fmtmode, depth + 1);
 				if (!inner || next == inner->sector) {
 					r_asn1_object_free (inner);
 					break;
@@ -166,6 +169,11 @@ R_API RASN1Object *r_asn1_object_parse(const ut8 *buffer_base, const ut8 *buffer
 		}
 	}
 	return object;
+}
+
+// should be internal -- rename object to message imho
+R_API RASN1Object *r_asn1_object_parse(const ut8 *buffer_base, const ut8 *buffer, ut32 length, int fmtmode) {
+	return asn1_object_parse (buffer_base, buffer, length, fmtmode, 0);
 }
 
 R_API RAsn1 *r_asn1_new(const ut8 *buffer, int length, int fmtmode) {
@@ -375,7 +383,7 @@ R_API char *r_asn1_object_tostring(RASN1Object *obj, ut32 depth, RStrBuf *sb, PJ
 			break;
 		case TAG_BOOLEAN:
 			name = "BOOLEAN";
-			if (obj->sector) {
+			if (obj->sector && obj->length > 0) {
 				string = r_str_bool (obj->sector[0] != 0);
 			}
 			break;
@@ -527,10 +535,8 @@ R_API char *r_asn1_object_tostring(RASN1Object *obj, ut32 depth, RStrBuf *sb, PJ
 		string = asn1str->string;
 	}
 
-	// Adapt size for BITSTRING
-	if (obj->tag == TAG_BITSTRING) {
-		obj->length++;
-	}
+	// Include the skipped unused-bits octet only in the displayed size.
+	const ut32 display_length = obj->length + (obj->tag == TAG_BITSTRING? 1: 0);
 
 	switch (fmtmode) {
 	case 'q': // pFaq
@@ -552,7 +558,7 @@ R_API char *r_asn1_object_tostring(RASN1Object *obj, ut32 depth, RStrBuf *sb, PJ
 		// return pj_drain (pj);
 		pj_o (pj);
 		pj_kn (pj, "offset", obj->offset);
-		pj_kn (pj, "length", obj->length);
+		pj_kn (pj, "length", display_length);
 		pj_ks (pj, "form", obj->form? "cons": "prim");
 		pj_ks (pj, "name", name);
 		if (R_STR_ISNOTEMPTY (string)) {
@@ -585,7 +591,7 @@ R_API char *r_asn1_object_tostring(RASN1Object *obj, ut32 depth, RStrBuf *sb, PJ
 				r_strbuf_append (sb, "└── ");
 			}
 		}
-		r_strbuf_appendf (sb, " [@ 0x%" PFMT64x "](0x%x + 0x%x)", obj->offset, hlen, obj->length);
+		r_strbuf_appendf (sb, " [@ 0x%" PFMT64x "](0x%x + 0x%x)", obj->offset, hlen, display_length);
 		if (obj->tag == TAG_BITSTRING || obj->tag == TAG_INTEGER || obj->tag == TAG_GENERALSTRING) {
 			char *hexstr = asn1_hexstring (obj, NULL, depth, fmtmode);
 			if (hexstr) {
@@ -623,7 +629,7 @@ R_API char *r_asn1_object_tostring(RASN1Object *obj, ut32 depth, RStrBuf *sb, PJ
 			r_strbuf_appendf (sb, "%8s %4s %s %6s %5s %4s %-20s: %s", "OFFSET", "HDR", "+", "OBJ", "DEPTH", "FORM", "NAME", "VALUE\n");
 		}
 		r_strbuf_appendf (sb, "%#8" PFMT64x, obj->offset);
-		r_strbuf_appendf (sb, " %#4x + %#6x %5d %4s %-20s: ", hlen, obj->length, depth, obj->form? "cons": "prim", name);
+		r_strbuf_appendf (sb, " %#4x + %#6x %5d %4s %-20s: ", hlen, display_length, depth, obj->form? "cons": "prim", name);
 		if (obj->tag == TAG_BITSTRING || obj->tag == TAG_INTEGER || obj->tag == TAG_GENERALSTRING) {
 			char *hexstr = asn1_hexstring (obj, NULL, depth, fmtmode);
 			if (hexstr) {
@@ -647,7 +653,7 @@ R_API char *r_asn1_object_tostring(RASN1Object *obj, ut32 depth, RStrBuf *sb, PJ
 		}
 
 		// We may have a bit length diffrent than the length
-		if (obj->length * 8 != obj->bitlength) {
+		if (display_length * 8 != obj->bitlength) {
 			r_strbuf_appendf (sb, " (%u bits)", obj->bitlength);
 		}
 		r_strbuf_append (sb, "\n");

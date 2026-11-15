@@ -76,7 +76,7 @@ RUN
 
 NAME=tiny coff
 FILE=bins/coff/coff.obj
-CMDS=om;is;ir
+CMDS=om;is;ir;e anal.cc;afci
 EXPECT=<<EOF
 * 2 fd: 3 +0x00000064 0x00000000 - 0x00000026 r-x r-x fmap..text_0
 - 1 fd: 3 +0x0000008b 0x00000030 - 0x0000004b r-- rw- fmap..data_1
@@ -93,18 +93,27 @@ vaddr      paddr      type   ntype name
 0x00000010 0x00000074 ADD_32 4     .data
 0x0000001c 0x00000080 ADD_32 4     MessageBoxA
 0x00000023 0x00000087 ADD_32 4     ExitProcess
+ms
+rax ms (rcx, rdx, r8, r9, stack);
 EOF
 RUN
 
-NAME=tiny coff2
+# merged: tiny coff2
+NAME=tiny coff2 symbol language
 FILE=bins/coff/coff2.obj
 CMDS=<<EOF
+e bin.lang
+e anal.cc
+?e --
 om
 is~text
 s sym.__1FooBar__QAE_XZ
 pd 2
 EOF
 EXPECT=<<EOF
+msvc
+cdecl
+--
 - 9 fd: 3 +0x0000017c 0x00000000 - 0x000000ee --- --- fmap..drectve_0
 - 8 fd: 3 +0x0000026b 0x000000f0 - 0x00000b9f r-- r-- fmap..debug_S_1
 - 7 fd: 3 +0x00000d1b 0x00000ba0 - 0x00000c13 r-- r-- fmap..debug_T_2
@@ -117,7 +126,7 @@ EXPECT=<<EOF
 0   0x00000d8f 0x00000c20 LOCAL  SECT 4        .text$mn
 0   0x00000ec2 0x00000d30 LOCAL  SECT 4        .text$mn
             ;-- section..text_mn_5:
-            ;-- ??1FooBar@@QAE@XZ:
+            ;-- public: void __thiscall FooBar::~destructor(void):
             0x00000d30      55             push ebp                    ; [05] -r-x section size 42 named .text$mn-5
             0x00000d31      8bec           mov ebp, esp
 EOF
@@ -136,11 +145,30 @@ EOF
 EXPECT=<<EOF
 |           0x00008dbd      e80e000000     call sym._TIFFVGetField     ; RELOC 32 _TIFFVGetField @ 0x00008dd0
 sym._TIFFGetField 0x8dbd [CALL:--x] call sym._TIFFVGetField
-|           0x00008dde      e8ad280000     call sym.imp._TIFFFindField
+|           0x00008dde      e8ad280000     call sym.imp._TIFFFindField ; RELOC 32 _TIFFFindField
             ;-- reloc._TIFFFindField:
             ;-- _TIFFFindField:
             ; CALL XREF from sym._TIFFVGetField @ 0x8dde(x)
             0x0000b690      .dword 0x00000000                          ; RELOC 32 _TIFFFindField
+EOF
+RUN
+
+NAME=COFF: ir* prints a shared import slot once
+FILE=bins/coff/tif_dir.obj
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+ir*~reloc.?
+ir*~Cd?
+ir*~__TIFFfree?
+ir~__TIFFfree?
+ir~?
+EOF
+EXPECT=<<EOF
+1186
+973
+1
+26
+1294
 EOF
 RUN
 
@@ -184,6 +212,8 @@ i~^format
 e asm.arch
 e asm.bits
 pi 7 @ 0
+e anal.cc
+afci
 EOF
 EXPECT=<<EOF
 format   coff
@@ -196,6 +226,8 @@ nop
 lw ra, 0x14(sp)
 jr ra
 addiu sp, sp, 0x18
+o32
+v0 o32 (a0, a1, a2, a3, stack);
 EOF
 RUN
 
@@ -206,12 +238,14 @@ CMDS=<<EOF
 i~^format
 e asm.arch
 e asm.bits
+e anal.cc
 pi 9 @ 0
 EOF
 EXPECT=<<EOF
 format   coff
 ppc
 32
+ppc-32
 stw r31, -4(r1)
 stwu r1, -0x40(r1)
 mflr r31
@@ -263,5 +297,31 @@ nth paddr      vaddr      bind   type size lib name                             
 nth paddr      vaddr      bind   type size lib name                                                                                                                                  demangled
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 0   0x00000000 0x00075740 GLOBAL UNK  4        aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa30065
+EOF
+RUN
+
+NAME=COFF: patched data relocs keep their flag and data type at the site
+FILE=bins/coff/coff2.obj
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+ir*~0x00000e40
+EOF
+EXPECT=<<EOF
+'f reloc.__RTC_InitBase 4 0x00000e40
+'@0x00000e40'Cd 4
+EOF
+RUN
+
+NAME=COFF: sections sharing one relocation table are read once
+FILE=bins/coff/shared-reloc-table.obj
+TIMEOUT=5
+CMDS=<<EOF
+ir~?
+EOF
+EXPECT=<<EOF
+4802
+EOF
+EXPECT_ERR=<<EOF
+WARN: Ignoring overlapping relocation tables from section 1
 EOF
 RUN

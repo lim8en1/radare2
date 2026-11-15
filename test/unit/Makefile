@@ -19,12 +19,22 @@ endif
 
 all: $(BINS)
 
+$(UNITS_BINDIR)/test_bin_demangle: CPPFLAGS+=-I../../shlr/java/include
+
+$(UNITS_BINDIR)/test_gdb: CPPFLAGS+=-I../../shlr/gdb/include
+$(UNITS_BINDIR)/test_gdb: LDLIBS:=../../shlr/gdb/lib/libgdbr.a $(LDLIBS)
+$(UNITS_BINDIR)/test_gdb: test_gdb.c ../../shlr/gdb/lib/libgdbr.a
+
+$(UNITS_BINDIR)/test_winkd: CPPFLAGS+=-I../../shlr/winkd
+$(UNITS_BINDIR)/test_winkd: LDLIBS:=../../shlr/winkd/libr_winkd.a $(LDLIBS)
+$(UNITS_BINDIR)/test_winkd: test_winkd.c ../../shlr/winkd/libr_winkd.a
+
 asan:
 	CFLAGS=-fsanitize=address $(MAKE) ASAN=1
 
-$(UNITS_BINDIR)/%: %.c
+$(UNITS_BINDIR)/%: %.c Makefile
 	mkdir -p "$(UNITS_BINDIR)"
-	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MD -MF $@.d $< -o $@ $(LDFLAGS) $(LDLIBS)
 
 # keep the built-in %: %.c rule from dropping binaries next to the sources
 test_%: $(UNITS_BINDIR)/test_%
@@ -40,7 +50,9 @@ run: $(BINS)
 	echo unit$$r ; exit $$r
 
 clean:
-	rm -f $(BINS)
+	rm -f $(BINS) $(BINS:=.d)
 	-rm -fd "$(UNITS_BINDIR)"
+
+-include $(BINS:=.d)
 
 .PHONY: all

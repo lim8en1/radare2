@@ -1,10 +1,8 @@
 /* radare - LGPL - Copyright 2019-2025 - pancake, thestr4ng3r */
 
-#include <r_anal.h>
+#include <r_anal_priv.h>
 #include <r_hash.h>
 #include <r_core.h>
-
-R_VEC_TYPE(RVecAnalBlockPtr, RAnalBlock *);
 
 typedef struct recurse_depth_first_ctx_t {
 	RAnalBlock *bb;
@@ -65,7 +63,13 @@ static void block_free(RAnalBlock *bb) {
 	}
 	RAnal *anal = bb->anal;
 	if (anal) {
-		r_rbtree_aug_delete (&anal->bb_tree, &bb->addr, __bb_addr_cmp, NULL, NULL, NULL, __max_end);
+		if (R_ANAL_PRIV (anal)->reg_usage) {
+			ht_up_delete (R_ANAL_PRIV (anal)->reg_usage, (ut64)(size_t)bb);
+		}
+		// a deleted block kept alive by a reference is no longer in the tree, and its address may have a new block
+		if (r_rbtree_find (anal->bb_tree, &bb->addr, __bb_addr_cmp, NULL) == &bb->_rb) {
+			r_rbtree_aug_delete (&anal->bb_tree, &bb->addr, __bb_addr_cmp, NULL, NULL, NULL, __max_end);
+		}
 	}
 	free (bb->esil);
 	r_anal_cond_free (bb->cond);
@@ -113,11 +117,32 @@ static void block_unref(RAnalBlock *block) {
 	r_unref (block);
 }
 
-R_API void r_anal_block_reset(RAnal *a) {
-	if (a->bb_tree) {
-		r_rbtree_free (a->bb_tree, __block_free_rb, NULL);
-		a->bb_tree = NULL;
+static void block_reset_rb(RBNode *node, void *user) {
+	RAnalBlock *block = unwrap (node);
+	RListIter *iter;
+	RAnalFunction *fcn;
+	// Clear owner lists in bulk; release their block references in tree order.
+	r_list_foreach (block->fcns, iter, fcn) {
+		RVecAnalBlockPtr_clear (&fcn->bbs);
+		fcn->meta._min = UT64_MAX;
+		fcn->meta.numcallrefs = -1;
 	}
+	// Functionless blocks retain their creation reference until reset.
+	int refs = R_MAX (1, r_list_length (block->fcns));
+	r_list_purge (block->fcns);
+	block->anal = NULL;
+	while (refs-- > 0) {
+		r_unref (block);
+	}
+}
+
+R_API void r_anal_block_reset(RAnal *a) {
+	R_RETURN_IF_FAIL (a);
+	RBTree tree = a->bb_tree;
+	a->bb_tree = NULL;
+	ht_up_free (R_ANAL_PRIV (a)->reg_usage);
+	R_ANAL_PRIV (a)->reg_usage = NULL;
+	r_rbtree_free (tree, block_reset_rb, NULL);
 }
 
 R_API RAnalBlock *r_anal_get_block_at(RAnal *anal, ut64 addr) {
@@ -131,39 +156,17 @@ R_API RAnalBlock *r_anal_get_block_at(RAnal *anal, ut64 addr) {
 
 // This is a special case of what r_interval_node_all_in () does
 static bool all_in(RAnalBlock *node, ut64 addr, RAnalBlockCb cb, void *user) {
-	RVecAnalBlockPtr stack;
-	RVecAnalBlockPtr_init (&stack);
-	if (node) {
-		RVecAnalBlockPtr_push_back (&stack, &node);
+	while (node && addr < node->addr) {
+		node = unwrap (node->_rb.child[0]);
 	}
-	while (!RVecAnalBlockPtr_empty (&stack)) {
-		RAnalBlock **node_slot = RVecAnalBlockPtr_last (&stack);
-		RAnalBlock *cur = node_slot? *node_slot: NULL;
-		RVecAnalBlockPtr_pop_back (&stack);
-		while (cur && addr < cur->addr) {
-			// less than the current node, but might still be contained further down
-			cur = unwrap (cur->_rb.child[0]);
-		}
-		if (!cur || addr >= cur->_max_end) {
-			continue;
-		}
-		if (addr < cur->addr + cur->size) {
-			if (!cb (cur, user)) {
-				RVecAnalBlockPtr_fini (&stack);
-				return false;
-			}
-		}
-		RAnalBlock *right = unwrap (cur->_rb.child[1]);
-		RAnalBlock *left = unwrap (cur->_rb.child[0]);
-		if (right) {
-			RVecAnalBlockPtr_push_back (&stack, &right);
-		}
-		if (left) {
-			RVecAnalBlockPtr_push_back (&stack, &left);
-		}
+	if (!node || addr >= node->_max_end) {
+		return true;
 	}
-	RVecAnalBlockPtr_fini (&stack);
-	return true;
+	if (addr < node->addr + node->size && !cb (node, user)) {
+		return false;
+	}
+	return all_in (unwrap (node->_rb.child[0]), addr, cb, user)
+		&& all_in (unwrap (node->_rb.child[1]), addr, cb, user);
 }
 
 R_API bool r_anal_blocks_foreach_in(RAnal *anal, ut64 addr, RAnalBlockCb cb, void *user) {
@@ -185,41 +188,22 @@ R_API RList *r_anal_get_blocks_in(RAnal *anal, ut64 addr) {
 	return list;
 }
 
-static void all_intersect(RAnalBlock *node, ut64 addr, ut64 size, RAnalBlockCb cb, void *user) {
-	ut64 end = addr + size;
-	RVecAnalBlockPtr stack;
-	RVecAnalBlockPtr_init (&stack);
-	if (node) {
-		RVecAnalBlockPtr_push_back (&stack, &node);
+static void all_intersect(RAnalBlock *node, ut64 addr, ut64 end, RAnalBlockCb cb, void *user) {
+	while (node && end <= node->addr) {
+		node = unwrap (node->_rb.child[0]);
 	}
-	while (!RVecAnalBlockPtr_empty (&stack)) {
-		RAnalBlock **node_slot = RVecAnalBlockPtr_last (&stack);
-		RAnalBlock *cur = node_slot? *node_slot: NULL;
-		RVecAnalBlockPtr_pop_back (&stack);
-		while (cur && end <= cur->addr) {
-			// less than the current node, but might still be contained further down
-			cur = unwrap (cur->_rb.child[0]);
-		}
-		if (!cur || addr >= cur->_max_end) {
-			continue;
-		}
-		if (addr < cur->addr + cur->size) {
-			cb (cur, user);
-		}
-		RAnalBlock *right = unwrap (cur->_rb.child[1]);
-		RAnalBlock *left = unwrap (cur->_rb.child[0]);
-		if (right) {
-			RVecAnalBlockPtr_push_back (&stack, &right);
-		}
-		if (left) {
-			RVecAnalBlockPtr_push_back (&stack, &left);
-		}
+	if (!node || addr >= node->_max_end) {
+		return;
 	}
-	RVecAnalBlockPtr_fini (&stack);
+	if (addr < node->addr + node->size) {
+		cb (node, user);
+	}
+	all_intersect (unwrap (node->_rb.child[0]), addr, end, cb, user);
+	all_intersect (unwrap (node->_rb.child[1]), addr, end, cb, user);
 }
 
 R_API void r_anal_blocks_foreach_intersect(RAnal *anal, ut64 addr, ut64 size, RAnalBlockCb cb, void *user) {
-	all_intersect (anal->bb_tree? unwrap (anal->bb_tree): NULL, addr, size, cb, user);
+	all_intersect (anal->bb_tree? unwrap (anal->bb_tree): NULL, addr, addr + size, cb, user);
 }
 
 R_API RList *r_anal_get_blocks_intersect(RAnal *anal, ut64 addr, ut64 size) {
@@ -233,7 +217,8 @@ R_API RList *r_anal_get_blocks_intersect(RAnal *anal, ut64 addr, ut64 size) {
 
 R_API RAnalBlock *r_anal_create_block(RAnal *anal, ut64 addr, ut64 size) {
 	R_RETURN_VAL_IF_FAIL (anal, NULL);
-	if (r_anal_get_block_at (anal, addr)) {
+	// UT64_MAX is never found by r_anal_get_block_at, so it can't be kept unique in bb_tree
+	if (addr == UT64_MAX || r_anal_get_block_at (anal, addr)) {
 		return NULL;
 	}
 	R_CRITICAL_ENTER (anal);
@@ -291,15 +276,17 @@ R_API bool r_anal_block_relocate(RAnalBlock *block, ut64 addr, ut64 size) {
 		r_anal_block_update_hash (block);
 		return true;
 	}
-	if (r_anal_get_block_at (block->anal, addr)) {
+	if (addr == UT64_MAX || r_anal_get_block_at (block->anal, addr)) {
 		// Two blocks at the same addr is illegal you know...
 		return false;
 	}
 
-	// Update the block's function's cached ranges
+	// Update the block's function's cached ranges, and drop their call counts: the calls moved
 	RAnalFunction *fcn;
 	RListIter *iter;
 	r_list_foreach (block->fcns, iter, fcn) {
+		fcn->bbs_sorted = false;
+		fcn->meta.numcallrefs = -1;
 		if (fcn->meta._min != UT64_MAX) {
 			if (addr + size > fcn->meta._max) {
 				// we extend after the maximum, so we are the maximum afterwards.
@@ -309,7 +296,7 @@ R_API bool r_anal_block_relocate(RAnalBlock *block, ut64 addr, ut64 size) {
 				fcn->meta._min = UT64_MAX;
 				continue;
 			}
-			if (block->addr < fcn->meta._min) {
+			if (addr < fcn->meta._min) {
 				// less than the minimum, we know that we are the minimum afterwards.
 				fcn->meta._min = addr;
 			} else if (block->addr == fcn->meta._min && addr != block->addr) {
@@ -440,8 +427,7 @@ R_API bool r_anal_block_merge(RAnalBlock *a, RAnalBlock *b) {
 	r_anal_block_update_hash (a);
 
 	// kill b completely
-	r_rbtree_aug_delete (&a->anal->bb_tree, &b->addr, __bb_addr_cmp, NULL, __block_free_rb, NULL, __max_end);
-	r_unref (b);
+	block_free (b);
 
 	// invalidate ranges of a's functions
 	r_list_foreach (a->fcns, iter, fcn) {
@@ -466,11 +452,25 @@ R_API bool r_anal_block_successor_addrs_foreach(RAnalBlock *block, RAnalAddrCb c
 
 	CB_ADDR (block->jump);
 	CB_ADDR (block->fail);
-	if (block->switch_op && block->switch_op->cases) {
+	if (block->switch_op) {
 		RListIter *iter;
 		RAnalCaseOp *caseop;
-		r_list_foreach (block->switch_op->cases, iter, caseop) {
-			CB_ADDR (caseop->jump);
+		// callers building CFGs miss an edge without the default; 0 means unset
+		// (jmptbl.c maps the UT64_MAX "none" to 0), so it is not a target
+		ut64 def = block->switch_op->def_val;
+		if (def == block->jump || def == block->fail) {
+			def = 0;
+		}
+		if (block->switch_op->cases) {
+			r_list_foreach (block->switch_op->cases, iter, caseop) {
+				if (caseop->jump == def) {
+					def = 0;
+				}
+				CB_ADDR (caseop->jump);
+			}
+		}
+		if (def) {
+			CB_ADDR (def);
 		}
 	}
 
@@ -577,8 +577,16 @@ R_API bool r_anal_block_recurse_depth_first(RAnalBlock *block, RAnalBlockCb cb, 
 		cur_bb = cur_ctx->bb;
 		if (cur_bb->jump != UT64_MAX && !r_bitset_test (visited, cur_bb->jump)) {
 			cur_bb = r_anal_get_block_at (anal, cur_bb->jump);
+			if (!cur_bb) {
+				r_bitset_set (visited, cur_ctx->bb->jump);
+				continue;
+			}
 		} else if (cur_bb->fail != UT64_MAX && !r_bitset_test (visited, cur_bb->fail)) {
 			cur_bb = r_anal_get_block_at (anal, cur_bb->fail);
+			if (!cur_bb) {
+				r_bitset_set (visited, cur_ctx->bb->fail);
+				continue;
+			}
 		} else {
 			RAnalCaseOp *cop = NULL;
 			if (cur_bb->switch_op && !cur_ctx->switch_it) {
@@ -855,7 +863,7 @@ R_API bool r_anal_block_was_modified(RAnalBlock *block) {
 	if (!buf) {
 		return false;
 	}
-	if (!block->anal->iob.read_at (block->anal->iob.io, block->addr, buf, block->size)) {
+	if (block->anal->iob.read_at (block->anal->iob.io, block->addr, buf, block->size) != block->size) {
 		free (buf);
 		return false;
 	}
@@ -874,7 +882,7 @@ R_API void r_anal_block_update_hash(RAnalBlock *block) {
 	}
 	ut8 *buf = malloc (block->size);
 	if (buf) {
-		if (!block->anal->iob.read_at (block->anal->iob.io, block->addr, buf, block->size)) {
+		if (block->anal->iob.read_at (block->anal->iob.io, block->addr, buf, block->size) != block->size) {
 			free (buf);
 			return;
 		}
@@ -909,13 +917,45 @@ static bool noreturn_successors_cb(RAnalBlock *block, void *user) {
 	return true;
 }
 
-static bool noreturn_successors_reachable_cb(RAnalBlock *block, void *user) {
-	HtUP *succs = user;
-	NoreturnSuccessor *succ = ht_up_find (succs, block->addr, NULL);
-	if (succ) {
+typedef struct {
+	HtUP *succs;
+	RVecAnalBlockPtr pending;
+} NoreturnReachability;
+
+static bool noreturn_mark_succ_cb(ut64 addr, void *user) {
+	NoreturnReachability *ctx = user;
+	NoreturnSuccessor *succ = ht_up_find (ctx->succs, addr, NULL);
+	if (succ && !succ->reachable) {
 		succ->reachable = true;
+		RVecAnalBlockPtr_push_back (&ctx->pending, &succ->block);
 	}
 	return true;
+}
+
+// Blocks outside the chopped tree, such as landing pads, are roots too.
+static void noreturn_mark_roots(NoreturnReachability *ctx, RAnalFunction *fcn, RAnalBlock *chopped) {
+	HtUP *succs = ctx->succs;
+	NoreturnSuccessor *self = ht_up_find (succs, chopped->addr, NULL);
+	self->reachable = true;
+	if (succs->count == 1) {
+		return;
+	}
+	RAnalBlock **iter;
+	RAnalBlock *bb;
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		bb = *iter;
+		NoreturnSuccessor *succ = ht_up_find (succs, bb->addr, NULL);
+		if (!succ) {
+			r_anal_block_successor_addrs_foreach (bb, noreturn_mark_succ_cb, ctx);
+		} else if (bb->addr == fcn->addr) {
+			noreturn_mark_succ_cb (bb->addr, ctx);
+		}
+	}
+	while (!RVecAnalBlockPtr_empty (&ctx->pending)) {
+		bb = *RVecAnalBlockPtr_last (&ctx->pending);
+		RVecAnalBlockPtr_pop_back (&ctx->pending);
+		r_anal_block_successor_addrs_foreach (bb, noreturn_mark_succ_cb, ctx);
+	}
 }
 
 static bool noreturn_remove_unreachable_cb(void *user, const ut64 k, const void *v) {
@@ -935,23 +975,54 @@ static bool noreturn_get_blocks_cb(void *user, const ut64 k, const void *v) {
 	return true;
 }
 
+static bool noreturn_check_predecessor_cb(RAnalBlock *block, void *user) {
+	RAnalBlock *chopped = user;
+	return block->addr + block->size != chopped->addr;
+}
+
 R_API RAnalBlock *r_anal_block_chop_noreturn(RAnalBlock *block, ut64 addr) {
 	R_RETURN_VAL_IF_FAIL (block, NULL);
-	if (!r_anal_block_contains (block, addr) || addr == block->addr) {
+	// A noreturn call that is the block's last instruction chops at the block
+	// end, which is not "contained". The size is already right; the edges out
+	// of it are not, and control does not reach them.
+	const bool ends_the_block = addr == block->addr + block->size;
+	if ((!r_anal_block_contains (block, addr) && !ends_the_block)
+			|| addr == block->addr) {
 		return block;
 	}
 	block = r_ref (block);
 
 	// Cache all recursive successors of block here.
 	// These are the candidates that we might have to remove from functions later.
-	HtUP *succs = ht_up_new (NULL, noreturn_successor_free, NULL); // maps block addr (ut64) => NoreturnSuccessor *
+	// the successors are blocks of the functions holding block, size the table once for them
+	ut32 nsuccs = 0;
+	RListIter *fit;
+	RAnalFunction *owner;
+	r_list_foreach (block->fcns, fit, owner) {
+		nsuccs += (int)RVecAnalBlockPtr_length (&owner->bbs);
+	}
+	HtUP *succs = ht_up_new_size (nsuccs, NULL, noreturn_successor_free, NULL); // maps block addr (ut64) => NoreturnSuccessor *
 	if (!succs) {
 		return block;
 	}
-	r_anal_block_recurse (block, noreturn_successors_cb, succs);
+	if (block->jump == UT64_MAX && block->fail == UT64_MAX && !block->switch_op) {
+		noreturn_successors_cb (block, succs);
+	} else {
+		r_anal_block_recurse (block, noreturn_successors_cb, succs);
+	}
+	NoreturnReachability reachability = { .succs = succs };
+	RVecAnalBlockPtr_init (&reachability.pending);
+	if (succs->count > 1 && !RVecAnalBlockPtr_reserve (&reachability.pending, succs->count)) {
+		ht_up_free (succs);
+		r_unref (block);
+		return block;
+	}
 
 	// Chop the block. Resize and remove all destination addrs
 	r_anal_block_set_size (block, addr - block->addr);
+	while (block->ninstr > 0 && r_anal_bb_offset_inst (block, block->ninstr - 1) >= block->size) {
+		block->ninstr--;
+	}
 	r_anal_block_update_hash (block);
 	block->jump = UT64_MAX;
 	block->fail = UT64_MAX;
@@ -964,13 +1035,13 @@ R_API RAnalBlock *r_anal_block_chop_noreturn(RAnalBlock *block, ut64 addr) {
 	// We need to clone the list because block->fcns will get modified in the loop
 	RList *fcns_cpy = r_list_clone (block->fcns, NULL);
 	r_list_foreach (fcns_cpy, it, fcn) {
-		RAnalBlock *entry = r_anal_get_block_at (block->anal, fcn->addr);
-		if (entry && r_list_contains (entry->fcns, fcn)) {
-			r_anal_block_recurse (entry, noreturn_successors_reachable_cb, succs);
-		}
+		noreturn_mark_roots (&reachability, fcn, block);
 		ht_up_foreach (succs, noreturn_remove_unreachable_cb, fcn);
+		fcn->ninstr = r_anal_function_instrcount (fcn);
+		fcn->meta.numcallrefs = -1;
 	}
 	r_list_free (fcns_cpy);
+	RVecAnalBlockPtr_fini (&reachability.pending);
 
 	// This last step isn't really critical, but nice to have.
 	// Prepare to merge blocks with their predecessors if possible
@@ -978,6 +1049,8 @@ R_API RAnalBlock *r_anal_block_chop_noreturn(RAnalBlock *block, ut64 addr) {
 	r_list_init (&merge_blocks);
 	merge_blocks.free = (RListFree)block_unref;
 	ht_up_foreach (succs, noreturn_get_blocks_cb, &merge_blocks);
+	bool merge_needed = succs->count > 1 || !block->addr
+		|| !r_anal_blocks_foreach_in (block->anal, block->addr - 1, noreturn_check_predecessor_cb, block);
 
 	// Free/unref BEFORE doing the merge!
 	// Some of the blocks might not be valid anymore later!
@@ -987,7 +1060,9 @@ R_API RAnalBlock *r_anal_block_chop_noreturn(RAnalBlock *block, ut64 addr) {
 
 	r_unref (block);
 	// Do the actual merge
-	r_anal_block_automerge (&merge_blocks);
+	if (merge_needed) {
+		r_anal_block_automerge (&merge_blocks);
+	}
 
 	// No try to recover the pointer to the block if it still exists
 	RAnalBlock *ret = NULL;
@@ -1006,18 +1081,24 @@ R_API RAnalBlock *r_anal_block_chop_noreturn(RAnalBlock *block, ut64 addr) {
 typedef struct {
 	HtUP *predecessors; // maps a block to its predecessor if it has exactly one, or NULL if there are multiple or the predecessor has multiple successors
 	HtUP *visited_blocks; // during predecessor search, mark blocks whose successors we already checked. Value is void *-casted count of successors
-	HtUP *blocks; // adresses of the blocks we might want to merge with their predecessors => RAnalBlock *
+	HtUP *blocks; // addresses of the blocks we might want to merge with their predecessors => RAnalBlock *
 
 	RAnalBlock *cur_pred;
 	size_t cur_succ_count;
 } AutomergeCtx;
 
-static bool count_successors_cb(ut64 addr, void *user) {
+// Called on the successors cur_pred inherited from the block that was just merged into it
+static bool automerge_merged_successor_cb(ut64 addr, void *user) {
 	if (addr == UT64_MAX) {
 		return true;
 	}
 	AutomergeCtx *ctx = user;
 	ctx->cur_succ_count++;
+	RAnalBlock *block = ht_up_find (ctx->blocks, addr, NULL);
+	if (block && ht_up_find (ctx->predecessors, (ut64) (size_t)block, NULL)) {
+		// its single predecessor was the merged block, which is freed now, so point to cur_pred instead
+		ht_up_update (ctx->predecessors, (ut64) (size_t)block, ctx->cur_pred);
+	}
 	return true;
 }
 
@@ -1052,9 +1133,10 @@ static bool automerge_get_predecessors_cb(void *user, ut64 k) {
 	}
 	AutomergeCtx *ctx = user;
 	const RAnalFunction *fcn = (const RAnalFunction *) (size_t)k;
-	RListIter *it;
+	RAnalBlock **it;
 	RAnalBlock *block;
-	r_list_foreach (fcn->bbs, it, block) {
+	R_VEC_FOREACH (&fcn->bbs, it) {
+		block = *it;
 		bool already_visited;
 		ht_up_find (ctx->visited_blocks, (ut64) (size_t)block, &already_visited);
 		if (already_visited) {
@@ -1072,15 +1154,15 @@ static bool automerge_get_predecessors_cb(void *user, ut64 k) {
 // i.e. if there are no other blocks that have this block as one of their successors
 R_API void r_anal_block_automerge(RList *blocks) {
 	R_RETURN_IF_FAIL (blocks);
+	const ut32 count = r_list_length (blocks);
 	AutomergeCtx ctx = {
-		.predecessors = ht_up_new0 (),
-		.visited_blocks = ht_up_new0 (),
-		.blocks = ht_up_new0 ()
+		.predecessors = ht_up_new_size (count, NULL, NULL, NULL),
+		.visited_blocks = ht_up_new_size (count, NULL, NULL, NULL),
+		.blocks = ht_up_new_size (count, NULL, NULL, NULL)
 	};
 
 	SetU *relevant_fcns = set_u_new ();
-	RList *fixup_candidates = r_list_new (); // used further down
-	if (!ctx.predecessors || !ctx.visited_blocks || !ctx.blocks || !relevant_fcns || !fixup_candidates) {
+	if (!ctx.predecessors || !ctx.visited_blocks || !ctx.blocks || !relevant_fcns) {
 		goto beach;
 	}
 
@@ -1112,34 +1194,19 @@ R_API void r_anal_block_automerge(RList *blocks) {
 			continue;
 		}
 
-		// We are about to merge block into predecessor
-		// However if there are other blocks that have block as the predecessor,
-		// we would uaf after the merge since block will be freed.
-		RListIter *bit;
-		RAnalBlock *clock;
-		for (bit = it->n; bit && (clock = bit->data, 1); bit = bit->n) {
-			RAnalBlock *fixup_pred = ht_up_find (ctx.predecessors, (ut64) (size_t)clock, NULL);
-			if (fixup_pred == block) {
-				r_list_push (fixup_candidates, clock);
-			}
-		}
-
 		if (r_anal_block_merge (predecessor, block)) { // r_anal_block_merge () does checks like contiguous, to that's fine
 			// block was merged into predecessor, it is now freed!
-			// Update number of successors of the predecessor
+			// Update number of successors of the predecessor and make sure all
+			// blocks that had block as their predecessor now point to predecessor,
+			// or we would uaf. Those are exactly the successors predecessor inherited.
+			ctx.cur_pred = predecessor;
 			ctx.cur_succ_count = 0;
-			r_anal_block_successor_addrs_foreach (predecessor, count_successors_cb, &ctx);
+			r_anal_block_successor_addrs_foreach (predecessor, automerge_merged_successor_cb, &ctx);
 			ht_up_update (ctx.visited_blocks, (ut64) (size_t)predecessor, (void *)ctx.cur_succ_count);
-			r_list_foreach (fixup_candidates, bit, clock) {
-				// Make sure all previous pointers to block now go to predecessor
-				ht_up_update (ctx.predecessors, (ut64) (size_t)clock, predecessor);
-			}
 			// Remove it from the list
 			r_list_split_iter (blocks, it);
 			free (it);
 		}
-
-		r_list_purge (fixup_candidates);
 	}
 
 beach:
@@ -1147,5 +1214,4 @@ beach:
 	ht_up_free (ctx.visited_blocks);
 	ht_up_free (ctx.blocks);
 	set_u_free (relevant_fcns);
-	r_list_free (fixup_candidates);
 }

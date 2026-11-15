@@ -76,9 +76,19 @@ static int search_magic_update(RSearch *s, ut64 from, const ut8 *buf, int len) {
 }
 
 R_API int r_search_set_mode(RSearch *s, int mode) {
+	const int flags = mode & ~R_SEARCH_MODE_MASK;
+	if (flags && ((mode & R_SEARCH_MODE_MASK) != R_SEARCH_KEYWORD
+		|| (flags & ~(R_SEARCH_ORDERED | R_SEARCH_UNIQUE | R_SEARCH_PREFILTER))
+		|| !(flags & R_SEARCH_ORDERED))) {
+		return false;
+	}
+	if (((s->mode ^ mode) & R_SEARCH_ORDERED) && s->datafree) {
+		s->datafree (s->data);
+		s->data = NULL;
+	}
 	s->update = NULL;
 	bool ok = true;
-	switch (mode) {
+	switch (mode & R_SEARCH_MODE_MASK) {
 	case R_SEARCH_KEYWORD: s->update = search_kw_update; break;
 	case R_SEARCH_REGEXP: s->update = search_regexp_update; break;
 	case R_SEARCH_AES: s->update = search_aes_update; break;
@@ -107,6 +117,10 @@ R_API int r_search_set_mode(RSearch *s, int mode) {
 
 R_API void r_search_begin(RSearch *s) {
 	R_RETURN_IF_FAIL (s);
+	if ((s->mode & R_SEARCH_ORDERED) && s->datafree) {
+		s->datafree (s->data);
+		s->data = NULL;
+	}
 	RListIter *iter;
 	RSearchKeyword *kw;
 	r_list_foreach (s->kws, iter, kw) {
@@ -127,7 +141,6 @@ R_IPI int r_search_hit_sz(RSearch *s, RSearchKeyword *kw, ut64 addr, ut32 sz) {
 	}
 	if (!s->contiguous) {
 		if (kw->last && addr == kw->last) {
-			kw->count--;
 			kw->last = s->bckwrds? addr: addr + sz;
 			R_LOG_WARN ("0x%08"PFMT64x" Sequential hit ignored", addr);
 			return 1;
@@ -405,8 +418,142 @@ static bool brute_force_match(RSearch *s, RSearchKeyword *kw, const ut8 *buf, in
 	return j == kw->keyword_length;
 }
 
+typedef struct {
+	ut64 end;
+	int len;
+	int align;
+	bool filter;
+	ut8 first[32];
+	ut8 data[];
+} RSearchOrdered;
+
+static int search_kw_ordered_scan(RSearch *s, ut64 from, const ut8 *buf, size_t len, size_t starts) {
+	RSearchOrdered *state = s->data;
+	size_t i = (state->align - from % state->align) % state->align;
+	for (; i < starts; i += state->align) {
+		if (state->filter && !(state->first[buf[i] >> 3] & (1U << (buf[i] & 7)))) {
+			continue;
+		}
+		RListIter *iter;
+		RSearchKeyword *kw;
+		ut64 addr = from + i;
+		r_list_foreach (s->kws, iter, kw) {
+			if (kw->keyword_length > len - i || (kw->align > 1 && addr % kw->align)
+				|| (!s->overlap && addr < kw->last)) {
+				continue;
+			}
+			if (brute_force_match (s, kw, buf + i, 0) != s->inverse) {
+				ut64 nhits = s->nhits;
+				int ret = r_search_hit_new (s, kw, addr);
+				if (ret != 1) {
+					return ret;
+				}
+				if ((s->mode & R_SEARCH_UNIQUE) && s->nhits != nhits) {
+					break;
+				}
+			}
+		}
+	}
+	return 1;
+}
+
+static int search_kw_ordered_update(RSearch *s, ut64 from, const ut8 *buf, int len) {
+	if (s->bckwrds || len < 0 || (len && !buf)) {
+		return -1;
+	}
+	const int longest = get_longest (s);
+	if (longest < 1) {
+		return 0;
+	}
+	ut64 end;
+	if (r_add_overflow_ut64 (from, len, &end)) {
+		return -1;
+	}
+	RSearchOrdered *left = s->data;
+	if (!left) {
+		size_t size;
+		if (r_mul_overflow ((size_t)(longest - 1), (size_t)2, &size)
+			|| r_add_overflow (size, sizeof (RSearchOrdered), &size)) {
+			return -1;
+		}
+		left = calloc (1, size);
+		if (!left) {
+			return -1;
+		}
+		left->filter = (s->mode & R_SEARCH_PREFILTER) && !s->distance && !s->inverse;
+		RListIter *iter;
+		RSearchKeyword *kw;
+		r_list_foreach (s->kws, iter, kw) {
+			if (left->filter) {
+				int ch;
+				ut8 mask = kw->binmask_length ? kw->bin_binmask[0] : 0xff;
+				ut8 b = kw->icase ? tolower (kw->bin_keyword[0]) : kw->bin_keyword[0];
+				for (ch = 0; ch < 256; ch++) {
+					ut8 a = kw->icase ? tolower (ch) : ch;
+					if ((a & mask) == (b & mask)) {
+						left->first[ch >> 3] |= 1U << (ch & 7);
+					}
+				}
+			}
+			int align = R_MAX (1, kw->align);
+			while (align) {
+				int rem = left->align % align;
+				left->align = align;
+				align = rem;
+			}
+		}
+		if (s->align > 1) {
+			left->align = s->align;
+		}
+		left->end = from;
+		s->data = left;
+	}
+	if (from < left->end) {
+		return -1;
+	}
+	ut64 nhits = s->nhits;
+	int ret = 1;
+	if (!len || from != left->end) {
+		ret = search_kw_ordered_scan (s, left->end - left->len, left->data, left->len, left->len);
+		left->len = 0;
+		if (!len || ret != 1) {
+			goto done;
+		}
+	}
+	size_t prefix = R_MIN (longest - 1, len);
+	size_t total = left->len + prefix;
+	memcpy (left->data + left->len, buf, prefix);
+	size_t starts = total >= longest ? total - longest + 1 : 0;
+	ret = search_kw_ordered_scan (s, from - left->len, left->data, total, starts);
+	if (ret != 1) {
+		goto done;
+	}
+	if (len < longest - 1) {
+		left->len = total - starts;
+		memmove (left->data, left->data + starts, left->len);
+	} else {
+		starts = len >= longest ? len - longest + 1 : 0;
+		ret = search_kw_ordered_scan (s, from, buf, len, starts);
+		if (ret != 1) {
+			goto done;
+		}
+		left->len = longest - 1;
+		memcpy (left->data, buf + len - left->len, left->len);
+	}
+	left->end = end;
+done:
+	if (ret != 1) {
+		left->len = 0;
+		left->end = end;
+	}
+	return ret ? s->nhits - nhits : -1;
+}
+
 // Supported search variants: backward, binmask, icase, inverse, overlap
 R_IPI int search_kw_update(RSearch *s, ut64 from, const ut8 *buf, int len) {
+	if (s->mode & R_SEARCH_ORDERED) {
+		return search_kw_ordered_update (s, from, buf, len);
+	}
 	RSearchKeyword *kw;
 	RListIter *iter;
 	RSearchLeftover *left;
@@ -529,6 +676,9 @@ R_API void r_search_set_read_cb(RSearch *s, RSearchRCb cb, void *user) {
 // backward search: from points to the right endpoint
 // forward search: from points to the left endpoint
 R_API int r_search_update(RSearch *s, ut64 from, const ut8 *buf, long len) {
+	if ((s->mode & R_SEARCH_ORDERED) && (len < 0 || len > INT_MAX)) {
+		return -1;
+	}
 	int ret = -1;
 	if (s->update) {
 		if (s->maxhits && s->nhits >= s->maxhits) {
@@ -624,7 +774,7 @@ R_API RList *r_search_find(RSearch *s, ut64 addr, const ut8 *buf, int len) {
 /* --- keywords --- */
 R_API bool r_search_kw_add(RSearch *s, RSearchKeyword *kw) {
 	R_RETURN_VAL_IF_FAIL (s && kw, false);
-	if (kw->keyword_length < 1) {
+	if (kw->keyword_length < 1 || ((s->mode & R_SEARCH_ORDERED) && s->data)) {
 		return false;
 	}
 	s->longest = R_MAX ((int)kw->keyword_length, s->longest);

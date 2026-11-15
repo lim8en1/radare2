@@ -85,7 +85,7 @@ typedef struct r_cons_mark_t {
 	const char *name;
 	int row;
 	int col;
-	int pos;
+	size_t pos;
 } RConsMark;
 
 typedef struct r_cons_fd_pair {
@@ -140,6 +140,7 @@ typedef struct r_cons_grep_t {
 	bool code;
 	bool colorcode;
 	bool codindent;
+	bool markdown;
 } RConsGrep;
 
 enum { ALPHA_RESET = 0x00, ALPHA_FG = 0x01, ALPHA_BG = 0x02, ALPHA_FGBG = 0x03 };
@@ -209,7 +210,10 @@ typedef struct r_cons_palette_t {
 	RColor ai_write;
 	RColor ai_exec;
 	RColor ai_seq;
-	RColor ai_ascii;
+	union {
+		RColor str;
+		R_DEPRECATE RColor ai_ascii; // Deprecated: use str.
+	};
 	RColor gui_cflow;
 	RColor gui_dataoffset;
 	RColor gui_background;
@@ -286,7 +290,10 @@ typedef struct r_cons_printable_palette_t {
 	char *ai_write;
 	char *ai_exec;
 	char *ai_seq;
-	char *ai_ascii;
+	union {
+		char *str;
+		R_DEPRECATE char *ai_ascii; // Deprecated: use str.
+	};
 	char *ai_unmap;
 	char *gui_cflow;
 	char *gui_dataoffset;
@@ -334,7 +341,7 @@ typedef struct r_cons_canvas_t {
 	int *blen;
 	int *bsize;
 	const char *attr; //The current attr (inserted on each write)
-	HtUP *attrs; // all the different attributes <key: unsigned int loc, const char *attr>
+	struct r_cons_canvas_attrs_t *attrs; // per-cell attribute styles, keyed by y * w + x
 	RStrConstPool constpool; // Pool for non-compile-time attrs
 	int sx; // scrollx
 	int sy; // scrolly
@@ -417,7 +424,7 @@ typedef struct r_cons_canvas_t {
 
 typedef struct r_cons_editor_t RConsEditor;
 
-typedef char *(*RConsEditorCallback)(void *core, const char *file, const char *str, R_OUT bool * R_NULLABLE canceled);
+typedef char *(*RConsEditorCallback)(void *core, const char *file, const char *str, int start_line, R_OUT bool * R_NULLABLE canceled);
 typedef int (*RConsClickCallback)(void *core, int x, int y);
 typedef void (*RConsBreakCallback)(void *core);
 typedef void *(*RConsSleepBeginCallback)(void *core);
@@ -442,7 +449,7 @@ typedef struct r_cons_context_t {
 	RStrConstPool constpool; // Pool for mark names
 	size_t buffer_len;
 	size_t buffer_sz;
-	int lastLength;
+	size_t lastLength;
 	int sorted_column; // -1
 	bool breaked;
 	bool was_breaked;
@@ -832,7 +839,7 @@ typedef struct r_cons_canvas_line_style_t {
 #define ARROW_LEFT 9
 
 #ifdef R_API
-R_API void r_cons_image(const ut8 *buf, int bufsz, int width, int mode, int components);
+R_API char *r_cons_image(const ut8 *buf, int bufsz, int width, int mode, int components);
 R_API RConsCanvas* r_cons_canvas_new(RCons *cons, int w, int h, int flags);
 R_API int r_cons_canvas_flags(RCons * R_NONNULL cons);
 R_API void r_cons_canvas_free(RConsCanvas *c);
@@ -841,6 +848,7 @@ R_API void r_cons_canvas_print(RConsCanvas *c);
 R_API void r_cons_canvas_print_region(RConsCanvas *c);
 R_API char *r_cons_canvas_tostring(RConsCanvas *c);
 R_API void r_cons_canvas_attr(RConsCanvas *c,const char *attr);
+R_API const char *r_cons_canvas_attribute_at(RConsCanvas *c, int x, int y);
 R_API void r_cons_canvas_write(RConsCanvas *c, const char *_s);
 R_API void r_cons_canvas_background(RConsCanvas *c, const char *color);
 R_API bool r_cons_canvas_gotoxy(RConsCanvas *c, int x, int y);
@@ -903,7 +911,8 @@ R_API int r_cons_win_print(RCons *cons, const char *ptr, int len, bool vmode);
 R_API int r_cons_win_printf(RCons *cons, bool vmode, const char *fmt, ...) R_PRINTF_CHECK(3, 4);
 R_API int r_cons_win_eprintf(RCons *cons, bool vmode, const char *fmt, ...) R_PRINTF_CHECK(3, 4);
 R_IPI void r_cons_win_clear(RCons *cons);
-R_API int r_cons_win_vhprintf(RCons *cons, DWORD hdl, bool vmode, const char *fmt, va_list ap);
+R_IPI void r_cons_win_clear_line(RCons *cons, int fd);
+R_API int r_cons_win_vhprintf(RCons *cons, DWORD hdl, bool vmode, const char *fmt, va_list ap) R_PRINTF_CHECK(4, 0);
 
 #endif
 
@@ -936,7 +945,8 @@ R_API void r_cons_context_break_push(RCons *cons, RConsContext *context, RConsBr
 R_API void r_cons_context_break_pop(RCons *cons, RConsContext *context, bool sig);
 
 /* control */
-R_API char *r_cons_editor(RCons *cons, const char *file, const char *str, R_OUT bool * R_NULLABLE canceled);
+// start_line is one-based; zero starts at the beginning.
+R_API char *r_cons_editor(RCons *cons, const char *file, const char *str, int start_line, R_OUT bool * R_NULLABLE canceled);
 R_API void r_cons_stdout_open(const char *file, int append);
 R_API int  r_cons_stdout_set_fd(int fd);
 R_API int r_cons_get_cur_line(void);
@@ -947,7 +957,6 @@ R_API void r_cons_invert(RCons *cons, int set, int color);
 
 /* output */
 
-R_API int r_cons_gprintf(const char *format, ...) R_PRINTF_CHECK(1, 2);
 R_API void r_cons_print(RCons *cons, const char *str);
 R_API void r_cons_print_at(RCons *cons, const char *str, int x, char y, int w, int h);
 R_API void r_cons_print_justify(RCons *cons, const char *str, int j, char c);
@@ -973,7 +982,7 @@ R_API int r_cons_readchar(RCons *cons);
 R_API bool r_cons_readpush(RCons *cons, const char *str, int len);
 R_API void r_cons_readflush(RCons *cons);
 R_API void r_cons_switchbuf(RCons *cons, bool active);
-R_API int r_cons_readchar_timeout(RCons *cons, ut32 usec);
+R_API int r_cons_readchar_timeout(RCons *cons, ut32 msec);
 R_API int r_cons_any_key(RCons *cons, const char *msg);
 
 R_API int r_cons_palette_init(const unsigned char *pal);
@@ -990,7 +999,7 @@ R_API int r_cons_pal_len(void);
 R_API char *r_cons_rgb_tostring(ut8 r, ut8 g, ut8 b);
 R_API void r_cons_pal_list(RCons *cons, int rad, const char *arg);
 R_API void r_cons_pal_show(RCons *cons);
-R_API bool r_cons_is_tty(void);
+R_API bool r_cons_isatty(int fd);
 R_API int r_cons_arrow_to_hjkl(RCons *cons, int ch);
 R_API char *r_cons_html_filter(const char *ptr, int *newlen);
 R_API char *r_cons_rainbow_get(RCons *cons, int idx, int last, bool bg);
@@ -1000,9 +1009,9 @@ R_API void r_cons_rainbow_new(RCons *ctx, size_t sz);
 
 R_API int r_cons_fgets(RCons *cons, char *buf, int len, int argc, const char **argv);
 R_API char *r_cons_hud(RCons *cons, RList *list, const char *prompt);
-R_API char *r_cons_hud_line_string(RCons *cons, const char *s);
+R_API R_OWNED char *r_cons_hud_line_string(RCons *cons, const char *s);
 R_API char *r_cons_hud_path(RCons *cons, const char *path, int dir);
-R_API char *r_cons_hud_string(RCons *cons, const char *s);
+R_API R_OWNED char *r_cons_hud_string(RCons *cons, const char *s);
 R_API char *r_cons_hud_file(RCons *cons, const char *f);
 
 R_API void r_cons_grep_help(RCons *cons);
@@ -1204,8 +1213,8 @@ R_API void r_cons_print(RCons *cons, const char *str);
 R_API void r_cons_newline(RCons *cons);
 R_API bool r_cons_write(RCons *cons, const void *str, size_t len);
 R_API void r_cons_memset(RCons *cons, char ch, int len);
-R_API void r_cons_printf_list(RCons *cons, const char *format, va_list ap);
-R_API int r_cons_printf(RCons *cons, const char *format, ...) R_PRINTF_CHECK(2, 3);
+R_API void r_cons_printf_list(RCons *cons, const char *format, R_NOALIAS va_list ap) R_PRINTF_CHECK(2, 0);
+R_API int r_cons_printf(RCons *cons, const char *format, R_NOALIAS ...) R_PRINTF_CHECK(2, 3);
 R_API void r_cons_gotoxy(RCons * R_NONNULL cons, int x, int y);
 R_API void r_cons_set_interactive(RCons *cons, bool x);
 R_API void r_cons_set_last_interactive(RCons *cons);
@@ -1222,10 +1231,10 @@ R_API bool r_cons_reset_terminal(RCons *cons);
 R_API void r_cons_clear(RCons *cons);
 R_API void r_cons_clear00(RCons *cons);
 R_API void r_cons_reset(RCons *cons);
-R_API const char *r_cons_get_buffer(RCons *cons, size_t *buffer_len);
+R_API R_UNOWNED R_TRANSIENT const char * R_NULLABLE r_cons_get_buffer(RCons *cons, R_OUT size_t * R_NULLABLE buffer_len);
 R_API void r_cons_push(RCons *cons);
 R_API void r_cons_echo(RCons *cons, const char *msg);
-R_API char *r_cons_drain(RCons *cons, R_OUT size_t * R_NULLABLE size);
+R_API R_OWNED char * R_NULLABLE r_cons_drain(RCons *cons, R_OUT size_t * R_NULLABLE size);
 /* Drains child output into parent without propagating child settings. */
 R_API bool r_cons_merge_output(RCons * R_NONNULL parent, RCons * R_NONNULL child);
 R_API int r_cons_get_column(RCons *cons);
@@ -1237,7 +1246,7 @@ R_API void r_cons_column(RCons *cons, int c);
 R_API void r_cons_set_title(RCons *cons, const char *str);
 R_API void r_cons_zero(RCons *cons);
 R_API void r_cons_highlight(RCons *cons, const char *word);
-R_API char *r_cons_lastline(RCons *cons, int *len);
+R_API R_UNOWNED R_TRANSIENT char *r_cons_lastline(RCons *cons, R_OUT int * R_NULLABLE len);
 R_API char *r_cons_lastline_utf8_ansi_len(RCons *cons, int *len);
 R_API bool r_cons_drop(RCons *cons, int n);
 R_API void r_cons_trim(RCons *cons);
@@ -1257,7 +1266,7 @@ typedef int (*RConsGetSize)(RCons *cons, int *rows);
 typedef int (*RConsGetCursor)(RCons *cons, int *rows);
 typedef bool (*RConsIsBreaked)(RCons *cons);
 typedef void (*RConsFlush)(RCons *cons);
-typedef int (*RConsPrintfCallback)(RCons *cons, const char *format, ...);
+typedef int (*RConsPrintfCallback)(RCons *cons, const char *format, ...) R_PRINTF_CHECK(2, 3);
 typedef bool (*RConsWriteCallback)(RCons *cons, const void *data, size_t len);
 typedef void (*RConsGrepCallback)(RCons *cons, const char *grep);
 typedef struct r_cons_bind_t {
@@ -1287,6 +1296,7 @@ typedef struct r_panels_menu_item {
 typedef struct r_panels_menu_t {
 	RPanelsMenuItem *root;
 	RPanelsMenuItem **history;
+	RPanelsMenuItem *frame; // per-panel actions opened from the [=] button
 	int depth;
 	int n_refresh;
 	RPanel **refreshPanels;
@@ -1335,9 +1345,11 @@ typedef struct r_panels_t {
 	bool autoUpdate;
 	bool mouse_on_edge_x;
 	bool mouse_on_edge_y;
+	bool mouse_edge_grabbed; // tap-to-grab edge resize for touch terminals
 	RPanelsMenu *panels_menu;
 	HtPP *mht;
 	RPanelsMode mode;
+	RPanelsMode frame_mode; // mode restored when the frame menu closes
 	RPanelsFun fun;
 	RPanelsMode prevMode;
 	RPanelsLayout layout;

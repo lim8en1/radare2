@@ -773,10 +773,10 @@ static RCmdResult writedwarf_write(RCmdContext *ctx, bool elf, const char *filen
 }
 
 static RCmdResult writedwarf_callback(RCmdContext *ctx) {
-	const size_t argc = RVecRStrs_length (&ctx->args);
+	const size_t argc = r_cmdctx_argc (ctx);
 	RStrs *args = R_VEC_START_ITER (&ctx->args);
 	if (!r_strs_empty (ctx->subcmd)) {
-		if (!argc && r_cmd_ctx_help (ctx)) {
+		if (!argc && r_cmdctx_help (ctx)) {
 			writedwarf_help (ctx);
 			return (RCmdResult) { 0 };
 		}
@@ -804,26 +804,6 @@ static RCmdResult writedwarf_callback(RCmdContext *ctx) {
 	return writedwarf_write (ctx, elf, args[i].a);
 }
 
-static bool plugin_init(RCorePluginSession *cps) {
-	RCore *core = cps->core;
-	if (!core) {
-		return true;
-	}
-	RCmd *cmd = core->rcmd;
-	if (!r_cmd_register (cmd, "writedwarf", writedwarf_callback, NULL)) {
-		return false;
-	}
-	cps->data = cmd;
-	return true;
-}
-
-static bool plugin_fini(RCorePluginSession *cps) {
-	if (cps->data) {
-		r_cmd_unregister (cps->data, "writedwarf");
-	}
-	return true;
-}
-
 RCorePlugin r_core_plugin_writedwarf = {
 	.meta = {
 		.name = "writedwarf",
@@ -831,8 +811,8 @@ RCorePlugin r_core_plugin_writedwarf = {
 		.author = "pancake",
 		.license = "MIT",
 	},
-	.init = plugin_init,
-	.fini = plugin_fini,
+	.command = "writedwarf",
+	.call_ctx = writedwarf_callback,
 };
 
 #ifndef R2_PLUGIN_INCORE

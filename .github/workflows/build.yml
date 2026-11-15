@@ -5,10 +5,27 @@ on:
     branches:
       - master
   pull_request:
+  # Manual runs exercise the master-only jobs on any branch before merging.
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Superseded pushes to a PR cancel the previous run. Master runs are never
+  # cancelled mid-flight: a release is cut from a master push, and killing that
+  # run would drop the release. A newer master push waits behind the current one.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Job gating
+#
+# This workflow only ever runs for three events: push to master, pull_request
+# and workflow_dispatch. Jobs that produce release assets, cross-arch/toolchain
+# duplicates and slow packaging jobs are gated with the single expression
+#
+#     if: ${{ github.event_name != 'pull_request' }}
+#
+# which means "master push or manual dispatch". Use exactly that form (or the
+# equivalent inside a fromJSON() matrix) so the master job set is easy to audit.
+# Only check_release/release additionally require github.ref == refs/heads/master.
 
 jobs:
   linux-wasi:
@@ -18,48 +35,72 @@ jobs:
       WASI_DOWNLOAD_DIR: ${{ github.workspace }}/.wasi-cache/distfiles
     steps:
     - name: Checkout
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Restore WASI SDK cache
-      uses: actions/cache@v6
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ${{ env.WASI_ROOT }}
         key: ${{ runner.os }}-${{ runner.arch }}-wasi-sdk-${{ hashFiles('sys/wasi-env.sh') }}
     - name: Installing with symlinks
       run: sys/wasi.sh
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: linux-wasi
         path: radare2-*-wasi.zip
 
   # WASI API
   linux-wasi-api:
-    if: github.ref == 'refs/heads/master'
+    if: ${{ github.event_name != 'pull_request' }}
     # Serialize behind linux-wasi so the first master run after a cache-key
     # change can reuse the freshly saved WASI SDK cache in this workflow.
     needs: linux-wasi
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - http: '0'
+            suffix: ''
+          - http: '1'
+            suffix: '-http'
     runs-on: ubuntu-22.04
     env:
+      WASI_HTTP: ${{ matrix.http }}
       WASI_ROOT: ${{ github.workspace }}/.wasi-cache
       WASI_DOWNLOAD_DIR: ${{ github.workspace }}/.wasi-cache/distfiles
     steps:
     - name: Checkout
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Restore WASI SDK cache
-      uses: actions/cache@v6
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ${{ env.WASI_ROOT }}
         key: ${{ runner.os }}-${{ runner.arch }}-wasi-sdk-${{ hashFiles('sys/wasi-env.sh') }}
     - name: Installing with symlinks
       run: sys/wasi-api.sh
-    - uses: actions/upload-artifact@v7
+    - name: Test packaged WASI API
+      if: matrix.http == '0'
+      run: |
+        version=$(./configure -qV)
+        unzip -p "radare2-$version-wasi-api.zip" "radare2-$version-wasi-api/radare2.wasm" > "$RUNNER_TEMP/radare2-api.wasm"
+        node test/scripts/test-wasi-api.cjs "$RUNNER_TEMP/radare2-api.wasm" "$version"
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      if: matrix.http == '1'
       with:
-        name: linux-wasi-api
+        node-version: '22'
+    - name: Test HTTP imports and sandbox policy
+      if: matrix.http == '1'
+      run: node test/scripts/wasm-http.mjs binr/radare2/radare2.wasm
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        if-no-files-found: error
+        name: linux-wasi-api${{ matrix.suffix }}
         path: |
-          radare2-*-wasi-api.zip
+          radare2-*-wasi-api${{ matrix.suffix }}.zip
 
   # WASI Browser
   linux-wasi-browser:
-    if: github.ref == 'refs/heads/master'
+    if: ${{ github.event_name != 'pull_request' }}
     # Serialize behind linux-wasi so the first master run after a cache-key
     # change can reuse the freshly saved WASI SDK cache in this workflow.
     needs: linux-wasi
@@ -69,16 +110,17 @@ jobs:
       WASI_DOWNLOAD_DIR: ${{ github.workspace }}/.wasi-cache/distfiles
     steps:
     - name: Checkout
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Restore WASI SDK cache
-      uses: actions/cache@v6
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ${{ env.WASI_ROOT }}
         key: ${{ runner.os }}-${{ runner.arch }}-wasi-sdk-${{ hashFiles('sys/wasi-env.sh') }}
     - name: Installing with symlinks
       run: sys/wasi-browser.sh
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: linux-wasi-browser
         path: radare2-*-wasi-browser.zip
 
@@ -87,7 +129,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
     - name: Checkout
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+    - name: Test iOS packaging failure handling
+      run: python3 test/scripts/test-ios-cydia.py
     - name: Installing with capstone, libuv and openssl
       run: |
           export CFLAGS=-Wl,--no-undefined
@@ -95,6 +139,8 @@ jobs:
           cp -f dist/plugins-cfg/plugins.cs6.cfg plugins.cfg
           ./configure-plugins
           sys/install.sh --with-capstone-next --with-libuv --with-ssl --with-ssl-crypto
+    - name: Test public headers without OpenSSL headers
+      run: sh test/scripts/test-openssl-headers.sh
     - name: Running rahash2 tests
       run: r2r test/db/tools/rahash2
   # Source Tarballs
@@ -102,7 +148,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
     - name: Checkout
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Creating zip and tarball
       run: sys/tarball.sh
     - name: Building from the generated tarball
@@ -114,17 +160,18 @@ jobs:
         ./configure --prefix=/tmp/tarball-install
         make -j$(nproc)
         make install
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: tarball
         path: radare2-?.?.?.*
 
   filc:
-    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     steps:
     - name: Checkout
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Extract r2 version
       shell: bash
       run: echo "branch=`./configure -qV`" >> $GITHUB_OUTPUT
@@ -137,8 +184,9 @@ jobs:
       run: sudo make install
     - name: Create filc tarball
       run: tar -cJvf radare2-${{ steps.r2v.outputs.branch }}-filc.tar.xz /opt/r2filc
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: filc
         path: radare2-*-filc.tar.xz
 
@@ -147,9 +195,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch:
-          - amd64
-          - i386
+        # amd64 (musl) is the only musl build, keep it on PRs. The i386 static
+        # build duplicates the gcc -m32 toolchain already exercised (with unit
+        # tests) by linux-acr-deb i386, so it only runs on master/dispatch.
+        arch: ${{ fromJSON(github.event_name != 'pull_request' && '["amd64", "i386"]' || '["amd64"]') }}
         runner: [ubuntu-22.04]
 #       include:
 #         - arch: arm64
@@ -157,7 +206,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
     - name: Checkout
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Extract r2 version
       shell: bash
       run: echo "branch=`./configure -qV`" >> $GITHUB_OUTPUT
@@ -184,42 +233,38 @@ jobs:
         make -C binr/blob
         tar cJvf radare2-${{ steps.r2v.outputs.branch }}-static-${{ matrix.arch }}.tar.xz r2-static
     - name: Pub
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: linux-static-${{ matrix.arch }}
         path: radare2-*-static-${{ matrix.arch }}.tar.xz
 
   linux-acr-rpm-64:
-    # if: contains(github.ref, 'master') || contains(github.ref, 'ci-')
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-22.04
     steps:
     - name: Checkout
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Packaging for RPM
       run: make -C dist/rpm
     - name: Pub
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: linux-acr-rpm-64
         path: dist/rpm/*.rpm
 
   linux-acr-deb:
-    # if: contains(github.ref, 'master') || contains(github.ref, 'ci-')
     strategy:
       fail-fast: false
-      matrix:
-        arch:
-          - amd64
-          - i386
-        runner: [ubuntu-22.04]
-        include:
-          - arch: arm64
-            runner: ubuntu-22.04-arm
+      # PRs only build i386: it is the leg that runs the 32-bit unit tests.
+      # amd64/arm64 are packaging duplicates and only run on master/dispatch.
+      matrix: ${{ fromJSON(github.event_name != 'pull_request' && '{"include":[{"arch":"amd64","runner":"ubuntu-22.04"},{"arch":"i386","runner":"ubuntu-22.04"},{"arch":"arm64","runner":"ubuntu-22.04-arm"}]}' || '{"include":[{"arch":"i386","runner":"ubuntu-22.04"}]}') }}
     # TODO: Update to 22.04 when xpatch.c warnings have been fixed
     runs-on: ${{ matrix.runner }}
     steps:
     - name: Checkout
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Installing the i386 crosscompiler
       if: matrix.arch == 'i386'
       run: |
@@ -254,16 +299,11 @@ jobs:
         # testsuite on 32bit wont pass, lets just trust the unit
         # r2r -L -u -o results-i386.json db/cmd
     - name: Pub
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: linux-acr-deb-${{ matrix.arch }}
         path: radare2*.deb
-    - name: Pub i386 test results
-      if: matrix.arch == 'i386'
-      uses: actions/upload-artifact@v7
-      with:
-        name: linux-acr-deb-i386-tests
-        path: test/results-i386.json
 
 ## RPM PACKAGES DISABLED
 #  linux-meson-rpm:
@@ -271,18 +311,18 @@ jobs:
 #    container: centos:8
 #    steps:
 #    - name: Checkout
-#      uses: actions/checkout@v7
+#      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 #    - name: Prepare Skeleton
 #      run: |
 #        mkdir -p SOURCES SPECS
 #        cp -f dist/rpm/*spec SPECS
 #        wget -O https://github.com/radareorg/radare2/archive/master/radare2-5.1.0-git.tar.gz
 #    - name: rpmbuild
-#      uses: robertdebock/rpmbuild-action@1.1.1
+#      uses: robertdebock/rpmbuild-action@de58ddd728996ee3447f32a60ab5362ab07b96da # 1.1.1
 #    - name: Organize artifacts
 #      run: mv -v RPMS/*/*.rpm dist/rpm/*.rpm .
 #    - name: Pub
-#      uses: actions/upload-artifact@v7
+#      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
 #      with:
 #        name: linux-meson-rpm
 #        path: *.rpm
@@ -292,7 +332,7 @@ jobs:
 #    container: centos:8
 #    steps:
 #    - name: Checkout
-#      uses: actions/checkout@v7
+#      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 #    - name: Install tools for CentOS:8
 #      run: |
 #        yum install -y patch unzip git gcc make python38 python38-pip rpm-build rpmdevtools wget
@@ -313,7 +353,7 @@ jobs:
 #        rpmbuild -ba radare2.spec
 #        mv -v rpmbuild/RPMS/*/*.rpm .
 #    - name: Pub
-#      uses: actions/upload-artifact@v7
+#      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
 #      with:
 #        name: centos-meson-rpm
 #        path: *.rpm
@@ -325,13 +365,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch:
-          - arm64
-          - x86_64
+        arch: ${{ fromJSON(github.event_name != 'pull_request' && '["arm64", "x86_64"]' || '["arm64"]') }}
     runs-on: macos-15-intel
     steps:
     - name: Checkout
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Packaging
       env:
         ARCHFLAGS: '-arch ${{ matrix.arch }}'
@@ -339,25 +377,26 @@ jobs:
         LDFLAGS: '-headerpad_max_install_names' # Allow to relocate its dependencies using install_name_tool
       run: make -C dist/macos
     - name: Pub
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         path: dist/macos/*.pkg
         name: macos-acr-${{ matrix.arch }}
 
   ios:
-    if: contains(github.ref, 'master') || contains(github.ref, 'ci-')
+    if: ${{ github.event_name != 'pull_request' }}
     strategy:
       fail-fast: false
       matrix:
         type:
+          # Xcode 14+ no longer builds 32-bit iOS applications.
           - cydia
-          - cydia32
         include:
           - type: cydia
             sdk: true
     runs-on: macos-15-intel
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Install ldid2 with Homebrew
       run: brew install ldid
     - name: Extract r2 version
@@ -369,27 +408,23 @@ jobs:
     - if: ${{ matrix.sdk }}
       name: Create iOS SDK
       run: |
-        ./sys/sdk-ios.sh
-        pushd /tmp/r2ios
+        ./sys/sdk-ios.sh -a arm64
+        pushd /tmp/r2sdk
         zip -r /tmp/r2ios-sdk.zip *
         popd
         mv /tmp/r2ios-sdk.zip dist/cydia/radare2/r2ios-sdk-${{ steps.r2v.outputs.branch }}.zip
     - if: ${{ matrix.sdk }}
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: ios-${{ matrix.type }}
         path: |
           ./dist/cydia/radare2/r2ios-sdk-*.zip
           ./dist/cydia/radare2/*.deb
-    - if: ${{ !matrix.sdk }}
-      uses: actions/upload-artifact@v7
-      with:
-        name: ios-${{ matrix.type }}
-        path: ./dist/cydia/radare2/*.deb
 
   # Android
   android-acr:
-    if: contains(github.ref, 'master') || contains(github.ref, 'ci-')
+    if: ${{ github.event_name != 'pull_request' }}
     strategy:
       fail-fast: false
       matrix:
@@ -401,7 +436,7 @@ jobs:
             api: 16
     runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Install dependencies
       run: |
         sudo apt-get --assume-yes update
@@ -412,16 +447,17 @@ jobs:
         sys/android-ndk-install.sh "${{ matrix.api }}" "${{ matrix.arch }}"
         sys/android-build.sh "${{ matrix.arch }}"
         ls -l
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: android-acr-${{ matrix.arch }}
         path: radare2*android*${{ matrix.arch }}.tar.gz
 
   android-sdk:
-    if: contains(github.ref, 'master') || contains(github.ref, 'ci-')
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Install dependencies
       run: |
         sudo apt-get --assume-yes update
@@ -430,7 +466,7 @@ jobs:
       run: sys/android-ndk-install.sh 28 arm64
     - name: Build multi-ABI Android SDK
       run: sys/android-sdk.sh --api 28
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: android-sdk
         path: radare2-*-android-sdk.zip
@@ -449,7 +485,7 @@ jobs:
           # - aarch64
           # - arm
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Install dependencies
       run: |
         sudo apt-get --assume-yes update
@@ -469,27 +505,30 @@ jobs:
         cd /tmp
         rm -rf android-dir/include android-dir/lib
         tar --transform 's/android-dir/data\/data\/org.radareorg.radare2installer/g' -czvf radare2-${{ steps.r2v.outputs.branch }}-android-${{ matrix.arch }}.tar.gz android-dir/
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: android-meson-${{ matrix.arch }}
         path: /tmp/radare2-${{ steps.r2v.outputs.branch }}-android-${{ matrix.arch }}.tar.gz
 
 
   # Windows
   w32-meson:
+    # 32-bit MSVC duplicate of w64-meson (ci.yml also cross-builds w32-mingw)
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: windows-2022
     steps:
     - name: Win configure Pagefile
-      uses: al-cheb/configure-pagefile-action@v1.5
+      uses: al-cheb/configure-pagefile-action@9b6da52fb72a3c6147c1aad2df22d8d905681adc # v1.5
       with:
           minimum-size: 16GB
           maximum-size: 16GB
           disk-root: "C:"
     - name: Checkout
-      uses: actions/checkout@v7
-    - uses: actions/setup-python@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
       with:
-        python-version: '3.10'
+        python-version: '3.12'
     - name: Install dependencies
       run: |
         pip install meson ninja r2pipe wget --break-system-packages
@@ -500,40 +539,43 @@ jobs:
     - name: Build with meson + ninja
       shell: pwsh
       run: |
+        $PSNativeCommandUseErrorActionPreference = $true
         .github\vsdevenv.ps1
         meson --buildtype=release --prefix=$PWD\radare2-${{ steps.r2v.outputs.branch }}-w32 -Dc_std=c11 build
         ninja -C build -j4 install
     - name: Create zip artifact
       run: 7z a radare2-${{ steps.r2v.outputs.branch }}-w32.zip $PWD\radare2-${{ steps.r2v.outputs.branch }}-w32
-#    - uses: actions/checkout@v7
+#    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 #      with:
 #        repository: radareorg/radare2-win-installer
 #        path: ./radare2-win-installer
 #    - name: Create installer
 #      shell: pwsh
 #      run: iscc radare2-win-installer\radare2.iss /DRadare2Location=..\radare2-install\* /DLicenseLocation=..\COPYING.LESSER /DIcoLocation=radare2.ico /DMyAppVersion=${{ steps.r2v.outputs.branch }}
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: w32-meson
         path: |
           radare2-${{ steps.r2v.outputs.branch }}-w32.zip
 #          radare2-win-installer\Output\radare2.exe
   w64-static:
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: windows-2022
     steps:
     - name: Win configure Pagefile
-      uses: al-cheb/configure-pagefile-action@v1.5
+      uses: al-cheb/configure-pagefile-action@9b6da52fb72a3c6147c1aad2df22d8d905681adc # v1.5
       with:
           minimum-size: 16GB
           maximum-size: 16GB
           disk-root: "C:"
     - name: Checkout
-      uses: actions/checkout@v7
-    - uses: actions/setup-python@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
       with:
-        python-version: '3.10'
+        python-version: '3.12'
     - name: Preparing nmake
-      uses: TheMrMilchmann/setup-msvc-dev@v4
+      uses: TheMrMilchmann/setup-msvc-dev@368ef7d1ee4d1171b31d4a7f67f4d954f903f5a9 # v4
       with:
         arch: x64
     - name: Install dependencies
@@ -543,30 +585,27 @@ jobs:
       shell: bash
       run: echo "branch=`./configure -qV`" >> $GITHUB_OUTPUT
       id: r2v
-    - name: preconfigure
-      continue-on-error: true
-      shell: cmd
-      run: preconfigure
     - name: Build with meson + ninja
       shell: cmd
       run: |
         call configure static
+        if errorlevel 1 exit /b 1
         call make
+        if errorlevel 1 exit /b 1
     - name: Test executable
-      continue-on-error: true
       shell: cmd
       run: |
         cd prefix\bin
-        r2blob -v
+        r2blob.static.exe -v
     - name: Zipping Executable
       shell: cmd
       run: |
         cd prefix\bin
         dir
         7z a r2blob-${{ steps.r2v.outputs.branch }}-w64.zip r2blob.static.exe
-    - uses: actions/upload-artifact@v7
-      continue-on-error: true
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: w64-static
         path: prefix\bin\r2blob-${{ steps.r2v.outputs.branch }}-w64.zip
 
@@ -574,18 +613,18 @@ jobs:
     runs-on: windows-2022
     steps:
     - name: Win configure Pagefile
-      uses: al-cheb/configure-pagefile-action@v1.5
+      uses: al-cheb/configure-pagefile-action@9b6da52fb72a3c6147c1aad2df22d8d905681adc # v1.5
       with:
           minimum-size: 16GB
           maximum-size: 16GB
           disk-root: "C:"
     - name: Checkout
-      uses: actions/checkout@v7
-    - uses: actions/setup-python@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
       with:
-        python-version: '3.10'
+        python-version: '3.12'
     - name: Preparing nmake
-      uses: TheMrMilchmann/setup-msvc-dev@v4
+      uses: TheMrMilchmann/setup-msvc-dev@368ef7d1ee4d1171b31d4a7f67f4d954f903f5a9 # v4
       with:
         arch: x64
     - name: Install dependencies
@@ -598,39 +637,45 @@ jobs:
     - name: Build with meson + ninja
       shell: pwsh
       run: |
-        # cmd '/c call "C:\Program Files (x86)\Microsoft Visual Studio\2019\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" "x86_64"'
-        bash sys/source_bat.bash 'C:\Program Files (x86)\Microsoft Visual Studio\2019\Enterprise\VC\Auxiliary\Build\vcvarsall.bat' "x86_64"
+        $PSNativeCommandUseErrorActionPreference = $true
         # meson_options: --default-library=shared|static -Dstatic_runtime=true --backend vs2019
         meson --buildtype=release --prefix=$PWD\radare2-${{ steps.r2v.outputs.branch }}-w64 -Dc_std=c11 build
-        ninja -C build -j 1
+        # -j4 matches w32-meson (same 4-vCPU runner + 16GB pagefile), which
+        # moved from -j1 to -j4 in 2cf6931a4f without issues.
+        ninja -C build -j4
         ninja -C build install
+    - name: Test Windows r2pm hooks
+      shell: pwsh
+      run: |
+        $prefix = "$PWD\radare2-${{ steps.r2v.outputs.branch }}-w64"
+        $env:PATH = "$prefix\bin;$prefix\lib;$env:PATH"
+        & "$prefix\bin\r2r.exe" -v
+        if ($LASTEXITCODE -ne 0) { throw "r2r startup failed with exit code $LASTEXITCODE" }
+        & "$prefix\bin\r2r.exe" -u -L -V -C test db/tools/r2pm_windows
     - name: Create zip artifact
       run: 7z a radare2-${{ steps.r2v.outputs.branch }}-w64.zip $PWD\radare2-${{ steps.r2v.outputs.branch }}-w64
-#    - uses: actions/checkout@v7
+#    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 #      with:
 #        repository: radareorg/radare2-win-installer
 #        path: ./radare2-win-installer
 #    - name: Create installer
 #      shell: pwsh
 #      run: iscc radare2-win-installer\radare2.iss /DRadare2Location=..\radare2-install\* /DLicenseLocation=..\COPYING.LESSER /DIcoLocation=radare2.ico /DMyAppVersion=${{ steps.r2v.outputs.branch }}
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: w64-meson
         path: |
           radare2-${{ steps.r2v.outputs.branch }}-w64.zip
 #          radare2-win-installer\Output\radare2.exe
   msys2-w64-meson:
-    strategy:
-      fail-fast: false
-      matrix:
-        sys: [MINGW64, UCRT64]
     runs-on: windows-latest
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Setup MSYS2
-      uses: msys2/setup-msys2@v2
+      uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
       with:
-        msystem: ${{ matrix.sys }}
+        msystem: UCRT64
         update: true
         install: base-devel git
         pacboy: >-
@@ -639,23 +684,19 @@ jobs:
           ninja:p
     - name: Configure Build
       shell: msys2 {0}
-      run: |
-        prefix=$(case "${{ matrix.sys }}" in
-          MINGW64) echo /mingw64 ;;
-          UCRT64) echo /ucrt64 ;;
-        esac)
-        meson setup build --prefix=$prefix
+      run: meson setup build --prefix=/ucrt64
     - name: Compile Project
       shell: msys2 {0}
       run: meson compile -C build
 
   msys2-w64-arm-meson:
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: windows-11-arm
     steps:
     - name: Checkout
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Preparing MSVC for ARM64
-      uses: TheMrMilchmann/setup-msvc-dev@v4
+      uses: TheMrMilchmann/setup-msvc-dev@368ef7d1ee4d1171b31d4a7f67f4d954f903f5a9 # v4
       with:
         arch: arm64
     - name: Install dependencies
@@ -668,33 +709,29 @@ jobs:
     - name: Build with meson + ninja
       shell: pwsh
       run: |
-        bash sys/source_bat.bash 'C:\Program Files (x86)\Microsoft Visual Studio\2019\Enterprise\VC\Auxiliary\Build\vcvarsall.bat' "arm64"
+        $PSNativeCommandUseErrorActionPreference = $true
         meson --buildtype=release --prefix=$PWD\radare2-${{ steps.r2v.outputs.branch }}-w64-arm64 -Dc_std=c11 build
         ninja -C build -j 1
         ninja -C build install
     - name: Create zip artifact
       run: 7z a radare2-${{ steps.r2v.outputs.branch }}-w64-arm64.zip $PWD\radare2-${{ steps.r2v.outputs.branch }}-w64-arm64
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: msys2-w64-arm-meson
         path: radare2-${{ steps.r2v.outputs.branch }}-w64-arm64.zip
 
   w64-arm-meson:
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: windows-11-arm
     steps:
-    - name: Win configure Pagefile
-      uses: al-cheb/configure-pagefile-action@v1.5
-      with:
-          minimum-size: 16GB
-          maximum-size: 16GB
-          disk-root: "C:"
     - name: Checkout
-      uses: actions/checkout@v7
-    - uses: actions/setup-python@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
       with:
         python-version: '3.12'
     - name: Preparing MSVC for ARM64
-      uses: TheMrMilchmann/setup-msvc-dev@v4
+      uses: TheMrMilchmann/setup-msvc-dev@368ef7d1ee4d1171b31d4a7f67f4d954f903f5a9 # v4
       with:
         arch: arm64
     - name: Install dependencies
@@ -707,28 +744,30 @@ jobs:
     - name: Build with meson + ninja
       shell: pwsh
       run: |
-        bash sys/source_bat.bash 'C:\Program Files (x86)\Microsoft Visual Studio\2019\Enterprise\VC\Auxiliary\Build\vcvarsall.bat' "arm64"
+        $PSNativeCommandUseErrorActionPreference = $true
         meson --buildtype=release --prefix=$PWD\radare2-${{ steps.r2v.outputs.branch }}-w64-arm64 -Dc_std=c11 build
         ninja -C build -j 1
         ninja -C build install
     - name: Create zip artifact
       run: 7z a radare2-${{ steps.r2v.outputs.branch }}-w64-arm64.zip $PWD\radare2-${{ steps.r2v.outputs.branch }}-w64-arm64
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: w64-arm-meson
         path: radare2-${{ steps.r2v.outputs.branch }}-w64-arm64.zip
 
   # FreeBSD
   freebsd:
-    runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Extract r2 version
       shell: bash
       run: echo "branch=`./configure -qV`" >> $GITHUB_OUTPUT
       id: r2v
     - name: Build r2 in FreeBSD
-      uses: vmactions/freebsd-vm@v1
+      uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc # v1
       with:
         usesh: true
         cache-after-prepare: true
@@ -748,8 +787,9 @@ jobs:
           # are visible, but do not gate the build job on them yet.
           r2r test/db/cmd || true
           cp /tmp/radare2-freebsd.tgz radare2-${{ steps.r2v.outputs.branch }}-freebsd.tgz
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: freebsd
         path: radare2-*-freebsd.tgz
 
@@ -775,7 +815,7 @@ jobs:
         wget https://ftp.fau.de/debian/pool/main/liba/libabigail/abigail-tools_2.2-2_amd64.deb
         sudo dpkg -i abigail-tools_2.2-2_amd64.deb
     - name: Download Build
-      uses: actions/download-artifact@v8
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
         name: linux-static-amd64
         path: /tmp
@@ -810,11 +850,11 @@ jobs:
 
   # XCFramework for release only
   macos-xcframework:
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: macos-15-intel
     steps:
     - name: Checkout
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Extract r2 version
       shell: bash
       run: echo "branch=`./configure -qV`" >> $GITHUB_OUTPUT
@@ -822,10 +862,67 @@ jobs:
     - name: Build XCFramework
       run: |
         make -C dist/sdk
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
+        if-no-files-found: error
         name: macos-xcframework
         path: dist/sdk/Radare2.xcframework.zip
+
+  # UEFI release binaries
+  linux-uefi:
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+    - name: Install the UEFI toolchain
+      run: |
+        sudo apt-get update --assume-yes
+        sudo apt-get --assume-yes install binutils clang lld gnu-efi musl-dev
+    - name: Build radare2 for UEFI
+      run: make -C dist/uefi
+    - name: Name the release asset
+      run: mv build-uefi/BOOTX64.EFI radare2-`./configure -qV`-uefi-x86_64.efi
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        if-no-files-found: error
+        name: linux-uefi
+        path: radare2-*-uefi-x86_64.efi
+
+  linux-uefi-arm64:
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+    - name: Checkout VC4 sources
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        repository: radareorg/radare2-extras
+        ref: d5e7a28186e0cef1b698748c86bbd8aeb3c2a4de
+        path: libr/xps/p/vc4
+    - name: Enable the VC4 static plugin
+      run: |
+        cp -R dist/uefi/vc4/r2plugin libr/xps/p/vc4/
+        echo 'EXTERNAL_PLUGINS+=vc4' > libr/xps/config.mk
+        make -C libr/xps
+    - name: Install the UEFI toolchain
+      run: |
+        sudo apt-get update --assume-yes
+        sudo apt-get --assume-yes install binutils clang lld gnu-efi musl-dev libclang-rt-dev qemu-system-arm qemu-efi-aarch64
+    - name: Build radare2 for UEFI
+      run: make -C dist/uefi
+    - name: Boot it in qemu
+      run: make -C dist/uefi smoke
+    - name: Verify the VC4 static plugin
+      run: nm build-uefi/r2efi.so | grep -w r_arch_plugin_vc4
+    - name: Name the release asset
+      run: mv build-uefi/BOOTAA64.EFI radare2-`./configure -qV`-uefi-arm64.efi
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        if-no-files-found: error
+        name: linux-uefi-arm64
+        path: radare2-*-uefi-arm64.efi
 
   # Release creation
   check_release:
@@ -834,13 +931,14 @@ jobs:
       is_release: ${{ steps.release.outputs.is }}
       tag_name: ${{ steps.release.outputs.tag }}
     needs:
+      - linux-deps
       - linux-wasi
       - linux-wasi-api
       - linux-wasi-browser
       - tarball
       - filc
-#      - linux-static
-#      - linux-acr-rpm-64
+      - linux-static
+      - linux-acr-rpm-64
       - linux-acr-deb
       - macos-acr
       - macos-xcframework
@@ -852,12 +950,15 @@ jobs:
       - w64-meson
       - w64-static
       - w64-arm-meson
+      - msys2-w64-meson
       - msys2-w64-arm-meson
-#      - freebsd
+      - linux-uefi
+      - linux-uefi-arm64
+      - freebsd
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0 # Download all git history and tags
       - name: Check if is a release
@@ -876,31 +977,40 @@ jobs:
     needs:
       - check_release
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     env:
       ASSET_FILES: |
         dist/artifacts/tarball/*.tar.xz
         dist/artifacts/filc/*.tar.xz
-        dist/artifacts/linux-acr-deb-*/radare2_*.deb
+        dist/artifacts/linux-acr-deb-amd64/radare2_*.deb
+        dist/artifacts/linux-acr-deb-arm64/radare2_*.deb
+        dist/artifacts/linux-acr-deb-i386/radare2_*.deb
         dist/artifacts/w64-meson/*.zip
         dist/artifacts/w32-meson/*.zip
-        dist/artifacts/macos-acr-*/*.pkg
+        dist/artifacts/macos-acr-arm64/*.pkg
+        dist/artifacts/macos-acr-x86_64/*.pkg
         dist/artifacts/macos-xcframework/*.zip
         dist/artifacts/ios-cydia/*.deb
-        dist/artifacts/ios-cydia32/*.deb
         dist/artifacts/ios-cydia/r2ios-sdk-*.zip
-        dist/artifacts/android-acr-*/*.tar.gz
+        dist/artifacts/android-acr-arm/*.tar.gz
+        dist/artifacts/android-acr-aarch64/*.tar.gz
         dist/artifacts/android-sdk/radare2-*-android-sdk.zip
-        dist/artifacts/linux-acr-deb-*/radare2-dev_*.deb
+        dist/artifacts/linux-acr-deb-amd64/radare2-dev_*.deb
+        dist/artifacts/linux-acr-deb-arm64/radare2-dev_*.deb
+        dist/artifacts/linux-acr-deb-i386/radare2-dev_*.deb
         dist/artifacts/linux-wasi/*.zip
         dist/artifacts/linux-wasi-browser/*.zip
-        dist/artifacts/linux-wasi-api/*.zip
+        dist/artifacts/linux-wasi-api*/*.zip
         dist/artifacts/w64-static/*.zip
         dist/artifacts/w64-arm-meson/*.zip
+        dist/artifacts/linux-uefi/*.efi
+        dist/artifacts/linux-uefi-arm64/*.efi
 #       dist/artifacts/linux-static-*/*.tar.xz
 #       dist/artifacts/msys2-w64-arm-meson/*.zip
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0 # Download all git history and tags
       - name: Extract r2 version
@@ -908,23 +1018,31 @@ jobs:
         run: echo "branch=`./configure -qV`" >> $GITHUB_OUTPUT
         id: r2v
       - name: Prepare release notes
+        shell: bash
         run: ./sys/release-notes.sh | tee ./RELEASE_NOTES.md
       - name: Download artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist/artifacts
       - name: Generate checksums
+        shell: bash
         run: sha256sum $ASSET_FILES | awk '{sub(".*/", "", $2); print $1"  "$2}' > checksums.txt
-      - name: Create GitHub release
+      - name: Upload draft release assets
         id: create_release
-        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           name: ${{ steps.r2v.outputs.branch }}
           tag_name: ${{ needs.check_release.outputs.tag_name }}
           body_path: ./RELEASE_NOTES.md
-          draft: false
+          draft: true
           prerelease: false
           generate_release_notes: false
+          fail_on_unmatched_files: true
           files: |
             ${{ env.ASSET_FILES }}
             checksums.txt
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check_release.outputs.tag_name }}
+        run: gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

@@ -1,13 +1,18 @@
-/* radare - LGPL - Copyright 2009-2024 - pancake */
+/* radare - LGPL - Copyright 2009-2026 - pancake */
 
 #define R_LOG_ORIGIN "rahash2"
 
 #include <r_io.h>
 #include <r_main.h>
+#include <r_core.h>
 #include <r_util/r_print.h>
 #include <r_muta.h>
 
+// R2R db/tools/rahash2 db/cmd/cmd_r
+
 typedef struct {
+	RCons *cons;
+	bool own_cons;
 	int quiet;
 	int iterations;
 	bool incremental; //  = true;
@@ -20,6 +25,12 @@ typedef struct {
 	RHashSeed s;
 	const char *algorithm;
 } RahashOptions;
+
+static void rahash_flush(RahashOptions *ro) {
+	if (ro->own_cons || ro->cons->context->flush) {
+		r_cons_flush (ro->cons);
+	}
+}
 
 static void compare_hashes(const RHash *ctx, RahashOptions *ro, const ut8 *compare, int length, int *ret, int rad) {
 	if (R_LIKELY (compare)) {
@@ -84,7 +95,17 @@ static void do_hash_seed(RahashOptions *ro, const char *seed) {
 	}
 }
 
-static void do_hash_hexprint(const ut8 *c, int len, int ule, PJ *pj, int rad) {
+static void do_hash_strprint(RCons *cons, const char *s, PJ *pj, int rad) {
+	if (rad == 'j') {
+		pj_ks (pj, "hash", s);
+	} else if (rad == 'J') {
+		pj_s (pj, s);
+	} else {
+		r_cons_printf (cons, "%s%s", s, rad == 'n'? "": "\n");
+	}
+}
+
+static void do_hash_hexprint(RCons *cons, const ut8 *c, int len, int ule, PJ *pj, int rad) {
 	int i;
 	char *buf = malloc (len * 2 + 1);
 	if (!buf) {
@@ -99,14 +120,20 @@ static void do_hash_hexprint(const ut8 *c, int len, int ule, PJ *pj, int rad) {
 			snprintf (buf + i * 2, (len - i) * 2 + 1, "%02x", c[i]);
 		}
 	}
-	if (rad == 'j') {
-		pj_ks (pj, "hash", buf);
-	} else if (rad == 'J') {
-		pj_s (pj, buf);
-	} else {
-		printf ("%s%s", buf, rad == 'n'? "": "\n");
-	}
+	do_hash_strprint (cons, buf, pj, rad);
 	free (buf);
+}
+
+static void do_hash_valueprint(RCons *cons, RHash *ctx, ut64 hash, int dlen, int ule, PJ *pj, int rad) {
+	if (hash & R_HASH_SSDEEP) {
+		do_hash_strprint (cons, (const char *)ctx->digest, pj, rad);
+	} else if (dlen == R_HASH_SIZE_ENTROPY) {
+		char *s = r_str_newf ("%.8f", ctx->entropy);
+		do_hash_strprint (cons, s, pj, rad);
+		free (s);
+	} else {
+		do_hash_hexprint (cons, ctx->digest, dlen, ule, pj, rad);
+	}
 }
 
 static void do_hash_print(RHash *ctx, RahashOptions *ro, ut64 hash, int dlen, PJ *pj, int rad) {
@@ -117,57 +144,37 @@ static void do_hash_print(RHash *ctx, RahashOptions *ro, ut64 hash, int dlen, PJ
 	switch (rad) {
 	case 0:
 		if (!ro->quiet) {
-			printf ("0x%08" PFMT64x "-0x%08" PFMT64x " %s: ",
+			r_cons_printf (ro->cons, "0x%08" PFMT64x "-0x%08" PFMT64x " %s: ",
 				ro->from,
 				ro->to > 0? ro->to - 1: 0,
 				hname);
 		}
-		if (hash & R_HASH_SSDEEP) {
-			printf ("%s\n", ctx->digest);
-		} else if (dlen == R_HASH_SIZE_ENTROPY) {
-			printf ("%.8f\n", ctx->entropy);
-		} else {
-			do_hash_hexprint (c, dlen, ule, pj, rad);
-		}
+		do_hash_valueprint (ro->cons, ctx, hash, dlen, ule, pj, rad);
 		break;
 	case 1:
-		printf ("CC file %s:", hname);
-		do_hash_hexprint (c, dlen, ule, pj, rad);
+		r_cons_printf (ro->cons, "CC file %s:", hname);
+		do_hash_valueprint (ro->cons, ctx, hash, dlen, ule, pj, rad);
 		break;
 	case 3:
-		printf ("k file.%s=", hname);
-		if (hash & R_HASH_SSDEEP) {
-			printf ("%s\n", ctx->digest);
-		} else if (dlen == R_HASH_SIZE_ENTROPY) {
-			printf ("%.8f\n", ctx->entropy);
-		} else {
-			do_hash_hexprint (c, dlen, ule, pj, 0);
-		}
+		r_cons_printf (ro->cons, "k file.%s=", hname);
+		do_hash_valueprint (ro->cons, ctx, hash, dlen, ule, pj, 0);
 		break;
 	case 'n':
 		if (ro->quiet > 2) {
 			// print nothing
 		} else {
-			if (hash & R_HASH_SSDEEP) {
-				printf ("%s", ctx->digest);
-			} else {
-				do_hash_hexprint (c, dlen, ule, pj, rad);
-			}
+			do_hash_valueprint (ro->cons, ctx, hash, dlen, ule, pj, rad);
 		}
 		break;
 	case 'j':
 		pj_o (pj);
 		pj_ks (pj, "name", hname);
-		if (hash & R_HASH_SSDEEP) {
-			pj_ks (pj, "hash", (const char *)c);
-		} else {
-			do_hash_hexprint (c, dlen, ule, pj, rad);
-		}
+		do_hash_valueprint (ro->cons, ctx, hash, dlen, ule, pj, rad);
 		pj_end (pj);
 		break;
 	case 'J':
 		pj_k (pj, hname);
-		do_hash_hexprint (c, dlen, ule, pj, rad);
+		do_hash_valueprint (ro->cons, ctx, hash, dlen, ule, pj, rad);
 		break;
 	case 'Q':
 		// nothing to print
@@ -175,7 +182,7 @@ static void do_hash_print(RHash *ctx, RahashOptions *ro, ut64 hash, int dlen, PJ
 	case 'q':
 	default:
 		o = r_print_randomart (c, dlen, ro->from);
-		printf ("%s\n%s\n", hname, o);
+		r_cons_printf (ro->cons, "%s\n%s\n", hname, o);
 		free (o);
 		break;
 	}
@@ -193,6 +200,9 @@ static int do_hash_internal(RHash *ctx, RahashOptions *ro, ut64 hash, const ut8 
 		r_hash_do_spice (ctx, hash, ro->iterations, ro->_s);
 	}
 	do_hash_print (ctx, ro, hash, dlen, pj, rad);
+	if (!pj) {
+		rahash_flush (ro);
+	}
 	return 1;
 }
 
@@ -206,7 +216,8 @@ static int do_hash(RahashOptions *ro, const char *file, const char *algo, RIO *i
 		return 1;
 	}
 	ut64 fsize = r_io_desc_size (io->desc);
-	if (fsize < 1) {
+	// an empty file hashes like empty input, but a -t range cannot fit in it
+	if (fsize < 1 && ro->to > 0) {
 		R_LOG_ERROR ("Invalid file size");
 		return 1;
 	}
@@ -216,7 +227,7 @@ static int do_hash(RahashOptions *ro, const char *file, const char *algo, RIO *i
 	if (bsize == 0 || bsize > fsize) {
 		bsize = fsize;
 	}
-	if (ro->to == 0LL) {
+	if (ro->to == 0LL || ro->to > fsize) {
 		ro->to = fsize;
 	}
 	if (ro->from > ro->to) {
@@ -256,8 +267,20 @@ static int do_hash(RahashOptions *ro, const char *file, const char *algo, RIO *i
 				}
 				for (j = ro->from; j < ro->to; j += bsize) {
 					int len = ((j + bsize) > ro->to)? (ro->to - j): bsize;
-					r_io_pread_at (io, j, buf, len);
+					if (r_io_pread_at (io, j, buf, len) != len) {
+						R_LOG_ERROR ("Cannot read %d bytes at 0x%08" PFMT64x, len, j);
+						ret = 1;
+						break;
+					}
 					do_hash_internal (ctx, ro, hashbit, buf, len, pj, rad, 0);
+				}
+				if (ret) {
+					break;
+				}
+				// no block was read: hashes that r_hash_do_begin/end do not
+				// cover still need one pass over the empty input
+				if (fsize == 0 && !ro->s.buf && !(hashbit & (R_HASH_MD5 | R_HASH_SHA1 | R_HASH_SHA256 | R_HASH_SHA384 | R_HASH_SHA512))) {
+					do_hash_internal (ctx, ro, hashbit, buf, 0, pj, rad, 0);
 				}
 				if (ro->s.buf && !ro->s.prefix) {
 					do_hash_internal (ctx, ro, hashbit, ro->s.buf, ro->s.len, pj, rad, 0);
@@ -269,14 +292,17 @@ static int do_hash(RahashOptions *ro, const char *file, const char *algo, RIO *i
 				if (!*r_hash_name (i)) {
 					continue;
 				}
-				if (!ro->quiet && rad != 'j') {
-					printf ("%s: ", file);
+				if (!ro->quiet && rad != 'j' && rad != 'J') {
+					r_cons_printf (ro->cons, "%s: ", file);
 				}
 				do_hash_print (ctx, ro, i, dlen, pj, ro->quiet? 'n': rad);
 				if (ro->quiet == 1) {
-					printf (" %s\n", file);
+					r_cons_printf (ro->cons, " %s\n", file);
 				} else if (ro->quiet > 0 && ro->quiet < 3 && !rad) {
-					printf ("\n");
+					r_cons_newline (ro->cons);
+				}
+				if (!pj) {
+					rahash_flush (ro);
 				}
 			}
 		}
@@ -297,26 +323,37 @@ static int do_hash(RahashOptions *ro, const char *file, const char *algo, RIO *i
 				f = ro->from;
 				t = ro->to;
 				for (j = f; j < t; j += bsize) {
-					int nsize = (j + bsize < fsize)? bsize: (fsize - j);
-					r_io_pread_at (io, j, buf, bsize);
-					ro->from = j;
-					ro->to = j + bsize;
-					if (ro->to > fsize) {
-						ro->to = fsize;
+					int len = R_MIN (bsize, t - j);
+					if (r_io_pread_at (io, j, buf, len) != len) {
+						R_LOG_ERROR ("Cannot read %d bytes at 0x%08" PFMT64x, len, j);
+						ret = 1;
+						break;
 					}
-					do_hash_internal (ctx, ro, hashbit, buf, nsize, pj, rad, 1);
+					ro->from = j;
+					ro->to = j + len;
+					do_hash_internal (ctx, ro, hashbit, buf, len, pj, rad, 1);
 				}
 				// Commented out to fix issue #23371
 				// do_hash_internal (ctx, ro, hashbit, NULL, 0, pj, rad, 1);
 				ro->from = ofrom;
 				ro->to = oto;
+				if (ret) {
+					break;
+				}
 			}
 		}
 	}
-	if (rad == 'j') {
-		pj_end (pj);
-		printf ("%s\n", pj_string (pj));
+	if (ret) {
 		pj_free (pj);
+		r_hash_free (ctx);
+		free (buf);
+		return ret;
+	}
+	if (rad == 'j' || rad == 'J') {
+		pj_end (pj);
+		r_cons_println (ro->cons, pj_string (pj));
+		pj_free (pj);
+		rahash_flush (ro);
 	}
 
 	int mode = rad;
@@ -329,12 +366,12 @@ static int do_hash(RahashOptions *ro, const char *file, const char *algo, RIO *i
 	return ret;
 }
 
-static int do_help(int line) {
-	printf ("Usage: rahash2 [-BehjkLqRrvX] [-b S] [-a A] [-c H] [-E A] [-s S] [-f O] [-t O] [file] ...\n");
+static int do_help(RCons *cons, int line) {
+	r_cons_println (cons, "Usage: rahash2 [-BehjkLqRrvX] [-b S] [-a A] [-c H] [-E A] [-s S] [-f O] [-t O] [file] ...");
 	if (line) {
 		return 0;
 	}
-	printf (
+	r_cons_print (cons,
 		" -a algo     comma separated list of algorithms (default is 'sha256')\n"
 		" -b bsize    specify the size of the block (instead of full file)\n"
 		" -B          show per-block hash\n"
@@ -352,6 +389,7 @@ static int do_help(int line) {
 		" -k          show hash using the openssh's randomkey algorithm\n"
 		" -q          run in quiet mode (-qq to show only the hash)\n"
 		" -L          list muta plugins (combines with -q, used by -a, -E and -D)\n"
+		" -p type     plot file statistics using p== (see -p ?)\n"
 		" -r          output radare commands\n"
 		" -R          output radare2 sdb commands (k file.<algo>=...)\n"
 		" -s string   hash this string instead of files\n"
@@ -362,10 +400,10 @@ static int do_help(int line) {
 	return 0;
 }
 
-static void algolist(int mode) {
+static void algolist(RCons *cons, int mode) {
 	RMuta *cry = r_muta_new ();
 	char *s = r_muta_list (cry, (int)R_MUTA_TYPE_ALL, mode);
-	printf ("%s", s);
+	r_cons_print (cons, s);
 	free (s);
 	r_muta_free (cry);
 }
@@ -400,18 +438,18 @@ static void print_result(RahashOptions *ro, const ut8 *result, int result_size) 
 			pj_end (pj);
 			pj_end (pj);
 			char *s = pj_drain (pj);
-			printf ("%s\n", s);
+			r_cons_println (ro->cons, s);
 			free (s);
 		}
 		break;
 	case 'x':
 		for (i = 0; i < result_size; i++) {
-			printf ("%02x", result[i]);
+			r_cons_printf (ro->cons, "%02x", result[i]);
 		}
-		printf ("\n");
+		r_cons_newline (ro->cons);
 		break;
 	default:
-		if (write (1, result, result_size) != result_size) {
+		if (result_size > 0 && !r_cons_write (ro->cons, result, result_size)) {
 			R_LOG_WARN ("cannot write result");
 		}
 		break;
@@ -422,7 +460,7 @@ static int encrypt_or_decrypt(RahashOptions *ro, const char *hashstr, int hashst
 	const int direction = ro->direction;
 	const char *algo = ro->algorithm;
 	// TODO: generalise this for all non key encoding/decoding.
-	bool no_key_mode = !strcmp ("base64", algo) || !strcmp ("base91", algo) || !strcmp ("punycode", algo) || !strcmp ("bech32", algo);
+	bool no_key_mode = R_STR_CMP_ANY (algo, "base64", "base91", "punycode", "bech32");
 	if (no_key_mode || ro->s.len > 0) {
 		RMuta *cry = r_muta_new ();
 		RMutaSession *cj = r_muta_use (cry, algo);
@@ -433,6 +471,8 @@ static int encrypt_or_decrypt(RahashOptions *ro, const char *hashstr, int hashst
 
 				if (iv && !r_muta_session_set_iv (cj, iv, ivlen)) {
 					R_LOG_ERROR ("Invalid IV");
+					r_muta_session_free (cj);
+					r_muta_free (cry);
 					return 0;
 				}
 
@@ -447,6 +487,7 @@ static int encrypt_or_decrypt(RahashOptions *ro, const char *hashstr, int hashst
 			} else {
 				R_LOG_ERROR ("Invalid key");
 			}
+			r_muta_session_free (cj);
 			r_muta_free (cry);
 			return 0;
 		} else {
@@ -463,7 +504,7 @@ static int encrypt_or_decrypt_file(RahashOptions *ro, const char *filename, cons
 	const int direction = ro->direction;
 	const char *algo = ro->algorithm;
 	// TODO: generalise this for all non key encoding/decoding. aka muta vs encoder plugins after moving all those hash algos to muta plugins
-	bool no_key_mode = !strcmp ("base64", algo) || !strcmp ("base91", algo) || !strcmp ("punycode", algo) || !strcmp ("bech32", algo);
+	bool no_key_mode = R_STR_CMP_ANY (algo, "base64", "base91", "punycode", "bech32");
 	if (no_key_mode || ro->s.len > 0) {
 		RMuta *cry = r_muta_new ();
 		RMutaSession *cj = r_muta_use (cry, algo);
@@ -480,11 +521,15 @@ static int encrypt_or_decrypt_file(RahashOptions *ro, const char *filename, cons
 				}
 				if (!buf) {
 					R_LOG_ERROR ("Cannot open '%s'", filename);
+					r_muta_session_free (cj);
+					r_muta_free (cry);
 					return -1;
 				}
 				if (iv && !r_muta_session_set_iv (cj, iv, ivlen)) {
 					R_LOG_ERROR ("Invalid IV");
 					free (buf);
+					r_muta_session_free (cj);
+					r_muta_free (cry);
 					return 0;
 				}
 
@@ -500,6 +545,7 @@ static int encrypt_or_decrypt_file(RahashOptions *ro, const char *filename, cons
 			} else {
 				R_LOG_ERROR ("Invalid key");
 			}
+			r_muta_session_free (cj);
 			r_muta_free (cry);
 			return 0;
 		} else {
@@ -541,7 +587,39 @@ static bool check_base_flags(RahashOptions *ro) {
 	return false;
 }
 
+static int print_plot(RahashOptions *ro, const char *file, const char *type) {
+	if (R_STR_ISEMPTY (file)) {
+		R_LOG_ERROR ("Cannot open empty path");
+		return 1;
+	}
+	RCore *core = r_core_new ();
+	int ret = 1;
+	if (!core) {
+		r_cons_global (ro->cons);
+		return ret;
+	}
+	core->cons->context->noflush = true;
+	r_config_set_b (core->config, "scr.interactive", false);
+	r_config_set_b (core->config, "io.va", false);
+	r_config_set_i (core->config, "scr.color", ro->cons->context->color_mode);
+	r_config_set_b (core->config, "scr.utf8", ro->cons->use_utf8);
+	r_cons_printf (ro->cons, "%s:\n", file);
+	if (r_core_file_open (core, file, R_PERM_R, 0)) {
+		r_core_cmdf (core, "p==%s 100", type);
+		ret = core->rc;
+	} else {
+		R_LOG_ERROR ("Cannot open '%s'", file);
+	}
+	r_cons_merge_output (ro->cons, core->cons);
+	r_core_free (core);
+	r_cons_global (ro->cons);
+	rahash_flush (ro);
+	return ret;
+}
+
 R_API int r_main_rahash2(int argc, const char **argv) {
+	bool own_cons;
+	RCons *cons = r_main_cons_init (&own_cons);
 	ut64 i;
 	int c, rad = 0, bsize = 0, numblocks = 0, ule = 0;
 	const char *file = NULL;
@@ -567,6 +645,8 @@ R_API int r_main_rahash2(int argc, const char **argv) {
 	bool listplugins = false;
 	int _ret = 0;
 
+	ro->cons = cons;
+	ro->own_cons = own_cons;
 	ro->direction = -1;
 	ro->incremental = true;
 #define ret(x) \
@@ -625,22 +705,22 @@ R_API int r_main_rahash2(int argc, const char **argv) {
 		case 'f': ro->from = r_num_math (NULL, opt.arg); break;
 		case 't': ro->to = 1 + r_num_math (NULL, opt.arg); break;
 		case 'v': show_version = true; break;
-		case 'h': ret (do_help (0));
+		case 'h': ret (do_help (cons, 0));
 		case 's': setHashString (opt.arg, 0); break;
 		case 'x': setHashString (opt.arg, 1); break;
 		case 'c': compareStr = opt.arg; break;
-		default: ret (do_help (0));
+		default: ret (do_help (cons, 0));
 		}
 	}
 	if (show_version) {
-		ret (r_main_version_print ("rahash2", rad));
+		ret (r_main_version_print (cons, "rahash2", rad));
 	}
 
 	if (listplugins) {
 		if (rad == 'j' && ro->quiet) {
 			rad = 'J';
 		}
-		algolist (rad);
+		algolist (cons, rad);
 		ret (0);
 	}
 	algo = r_list_empty (algos)? strdup ("sha1"): r_str_list_join (algos, ",");
@@ -667,14 +747,12 @@ R_API int r_main_rahash2(int argc, const char **argv) {
 		compareBin_len = r_hex_str2bin (compareStr, compareBin);
 		if (compareBin_len < 1) {
 			R_LOG_ERROR ("Invalid -c hex hash");
-			free (compareBin);
 			ret (1);
 		}
 		if (compareBin_len != r_hash_size (algobit)) {
 			R_LOG_ERROR ("Given -c hash has %d byte(s) but the selected algorithm returns %d byte(s)",
 				compareBin_len,
 				r_hash_size (algobit));
-			free (compareBin);
 			ret (1);
 		}
 	}
@@ -696,17 +774,10 @@ R_API int r_main_rahash2(int argc, const char **argv) {
 		// TODO: support p=%s (horizontal bars)
 		// TODO: list supported statistical metrics
 		// TODO: support -f and -t
-		char *eptype = r_str_escape_sh (ptype);
 		for (i = opt.ind; i < argc; i++) {
-			printf ("%s:\n", argv[i]);
-			char *eargv = r_str_escape_sh (argv[i]);
-			if (eptype && eargv) {
-				r_sys_cmdf ("r2 -qfnc \"p==%s 100\" \"%s\"", eptype, eargv);
-			}
-			free (eargv);
+			_ret |= print_plot (ro, argv[i], ptype);
 		}
-		free (eptype);
-		ret (0);
+		ret (_ret);
 	}
 	// convert iv to hex or string.
 	if (ivseed) {
@@ -749,7 +820,6 @@ R_API int r_main_rahash2(int argc, const char **argv) {
 			}
 			free (hashstr);
 			hashstr = (char *)out;
-			/* out memleaks here, hashstr can't be freed */
 		} else {
 			if (!bytes_read) {
 				hashstr_len = strlen (hashstr);
@@ -781,17 +851,20 @@ R_API int r_main_rahash2(int argc, const char **argv) {
 			char *str = (char *)nhashstr;
 			int strsz = hashstr_len;
 			if (ro->_s) {
-				// alloc/concat/resize
-				str = malloc (strsz + ro->s.len);
+				if (ro->s.len < 0 || r_add_overflow_st32 (hashstr_len, ro->s.len, &strsz)) {
+					ret (1);
+				}
+				str = malloc (R_MAX (1, strsz));
+				if (!str) {
+					ret (1);
+				}
 				if (ro->s.prefix) {
 					memcpy (str, ro->s.buf, ro->s.len);
 					memcpy (str + ro->s.len, nhashstr, hashstr_len);
 				} else {
 					memcpy (str, nhashstr, hashstr_len);
-					memcpy (str + strsz, ro->s.buf, ro->s.len);
+					memcpy (str + hashstr_len, ro->s.buf, ro->s.len);
 				}
-				strsz += ro->s.len;
-				str[strsz] = 0;
 			}
 			algobit = r_hash_name_to_bits (algo);
 			if (algobit == 0) {
@@ -833,24 +906,17 @@ R_API int r_main_rahash2(int argc, const char **argv) {
 			}
 			if (rad == 'j' || rad == 'J') {
 				pj_end (pj);
-				printf ("%s\n", pj_string (pj));
+				r_cons_println (cons, pj_string (pj));
 				pj_free (pj);
 			}
 			if (str != nhashstr) {
-				hashstr = NULL;
+				free (str);
 			}
-			if (ro->_s) {
-				if (str != nhashstr) {
-					R_FREE (str);
-				}
-				R_FREE (ro->s.buf);
-			}
-			hashstr = NULL;
 			ret (_ret);
 		}
 	}
 	if (opt.ind >= argc) {
-		ret (do_help (1));
+		ret (do_help (cons, 1));
 	}
 	if (numblocks) {
 		bsize = -bsize;
@@ -861,6 +927,8 @@ R_API int r_main_rahash2(int argc, const char **argv) {
 
 	io = r_io_new ();
 	r_libstore_load (io->libstore);
+	// do_hash sets ro->to to the file size when -t is not given
+	const ut64 to = ro->to;
 	for (_ret = 0, i = opt.ind; i < argc; i++) {
 		file = argv[i];
 		if (file && !*file) {
@@ -903,17 +971,21 @@ R_API int r_main_rahash2(int argc, const char **argv) {
 			}
 			// TODO: move some args into the ro struct
 			_ret |= do_hash (ro, argv[i], algo, io, bsize, rad, ule, compareBin);
-			ro->to = 0;
-			r_io_desc_close (desc);
+			ro->to = to;
+			if (desc) {
+				r_io_desc_close (desc);
+			}
 		}
 	}
 beach:
 	r_list_free (algos);
 	free (algo);
 	free (hashstr);
+	free (compareBin);
+	free (ro->s.buf);
 	r_io_free (io);
 	free (iv);
 
-	return _ret;
+	return r_main_cons_fini (cons, own_cons, _ret);
 #undef ret
 }

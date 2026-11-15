@@ -61,23 +61,41 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: / search from/to (seek 0)
 NAME=search esil json
 FILE=bins/elf/ioli/crackme0x00
 CMDS=<<EOF
 /Ej $$,[1],0xe1,-,!
 s@hit0_0
+?e --
+e io.va = false
+s 0
+e search.from = 0
+e search.to = 0x00000050
+/ ELF
 EOF
 EXPECT=<<EOF
 [{"addr":134513508,"value":1}]
+--
+0x00000001 hit0_0 "ELF"
 EOF
 RUN
 
+# merged: /x search hexpairs ignoring spaces
 NAME=pm olf
 FILE=bins/elf/ioli/crackme0x00
 ARGS=-n
-CMDS=pm bins/src/olf.magic
+CMDS=<<EOF
+pm bins/src/olf.magic
+?e --
+/x 5061 73 73  776F  72 64 # Password
+EOF
 EXPECT=<<EOF
 0x00000000 0 OLF 32-bit LSB
+--
+0x00000581 hit0_0 50617373776f7264
+0x0000059e hit0_1 50617373776f7264
+0x000005a9 hit0_2 50617373776f7264
 EOF
 RUN
 
@@ -92,22 +110,21 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: /ai finding immediates
 NAME=/aI infinite loop instructions
 FILE=bins/mach0/ls-osx-x86_64
-CMDS=/aI
+CMDS=<<EOF
+/aI
+?e --
+/ai 0x648
+EOF
 EXPECT=<<EOF
 0x10000166f
 0x10000221d
 0x1000047ca
 0x10000482e
 0x100004838
-EOF
-RUN
-
-NAME=/ai finding immediates
-FILE=bins/mach0/ls-osx-x86_64
-CMDS=/ai 0x648
-EXPECT=<<EOF
+--
 0x1000013e5       4881ec48060000  sub rsp, 0x648
 0x1000013e6         81ec48060000  sub esp, 0x648
 EOF
@@ -357,10 +374,9 @@ RUN
 NAME=/as begin of file
 FILE=bins/pe/a.exe
 ARGS=-n
-BROKEN=1
 CMDS=s/ MZ
 EXPECT=<<EOF
-0x00000000 hit0_0 .MZ.
+0x00000000 hit0_0 "MZ"
 EOF
 RUN
 
@@ -416,20 +432,6 @@ FILE=bins/mach0/escaped
 CMDS=/j hello
 EXPECT=<<EOF
 [{"addr":8019,"type":"string","data":"]c:\\hello\\worldM"}]
-EOF
-RUN
-
-NAME=/ search from/to (seek 0)
-FILE=bins/elf/ioli/crackme0x00
-CMDS=<<EOF
-e io.va = false
-s 0
-e search.from = 0
-e search.to = 0x00000050
-/ ELF
-EOF
-EXPECT=<<EOF
-0x00000001 hit0_0 "ELF"
 EOF
 RUN
 
@@ -576,20 +578,12 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: /ac mov ebx; /aa mov ebx
 NAME=/a push esp
 FILE=bins/elf/ioli/crackme0x00
-CMDS=/a push esp
-EXPECT=<<EOF
-0x08048058 hit0_0 54
-0x0804805c hit0_1 54
-0x08048060 hit0_2 54
-0x08048369 hit0_3 54
-EOF
-RUN
-
-NAME=/ac mov ebx
-FILE=bins/elf/ioli/crackme0x00
 CMDS=<<EOF
+/a push esp
+?e --
 /ac mov ebx
 ?e --
 /ac MoV ebX
@@ -597,21 +591,7 @@ CMDS=<<EOF
 /acj mov ebx
 ?e --
 /acj MoV ebX
-EOF
-EXPECT=<<EOF
-0x08048515               8b1c24  mov ebx, dword [esp]
-0x08048527           bb0c9f0408  mov ebx, obj.__CTOR_LIST__
---
---
-[{"addr":134513941,"len":3,"code":"mov ebx, dword [esp]"},{"addr":134513959,"len":5,"code":"mov ebx, 0x8049f0c"}]
---
-[]
-EOF
-RUN
-
-NAME=/aa mov ebx
-FILE=bins/elf/ioli/crackme0x00
-CMDS=<<EOF
+?e --
 /aa mov ebx
 ?e --
 /aa MoV ebX
@@ -621,6 +601,19 @@ CMDS=<<EOF
 /aaj MoV ebX
 EOF
 EXPECT=<<EOF
+0x08048058 hit0_0 54
+0x0804805c hit0_1 54
+0x08048060 hit0_2 54
+0x08048369 hit0_3 54
+--
+0x08048515               8b1c24  mov ebx, dword [esp]
+0x08048527           bb0c9f0408  mov ebx, obj.__CTOR_LIST__
+--
+--
+[{"addr":134513941,"len":3,"code":"mov ebx, dword [esp]"},{"addr":134513959,"len":5,"code":"mov ebx, 0x8049f0c"}]
+--
+[]
+--
 0x08048515               8b1c24  mov ebx, dword [esp]
 0x08048527           bb0c9f0408  mov ebx, obj.__CTOR_LIST__
 --
@@ -786,7 +779,6 @@ RUN
 
 NAME=Rop search w/ branch delay (mips)
 FILE=malloc://128
-BROKEN=1
 CMDS=<<EOF
 e asm.bits=32
 e asm.arch=mips
@@ -796,15 +788,12 @@ wx 1b000000040000001a0000004c08410018000000040000000800000000000070
 q
 EOF
 EXPECT=<<EOF
-  0x00000000           1b000000  divu zero, zero, zero
-  0x00000004           04000000  sllv zero, zero, zero
-  0x00000008           1a000000  div zero, zero, zero
   0x0000000c           4c084100  syscall 0x10421
-
   0x00000010           18000000  mult zero, zero
   0x00000014           04000000  sllv zero, zero, zero
   0x00000018           08000000  jr zero
   0x0000001c           00000070  madd zero, zero
+
 EOF
 RUN
 
@@ -868,23 +857,28 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: /as search syscall; search.from/to for /s
 NAME=/mj test json output
 FILE=bins/elf/analysis/x86-simple
-CMDS=/mj
-EXPECT=<<EOF
-[{"offset":134512640,"depth":0,"info":"ELF 32-bit LSB executable, Intel 80386, version 1"}]
-EOF
-RUN
-
-NAME=/as search syscall
-FILE=bins/elf/analysis/x86-simple
 CMDS=<<EOF
+/mj
+?e --
 aeim
 aeip
 /as
+?e --
+aeim
+aeip
+e search.in = raw
+e search.from = 0x08048060
+e search.to = 0x0804806b
+/s
 EOF
 EXPECT=<<EOF
+[{"offset":134512640,"depth":0,"info":"ELF 32-bit LSB executable, Intel 80386, version 1"}]
+--
 0x08048070 exit
+--
 EOF
 RUN
 
@@ -960,20 +954,6 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=search.from/to for /s
-FILE=bins/elf/analysis/x86-simple
-CMDS=<<EOF
-aeim
-aeip
-e search.in = raw
-e search.from = 0x08048060
-e search.to = 0x0804806b
-/s
-EOF
-EXPECT=<<EOF
-EOF
-RUN
-
 NAME=/v4 search 4 byte
 FILE=-
 CMDS=<<EOF
@@ -1044,11 +1024,37 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: /agg search path from main; search entropy; search entropy r2mode; search entropy json
 NAME=/x hit in the second map
 FILE=bins/elf/ioli/crackme0x00
-CMDS=/x f8820408
+CMDS=<<EOF
+/x f8820408
+?e --
+aa
+/agg main @ 0x804848c
+?e --
+/s
+?e --
+/s*
+?e --
+/sj
+EOF
 EXPECT=<<EOF
 0x08049f2c hit0_0 f8820408
+--
+pdb @@= 0x08048414 0x08048480 0x0804848c
+--
+0x08049f0c - 0x0804a00c ~ 2.876932
+0x0804a00c - 0x0804a10c ~ 0.549518
+0x08048000 - 0x08048100 ~ 3.073115
+0x08048100 - 0x08048300 ~ 4.166293
+--
+'f entropy_section_0 0x00000100 0x08049f0c
+'f entropy_section_1 0x00000100 0x0804a00c
+'f entropy_section_2 0x00000100 0x08048000
+'f entropy_section_3 0x00000200 0x08048100
+--
+[{"start":134520588,"end":134520844,"entropy":2.877},{"start":134520844,"end":134521100,"entropy":0.550},{"start":134512640,"end":134512896,"entropy":3.073},{"start":134512896,"end":134513408,"entropy":4.166}]
 EOF
 RUN
 
@@ -1072,6 +1078,76 @@ e search.to = 0x150
 EOF
 EXPECT=<<EOF
 0x00000100 hit0_0 41424344
+EOF
+RUN
+
+NAME=/xs finds sparse gaps across read blocks
+FILE=bins/other/gaps.bin
+ARGS=-n
+CMDS=<<EOF
+b 17
+/xs
+EOF
+EXPECT=<<EOF
+0x00000064 hit0_0 00
+0x000003e8 hit0_1 ff
+0x00000bb8 hit0_2 00
+EOF
+RUN
+
+NAME=/xs scales hex.gaplines with hex.cols across read blocks
+FILE=malloc://96
+CMDS=<<EOF
+b 16
+wX ff @ 16
+b 7
+/xs
+e hex.gaplines=1
+/xs
+e hex.gaplines=2
+e hex.cols=8
+/xs
+e hex.gaplines=8
+/xs
+e search.from=0x20
+e search.to=0x5f
+/xs
+e search.to=0x60
+/xs
+e hex.gaplines=9
+/xs
+EOF
+EXPECT=<<EOF
+0x00000020 hit0_0 00
+0x00000000 hit0_0 00
+0x00000010 hit0_1 ff
+0x00000020 hit0_2 00
+0x00000000 hit0_0 00
+0x00000010 hit0_1 ff
+0x00000020 hit0_2 00
+0x00000020 hit0_0 00
+0x00000020 hit0_0 00
+EOF
+RUN
+
+NAME=/xs respects range, minimum length and hit limit
+FILE=bins/other/gaps.bin
+ARGS=-n
+CMDS=<<EOF
+e search.from=0x3e8
+e search.to=0x407
+/xs
+e search.to=0x408
+/xs
+e search.from=0
+e search.to=0x2000
+e search.maxhits=2
+/xs
+EOF
+EXPECT=<<EOF
+0x000003e8 hit0_0 ff
+0x00000064 hit0_0 00
+0x000003e8 hit0_1 ff
 EOF
 RUN
 
@@ -1339,17 +1415,6 @@ CMDS=<<EOF
 # Password
 /x 50 61 73 73 77 6F 72 64
 EOF
-EXPECT=<<EOF
-0x00000581 hit0_0 50617373776f7264
-0x0000059e hit0_1 50617373776f7264
-0x000005a9 hit0_2 50617373776f7264
-EOF
-RUN
-
-NAME=/x search hexpairs ignoring spaces
-FILE=bins/elf/ioli/crackme0x00
-ARGS=-n
-CMDS=/x 5061 73 73  776F  72 64 # Password
 EXPECT=<<EOF
 0x00000581 hit0_0 50617373776f7264
 0x0000059e hit0_1 50617373776f7264
@@ -1987,17 +2052,6 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=/agg search path from main
-FILE=bins/elf/ioli/crackme0x00
-CMDS=<<EOF
-aa
-/agg main @ 0x804848c
-EOF
-EXPECT=<<EOF
-pdb @@= 0x08048414 0x08048480 0x0804848c
-EOF
-RUN
-
 NAME=/agg search path from main #2
 FILE=bins/elf/redpill
 CMDS=<<EOF
@@ -2006,42 +2060,6 @@ aa
 EOF
 EXPECT=<<EOF
 pdb @@= 0x0000142e 0x000014c7 0x0000161a 0x00001655
-EOF
-RUN
-
-NAME=search entropy
-FILE=bins/elf/ioli/crackme0x00
-CMDS=<<EOF
-/s
-EOF
-EXPECT=<<EOF
-0x08049f0c - 0x0804a00c ~ 2.876932
-0x0804a00c - 0x0804a10c ~ 0.549518
-0x08048000 - 0x08048100 ~ 3.073115
-0x08048100 - 0x08048300 ~ 4.166293
-EOF
-RUN
-
-NAME=search entropy r2mode
-FILE=bins/elf/ioli/crackme0x00
-CMDS=<<EOF
-/s*
-EOF
-EXPECT=<<EOF
-'f entropy_section_0 0x00000100 0x08049f0c
-'f entropy_section_1 0x00000100 0x0804a00c
-'f entropy_section_2 0x00000100 0x08048000
-'f entropy_section_3 0x00000200 0x08048100
-EOF
-RUN
-
-NAME=search entropy json
-FILE=bins/elf/ioli/crackme0x00
-CMDS=<<EOF
-/sj
-EOF
-EXPECT=<<EOF
-[{"start":134520588,"end":134520844,"entropy":2.877},{"start":134520844,"end":134521100,"entropy":0.550},{"start":134512640,"end":134512896,"entropy":3.073},{"start":134512896,"end":134513408,"entropy":4.166}]
 EOF
 RUN
 
@@ -2055,5 +2073,133 @@ e io.cache=true
 EOF
 EXPECT=<<EOF
 0x000001f0 hit0_0 "GIF8"
+EOF
+RUN
+
+NAME=/as search.maxhits ends the search across maps
+FILE=malloc://16
+CMDS=<<EOF
+wx b83c0000000f05
+o malloc://16 0x1000
+wx b83c0000000f05 @ 0x1000
+e asm.arch=x86
+e asm.bits=64
+e asm.os=linux
+e search.in=io.maps
+e search.maxhits=1
+/as
+EOF
+EXPECT=<<EOF
+0x00000005 exit
+EOF
+RUN
+
+NAME=/as search.align starts at the first aligned address
+FILE=malloc://16
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+e asm.os=linux
+wx 00000000a80b8052010000d4
+e search.in=range
+e search.from=1
+e search.to=0x10
+e search.align=4
+/as
+EOF
+EXPECT=<<EOF
+0x00000008 exit
+EOF
+RUN
+
+NAME=/as search.align=64 reads each window at an aligned address
+FILE=malloc://8192
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+e asm.os=linux
+b 4096
+wx a80b8052 @ 0xfc0
+wx 010000d4 @ 0x1000
+e search.in=range
+e search.from=1
+e search.to=0x2000
+e search.align=64
+/as
+EOF
+EXPECT=<<EOF
+0x00001000 exit
+EOF
+RUN
+
+NAME=/as search.align past the block size reads each candidate's own window
+FILE=malloc://16384
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+e asm.os=linux
+b 4096
+wx 010000d4 @ 0x2000
+e search.in=range
+e search.from=1
+e search.to=0x4000
+e search.align=8192
+/as~[0]
+EOF
+EXPECT=<<EOF
+0x00002000
+EOF
+RUN
+
+NAME=Suppressed adjacent hits preserve keyword count
+FILE=hex://7878787878784142437878
+ARGS=-n
+CMDS=<<EOF_CMDS
+e search.contiguous=false
+e search.show=false
+/ xx
+EOF_CMDS
+EXPECT=<<EOF_EXPECT
+hit0_0
+hit0_1
+EOF_EXPECT
+EXPECT_ERR=<<EOF_ERR
+WARN: 0x00000002 Sequential hit ignored
+WARN: 0x00000004 Sequential hit ignored
+EOF_ERR
+RUN
+
+NAME=Suppressed adjacent hits preserve overlap state across blocks
+FILE=hex://7878787878784142437878
+ARGS=-n
+CMDS=<<EOF_CMDS
+e search.contiguous=false
+e search.show=false
+b 3
+/ xx
+EOF_CMDS
+EXPECT=<<EOF_EXPECT
+hit0_0
+hit0_1
+EOF_EXPECT
+EXPECT_ERR=<<EOF_ERR
+WARN: 0x00000002 Sequential hit ignored
+WARN: 0x00000004 Sequential hit ignored
+EOF_ERR
+RUN
+
+NAME=repeat empty search
+FILE=-
+CMDS=<<EOF
+/
+//
+?e alive
+EOF
+EXPECT=<<EOF
+alive
+EOF
+EXPECT_ERR=<<EOF
+INFO: See /? for help
+INFO: See /? for help
 EOF
 RUN

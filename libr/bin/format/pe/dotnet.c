@@ -16,7 +16,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 
 #include <stdio.h>
 #include <stdarg.h>
@@ -33,7 +35,17 @@ typedef struct _PE {
 	const uint8_t *data;
 	size_t data_size;
 	void *object;
+	HtUP *symbols_by_token; // token -> DotNetSymbol (owned by the symbol list)
+	HtPP *typedefs_by_name; // full name -> first typedef DotNetSymbol with it
+	HtUP *long_names; // heap entry -> its name cut at DOTNET_MAX_NAME
 } PE;
+
+// rows name heap entries by index, so any number of them can share one long name
+#define DOTNET_MAX_NAME 512
+
+static void free_long_name_kv(HtUPKv *kv) {
+	free (kv->value);
+}
 
 static char *pe_get_dotnet_string(PE *pe, const uint8_t *string_offset, ut32 string_index) {
 	// Start of string must be within boundary
@@ -42,11 +54,21 @@ static char *pe_get_dotnet_string(PE *pe, const uint8_t *string_offset, ut32 str
 		return NULL;
 	}
 	// Calculate how much until end of boundary, don't scan past that.
-	size_t remaining = (pe->data + pe->data_size) - (string_offset + string_index);
-	// Search for a NULL terminator from start of string, up to remaining.
+	const size_t remaining = (pe->data + pe->data_size) - (string_offset + string_index);
 	char *start = (char *) (string_offset + string_index);
-	char *eos = (char *)r_mem_mem ((void *)start, remaining, (void *)"\0", 1);
-	return eos? start: NULL;
+	const size_t len = r_str_nlen (start, R_MIN (remaining, DOTNET_MAX_NAME + 1));
+	if (len <= DOTNET_MAX_NAME) {
+		return len < remaining? start: NULL;
+	}
+	if (!pe->long_names) {
+		pe->long_names = ht_up_new (NULL, free_long_name_kv, NULL);
+	}
+	char *name = ht_up_find (pe->long_names, (ut64)(size_t)start, NULL);
+	if (!name) {
+		name = r_str_ndup (start, DOTNET_MAX_NAME);
+		ht_up_insert (pe->long_names, (ut64)(size_t)start, name);
+	}
+	return name;
 }
 
 static uint32_t max_rows(int count, ...) {
@@ -657,6 +679,7 @@ static void dotnet_field_free(void *f) {
 	if (f) {
 		DotNetField *field = f;
 		free (field->name);
+		free (field->type_name);
 		free (field);
 	}
 }
@@ -666,6 +689,10 @@ static void dotnet_symbol_free(void *s) {
 		DotNetSymbol *sym = s;
 		free (sym->name);
 		free (sym->namespace);
+		free (sym->classname);
+		free (sym->short_name);
+		free (sym->signature);
+		free (sym->return_type);
 		free (sym->type);
 		r_list_free (sym->methods);
 		r_list_free (sym->fields);
@@ -687,6 +714,93 @@ static DotNetTypeDefInfo *dotnet_find_typedef_for_method_index(RList *typedefs, 
 	}
 	return NULL;
 }
+
+static ut32 dotnet_typedef_or_ref_token(ut32 coded) {
+	static const ut8 tables[] = { 0x02, 0x01, 0x1b };
+	ut32 tag = coded & 3;
+	ut32 rid = coded >> 2;
+	return tag < R_ARRAY_SIZE (tables) && rid? ((ut32)tables[tag] << 24) | rid: 0;
+}
+
+static char *dotnet_symbol_fullname(const DotNetSymbol *sym);
+
+// append to the list and index by token and typedef name, the first symbol wins like a list walk would
+static void dotnet_symbol_add(PE *pe, RList *symbols, DotNetSymbol *sym) {
+	r_list_append (symbols, sym);
+	if (pe->symbols_by_token) {
+		ht_up_insert (pe->symbols_by_token, sym->token, sym);
+	}
+	if (pe->typedefs_by_name && sym->type && !strcmp (sym->type, "typedef")) {
+		char *name = dotnet_symbol_fullname (sym);
+		if (name) {
+			ht_pp_insert (pe->typedefs_by_name, name, sym);
+			free (name);
+		}
+	}
+}
+
+// Every CLASS/VALUETYPE element of every signature resolves a token, so this
+// must not walk the symbol list: rows, elements and symbols are all file-chosen.
+static DotNetSymbol *dotnet_symbol_by_token(PE *pe, ut32 token) {
+	if (!pe->symbols_by_token) {
+		return NULL;
+	}
+	return ht_up_find (pe->symbols_by_token, token, NULL);
+}
+
+static char *dotnet_symbol_fullname(const DotNetSymbol *sym) {
+	if (!sym || !sym->name) {
+		return NULL;
+	}
+	return R_STR_ISNOTEMPTY (sym->namespace)
+		? r_str_newf ("%s.%s", sym->namespace, sym->name)
+		: strdup (sym->name);
+}
+
+static void dotnet_parse_tilde_typeref(PE *pe, PTILDE_HEADER tilde_header,
+		ut64 metadata_root, ROWS rows, INDEX_SIZES index_sizes,
+		PSTREAMS streams, RList *symbols) {
+	if (!streams->tilde || !streams->string) {
+		return;
+	}
+	ut32 num_rows = 0;
+	const ut8 *table = dotnet_tilde_table_offset (pe, tilde_header, &rows,
+		&index_sizes, BIT_TYPEREF, &num_rows);
+	const ut8 *strings = dotnet_stream_data (pe, metadata_root, streams->string);
+	if (!table || !strings) {
+		return;
+	}
+	ut32 scope_rows = max_rows (4, rows.module, rows.moduleref, rows.assemblyref, rows.typeref);
+	ut8 scope_size = scope_rows > (0xffff >> 2)? 4: 2;
+	ut32 row_size = scope_size + index_sizes.string * 2;
+	ut32 i;
+	for (i = 0; i < num_rows; i++, table += row_size) {
+		if (!fits_in_pe (pe, table, row_size)) {
+			break;
+		}
+		ut32 name_index = index_sizes.string == 4
+			? r_read_le32 (table + scope_size)
+			: r_read_le16 (table + scope_size);
+		ut32 namespace_index = index_sizes.string == 4
+			? r_read_le32 (table + scope_size + index_sizes.string)
+			: r_read_le16 (table + scope_size + index_sizes.string);
+		char *name = pe_get_dotnet_string (pe, strings, name_index);
+		if (!R_STR_ISNOTEMPTY (name)) {
+			continue;
+		}
+		DotNetSymbol *sym = R_NEW0 (DotNetSymbol);
+		sym->name = strdup (name);
+		sym->short_name = strdup (name);
+		char *namespace = pe_get_dotnet_string (pe, strings, namespace_index);
+		sym->namespace = strdup (r_str_get (namespace));
+		sym->type = strdup ("typeref");
+		sym->token = 0x01000000 | (i + 1);
+		dotnet_symbol_add (pe, symbols, sym);
+	}
+}
+
+static char *dotnet_parse_field_sig(PE *pe, PSTREAM_HEADER blob_hdr,
+	ut64 metadata_root, ut32 blob_index);
 
 // Parse Field table to collect field information for types
 static void dotnet_parse_tilde_field(
@@ -727,7 +841,6 @@ static void dotnet_parse_tilde_field(
 	if (!string_offset) {
 		return;
 	}
-
 	// Iterate through tables, looking for Field
 	for (bit_check = 0; bit_check < 64; bit_check++) {
 		if (! ((dotnet_tilde_valid (tilde_header) >> bit_check) & 0x01)) {
@@ -759,47 +872,51 @@ static void dotnet_parse_tilde_field(
 				}
 
 				if (R_STR_ISNOTEMPTY (name)) {
-					// Find which typedef this field belongs to
+					ut32 signature_index = index_sizes.blob == 4
+						? r_read_le32 (row_ptr + 2 + index_sizes.string)
+						: r_read_le16 (row_ptr + 2 + index_sizes.string);
+					char *field_type = dotnet_parse_field_sig (pe, streams->blob,
+						metadata_root, signature_index);
+					DotNetTypeDefInfo *owner = NULL;
 					RListIter *iter;
 					DotNetTypeDefInfo *td;
 					r_list_foreach (typedef_info, iter, td) {
 						if (field_idx >= td->field_list_start && field_idx < td->field_list_end) {
-							// Find the corresponding DotNetSymbol
-							char *full_name;
-							if (R_STR_ISNOTEMPTY (td->namespace)) {
-								full_name = r_str_newf ("%s.%s", td->namespace, td->class_name);
-							} else {
-								full_name = strdup (td->class_name);
-							}
-							RListIter *sym_iter;
-							DotNetSymbol *sym;
-							r_list_foreach (symbols, sym_iter, sym) {
-								if (sym->type && !strcmp (sym->type, "typedef")) {
-									char *sym_full_name;
-									const char *ns = sym->namespace;
-									if (R_STR_ISNOTEMPTY (ns)) {
-										sym_full_name = r_str_newf ("%s.%s", ns, sym->name);
-									} else {
-										sym_full_name = strdup (sym->name);
-									}
-									if (!strcmp (sym_full_name, full_name)) {
-										DotNetField *field = R_NEW0 (DotNetField);
-										field->name = strdup (name);
-										field->flags = flags;
-										if (!sym->fields) {
-											sym->fields = r_list_newf (dotnet_field_free);
-										}
-										r_list_append (sym->fields, field);
-										free (sym_full_name);
-										break;
-									}
-									free (sym_full_name);
-								}
-							}
-							free (full_name);
+							owner = td;
 							break;
 						}
 					}
+					char *classname = owner? (R_STR_ISNOTEMPTY (owner->namespace)
+						? r_str_newf ("%s.%s", owner->namespace, owner->class_name)
+						: strdup (owner->class_name)): NULL;
+					DotNetSymbol *sym = classname? ht_pp_find (pe->typedefs_by_name, classname, NULL): NULL;
+					if (sym) {
+						DotNetField *field = R_NEW0 (DotNetField);
+						field->name = strdup (name);
+						field->type_name = strdup (r_str_get_fail (field_type, "unknown"));
+						field->flags = flags;
+						field->token = 0x04000000 | field_idx;
+						if (!sym->fields) {
+							sym->fields = r_list_newf (dotnet_field_free);
+						}
+						r_list_append (sym->fields, field);
+					}
+					DotNetSymbol *field_symbol = R_NEW0 (DotNetSymbol);
+					field_symbol->short_name = strdup (name);
+					field_symbol->return_type = strdup (r_str_get_fail (field_type, "unknown"));
+					field_symbol->flags = flags;
+					field_symbol->token = 0x04000000 | field_idx;
+					field_symbol->type = strdup ("field");
+					if (classname) {
+						field_symbol->classname = classname;
+						field_symbol->name = r_str_newf ("%s.%s", classname, name);
+					} else {
+						field_symbol->name = strdup (name);
+					}
+					field_symbol->signature = r_str_newf ("%s:%s", field_symbol->name,
+						r_str_get_fail (field_type, "unknown"));
+					dotnet_symbol_add (pe, symbols, field_symbol);
+					free (field_type);
 				}
 
 				row_ptr += row_size;
@@ -815,7 +932,7 @@ static void dotnet_parse_tilde_field(
 			case BIT_TYPEREF:
 				{
 					// ResolutionScope is a coded index (module | moduleref | assemblyref)
-					uint32_t resolution_scope_row_count = max_rows (3, rows.module, rows.moduleref, rows.assemblyref);
+					uint32_t resolution_scope_row_count = max_rows (4, rows.module, rows.moduleref, rows.assemblyref, rows.typeref);
 					uint8_t resolution_scope_size = (resolution_scope_row_count > (0xFFFF >> 0x02))? 4: 2;
 					table_offset += (resolution_scope_size + (index_sizes.string * 2)) * num_rows;
 				}
@@ -924,13 +1041,19 @@ static void dotnet_parse_tilde_typedef(
 				if (R_STR_ISNOTEMPTY (name)) {
 					DotNetSymbol *sym = R_NEW0 (DotNetSymbol);
 					sym->name = strdup (name);
+					sym->short_name = strdup (name);
 					sym->namespace = strdup (r_str_get (namespace));
 					sym->type = strdup ("typedef");
 					sym->flags = flags;
+					sym->token = 0x02000000 | (i + 1);
+					const ut8 *extends_ptr = row_ptr + 4 + index_sizes.string * 2;
+					ut32 extends = extends_index_size == 4
+						? r_read_le32 (extends_ptr): r_read_le16 (extends_ptr);
+					sym->extends_token = dotnet_typedef_or_ref_token (extends);
 					sym->vaddr = 0; // TypeDefs don't have direct RVAs
 					sym->size = 0;
 					sym->fields = r_list_newf (dotnet_field_free);
-					r_list_append (symbols, sym);
+					dotnet_symbol_add (pe, symbols, sym);
 				}
 
 				row_ptr += row_size;
@@ -947,7 +1070,7 @@ static void dotnet_parse_tilde_typedef(
 				{
 					// TypeRef: ResolutionScope (coded index) + Name (string) + Namespace (string)
 					// ResolutionScope is a ResolutionScope coded index (module | moduleref | assemblyref)
-					uint32_t resolution_scope_row_count = max_rows (3, rows.module, rows.moduleref, rows.assemblyref);
+					uint32_t resolution_scope_row_count = max_rows (4, rows.module, rows.moduleref, rows.assemblyref, rows.typeref);
 					uint8_t resolution_scope_size = (resolution_scope_row_count > (0xFFFF >> 0x02))? 4: 2;
 					table_offset += (resolution_scope_size + (index_sizes.string * 2)) * num_rows;
 				}
@@ -967,10 +1090,10 @@ static void dotnet_parse_tilde_typedef(
 }
 
 // ECMA-335 II.23.2 compressed-uint. Returns the value and advances *p past it.
-// Returns 0 on malformed input (and leaves *p untouched).
+// Returns UT32_MAX on malformed input (and leaves *p untouched).
 static ut32 dotnet_read_compressed_uint(const ut8 **p, const ut8 *end) {
 	if (*p >= end) {
-		return 0;
+		return UT32_MAX;
 	}
 	ut8 b0 = **p;
 	if ((b0 & 0x80) == 0) {
@@ -978,96 +1101,354 @@ static ut32 dotnet_read_compressed_uint(const ut8 **p, const ut8 *end) {
 		return b0 & 0x7f;
 	}
 	if ((b0 & 0xc0) == 0x80) {
-		if (*p + 1 >= end) {
-			return 0;
+		if (end - *p < 2) {
+			return UT32_MAX;
 		}
 		ut32 v = ((ut32)(b0 & 0x3f) << 8) | (*p)[1];
 		*p += 2;
 		return v;
 	}
 	if ((b0 & 0xe0) == 0xc0) {
-		if (*p + 3 >= end) {
-			return 0;
+		if (end - *p < 4) {
+			return UT32_MAX;
 		}
 		ut32 v = ((ut32)(b0 & 0x1f) << 24) | ((ut32)(*p)[1] << 16)
 				| ((ut32)(*p)[2] << 8) | (*p)[3];
 		*p += 4;
 		return v;
 	}
-	return 0;
+	return UT32_MAX;
 }
 
-static bool dotnet_read_ret_count(const ut8 **p, const ut8 *end, ut16 *ret_count) {
-	if (ret_count) {
-		*ret_count = 1;
+static const ut8 *dotnet_sig_blob(PE *pe, PSTREAM_HEADER blob_hdr, ut64 metadata_root, ut32 blob_index, const ut8 **end) {
+	if (!blob_hdr || !blob_index) {
+		return NULL;
 	}
-	while (*p < end && (**p == ELEMENT_TYPE_CMOD_REQD || **p == ELEMENT_TYPE_CMOD_OPT)) {
-		(*p)++;
-		if (!dotnet_read_compressed_uint (p, end)) {
+	const ut8 *heap = dotnet_stream_data (pe, metadata_root, blob_hdr);
+	ut32 heap_size = dotnet_stream_size (blob_hdr);
+	if (!heap || blob_index >= heap_size || heap_size > (ut64)(pe->data + pe->data_size - heap)) {
+		return NULL;
+	}
+	const ut8 *p = heap + blob_index;
+	const ut8 *heap_end = heap + heap_size;
+	ut32 size = dotnet_read_compressed_uint (&p, heap_end);
+	if (!size || size == UT32_MAX || size > (ut64)(heap_end - p)) {
+		return NULL;
+	}
+	*end = p + size;
+	return p;
+}
+
+typedef struct {
+	bool has_this;
+	char *return_type;
+	RList *parameters;
+} DotNetMethodSig;
+
+static void dotnet_method_sig_fini(DotNetMethodSig *sig) {
+	if (sig) {
+		free (sig->return_type);
+		r_list_free (sig->parameters);
+	}
+}
+
+static char *dotnet_type_alias(ut8 element) {
+	switch (element) {
+	case ELEMENT_TYPE_VOID: return strdup ("void");
+	case ELEMENT_TYPE_BOOLEAN: return strdup ("bool");
+	case ELEMENT_TYPE_CHAR: return strdup ("char");
+	case ELEMENT_TYPE_I1: return strdup ("sbyte");
+	case ELEMENT_TYPE_U1: return strdup ("byte");
+	case ELEMENT_TYPE_I2: return strdup ("short");
+	case ELEMENT_TYPE_U2: return strdup ("ushort");
+	case ELEMENT_TYPE_I4: return strdup ("int");
+	case ELEMENT_TYPE_U4: return strdup ("uint");
+	case ELEMENT_TYPE_I8: return strdup ("long");
+	case ELEMENT_TYPE_U8: return strdup ("ulong");
+	case ELEMENT_TYPE_R4: return strdup ("float");
+	case ELEMENT_TYPE_R8: return strdup ("double");
+	case ELEMENT_TYPE_STRING: return strdup ("string");
+	case ELEMENT_TYPE_TYPEDBYREF: return strdup ("TypedReference");
+	case ELEMENT_TYPE_I: return strdup ("nint");
+	case ELEMENT_TYPE_U: return strdup ("nuint");
+	case ELEMENT_TYPE_OBJECT: return strdup ("object");
+	default: return NULL;
+	}
+}
+
+// rendered signatures copy type names per token and rows share blobs, so their text must stay short
+#define DOTNET_MAX_SIGNATURE 4096
+// the CLR rejects arrays with more dimensions
+#define DOTNET_MAX_ARRAY_RANK 32
+
+static char *dotnet_parse_sig_type(PE *pe, const ut8 **p, const ut8 *end, int depth);
+
+static char *dotnet_signature_limit(char *text) {
+	if (text && strlen (text) > DOTNET_MAX_SIGNATURE) {
+		R_FREE (text);
+	}
+	return text;
+}
+
+static char *dotnet_parse_generic_args(PE *pe, const ut8 **p, const ut8 *end, int depth, const char *base) {
+	ut32 count = dotnet_read_compressed_uint (p, end);
+	if (count > 1024) {
+		return NULL;
+	}
+	RStrBuf *sb = r_strbuf_new (base);
+	r_strbuf_append (sb, "<");
+	ut32 i;
+	for (i = 0; i < count; i++) {
+		char *type = r_strbuf_length (sb) <= DOTNET_MAX_SIGNATURE
+			? dotnet_parse_sig_type (pe, p, end, depth): NULL;
+		if (!type) {
+			r_strbuf_free (sb);
+			return NULL;
+		}
+		r_strbuf_appendf (sb, "%s%s", i? ",": "", type);
+		free (type);
+	}
+	r_strbuf_append (sb, ">");
+	return dotnet_signature_limit (r_strbuf_drain (sb));
+}
+
+static char *dotnet_parse_sig_type(PE *pe, const ut8 **p, const ut8 *end, int depth) {
+	if (*p >= end || depth > 32) {
+		return NULL;
+	}
+	ut8 element = *(*p)++;
+	char *alias = dotnet_type_alias (element);
+	if (alias) {
+		return alias;
+	}
+	switch (element) {
+	case ELEMENT_TYPE_CMOD_REQD:
+	case ELEMENT_TYPE_CMOD_OPT:
+		return dotnet_read_compressed_uint (p, end) == UT32_MAX
+			? NULL: dotnet_parse_sig_type (pe, p, end, depth + 1);
+	case ELEMENT_TYPE_PINNED:
+	case ELEMENT_TYPE_SENTINEL:
+		return dotnet_parse_sig_type (pe, p, end, depth + 1);
+	case ELEMENT_TYPE_CLASS:
+	case ELEMENT_TYPE_VALUETYPE:
+		{
+			ut32 coded = dotnet_read_compressed_uint (p, end);
+			if (coded == UT32_MAX) {
+				return NULL;
+			}
+			DotNetSymbol *sym = dotnet_symbol_by_token (pe, dotnet_typedef_or_ref_token (coded));
+			return dotnet_signature_limit (sym? dotnet_symbol_fullname (sym)
+				: r_str_newf ("type_token.0x%08x", dotnet_typedef_or_ref_token (coded)));
+		}
+	case ELEMENT_TYPE_PTR:
+	case ELEMENT_TYPE_BYREF:
+	case ELEMENT_TYPE_SZARRAY:
+		{
+			char *inner = dotnet_parse_sig_type (pe, p, end, depth + 1);
+			if (!inner) {
+				return NULL;
+			}
+			const char *suffix = element == ELEMENT_TYPE_PTR? "*"
+				: element == ELEMENT_TYPE_BYREF? "&": "[]";
+			char *out = r_str_newf ("%s%s", inner, suffix);
+			free (inner);
+			return dotnet_signature_limit (out);
+		}
+	case ELEMENT_TYPE_VAR:
+	case ELEMENT_TYPE_MVAR:
+		{
+			ut32 index = dotnet_read_compressed_uint (p, end);
+			return index == UT32_MAX? NULL: r_str_newf (element == ELEMENT_TYPE_VAR? "T%u": "M%u", index);
+		}
+	case ELEMENT_TYPE_ARRAY:
+		{
+			char *inner = dotnet_parse_sig_type (pe, p, end, depth + 1);
+			if (!inner) {
+				return NULL;
+			}
+			ut32 rank = dotnet_read_compressed_uint (p, end);
+			if (!rank || rank > DOTNET_MAX_ARRAY_RANK) {
+				free (inner);
+				return NULL;
+			}
+			ut32 shape, i;
+			for (shape = 0; shape < 2; shape++) {
+				ut32 count = dotnet_read_compressed_uint (p, end);
+				if (count > rank) {
+					free (inner);
+					return NULL;
+				}
+				for (i = 0; i < count; i++) {
+					if (dotnet_read_compressed_uint (p, end) == UT32_MAX) {
+						free (inner);
+						return NULL;
+					}
+				}
+			}
+			char commas[DOTNET_MAX_ARRAY_RANK];
+			r_str_pad (commas, sizeof (commas), ',', rank - 1);
+			char *out = r_str_newf ("%s[%s]", inner, commas);
+			free (inner);
+			return dotnet_signature_limit (out);
+		}
+	case ELEMENT_TYPE_GENERICINST:
+		{
+			char *base = dotnet_parse_sig_type (pe, p, end, depth + 1);
+			if (!base) {
+				return NULL;
+			}
+			char *out = dotnet_parse_generic_args (pe, p, end, depth + 1, base);
+			free (base);
+			return out;
+		}
+	case ELEMENT_TYPE_FNPTR:
+		return strdup ("delegate");
+	default:
+		return r_str_newf ("element_type.0x%02x", element);
+	}
+}
+
+static bool dotnet_parse_method_sig(PE *pe, PSTREAM_HEADER blob_hdr,
+		ut64 metadata_root, ut32 blob_index, DotNetMethodSig *sig) {
+	memset (sig, 0, sizeof (*sig));
+	sig->parameters = r_list_newf (free);
+	const ut8 *end;
+	const ut8 *p = dotnet_sig_blob (pe, blob_hdr, metadata_root, blob_index, &end);
+	if (!sig->parameters || !p) {
+		return false;
+	}
+	ut8 header = *p++;
+	ut8 calling_convention = header & 0x0f;
+	if (calling_convention == 0x06 || calling_convention == 0x07
+			|| calling_convention == 0x08 || calling_convention == 0x0a) {
+		return false;
+	}
+	sig->has_this = (header & 0x20) != 0;
+	if ((header & 0x10) && dotnet_read_compressed_uint (&p, end) == UT32_MAX) {
+		return false;
+	}
+	ut32 count = dotnet_read_compressed_uint (&p, end);
+	if (count > 0xffff) {
+		return false;
+	}
+	sig->return_type = dotnet_parse_sig_type (pe, &p, end, 0);
+	if (!sig->return_type) {
+		return false;
+	}
+	size_t text = strlen (sig->return_type);
+	ut32 i;
+	for (i = 0; i < count; i++) {
+		if (p < end && *p == ELEMENT_TYPE_SENTINEL) {
+			p++;
+		}
+		char *type = dotnet_parse_sig_type (pe, &p, end, 0);
+		if (!type) {
+			return false;
+		}
+		r_list_append (sig->parameters, type);
+		text += strlen (type) + 1;
+		if (text > DOTNET_MAX_SIGNATURE) {
 			return false;
 		}
 	}
-	if (*p >= end) {
-		return false;
-	}
-	if (ret_count && **p == ELEMENT_TYPE_VOID) {
-		*ret_count = 0;
-	}
-	(*p)++;
 	return true;
 }
 
-// Decode the MethodDefSig blob at blob_index and return the total argument
-// slot count (paramCount + 1 if HASTHIS). 0 means "unknown / no info".
-// ECMA-335 II.23.2.1: header byte, optional GenParamCount, ParamCount, ret, params.
-static ut32 dotnet_method_param_count(PE *pe, PSTREAM_HEADER blob_hdr, ut64 metadata_root, ut32 blob_index, bool *has_this, ut16 *ret_count) {
-	if (has_this) {
-		*has_this = false;
+static char *dotnet_parse_field_sig(PE *pe, PSTREAM_HEADER blob_hdr,
+		ut64 metadata_root, ut32 blob_index) {
+	const ut8 *end;
+	const ut8 *p = dotnet_sig_blob (pe, blob_hdr, metadata_root, blob_index, &end);
+	if (!p || *p++ != 0x06) {
+		return NULL;
 	}
-	if (ret_count) {
-		*ret_count = 1;
+	return dotnet_parse_sig_type (pe, &p, end, 0);
+}
+
+static void dotnet_parse_tilde_typespec(PE *pe, PTILDE_HEADER tilde_header,
+		ut64 metadata_root, ROWS rows, INDEX_SIZES index_sizes,
+		PSTREAMS streams, RList *symbols) {
+	if (!streams->tilde || !streams->blob) {
+		return;
 	}
-	if (!blob_hdr || blob_index == 0) {
-		return 0;
-	}
-	const ut8 *blob_heap = dotnet_stream_data (pe, metadata_root, blob_hdr);
-	if (!blob_heap) {
-		return 0;
-	}
-	const ut8 *end = pe->data + pe->data_size;
-	if (blob_index >= (ut32)(end - blob_heap)) {
-		return 0;
-	}
-	const ut8 *p = blob_heap + blob_index;
-	ut32 sig_size = dotnet_read_compressed_uint (&p, end);
-	if (!sig_size || (ut64)(end - p) < sig_size) {
-		return 0;
-	}
-	const ut8 *sig_end = p + sig_size;
-	if (p >= sig_end) {
-		return 0;
-	}
-	ut8 hdr = *p++;
-	ut32 implicit_this = (hdr & 0x20)? 1: 0; // HASTHIS
-	if (has_this) {
-		*has_this = implicit_this != 0;
-	}
-	if (hdr & 0x10) { // GENERIC: skip GenParamCount
-		const ut8 *gen_param = p;
-		dotnet_read_compressed_uint (&p, sig_end);
-		if (p == gen_param) {
-			return 0;
+	ut32 num_rows = 0;
+	const ut8 *table = dotnet_tilde_table_offset (pe, tilde_header, &rows,
+		&index_sizes, BIT_TYPESPEC, &num_rows);
+	ut32 i;
+	for (i = 0; table && i < num_rows; i++, table += index_sizes.blob) {
+		if (!fits_in_pe (pe, table, index_sizes.blob)) {
+			break;
 		}
+		ut32 blob_index = index_sizes.blob == 4? r_read_le32 (table): r_read_le16 (table);
+		const ut8 *end;
+		const ut8 *p = dotnet_sig_blob (pe, streams->blob, metadata_root, blob_index, &end);
+		char *name = p? dotnet_parse_sig_type (pe, &p, end, 0): NULL;
+		if (!name) {
+			continue;
+		}
+		DotNetSymbol *sym = R_NEW0 (DotNetSymbol);
+		if (!sym) {
+			free (name);
+			break;
+		}
+		sym->name = name;
+		sym->short_name = strdup (name);
+		sym->type = strdup ("typespec");
+		sym->token = 0x1b000000 | (i + 1);
+		dotnet_symbol_add (pe, symbols, sym);
 	}
-	const ut8 *param = p;
-	ut32 param_count = dotnet_read_compressed_uint (&p, sig_end);
-	if (p == param) {
-		return 0;
+}
+
+static char *dotnet_param_name(PE *pe, const ut8 *table, ut32 rows,
+		ut32 row_size, ut8 string_size, const ut8 *strings,
+		ut32 first, ut32 last, ut32 sequence) {
+	if (!table || !first || first > rows || last <= first) {
+		return NULL;
 	}
-	if (!dotnet_read_ret_count (&p, sig_end, ret_count)) {
-		return 0;
+	last = R_MIN (last, rows + 1);
+	ut32 rid;
+	for (rid = first; rid < last; rid++) {
+		const ut8 *row = table + (ut64)(rid - 1) * row_size;
+		if (!fits_in_pe (pe, row, row_size) || r_read_le16 (row + 2) != sequence) {
+			continue;
+		}
+		ut32 name_index = string_size == 4? r_read_le32 (row + 4): r_read_le16 (row + 4);
+		char *name = pe_get_dotnet_string (pe, strings, name_index);
+		return R_STR_ISNOTEMPTY (name)? strdup (name): NULL;
 	}
-	return implicit_this + param_count;
+	return NULL;
+}
+
+static char *dotnet_build_method_signature(const char *fullname,
+		const DotNetMethodSig *sig, PE *pe, const ut8 *param_table,
+		ut32 param_rows, ut32 param_row_size, ut8 string_size,
+		const ut8 *strings, ut32 param_first, ut32 param_last) {
+	if (!fullname || !sig || !sig->return_type) {
+		return NULL;
+	}
+	RStrBuf *sb = r_strbuf_new (fullname);
+	r_strbuf_append (sb, "(");
+	if (sig->has_this) {
+		r_strbuf_append (sb, "this;");
+	}
+	RListIter *iter;
+	char *type;
+	ut32 i = 0;
+	r_list_foreach (sig->parameters, iter, type) {
+		if (r_strbuf_length (sb) > DOTNET_MAX_SIGNATURE) {
+			r_strbuf_free (sb);
+			return NULL;
+		}
+		char *name = dotnet_param_name (pe, param_table, param_rows,
+			param_row_size, string_size, strings, param_first, param_last, i + 1);
+		r_strbuf_appendf (sb, "%s%s", i? ",": "", type);
+		if (name) {
+			r_strbuf_appendf (sb, ":%s", name);
+		}
+		free (name);
+		i++;
+	}
+	r_strbuf_appendf (sb, "):%s", sig->return_type);
+	return dotnet_signature_limit (r_strbuf_drain (sb));
 }
 
 static void dotnet_parse_tilde_methoddef(
@@ -1109,6 +1490,10 @@ static void dotnet_parse_tilde_methoddef(
 	if (!string_offset) {
 		return;
 	}
+	ut32 param_rows = 0;
+	const ut8 *param_table = dotnet_tilde_table_offset (pe, tilde_header, &rows,
+		&index_sizes, BIT_PARAM, &param_rows);
+	ut32 param_row_size = 4 + index_sizes.string;
 
 	matched_bits = 0;
 
@@ -1126,8 +1511,7 @@ static void dotnet_parse_tilde_methoddef(
 		if (bit_check == BIT_METHODDEF) {
 			// Parse MethodDef table
 			// Structure: RVA (4) ImplFlags (2) Flags (2) Name (string) Signature (blob) ParamList (param)
-			row_count = max_rows (3, rows.methoddef, rows.memberref, rows.typedef_);
-			uint8_t param_index_size = (row_count > (0xFFFF >> 0x01))? 4: 2;
+			uint8_t param_index_size = rows.param > 0xffff? 4: 2;
 
 			row_ptr = table_offset;
 			for (i = 0; i < num_rows; i++) {
@@ -1137,6 +1521,7 @@ static void dotnet_parse_tilde_methoddef(
 				}
 				rva = r_read_le32 (row_ptr);
 				ut16 impl_flags = r_read_le16 (row_ptr + 4);
+				ut16 method_flags = r_read_le16 (row_ptr + 6);
 
 				// Get method name from string stream
 				// Offset: RVA (4) + ImplFlags (2) + Flags (2) = 8
@@ -1150,28 +1535,49 @@ static void dotnet_parse_tilde_methoddef(
 				ut32 sig_idx = (index_sizes.blob == 4)
 					? r_read_le32 (row_ptr + sig_blob_off)
 					: r_read_le16 (row_ptr + sig_blob_off);
+				ut32 param_list_off = sig_blob_off + index_sizes.blob;
+				ut32 param_first = param_index_size == 4
+					? r_read_le32 (row_ptr + param_list_off)
+					: r_read_le16 (row_ptr + param_list_off);
+				ut32 param_last = param_rows + 1;
+				if (i + 1 < num_rows && fits_in_pe (pe, row_ptr + row_size, row_size)) {
+					const ut8 *next = row_ptr + row_size + param_list_off;
+					param_last = param_index_size == 4? r_read_le32 (next): r_read_le16 (next);
+				}
 				if (R_STR_ISNOTEMPTY (name)) {
 					DotNetSymbol *sym = R_NEW0 (DotNetSymbol);
 					// Methods are 1-based, the method index is relative to MethodDef table start
 					// So method 1 is the first row (i = 0), method 2 is the second row (i = 1), etc.
 					uint32_t method_idx = i + 1;
-					bool has_this = false;
-					ut16 ret_count = 1;
-					ut32 args = dotnet_method_param_count (pe, streams->blob, metadata_root, sig_idx, &has_this, &ret_count);
+					DotNetMethodSig method_sig = { 0 };
+					bool have_sig = dotnet_parse_method_sig (pe, streams->blob,
+						metadata_root, sig_idx, &method_sig);
+					bool has_this = have_sig && method_sig.has_this;
+					ut32 args = have_sig? r_list_length (method_sig.parameters) + (has_this? 1: 0): 0;
 					sym->param_count = (args > 0xffff)? 0xffff: (ut16)args;
-					sym->ret_count = ret_count;
+					sym->ret_count = have_sig && method_sig.return_type
+						&& !strcmp (method_sig.return_type, "void")? 0: 1;
 					sym->is_instance = has_this;
+					sym->flags = method_flags;
+					sym->short_name = strdup (name);
 					DotNetTypeDefInfo *parent_typedef = dotnet_find_typedef_for_method_index (typedef_info, method_idx);
 					if (parent_typedef) {
 						// Create fully qualified name: namespace.classname.methodname
 						const char *ns = parent_typedef->namespace;
 						if (R_STR_ISNOTEMPTY (ns)) {
-							sym->name = r_str_newf ("%s.%s.%s", ns, parent_typedef->class_name, name);
+							sym->classname = r_str_newf ("%s.%s", ns, parent_typedef->class_name);
 						} else {
-							sym->name = r_str_newf ("%s.%s", parent_typedef->class_name, name);
+							sym->classname = strdup (parent_typedef->class_name);
 						}
+						sym->name = r_str_newf ("%s.%s", sym->classname, name);
 					} else {
 						sym->name = strdup (name);
+					}
+					if (have_sig) {
+						sym->return_type = strdup (method_sig.return_type);
+						sym->signature = dotnet_build_method_signature (sym->name,
+							&method_sig, pe, param_table, param_rows, param_row_size,
+							index_sizes.string, string_offset, param_first, param_last);
 					}
 					sym->vaddr = rva; // RVA from the method table
 					sym->size = 0;
@@ -1180,7 +1586,8 @@ static void dotnet_parse_tilde_methoddef(
 					// Set is_native based on ImplFlags
 					// IL = 0x0000, Native = 0x0001, OPTIL = 0x0002, Runtime = 0x0003
 					sym->is_native = (impl_flags & 0x0003) == 0x0001;
-					r_list_append (symbols, sym);
+					dotnet_symbol_add (pe, symbols, sym);
+					dotnet_method_sig_fini (&method_sig);
 				}
 
 				row_ptr += row_size;
@@ -1192,7 +1599,8 @@ static void dotnet_parse_tilde_methoddef(
 		} else if (bit_check == BIT_MEMBERREF) {
 			// Parse MemberRef table
 			// Structure: Class (coded_idx) Name (string) Signature (blob)
-			row_count = max_rows (4, rows.methoddef, rows.memberref, rows.typeref, rows.typespec);
+			row_count = max_rows (5, rows.typedef_, rows.typeref, rows.moduleref,
+				rows.methoddef, rows.typespec);
 			uint8_t class_index_size = (row_count > (0xFFFF >> 0x03))? 4: 2;
 
 			row_ptr = table_offset;
@@ -1203,6 +1611,23 @@ static void dotnet_parse_tilde_methoddef(
 					break;
 				}
 
+				ut32 parent_coded = class_index_size == 4
+					? r_read_le32 (row_ptr): r_read_le16 (row_ptr);
+				ut32 parent_rid = parent_coded >> 3;
+				ut32 parent_tag = parent_coded & 7;
+				ut32 parent_token = 0;
+				switch (parent_tag) {
+				case 0: parent_token = 0x02000000 | parent_rid; break;
+				case 1: parent_token = 0x01000000 | parent_rid; break;
+				case 3: parent_token = 0x06000000 | parent_rid; break;
+				case 4: parent_token = 0x1b000000 | parent_rid; break;
+				default: break;
+				}
+				ut32 signature_offset = class_index_size + index_sizes.string;
+				ut32 signature_index = index_sizes.blob == 4
+					? r_read_le32 (row_ptr + signature_offset)
+					: r_read_le16 (row_ptr + signature_offset);
+
 				// Name
 				if (index_sizes.string == 4) {
 					name = pe_get_dotnet_string (pe, string_offset, r_read_le32 (row_ptr + class_index_size));
@@ -1212,12 +1637,35 @@ static void dotnet_parse_tilde_methoddef(
 
 				if (R_STR_ISNOTEMPTY (name)) {
 					DotNetSymbol *sym = R_NEW0 (DotNetSymbol);
-					sym->name = strdup (name);
+					sym->short_name = strdup (name);
+					DotNetSymbol *parent = dotnet_symbol_by_token (pe, parent_token);
+					sym->classname = dotnet_symbol_fullname (parent);
+					sym->name = sym->classname
+						? r_str_newf ("%s.%s", sym->classname, name): strdup (name);
 					sym->vaddr = 0; // MemberRef don't have RVA
 					sym->size = 0;
 					sym->type = strdup ("memberref");
 					sym->token = 0x0A000000 | (i + 1);
-					r_list_append (symbols, sym);
+					DotNetMethodSig method_sig = { 0 };
+					if (dotnet_parse_method_sig (pe, streams->blob, metadata_root,
+							signature_index, &method_sig)) {
+						sym->is_instance = method_sig.has_this;
+						ut32 args = r_list_length (method_sig.parameters) + (method_sig.has_this? 1: 0);
+						sym->param_count = args > 0xffff? 0xffff: (ut16)args;
+						sym->return_type = strdup (method_sig.return_type);
+						sym->ret_count = strcmp (method_sig.return_type, "void")? 1: 0;
+						sym->signature = dotnet_build_method_signature (sym->name,
+							&method_sig, pe, NULL, 0, 0, index_sizes.string,
+							string_offset, 0, 0);
+					} else {
+						sym->return_type = dotnet_parse_field_sig (pe, streams->blob,
+							metadata_root, signature_index);
+						if (sym->return_type) {
+							sym->signature = dotnet_signature_limit (r_str_newf ("%s:%s", sym->name, sym->return_type));
+						}
+					}
+					dotnet_method_sig_fini (&method_sig);
+					dotnet_symbol_add (pe, symbols, sym);
 				}
 
 				row_ptr += row_size;
@@ -1227,57 +1675,10 @@ static void dotnet_parse_tilde_methoddef(
 			matched_bits++;
 			continue;
 		} else if (bit_check == BIT_TYPEDEF) {
-			// Parse TypeDef table
-			// TypeDef structure: Flags (4) Name (string) Namespace (string) Extends (coded_idx) FieldList (field) MethodList (methoddef)
 			row_count = max_rows (3, rows.typedef_, rows.typeref, rows.typespec);
 			uint8_t extends_index_size = (row_count > (0xFFFF >> 0x02))? 4: 2;
-
-			row_ptr = table_offset;
-			for (i = 0; i < num_rows; i++) {
-				uint32_t row_size = 4 + (index_sizes.string * 2) + extends_index_size +
-					index_sizes.field + index_sizes.methoddef;
-
-				if (!fits_in_pe (pe, row_ptr, row_size)) {
-					break;
-				}
-
-				uint32_t flags = r_read_le32 (row_ptr);
-
-				// Get type name from string stream
-				// Offset: Flags (4)
-				char *type_name, *namespace;
-				if (index_sizes.string == 4) {
-					type_name = pe_get_dotnet_string (pe, string_offset, r_read_le32 (row_ptr + 4));
-					namespace = pe_get_dotnet_string (pe, string_offset, r_read_le32 (row_ptr + 8));
-				} else {
-					type_name = pe_get_dotnet_string (pe, string_offset, r_read_le16 (row_ptr + 4));
-					namespace = pe_get_dotnet_string (pe, string_offset, r_read_le16 (row_ptr + 6));
-				}
-
-				if (R_STR_ISNOTEMPTY (type_name)) {
-					DotNetSymbol *sym = R_NEW0 (DotNetSymbol);
-					sym->name = strdup (type_name);
-					sym->namespace = strdup (r_str_get (namespace));
-					sym->vaddr = 0; // TypeDefs don't have direct RVAs
-					sym->type = strdup ("typedef");
-					sym->flags = flags;
-
-					// Extract MethodList index - stored in size field for now
-					// MethodList is at offset: Flags (4) + Name (string) + Namespace (string) + Extends (coded_idx) + FieldList (field)
-					uint8_t *method_list_ptr = row_ptr + 4 + (index_sizes.string * 2) + extends_index_size + index_sizes.field;
-					if (index_sizes.methoddef == 4) {
-						sym->size = r_read_le32 (method_list_ptr);
-					} else {
-						sym->size = r_read_le16 (method_list_ptr);
-					}
-					r_list_append (symbols, sym);
-				}
-
-				row_ptr += row_size;
-			}
-			// Successfully parsed TypeDef, continue to process other tables
 			table_offset += (4 + (index_sizes.string * 2) +
-						((max_rows (3, rows.typedef_, rows.typeref, rows.typespec) > (0xFFFF >> 0x02))? 4: 2) +
+						extends_index_size +
 						index_sizes.field + index_sizes.methoddef) *
 				num_rows;
 			matched_bits++;
@@ -1291,7 +1692,7 @@ static void dotnet_parse_tilde_methoddef(
 				break;
 			case BIT_TYPEREF:
 				// ResolutionScope is a coded index (module | moduleref | assemblyref)
-				row_count = max_rows (3, rows.module, rows.moduleref, rows.assemblyref);
+				row_count = max_rows (4, rows.module, rows.moduleref, rows.assemblyref, rows.typeref);
 				table_size = ((row_count > (0xFFFF >> 0x02)? 4: 2) + (index_sizes.string * 2)) * num_rows;
 				break;
 #if 0
@@ -1320,7 +1721,8 @@ static void dotnet_parse_tilde_methoddef(
 				break;
 #if 0
 			case BIT_MEMBERREF:
-				row_count = max_rows (4, rows.methoddef, rows.memberref, rows.typeref, rows.typespec);
+				row_count = max_rows (5, rows.typedef_, rows.typeref, rows.moduleref,
+					rows.methoddef, rows.typespec);
 				table_size = ((row_count > (0xFFFF >> 0x03)? 4: 2) + index_sizes.string + index_sizes.blob) * num_rows;
 				break;
 #endif
@@ -1444,6 +1846,119 @@ static void dotnet_parse_tilde_methoddef(
 			table_offset += table_size;
 		}
 		matched_bits++;
+	}
+}
+
+static char *dotnet_parse_method_instantiation(PE *pe, PSTREAM_HEADER blob_hdr,
+		ut64 metadata_root, ut32 blob_index) {
+	const ut8 *end;
+	const ut8 *p = dotnet_sig_blob (pe, blob_hdr, metadata_root, blob_index, &end);
+	if (!p || *p++ != 0x0a) { // GENERICINST method signature
+		return NULL;
+	}
+	return dotnet_parse_generic_args (pe, &p, end, 0, "");
+}
+
+static char *dotnet_add_generic_arguments(const char *name, const char *arguments) {
+	if (!name) {
+		return NULL;
+	}
+	if (!arguments) {
+		return strdup (name);
+	}
+	if (strlen (name) + strlen (arguments) > DOTNET_MAX_SIGNATURE) {
+		return NULL;
+	}
+	const char *paren = strchr (name, '(');
+	return paren
+		? r_str_newf ("%.*s%s%s", (int)(paren - name), name, arguments, paren)
+		: r_str_newf ("%s%s", name, arguments);
+}
+
+static void dotnet_parse_tilde_standalonesig(PE *pe, PTILDE_HEADER tilde_header,
+		ut64 metadata_root, ROWS rows, INDEX_SIZES index_sizes,
+		PSTREAMS streams, RList *symbols) {
+	if (!streams->tilde || !streams->blob) {
+		return;
+	}
+	ut32 num_rows = 0;
+	const ut8 *table = dotnet_tilde_table_offset (pe, tilde_header, &rows,
+		&index_sizes, BIT_STANDALONESIG, &num_rows);
+	ut32 i;
+	for (i = 0; table && i < num_rows; i++, table += index_sizes.blob) {
+		if (!fits_in_pe (pe, table, index_sizes.blob)) {
+			break;
+		}
+		ut32 blob_index = index_sizes.blob == 4? r_read_le32 (table): r_read_le16 (table);
+		DotNetMethodSig method_sig = { 0 };
+		if (!dotnet_parse_method_sig (pe, streams->blob, metadata_root,
+				blob_index, &method_sig)) {
+			dotnet_method_sig_fini (&method_sig);
+			continue;
+		}
+		DotNetSymbol *sym = R_NEW0 (DotNetSymbol);
+		if (!sym) {
+			dotnet_method_sig_fini (&method_sig);
+			break;
+		}
+		sym->name = r_str_newf ("calli.%u", i + 1);
+		sym->short_name = strdup ("calli");
+		sym->signature = dotnet_build_method_signature ("calli", &method_sig,
+			pe, NULL, 0, 0, index_sizes.string, NULL, 0, 0);
+		sym->return_type = strdup (method_sig.return_type);
+		sym->is_instance = method_sig.has_this;
+		ut32 args = r_list_length (method_sig.parameters) + (method_sig.has_this? 1: 0);
+		sym->param_count = args > 0xffff? 0xffff: (ut16)args;
+		sym->ret_count = strcmp (method_sig.return_type, "void")? 1: 0;
+		sym->type = strdup ("standalonesig");
+		sym->token = 0x11000000 | (i + 1);
+		dotnet_symbol_add (pe, symbols, sym);
+		dotnet_method_sig_fini (&method_sig);
+	}
+}
+
+static void dotnet_parse_tilde_methodspec(PE *pe, PTILDE_HEADER tilde_header,
+		ut64 metadata_root, ROWS rows, INDEX_SIZES index_sizes,
+		PSTREAMS streams, RList *symbols) {
+	if (!streams->tilde || !streams->blob) {
+		return;
+	}
+	ut32 num_rows = 0;
+	const ut8 *table = dotnet_tilde_table_offset (pe, tilde_header, &rows,
+		&index_sizes, BIT_METHODSPEC, &num_rows);
+	ut32 method_rows = R_MAX (rows.methoddef, rows.memberref);
+	ut8 method_size = method_rows > (0xffff >> 1)? 4: 2;
+	ut32 row_size = method_size + index_sizes.blob;
+	ut32 i;
+	for (i = 0; table && i < num_rows; i++, table += row_size) {
+		if (!fits_in_pe (pe, table, row_size)) {
+			break;
+		}
+		ut32 coded = method_size == 4? r_read_le32 (table): r_read_le16 (table);
+		ut32 method_token = ((coded & 1)? 0x0a000000: 0x06000000) | (coded >> 1);
+		ut32 blob_index = index_sizes.blob == 4
+			? r_read_le32 (table + method_size): r_read_le16 (table + method_size);
+		DotNetSymbol *base = dotnet_symbol_by_token (pe, method_token);
+		char *arguments = dotnet_parse_method_instantiation (pe, streams->blob,
+			metadata_root, blob_index);
+		DotNetSymbol *sym = R_NEW0 (DotNetSymbol);
+		if (!sym) {
+			free (arguments);
+			break;
+		}
+		sym->name = dotnet_add_generic_arguments (base? base->name: "methodspec", arguments);
+		sym->short_name = dotnet_add_generic_arguments (base? base->short_name: "methodspec", arguments);
+		sym->signature = dotnet_add_generic_arguments (base? base->signature: NULL, arguments);
+		sym->classname = base && base->classname? strdup (base->classname): NULL;
+		sym->return_type = base && base->return_type? strdup (base->return_type): NULL;
+		sym->flags = base? base->flags: 0;
+		sym->is_instance = base && base->is_instance;
+		sym->param_count = base? base->param_count: 0;
+		sym->ret_count = base? base->ret_count: 0;
+		sym->type = strdup ("methodspec");
+		sym->token = 0x2b000000 | (i + 1);
+		dotnet_symbol_add (pe, symbols, sym);
+		free (arguments);
 	}
 }
 
@@ -1588,7 +2103,7 @@ static RList *dotnet_collect_typedefs(PE *pe, ut64 metadata_root, PSTREAMS strea
 				{
 					// TypeRef: ResolutionScope (coded index) + Name (string) + Namespace (string)
 					// ResolutionScope is a ResolutionScope coded index (module | moduleref | assemblyref)
-					uint32_t resolution_scope_row_count = max_rows (3, rows.module, rows.moduleref, rows.assemblyref);
+					uint32_t resolution_scope_row_count = max_rows (4, rows.module, rows.moduleref, rows.assemblyref, rows.typeref);
 					uint8_t resolution_scope_size = (resolution_scope_row_count > (0xFFFF >> 0x02))? 4: 2;
 					table_offset += (resolution_scope_size + (index_sizes.string * 2)) * num_rows;
 				}
@@ -1748,18 +2263,32 @@ static void dotnet_parse_tilde(PE *pe, ut64 metadata_root, PSTREAMS streams, RLi
 	}
 
 	// Now parse the tables with the row information we collected
+	// Index the symbols by token so signature decoding does not walk the list
+	pe->symbols_by_token = ht_up_new0 ();
+	pe->typedefs_by_name = ht_pp_new0 ();
 	// Collect typedef metadata for method and field association
 	RList *typedef_info = dotnet_collect_typedefs (pe, metadata_root, streams, rows, index_sizes);
 
 	// Parse typedef first to establish class definitions
 	dotnet_parse_tilde_typedef (pe, tilde_header, metadata_root, rows, index_sizes, streams, symbols);
+	// TypeRef names are required to decode field and method signatures.
+	dotnet_parse_tilde_typeref (pe, tilde_header, metadata_root, rows, index_sizes, streams, symbols);
+	// TypeSpec rows resolve generic, pointer and array types used by member refs.
+	dotnet_parse_tilde_typespec (pe, tilde_header, metadata_root, rows, index_sizes, streams, symbols);
 	// Parse fields to associate them with classes
 	dotnet_parse_tilde_field (pe, tilde_header, metadata_root, rows, index_sizes, streams, typedef_info, symbols);
 	// Then parse methoddef to assign methods to classes with full qualified names
 	dotnet_parse_tilde_methoddef (pe, tilde_header, metadata_root, rows, index_sizes, streams, symbols, typedef_info);
+	// Resolve calli and generic-call tokens after MethodDef and MemberRef exist.
+	dotnet_parse_tilde_standalonesig (pe, tilde_header, metadata_root, rows, index_sizes, streams, symbols);
+	dotnet_parse_tilde_methodspec (pe, tilde_header, metadata_root, rows, index_sizes, streams, symbols);
 
 	// Clean up typedef info
 	r_list_free (typedef_info);
+	ht_up_free (pe->symbols_by_token);
+	pe->symbols_by_token = NULL;
+	ht_pp_free (pe->typedefs_by_name);
+	pe->typedefs_by_name = NULL;
 }
 
 static RList *dotnet_parse_com(PE *pe, ut64 baddr) {
@@ -1842,7 +2371,9 @@ RList *dotnet_parse(const ut8 *buf, int size, ut64 baddr) {
 		return NULL;
 	}
 	PE pe = { buf, (ut32)size, NULL };
-	return dotnet_parse_com (&pe, baddr);
+	RList *symbols = dotnet_parse_com (&pe, baddr);
+	ht_up_free (pe.long_names);
+	return symbols;
 }
 
 static void dotnet_manifest_resource_free(void *ptr) {
@@ -1967,7 +2498,7 @@ done:
 	return resources;
 }
 
-RList *dotnet_parse_libs(const ut8 *buf, int size) {
+static RList *dotnet_parse_libs_pe(PE *pe) {
 	PNET_METADATA metadata;
 	ut64 metadata_root;
 	STREAMS headers;
@@ -1975,11 +2506,6 @@ RList *dotnet_parse_libs(const ut8 *buf, int size) {
 	RList *libraries = NULL;
 	int i;
 	st64 metadata_offset = -1;
-	if (!buf || size < 1) {
-		return NULL;
-	}
-	PE pe_struct = { buf, (ut32)size, NULL };
-	PE *pe = &pe_struct;
 
 	libraries = r_list_newf ((RListFree)free);
 	if (!libraries) {
@@ -2083,6 +2609,16 @@ RList *dotnet_parse_libs(const ut8 *buf, int size) {
 		}
 	}
 
+	return libraries;
+}
+
+RList *dotnet_parse_libs(const ut8 *buf, int size) {
+	if (!buf || size < 1) {
+		return NULL;
+	}
+	PE pe = { buf, (ut32)size, NULL };
+	RList *libraries = dotnet_parse_libs_pe (&pe);
+	ht_up_free (pe.long_names);
 	return libraries;
 }
 

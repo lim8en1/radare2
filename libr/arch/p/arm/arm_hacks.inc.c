@@ -1,4 +1,163 @@
 #include "r_anal.h"
+
+static const char *reg_list[] = {
+	"x0", "x1", "x2", "x3", "x4",
+	"x5", "x6", "x7", "x8", "x9",
+	"x10", "x11", "x12", "x13", "x14",
+	"x15", "x16", "x17", "x18", "x19",
+	"x20", "x21", "x22", "x23", "x24",
+	"x25", "x26", "x27", "x28", "x29",
+	"x30"
+};
+
+#if CS_API_MAJOR < 6
+static void hack_cpa_values(RAnalOp *op, const char *const *regs, int count, int shift, bool accumulate, RAnalOpMask mask) {
+	if (mask & R_ARCH_OP_MASK_VAL) {
+		RArchValue value = { .type = R_ANAL_VAL_REG, .reg = regs[0], .access = R_PERM_W };
+		RVecRArchValue_push_back (&op->dsts, &value);
+		value.access = R_PERM_R;
+		int i;
+		for (i = accumulate? 0: 1; i < count; i++) {
+			value.reg = regs[i];
+			value.mul = i == 2? 1 << shift: 1;
+			RVecRArchValue_push_back (&op->srcs, &value);
+		}
+	}
+	if (mask & R_ARCH_OP_MASK_OPEX) {
+		PJ *pj = pj_new ();
+		if (pj) {
+			pj_o (pj);
+			pj_ka (pj, "operands");
+			int i;
+			for (i = 0; i < count; i++) {
+				pj_o (pj);
+				pj_ks (pj, "type", "reg");
+				pj_ks (pj, "value", regs[i]);
+				if (i == 2 && shift) {
+					pj_ko (pj, "shift");
+					pj_ks (pj, "type", "lsl");
+					pj_ki (pj, "value", shift);
+					pj_end (pj);
+				}
+				pj_end (pj);
+			}
+			pj_end (pj);
+			pj_end (pj);
+			r_strbuf_set (&op->opex, pj_string (pj));
+			pj_free (pj);
+		}
+	}
+}
+
+static bool hack_decode_sve_cpa(RAnalOp *op, ut32 insn, RAnalOpMask mask) {
+	static const char *const vector_regs[] = {
+		"z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7",
+		"z8", "z9", "z10", "z11", "z12", "z13", "z14", "z15",
+		"z16", "z17", "z18", "z19", "z20", "z21", "z22", "z23",
+		"z24", "z25", "z26", "z27", "z28", "z29", "z30", "z31"
+	};
+	static const char *const predicate_regs[] = { "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7" };
+	bool predicated = false;
+	bool accumulate = false;
+	const char *mnemonic;
+	if ((insn & 0xffe0f800) == 0x04e00800) {
+		mnemonic = (insn & 0x400)? "subpt": "addpt";
+	} else if ((insn & 0xfffee000) == 0x04c40000) {
+		predicated = true;
+		mnemonic = (insn & 0x10000)? "subpt": "addpt";
+	} else if ((insn & 0xffe0f400) == 0x44c0d000) {
+		accumulate = true;
+		mnemonic = (insn & 0x800)? "madpt": "mlapt";
+	} else {
+		return false;
+	}
+	const char *regs[] = {
+		vector_regs[insn & 31],
+		vector_regs[(insn >> 5) & 31],
+		vector_regs[(insn >> 16) & 31],
+		NULL
+	};
+	int count = 3;
+	if (predicated) {
+		regs[3] = regs[1];
+		regs[2] = regs[0];
+		regs[1] = predicate_regs[(insn >> 10) & 7];
+		count = 4;
+	} else if (accumulate && (insn & 0x800)) {
+		const char *addend = regs[1];
+		regs[1] = regs[2];
+		regs[2] = addend;
+	}
+	op->size = 4;
+	op->cycles = 1;
+	op->family = R_ANAL_OP_FAMILY_VEC;
+	op->type = !strcmp (mnemonic, "subpt")? R_ANAL_OP_TYPE_SUB: R_ANAL_OP_TYPE_ADD;
+	if (mask & R_ARCH_OP_MASK_DISASM) {
+		free (op->mnemonic);
+		if (predicated) {
+			op->mnemonic = r_str_newf ("%s %s.d, %s/m, %s.d, %s.d", mnemonic, regs[0], regs[1], regs[2], regs[3]);
+		} else {
+			op->mnemonic = r_str_newf ("%s %s.d, %s.d, %s.d", mnemonic, regs[0], regs[1], regs[2]);
+		}
+	}
+	if (mask & R_ARCH_OP_MASK_ESIL) {
+		// Scalable lanes and predicates are not represented by the register profile.
+		r_strbuf_set (&op->esil, "");
+	}
+	hack_cpa_values (op, regs, count, 0, accumulate, mask);
+	return true;
+}
+
+static bool hack_decode_cpa(RAnalOp *op, ut32 insn, RAnalOpMask mask) {
+	const bool multiply = (insn & 0xffe00000) == 0x9b600000;
+	if (!multiply && (insn & 0xbfe0e000) != 0x9a002000) {
+		return hack_decode_sve_cpa (op, insn, mask);
+	}
+	const bool subtract = multiply? (insn >> 15) & 1: (insn >> 30) & 1;
+	const ut8 shift = multiply? 0: (insn >> 10) & 7;
+	const ut8 rd = insn & 31;
+	const ut8 rn = (insn >> 5) & 31;
+	const ut8 rm = (insn >> 16) & 31;
+	const ut8 ra = (insn >> 10) & 31;
+	const char *base_zero_reg = multiply? "xzr": "sp";
+	const char *regs[] = {
+		rd == 31? base_zero_reg: reg_list[rd],
+		rn == 31? base_zero_reg: reg_list[rn],
+		rm == 31? "xzr": reg_list[rm],
+		ra == 31? "xzr": reg_list[ra]
+	};
+	op->size = 4;
+	op->cycles = multiply? 2: 1;
+	op->type = subtract? R_ANAL_OP_TYPE_SUB: R_ANAL_OP_TYPE_ADD;
+	if (mask & R_ARCH_OP_MASK_DISASM) {
+		free (op->mnemonic);
+		if (multiply) {
+			op->mnemonic = r_str_newf ("%s %s, %s, %s, %s", subtract? "msubpt": "maddpt", regs[0], regs[1], regs[2], regs[3]);
+		} else {
+			op->mnemonic = r_str_newf ("%s %s, %s, %s", subtract? "subpt": "addpt", regs[0], regs[1], regs[2]);
+			if (shift) {
+				op->mnemonic = r_str_appendf (op->mnemonic, ", lsl %u", shift);
+			}
+		}
+	}
+	if (mask & R_ARCH_OP_MASK_ESIL) {
+		// Model address arithmetic without the system-controlled pointer checks.
+		if (multiply) {
+			r_strbuf_setf (&op->esil, "%s,%s,*,%s,%c", regs[2], regs[1], regs[3], subtract? '-': '+');
+			if (rd == 31) {
+				r_strbuf_append (&op->esil, ",POP");
+			} else {
+				r_strbuf_appendf (&op->esil, ",%s,=", regs[0]);
+			}
+		} else {
+			r_strbuf_setf (&op->esil, "%u,%s,<<,%s,%c,%s,=", shift, rm == 31? "0": regs[2], regs[1], subtract? '-': '+', regs[0]);
+		}
+	}
+	hack_cpa_values (op, regs, multiply? 4: 3, shift, false, mask);
+	return true;
+}
+#endif
+
 static int hack_handle_dp_reg(ut32 insn, RAnalOp *op) {
 	const bool op0 = (insn >> 30) & 0x1;
 	const bool op1 = (insn >> 28) & 0x1;
@@ -121,6 +280,14 @@ static int hack_handle_dp_imm(ut32 insn, RAnalOp *op) {
 }
 
 static int hack_handle_br_exc_sys(ut32 insn, RAnalOp *op) {
+	if (insn == 0xd503251f) { // chkfeat x16
+		op->type = R_ANAL_OP_TYPE_MOV;
+		return op->size = 4;
+	}
+	if (insn == 0xd50322df || insn == 0xd503227f) { // clrbhb, gcsb dsync
+		op->type = R_ANAL_OP_TYPE_SYNC;
+		return op->size = 4;
+	}
 	const ut8 op0 = (insn >> 29) & 0x7;
 	const ut16 op1 = (insn >> 12) & 0x3fff;
 	ut8 op2 = insn & 0x1f;
@@ -143,12 +310,66 @@ static int hack_handle_br_exc_sys(ut32 insn, RAnalOp *op) {
 	return -1;
 }
 
-static inline int hacky_arm_anal(RArchSession *a, RAnalOp *op, const ut8 *buf, int len) {
+// Map FEAT_PAuth_LR encodings to the closest instructions supported by Capstone 5.
+static const char *hack_pauth_lr_mnemonic(ut32 insn, bool *is_ret) {
+	*is_ret = false;
+	if ((insn & 0xffc0001f) == 0x5500001f) {
+		*is_ret = true;
+		return (insn & 0x00200000)? "retab": "retaa";
+	}
+	if ((insn & 0xffffffe0) == 0xd65f0be0 && (insn & 0x1f) != 0x1f) {
+		*is_ret = true;
+		return "retaa";
+	}
+	if ((insn & 0xffffffe0) == 0xd65f0fe0 && (insn & 0x1f) != 0x1f) {
+		*is_ret = true;
+		return "retab";
+	}
+	if ((insn & 0xffc0001f) == 0xf380001f) {
+		return (insn & 0x00200000)? "autibsp": "autiasp";
+	}
+	if ((insn & 0xfffffc1f) == 0xdac1901e) {
+		return "autiasp";
+	}
+	if ((insn & 0xfffffc1f) == 0xdac1941e) {
+		return "autibsp";
+	}
+	switch (insn) {
+	case 0xd50324ff: // pacm
+		return "pacm";
+	case 0xdac1bbfe: // autia171615
+		return "autia1716";
+	case 0xdac1bffe: // autib171615
+		return "autib1716";
+	case 0xdac183fe: // pacnbiasppc
+	case 0xdac1a3fe: // paciasppc
+		return "paciasp";
+	case 0xdac187fe: // pacnbibsppc
+	case 0xdac1a7fe: // pacibsppc
+		return "pacibsp";
+	case 0xdac18bfe: // pacia171615
+		return "pacia1716";
+	case 0xdac18ffe: // pacib171615
+		return "pacib1716";
+	}
+	return NULL;
+}
+
+static inline int hacky_arm_anal(RArchSession *a, RAnalOp *op, const ut8 *buf, int len, RAnalOpMask mask) {
 	int ret = -1;
 	// Hacky support for ARMv8.3 and ARMv8.5
 	if (a->config->bits == 64 && len >= 4) {
-		ut32 insn = r_read_ble32 (buf, R_ARCH_CONFIG_IS_BIG_ENDIAN (a->config));
+		ut32 insn = r_read_le32 (buf);
 		int insn_class = (insn >> 25) & 0xf;
+		bool is_ret;
+		if (hack_pauth_lr_mnemonic (insn, &is_ret)) {
+			op->type = is_ret? R_ANAL_OP_TYPE_RET: R_ANAL_OP_TYPE_CMP;
+			op->family = R_ANAL_OP_FAMILY_SECURITY;
+			if (is_ret && (mask & R_ARCH_OP_MASK_ESIL)) {
+				r_strbuf_set (&op->esil, "lr,pc,:=");
+			}
+			return op->size = 4;
+		}
 		// xpaci // e#43c1da
 		if (!memcmp (buf + 1, "\x43\xc1\xda", 3)) {
 			op->type = R_ANAL_OP_TYPE_MOV;

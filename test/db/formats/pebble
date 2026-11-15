@@ -1,19 +1,16 @@
+# merged: Pebble: page perms
 NAME=Pebble: Open/iI
 FILE=bins/pebble/pebble-app.bin
-CMDS=iI~os,subsys
-EXPECT=<<EOF
-os       pebble
-subsys   pebble
-EOF
-RUN
-
-NAME=Pebble: page perms
-FILE=bins/pebble/pebble-app.bin
 CMDS=<<EOF
+iI~os,subsys
+?e --
 aaa
 aflc
 EOF
 EXPECT=<<EOF
+os       pebble
+subsys   pebble
+--
 65
 EOF
 RUN
@@ -45,5 +42,23 @@ EXPECT=<<EOF
 Pebble stubs: named=32 unknown=0 total=32
 Pebble trampoline hits: 1
 Pebble stub resolver complete: 32 named stubs
+EOF
+RUN
+
+NAME=Pebble: company name with newlines stays on one config line
+FILE=malloc://512
+CMDS=<<EOF
+wx 50424c4150500000080105000100000180000000000000006d7961707000000000000000000000000000000000000000000000000000000041434d450a3f652050574e45440a @ 0
+obf
+i*~file.type
+e file.type
+e log.quiet=true
+.i*
+?e SAFE
+EOF
+EXPECT=<<EOF
+'e file.type=ACME_?e PWNED_
+ACME_?e PWNED_
+SAFE
 EOF
 RUN

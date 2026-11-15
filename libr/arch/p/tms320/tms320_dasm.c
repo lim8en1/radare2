@@ -289,43 +289,36 @@ int run_m_list(tms320_dasm_t *dasm) {
 	return 1;
 }
 
-int vreplace(char *string, const char *token, const char *fmt, va_list args) {
-	char data[64];
-	char *pos;
-
-	pos = strstr (string, token);
+// replace the first token found and return the position right after the inserted text
+static R_PRINTF_CHECK(3, 0) char *vreplace(char *string, const char *token, const char *fmt, va_list args) {
+	char *pos = strstr (string, token);
 	if (!pos) {
-		return 0;
+		return NULL;
 	}
-
+	char data[64];
 	vsnprintf (data, sizeof (data), fmt, args);
-
-	memmove (pos + strlen (data), pos + strlen (token), strlen (pos + strlen (token)) + 1);
-	memmove (pos, data, strlen (data));
-
-	return 1;
+	const size_t data_len = strlen (data);
+	const size_t token_len = strlen (token);
+	memmove (pos + data_len, pos + token_len, strlen (pos + token_len) + 1);
+	memcpy (pos, data, data_len);
+	return pos + data_len;
 }
 
-int replace(char *string, const char *token, const char *fmt, ...) {
-	int result;
+static R_PRINTF_CHECK(3, 4) void replace(char *string, const char *token, const char *fmt, ...) {
 	va_list args;
-
 	va_start (args, fmt);
-	result = vreplace (string, token, fmt, args);
+	vreplace (string, token, fmt, args);
 	va_end (args);
-
-	return result;
 }
 
-void substitute(char *string, const char *token, const char *fmt, ...) {
-	int result;
+// replaced text is never rescanned, it may contain the token itself
+static R_PRINTF_CHECK(3, 4) void substitute(char *string, const char *token, const char *fmt, ...) {
 	va_list args;
-
 	do {
 		va_start (args, fmt);
-		result = vreplace (string, token, fmt, args);
+		string = vreplace (string, token, fmt, args);
 		va_end (args);
-	} while (result);
+	} while (string);
 }
 
 const char *get_xreg_str(ut8 key, char *str) {
@@ -772,13 +765,13 @@ void decode_swap(tms320_dasm_t *dasm) {
 	char tmp[64];
 
 	if (field_valid (dasm, k6)) {
-		substitute (dasm->syntax, "SWAP ( )", get_swap_str (field_value (dasm, k6), tmp));
+		substitute (dasm->syntax, "SWAP ( )", "%s", get_swap_str (field_value (dasm, k6), tmp));
 	}
 }
 
 void decode_relop(tms320_dasm_t *dasm) {
 	if (field_valid (dasm, cc)) {
-		substitute (dasm->syntax, "RELOP", get_relop_str (field_value (dasm, cc), NULL));
+		substitute (dasm->syntax, "RELOP", "%s", get_relop_str (field_value (dasm, cc), NULL));
 	}
 }
 
@@ -789,7 +782,7 @@ void decode_cond(tms320_dasm_t *dasm) {
 		substitute (dasm->syntax, "cond", "%s", get_cond_str (field_value (dasm, CCCCCCC), tmp));
 	}
 
-	substitute (dasm->syntax, "[label, ]", "");
+	substitute (dasm->syntax, "[label, ]", "%s", "");
 }
 
 void decode_registers(tms320_dasm_t *dasm) {
@@ -911,7 +904,7 @@ void decode_registers(tms320_dasm_t *dasm) {
 		break;
 	case 0x11: // SS   DD
 		if (field_value (dasm, SS) == field_value (dasm, DD)) {
-			substitute (dasm->syntax, "[, ACy]", "");
+			substitute (dasm->syntax, "[, ACy]", "%s", "");
 			substitute (dasm->syntax, "[ACx,] ACy", "ACy");
 		} else {
 			substitute (dasm->syntax, "[, ACy]", ", ACy");

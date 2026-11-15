@@ -1179,7 +1179,9 @@ enum CPUSubTypeARM {
 enum CPUSubTypeARM64 {
 	CPU_SUBTYPE_ARM64_ALL   = 0,
 	CPU_SUBTYPE_ARM64_V8    = 1,
-	CPU_SUBTYPE_ARM64E      = 2
+	CPU_SUBTYPE_ARM64E      = 2,
+	CPU_SUBTYPE_ARM64_X1    = 3,
+	CPU_SUBTYPE_ARM64E_X1   = 12
 };
 
 enum CPUSubTypeSPARC {
@@ -1481,6 +1483,8 @@ struct r_dyld_chained_starts_in_segment {
 	uint32_t max_valid_pointer;
 	uint16_t page_count;
 	ut16 * page_start;
+	// synthesised from BIND_OPCODE_THREADED: chains span the segment instead of one page
+	bool threaded;
 };
 
 enum {
@@ -1499,6 +1503,11 @@ enum {
 	DYLD_CHAINED_PTR_ARM64E_KERNEL = 7,
 	DYLD_CHAINED_PTR_64_KERNEL_CACHE = 8,
 	DYLD_CHAINED_PTR_ARM64E_USERLAND24 = 12,
+};
+
+enum {
+	DYLD_CHAINED_STARTS_USE_FILE_OFFSET = 1,
+	DYLD_CHAINED_STARTS_USE_VM_OFFSET = 2,
 };
 
 struct dyld_chained_ptr_arm64e_rebase {

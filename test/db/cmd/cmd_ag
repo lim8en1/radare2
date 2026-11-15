@@ -302,3 +302,57 @@ agraph.w=0xd6
 *  *  *   *    *   *  *
 EOF
 RUN
+
+
+NAME=agg on an empty graph, aggg, and agt on a too small screen
+FILE=bins/elf/ls
+CMDS=<<EOF
+aggb~?
+agfb~?
+agn a
+aggg~label
+e scr.cols=1
+agt~?
+EOF
+EXPECT=<<EOF
+0
+0
+label ""
+    label  "a"
+0
+EOF
+RUN
+
+NAME=agg twice on a cyclic graph with long edges
+FILE=bins/elf/ls
+CMDS=<<EOF
+e scr.utf8=0
+agn a; agn b; agn c
+age a c; age c c; age a b; age b c; age c b; age c a
+agg~?
+agg~?
+aggt~?
+agg~?
+agg*~?
+EOF
+EXPECT=<<EOF
+33
+33
+3
+9
+9
+EOF
+RUN
+
+NAME=agi* with line breaks in an LX import name
+FILE=malloc://512
+CMDS=<<EOF
+wx 4c58000000000000020001000000000000000000000000000000000000000000000000000000000000100000000000001b00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b000000000000000b000000001000000b90000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008444f5343414c4c53000f446f73457869740a3f652070776e0a0000000000000000000000000000000000
+oba
+agi*
+.agi*
+EOF
+EXPECT=<<EOF
+'agn "DosExit_?e\ pwn_"
+EOF
+RUN

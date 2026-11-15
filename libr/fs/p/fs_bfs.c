@@ -3,6 +3,7 @@
 #include <r_fs.h>
 #include <r_lib.h>
 #include <r_util.h>
+#include <sdb/ht_uu.h>
 
 // BFS Magic numbers
 #define BFS_SUPER_MAGIC1 0x42465331 // "BFS1"
@@ -174,7 +175,7 @@ static inline bool bfs_read_at(BeosFS *ctx, ut64 offset, ut8 *buf, int len) {
 	if (!ctx || !ctx->iob || !ctx->iob->read_at) {
 		return false;
 	}
-	return ctx->iob->read_at (ctx->iob->io, ctx->delta + offset, buf, len);
+	return ctx->iob->read_at (ctx->iob->io, ctx->delta + offset, buf, len) == len;
 }
 
 static inline ut32 bfs_read32(BeosFS *ctx, ut8 *buf) {
@@ -252,7 +253,7 @@ static bool bfs_read_stream(BeosFS *ctx, BeosInode *inode, ut64 offset, ut8 *buf
 		}
 		total += ((ut64)run_len) << ctx->block_shift;
 	}
-	if (offset + len > total) {
+	if (offset > total || len > total - offset) {
 		return false;
 	}
 
@@ -440,15 +441,23 @@ static bool fs_bfs_mount(RFSRoot *root) {
 		goto fail;
 	}
 	ctx->block_shift = bfs_read32 (ctx, (ut8 *)&sb.block_shift);
+	if (ctx->block_shift > 16 || (1U << ctx->block_shift) != ctx->block_size) {
+		R_LOG_ERROR ("Invalid BFS block shift: does not match the block size");
+		goto fail;
+	}
 	ctx->inode_size = bfs_read32 (ctx, (ut8 *)&sb.inode_size);
 	if (!ctx->inode_size) {
 		ctx->inode_size = ctx->block_size;
 	}
-	if (ctx->inode_size > ctx->block_size) {
-		R_LOG_ERROR ("Invalid BFS inode size: larger than block size");
+	if (ctx->inode_size < sizeof (BeosInode) || ctx->inode_size > ctx->block_size) {
+		R_LOG_ERROR ("Invalid BFS inode size");
 		goto fail;
 	}
 	ctx->ag_shift = bfs_read32 (ctx, (ut8 *)&sb.ag_shift);
+	if (ctx->ag_shift > 63) {
+		R_LOG_ERROR ("Invalid BFS allocation group shift: too large");
+		goto fail;
+	}
 	if (ctx->ag_shift < ctx->block_shift) {
 		ctx->ag_shift = ctx->block_shift;
 	}
@@ -489,7 +498,10 @@ static bool fs_bfs_mount(RFSRoot *root) {
 	return true;
 
 fail:
-	ht_up_free (ctx->inodes);
+	if (ctx->inodes) {
+		ht_up_foreach (ctx->inodes, bfs_free_inode_cb, NULL);
+		ht_up_free (ctx->inodes);
+	}
 	free (ctx);
 	return false;
 }
@@ -526,7 +538,7 @@ static bool bfs_walk_directory(BeosFS *ctx, BeosInode *dir_inode, ut64 parent_in
 	if (!node_size) {
 		node_size = ctx->block_size;
 	}
-	if (node_size > ctx->block_size) {
+	if (node_size < sizeof (BeosTreeNodeHead) || node_size > ctx->block_size) {
 		return false;
 	}
 	ut32 level = bfs_read32 (ctx, (ut8 *)&super.max_depth);
@@ -583,27 +595,40 @@ static bool bfs_walk_directory(BeosFS *ctx, BeosInode *dir_inode, ut64 parent_in
 		}
 	}
 
+	ut64 stream_size = bfs_read64 (ctx, (ut8 *)&dir_inode->data.datastream.size);
+	ut64 remaining = R_MIN (stream_size / node_size, 1ULL << 20);
+	HtUU *visited = ht_uu_new0 ();
+	if (!visited) {
+		free (node_buf);
+		return false;
+	}
 	while (1) {
 		ut16 prev_end = 0;
 		ut16 i;
+		bool found = false;
 
+		if (!remaining || node_off > stream_size - node_size) {
+			goto fail;
+		}
+		ht_uu_find (visited, node_off, &found);
+		if (found || !ht_uu_insert (visited, node_off, 1)) {
+			goto fail;
+		}
+		remaining--;
 		if (!bfs_read_stream (ctx, dir_inode, node_off, node_buf, node_size)) {
-			free (node_buf);
-			return false;
+			goto fail;
 		}
 		BeosTreeNodeHead *node_head = (BeosTreeNodeHead *)node_buf;
 		ut16 key_count = bfs_read16 (ctx, (ut8 *)&node_head->all_key_count);
 		ut16 key_length = bfs_read16 (ctx, (ut8 *)&node_head->all_key_length);
 		size_t key_section = sizeof (BeosTreeNodeHead) + key_length;
 		if (key_section > node_size) {
-			free (node_buf);
-			return false;
+			goto fail;
 		}
 		size_t align_pad = (BTREE_ALIGN - (key_section % BTREE_ALIGN)) % BTREE_ALIGN;
 		size_t required_size = sizeof (BeosTreeNodeHead) + key_length + align_pad + key_count * sizeof (ut16) + key_count * sizeof (ut64);
 		if (required_size > node_size) {
-			free (node_buf);
-			return false;
+			goto fail;
 		}
 		ut8 *key_data = node_buf + sizeof (BeosTreeNodeHead);
 		ut16 *key_offsets = (ut16 *) (key_data + key_length + align_pad);
@@ -663,7 +688,9 @@ static bool bfs_walk_directory(BeosFS *ctx, BeosInode *dir_inode, ut64 parent_in
 			mode = bfs_read32 (ctx, (ut8 *)&cache->inode->mode);
 			if (bfs_is_directory (mode) && !cache->parsed) {
 				cache->parsed = true;
-				bfs_walk_directory (ctx, cache->inode, cache->inode_num);
+				if (!bfs_walk_directory (ctx, cache->inode, cache->inode_num)) {
+					goto fail;
+				}
 			}
 		}
 		node_off = bfs_read64 (ctx, (ut8 *)&node_head->right);
@@ -672,8 +699,14 @@ static bool bfs_walk_directory(BeosFS *ctx, BeosInode *dir_inode, ut64 parent_in
 		}
 	}
 
+	ht_uu_free (visited);
 	free (node_buf);
 	return true;
+
+fail:
+	ht_uu_free (visited);
+	free (node_buf);
+	return false;
 }
 
 static RList *fs_bfs_dir(RFSRoot *root, const char *path, int view) {
@@ -740,37 +773,8 @@ static RFSFile *fs_bfs_open(RFSRoot *root, const char *path, bool create) {
 	return file;
 }
 
-static bool bfs_get_block_run(BeosFS *ctx, BeosDataStream *ds, ut64 block_index, BeosBlockRun *run) {
-	if (block_index < BFS_NUM_DIRECT_BLOCKS) {
-		*run = ds->direct[block_index];
-		return true;
-	}
-	ut64 indirect_index = block_index - BFS_NUM_DIRECT_BLOCKS;
-	ut64 num_per_block = ctx->block_size / sizeof (BeosBlockRun);
-	if (indirect_index < num_per_block) {
-		ut64 indirect_offset = bfs_block_to_offset (ctx, &ds->indirect);
-		ut64 entry_offset = indirect_offset + indirect_index * sizeof (BeosBlockRun);
-		return bfs_read_at (ctx, entry_offset, (ut8 *)run, sizeof (*run));
-	}
-	if (num_per_block == 0) {
-		return false;
-	}
-	indirect_index -= num_per_block;
-	ut64 double_indirect_index = indirect_index / num_per_block;
-	ut64 sub_index = indirect_index % num_per_block;
-	ut64 double_offset = bfs_block_to_offset (ctx, &ds->double_indirect);
-	ut64 double_entry_offset = double_offset + double_indirect_index * sizeof (BeosBlockRun);
-	BeosBlockRun indirect_run;
-	if (!bfs_read_at (ctx, double_entry_offset, (ut8 *)&indirect_run, sizeof (indirect_run))) {
-		return false;
-	}
-	ut64 indirect_offset = bfs_block_to_offset (ctx, &indirect_run);
-	ut64 entry_offset = indirect_offset + sub_index * sizeof (BeosBlockRun);
-	return bfs_read_at (ctx, entry_offset, (ut8 *)run, sizeof (*run));
-}
-
 static int fs_bfs_read(RFSFile *file, ut64 addr, int len) {
-	R_RETURN_VAL_IF_FAIL (file, -1);
+	R_RETURN_VAL_IF_FAIL (file && len >= 0, -1);
 
 	BeosFS *ctx = file->root->ptr;
 	if (!ctx || !ctx->mounted) {
@@ -783,51 +787,22 @@ static int fs_bfs_read(RFSFile *file, ut64 addr, int len) {
 		return -1;
 	}
 
-	// For simplicity, read from direct blocks only
 	BeosDataStream *ds = &cache->inode->data.datastream;
 	ut64 file_size = bfs_read64 (ctx, (ut8 *)&ds->size);
-	if (addr >= file_size) {
+	if (!len || addr >= file_size) {
 		return 0;
 	}
-	if (addr + len > file_size) {
+	if (len > file_size - addr) {
 		len = file_size - addr;
 	}
 
-	// Find which block contains addr
-	ut64 block_size = ctx->block_size;
-	if (!block_size) {
+	ut8 *data = realloc (file->data, (size_t)len + 1);
+	if (!data) {
 		return -1;
 	}
-	ut64 block_index = addr / block_size;
-	ut64 offset_in_block = addr % block_size;
-
-	BeosBlockRun run;
-	if (!bfs_get_block_run (ctx, ds, block_index, &run)) {
-		return 0;
-	}
-	if (run.len == 0) {
-		return 0;
-	}
-
-	ut64 block_offset = bfs_block_to_offset (ctx, &run);
-	ut64 read_offset = block_offset + offset_in_block;
-	int to_read = R_MIN (len, block_size - offset_in_block);
-	if (to_read < 1) {
-		return -1;
-	}
-	if (!file->data) {
-		file->data = malloc (to_read);
-	} else {
-		file->data = realloc (file->data, to_read);
-	}
-	if (!file->data) {
-		return -1;
-	}
-
-	if (bfs_read_at (ctx, read_offset, file->data, to_read)) {
-		return to_read;
-	}
-	return -1;
+	data[len] = 0;
+	file->data = data;
+	return bfs_read_stream (ctx, cache->inode, addr, data, len)? len: -1;
 }
 
 static void fs_bfs_close(RFSFile *file) {

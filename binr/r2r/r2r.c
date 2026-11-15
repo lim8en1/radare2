@@ -17,7 +17,7 @@ static R2RState *Gstate = NULL;
 static const char *Goutput_file = NULL;
 
 #define JSON_TEST_FILE_DEFAULT "bins/elf/crackme0x00b"
-#define TIMEOUT_DEFAULT (60 * 60)
+#define TIMEOUT_DEFAULT 3600
 #define STRV(x) #x
 #define STR(x) STRV(x)
 #define WORKERS_DEFAULT_STR STR(WORKERS_DEFAULT)
@@ -95,7 +95,7 @@ static void helpvars(int workers_count) {
 		"R2R_SKIP_ASM=0      # do not run the rasm2 tests\n"
 		"R2R_SKIP_LEAK=0     # do not run the leak tests (valgrind)\n"
 		"R2R_JOBS=%d       # maximum parallel jobs\n"
-		"R2R_TIMEOUT=%d    # timeout after 1 minute (60 * 60)\n"
+		"R2R_TIMEOUT=%d    # default per-test timeout in seconds\n"
 		"R2R_OFFLINE=0       # same as passing -u\n"
 		"R2R_NETWORK=0       # run tests marked REQUIRE=network\n"
 		"R2R_SHALLOW=0       # skip 0-100%% random tests\n"
@@ -316,7 +316,7 @@ static R2ROptions r2r_options_init(void) {
 	}
 	free (r2r_timeout);
 	ut64 r2r_jobs = r_sys_getenv_asut64 ("R2R_JOBS");
-	if (r2r_jobs > 0) {
+	if (r2r_jobs > 0 && r2r_jobs <= ST32_MAX) {
 		opt.workers_count = r2r_jobs;
 	}
 	return opt;
@@ -785,10 +785,6 @@ static void test_result_to_json(PJ *pj, R2RTestResultInfo *result) {
 }
 
 static void print_diff(const char *actual, const char *expected, bool diffchar, const char *regexp) {
-	RDiff *d = r_diff_new ();
-#ifdef R2__WINDOWS__
-	d->diff_cmd = "git diff --no-index";
-#endif
 	if (!actual) {
 		actual = "";
 	}
@@ -815,6 +811,12 @@ static void print_diff(const char *actual, const char *expected, bool diffchar, 
 			r_diffchar_free (diff);
 			goto cleanup;
 		}
+	}
+	RDiff *d = r_diff_new ();
+#ifdef R2__WINDOWS__
+	d->diff_cmd = "git diff --no-index";
+#endif
+	if (diffchar) {
 		d->diff_cmd = "git diff --no-index --word-diff=porcelain --word-diff-regex=.";
 	}
 	char *uni = r_diff_buffers_tostring (d, (const ut8 *)expected, (int)strlen (expected), (const ut8 *)output, (int)strlen (output));
@@ -926,6 +928,49 @@ static R2RProcessOutput *print_runner(const char *file, const char *args[], size
 	return NULL;
 }
 
+static void print_asm_process(R2RProcessOutput *proc) {
+	if (!proc) {
+		printf ("-- failed to start rasm2\n");
+		return;
+	}
+	if (proc->timeout) {
+		printf ("-- timeout\n");
+	} else if (proc->ret) {
+		printf ("-- exit status: %d\n", proc->ret);
+	}
+	if (R_STR_ISNOTEMPTY (proc->err)) {
+		printf ("-- stderr\n%s%s", proc->err, r_str_endswith (proc->err, "\n")? "": "\n");
+	}
+}
+
+static void print_asm_test_diff(R2RTestResultInfo *result) {
+	R2RAsmTest *test = result->test->asm_test;
+	R2RAsmTestOutput *out = result->asm_out;
+	printf ("-- %s:%" PFMT64u "\n", shortpath (result->test->path), test->line);
+	if ((test->mode & R2R_ASM_TEST_MODE_ASSEMBLE)
+			&& (!out->bytes || out->bytes_size != test->bytes_size
+				|| memcmp (out->bytes, test->bytes, test->bytes_size))) {
+		char *expected = r_hex_bin2strdup (test->bytes, test->bytes_size);
+		char *actual = out->bytes? r_hex_bin2strdup (out->bytes, out->bytes_size): NULL;
+		printf ("-- assembly\n%s\n", r_str_get (out->as_cmd));
+		printf (Color_RED "- expected bytes: %s (%" PFMT64u " bytes)" Color_RESET "\n",
+			r_str_get (expected), (ut64)test->bytes_size);
+		printf (Color_GREEN "+ actual bytes:   %s (%" PFMT64u " bytes)" Color_RESET "\n",
+			actual? actual: "<no output>", (ut64)out->bytes_size);
+		print_asm_process (out->as);
+		free (expected);
+		free (actual);
+	}
+	if ((test->mode & R2R_ASM_TEST_MODE_DISASSEMBLE)
+			&& (!out->disasm || strcmp (out->disasm, test->disasm))) {
+		printf ("-- disassembly\n%s\n", r_str_get (out->disas_cmd));
+		printf (Color_RED "- expected: %s" Color_RESET "\n", test->disasm);
+		printf (Color_GREEN "+ actual:   %s" Color_RESET "\n",
+			R_STR_ISNOTEMPTY (out->disasm)? out->disasm: "<no output>");
+		print_asm_process (out->disas);
+	}
+}
+
 static void print_result_diff(R2RRunConfig *config, R2RTestResultInfo *result) {
 	r_th_lock_enter (Glock);
 	if (result->run_failed) {
@@ -957,6 +1002,8 @@ static void print_result_diff(R2RRunConfig *config, R2RTestResultInfo *result) {
 			}
 			break;
 		case R2R_TEST_TYPE_ASM:
+			print_asm_test_diff (result);
+			break;
 		case R2R_TEST_TYPE_JSON:
 			// diffing not yet implemented for those tests
 			break;
@@ -1179,7 +1226,7 @@ static bool r2r_run_workers(R2RState *state, R2ROptions *opt) {
 		if (completed == RVecR2RTestPtr_length (&state->db->tests)) {
 			break;
 		}
-		r_th_cond_wait (state->cond, state->lock);
+		r_th_cond_wait (state->cond, state->lock, 0);
 	}
 
 	r_th_lock_leave (state->lock);
@@ -1208,14 +1255,23 @@ int main(int argc, char **argv) {
 		GetConsoleMode (streams[i], &mode);
 		SetConsoleMode (streams[i], mode | mode_flags);
 	}
+	r_w32_init ();
 #endif
 	R2ROptions opt = r2r_options_init ();
-	R2RState state = { 0 };
+	R2RState state = { .run_config = { 0 } };
 
 	int arg_ind = r2r_parse_args (&opt, argc, argv);
 	if (arg_ind < 0) {
 		ret = arg_ind + 1; // when -1 return 0, when -2, return 1
 		goto cleanup;
+	}
+
+	if (opt.log_mode) {
+#if R2__WINDOWS__
+		setvbuf (stdout, NULL, _IONBF, 0);
+#else
+		setvbuf (stdout, NULL, _IOLBF, BUFSIZ);
+#endif
 	}
 
 	char *cwd = NULL;

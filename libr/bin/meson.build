@@ -6,11 +6,21 @@ r_bin_sources = [
   'addrline.c',
   'demangle.c',
   'demangle_stubs.c',
-  'dwarf.c',
+  'format/dwarf/dwarf.c',
+  'format/dwarf/abbrev.c',
+  'format/dwarf/info.c',
+  'format/dwarf/index.c',
+  'format/dwarf/line.c',
+  'format/dwarf/aranges.c',
+  'format/dwarf/loc.c',
+  'format/dwarf/loclists.c',
+  'format/dwarf/dump.c',
+  'format/dwarf/eh_frame.c',
   'blang.c',
   'bfilter.c',
   'bfile.c',
   'bobj.c',
+  'trycatch.c',
 # plugins
   'p/bin_io.c',
   'p/bin_null.c',
@@ -60,6 +70,7 @@ r_bin_sources = [
   'p/bin_pebble.c',
   'p/bin_pef.c',
   'p/bin_prg.c',
+  'p/bin_prj.c',
   'p/bin_psxexe.c',
   'p/bin_qnx.c',
   'p/bin_rel.c',
@@ -96,6 +107,8 @@ r_bin_sources = [
   'format/dmp/dmp64.c',
   'format/elf/elf.c',
   'format/elf/elf64.c',
+  'format/elf/plt.c',
+  'format/elf/plt64.c',
   'format/elf/elf64_write.c',
   'format/elf/elf_write.c',
   'format/mach0/coresymbolication.c',
@@ -103,6 +116,7 @@ r_bin_sources = [
   'format/mach0/fatmach0.c',
   'format/mach0/mach0.c',
   'format/mach0/mach064.c',
+  'format/swift/swift.c',
   'format/xnu/r_cf_dict.c',
   'format/mdmp/mdmp.c',
   'format/mdmp/mdmp_pe.c',
@@ -134,7 +148,8 @@ r_bin_sources = [
   'format/pdb/stream_pe.c',
   'format/pdb/tpi.c',
 # language detection
-  'mangling/swift.c'
+  'mangling/swift.c',
+  'mangling/java.c',
 ]
 
 demangle_c_args = []
@@ -170,7 +185,7 @@ if bin_demangle_plugins.contains('ibmxl')
 endif
 if bin_demangle_plugins.contains('java')
   demangle_c_args += ['-DR_BIN_DEMANGLE_JAVA=1']
-  r_bin_sources += ['p/bin_demangle_java.c', 'mangling/java.c']
+  r_bin_sources += ['p/bin_demangle_java.c']
 endif
 if bin_demangle_plugins.contains('msvc')
   demangle_c_args += ['-DR_BIN_DEMANGLE_MSVC=1']

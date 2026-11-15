@@ -1,5 +1,7 @@
 #include <r_reg.h>
+#include <r_util/r_str.h>
 #include <r_util/r_cfloat.h>
+#include <r_util/r_mem.h>
 #include <r_endian.h>
 #include <math.h>
 #include <string.h>
@@ -44,6 +46,28 @@ bool test_r_reg_set_profile_string(void) {
 	ut64 value = r_reg_getv (reg, "eax");
 	mu_assert_eq (value, 1234, "get eax register value");
 
+	r_reg_free (reg);
+	mu_end;
+}
+
+bool test_r_reg_nibbles(void) {
+	RReg *reg = r_reg_new ();
+	reg->endian = R_SYS_ENDIAN_LITTLE;
+	mu_assert ("nibble profile", r_reg_set_profile_string (reg,
+		"gpr word .16 0 0\n"
+		"gpr low .4 .0 0\n"
+		"gpr high .4 .4 0\n"
+		"gpr last .4 .12 0\n"));
+	mu_assert ("write word", r_reg_setv (reg, "word", 0xa5c3));
+	mu_assert_eq (r_reg_getv (reg, "low"), 3, "low nibble");
+	mu_assert_eq (r_reg_getv (reg, "high"), 12, "high nibble at bit offset");
+	mu_assert_eq (r_reg_getv (reg, "last"), 10, "last arena nibble");
+	mu_assert ("write high", r_reg_setv (reg, "high", 0x1d));
+	mu_assert_eq (r_reg_getv (reg, "word"), 0xa5d3, "mask value and preserve neighbors");
+	mu_assert ("write last", r_reg_setv (reg, "last", 7));
+	mu_assert_eq (r_reg_getv (reg, "word"), 0x75d3, "write last arena nibble");
+	mu_assert ("clear low", r_reg_setv (reg, "low", 0));
+	mu_assert_eq (r_reg_getv (reg, "word"), 0x75d0, "clear only selected nibble");
 	r_reg_free (reg);
 	mu_end;
 }
@@ -150,6 +174,29 @@ bool test_r_reg_get_value_flag(void) {
 	value = r_reg_getv (reg, "df");
 	mu_assert_eq (value, 0, "get df flag value");
 
+	r_reg_free (reg);
+	mu_end;
+}
+
+bool test_r_reg_set_endian(void) {
+	RReg *reg = r_reg_new ();
+	mu_assert_notnull (reg, "r_reg_new () failed");
+	r_reg_set_profile_string (reg, "gpr	xer	.32	0	0\ngpr	ca	.1	3.5	0\n");
+	r_reg_set_endian (reg, R_SYS_ENDIAN_BIG);
+	r_reg_setv (reg, "xer", 0x20000000);
+	mu_assert_eq (r_reg_getv (reg, "ca"), 1, "big endian flag reads its xer bit");
+	r_reg_setv (reg, "ca", 0);
+	mu_assert_eq (r_reg_getv (reg, "xer"), 0, "big endian flag writes its xer bit");
+	r_reg_set_endian (reg, R_SYS_ENDIAN_LITTLE);
+	r_reg_setv (reg, "xer", 0x20000000);
+	mu_assert_eq (r_reg_getv (reg, "ca"), 1, "flag follows the register back to little endian");
+	r_reg_free (reg);
+
+	reg = r_reg_new ();
+	r_reg_set_endian (reg, R_SYS_ENDIAN_BIG);
+	r_reg_set_profile_string (reg, "gpr	xer	.32	0	0\ngpr	ca	.1	3.5	0\n");
+	r_reg_setv (reg, "xer", 0x20000000);
+	mu_assert_eq (r_reg_getv (reg, "ca"), 1, "profile parsed under big endian mirrors its flags");
 	r_reg_free (reg);
 	mu_end;
 }
@@ -532,7 +579,7 @@ bool test_r_cfloat_multiword_io(void) {
 bool test_r_reg_x87_multi_offset(void) {
 	// Mimics the real user_fpregs_struct layout: st0-st7 are .80 regs
 	// at 16-byte intervals starting at offset 32 bytes into the arena.
-	// This tests that arena sizing, get_value_big, and longdouble
+	// This tests that arena sizing, byte access, and longdouble
 	// round-trip all work for .80 regs at non-zero offsets.
 	RReg *reg = r_reg_new ();
 	mu_assert_notnull (reg, "r_reg_new () failed");
@@ -580,16 +627,15 @@ bool test_r_reg_x87_multi_offset(void) {
 		mu_assert (msg, fabsl (got - vals[i]) < 0.0001L);
 	}
 
-	// Verify r_reg_get_value_big works for .80 at non-zero offset
+	// Verify raw byte access for .80 at non-zero offset
 	RRegItem *st7 = r_reg_get (reg, "st7", R_REG_TYPE_FPU);
 	mu_assert_notnull (st7, "st7 lookup");
 	mu_assert_eq (st7->size, 80, "st7 is 80 bits");
 	mu_assert_eq (BITS2BYTES (st7->offset), 144, "st7 offset is 144 bytes");
-	utX val;
-	memset (&val, 0, sizeof (val));
-	ut64 ret = r_reg_get_value_big (reg, st7, &val);
-	// Just verify it doesn't crash and returns something non-zero
-	mu_assert ("st7 get_value_big returns data", ret != 0 || val.v80.High != 0);
+	ut8 bytes[10];
+	mu_assert_true (r_reg_get_value_bytes (reg, st7, bytes, sizeof (bytes)), "read x87 bytes");
+	mu_assert_false (r_mem_is_zero (bytes, sizeof (bytes)), "st7 contains data");
+	r_unref (st7);
 
 	// Write all st regs, then verify no cross-contamination
 	for (i = 0; i < 8; i++) {
@@ -603,6 +649,76 @@ bool test_r_reg_x87_multi_offset(void) {
 	long double st1_val = r_reg_get_longdouble (reg, st1);
 	mu_assert ("st1 not contaminated by st0 write", fabsl (st1_val) < 0.0001L);
 
+	r_reg_free (reg);
+	mu_end;
+}
+
+bool test_r_reg_vector_bank(void) {
+	RReg *reg = r_reg_new ();
+	mu_assert_notnull (reg, "r_reg_new");
+	mu_assert ("vector bank profile", r_reg_set_profile_string (reg,
+		"fpu v[2] .384 0 48\n"
+		"fpu p[2] .48 $ 6\n"));
+	r_reg_set_endian (reg, R_SYS_ENDIAN_BIG);
+	mu_assert ("write last vector chunk", r_reg_setv (reg, "v1[5]", 0x123456789abcdef0ULL));
+	mu_assert ("write partial predicate chunk", r_reg_setv (reg, "p0[0]", 0x123456789abcULL));
+	mu_assert_eq (r_reg_getv (reg, "p0[0]"), 0x123456789abcULL, "48-bit predicate round trip");
+	RRegItem *slice = r_reg_get (reg, "p0[0]", -1);
+	mu_assert_notnull (slice, "predicate slice");
+	mu_assert_eq (slice->packed_size, 48, "slice preserves packed access");
+	mu_assert_eq (r_reg_get_pack (reg, slice, 0, 0), 0x123456789abcULL, "default predicate packing");
+	r_unref (slice);
+	slice = r_reg_get (reg, "v1[5]", -1);
+	mu_assert_notnull (slice, "vector slice");
+	mu_assert_eq (slice->packed_size, 64, "slice limits packed access to its size");
+	mu_assert_eq (r_reg_get_pack (reg, slice, 0, 0), 0x123456789abcdef0ULL, "default vector packing");
+	r_unref (slice);
+	RRegItem *vec = r_reg_get (reg, "v1", -1);
+	mu_assert_notnull (vec, "vector materialized");
+	mu_assert_eq (r_reg_get_pack (reg, vec, 5, 64), 0x123456789abcdef0ULL, "last quadword");
+	mu_assert_eq (r_reg_get_pack (reg, vec, 20, 16), 0xdef0, "least-significant lane of last chunk");
+	mu_assert ("write packed lane", r_reg_set_pack (reg, vec, 20, 16, 0xbeef));
+	mu_assert_eq (r_reg_getv (reg, "v1[5]"), 0x123456789abcbeefULL, "packed lane aliases chunk");
+	mu_assert ("reject negative lane", !r_reg_set_pack (reg, vec, -1, 64, 0));
+	mu_assert ("reject out-of-range slice", !r_reg_get (reg, "v1[6]", -1));
+	mu_assert_eq (r_list_length (r_reg_get_list (reg, R_REG_TYPE_ALL)), 2, "slices stay out of register lists");
+	r_unref (vec);
+	r_reg_free (reg);
+	mu_end;
+}
+
+bool test_r_reg_vector_alias_endian(void) {
+	RReg *reg = r_reg_new ();
+	r_reg_set_endian (reg, R_SYS_ENDIAN_BIG);
+	mu_assert ("vector alias profile", r_reg_set_profile_string (reg,
+		"fpu b0 .8 0 0\n"
+		"fpu h0 .16 0 0\n"
+		"fpu s0 .32 0 0\n"
+		"fpu d0 .64 0 0\n"
+		"fpu last .32 88 0\n"
+		"fpu z[2] .384 0 48\n"
+		"fpu fpcr .32 $ 0\n"));
+	int phase;
+	for (phase = 0; phase < 3; phase++) {
+		r_reg_set_endian (reg, phase == 1? R_SYS_ENDIAN_LITTLE: R_SYS_ENDIAN_BIG);
+		mu_assert ("write vector chunk", r_reg_setv (reg, "z0[0]", 0x123456789abcdef0ULL));
+		mu_assert_eq (r_reg_getv (reg, "b0"), 0xf0, "byte aliases low vector bits");
+		mu_assert_eq (r_reg_getv (reg, "h0"), 0xdef0, "halfword aliases low vector bits");
+		mu_assert_eq (r_reg_getv (reg, "s0"), 0x9abcdef0, "word aliases low vector bits");
+		mu_assert_eq (r_reg_getv (reg, "d0"), 0x123456789abcdef0ULL, "doubleword alias stays in place");
+		mu_assert ("write word", r_reg_setv (reg, "s0", 0x11223344));
+		mu_assert ("write halfword", r_reg_setv (reg, "h0", 0xaabb));
+		mu_assert ("write byte", r_reg_setv (reg, "b0", 0xcc));
+		mu_assert_eq (r_reg_getv (reg, "z0[0]"), 0x123456781122aaccULL, "alias writes preserve upper bits");
+		mu_assert ("write final vector chunk", r_reg_setv (reg, "z1[5]", 0x0123456789abcdefULL));
+		mu_assert_eq (r_reg_getv (reg, "last"), 0x89abcdef, "alias in final bank chunk");
+		mu_assert ("write final alias", r_reg_setv (reg, "last", 0xaabbccdd));
+		mu_assert_eq (r_reg_getv (reg, "z1[5]"), 0x01234567aabbccddULL, "final alias write");
+		RRegItem *control = r_reg_get (reg, "fpcr", -1);
+		mu_assert_notnull (control, "control register outside vector bank");
+		mu_assert_eq (control->offset, 96 * 8, "unrelated scalar offset stays unchanged");
+		r_unref (control);
+	}
 	r_reg_free (reg);
 	mu_end;
 }
@@ -749,9 +865,272 @@ bool test_r_reg_clone(void) {
 	mu_end;
 }
 
+bool test_r_reg_profile_to_cc(void) {
+	RReg *reg = r_reg_new ();
+	mu_assert_null (r_reg_profile_to_cc (reg), "missing result register");
+	r_reg_alias_setname (reg, R_REG_ALIAS_R0, "r0");
+	char *cc = r_reg_profile_to_cc (reg);
+	mu_assert_streq (cc, "r0 reg()", "no argument registers");
+	free (cc);
+	int i;
+	for (i = 0; i < 10; i++) {
+		char *name = r_str_newf ("r%d", i + 1);
+		r_reg_alias_setname (reg, R_REG_ALIAS_A0 + i, name);
+		free (name);
+		if (i == 4) {
+			cc = r_reg_profile_to_cc (reg);
+			mu_assert_streq (cc, "r0 reg(r1, r2, r3, r4, r5)", "BPF fifth argument");
+			free (cc);
+		}
+	}
+	cc = r_reg_profile_to_cc (reg);
+	mu_assert_streq (cc, "r0 reg(r1, r2, r3, r4, r5, r6, r7, r8, r9, r10)", "all argument roles");
+	free (cc);
+	r_reg_free (reg);
+	mu_end;
+}
+
+bool test_r_reg_wide_access(void) {
+	const int widths[] = {128, 256, 384, 512, 1024, 2048};
+	int endian, width, i, operation;
+	for (endian = 0; endian < 2; endian++) {
+		for (width = 0; width < R_ARRAY_SIZE (widths); width++) {
+			RReg *reg = r_reg_new ();
+			r_reg_set_endian (reg, endian? R_SYS_ENDIAN_BIG: R_SYS_ENDIAN_LITTLE);
+			const int len = widths[width] / 8;
+			char *profile = r_str_newf ("fpu before .64 0 0\nfpu wide .%d 8 .64\nfpu after .64 %d 0\n", widths[width], len + 8);
+			mu_assert_true (r_reg_set_profile_string (reg, profile), "wide profile");
+			mu_assert_true (r_reg_hasbits_check (reg, widths[width]), "track wide register size");
+			free (profile);
+			RRegItem *item = r_reg_get (reg, "wide", -1);
+			ut8 bytes[256], result[256];
+			for (i = 0; i < len; i += 8) {
+				r_write_ble64 (bytes + i, 0x1122334455667788ULL + i, endian);
+			}
+			r_reg_setv (reg, "before", 0xaabb);
+			r_reg_setv (reg, "after", 0xccdd);
+			mu_assert_true (r_reg_set_value_bytes (reg, item, bytes, len), "write all register bytes");
+			mu_assert_true (r_reg_get_value_bytes (reg, item, result, len), "read all register bytes");
+			mu_assert_memeq (result, bytes, len, "byte round trip preserves arena layout");
+			mu_assert_eq (r_reg_get_value (reg, item), 0x1122334455667788ULL, "scalar read returns low chunk");
+			RRegArena *arena = reg->regset[item->arena].arena;
+			const int arena_size = arena->size;
+			arena->size = 8 + len - 1;
+			mu_assert_false (r_reg_get_value_bytes (reg, item, result, len), "truncated wide read rejected");
+			mu_assert_memeq (result, bytes, len, "failed wide read preserves output");
+			mu_assert_false (r_reg_set_value (reg, item, 0), "truncated scalar write rejected");
+			arena->size = arena_size;
+			mu_assert_false (r_reg_get_value_bytes (reg, item, result, len - 1), "reject short output buffer");
+			mu_assert_memeq (result, bytes, len, "failed read leaves buffer unchanged");
+			mu_assert_false (r_reg_set_value_bytes (reg, item, bytes, len - 1), "reject short input buffer");
+			mu_assert_false (r_reg_set_value_bytes (reg, item, bytes, len + 1), "reject oversized input buffer");
+			for (operation = 0; operation < 3; operation++) {
+				r_reg_arena_push (reg);
+				mu_assert_true (r_reg_get_value_bytes (reg, item, result, len), "read snapshot without materializing");
+				mu_assert_true (reg->regset[item->arena].arena->shared, "read preserves shared snapshot");
+				memset (result, 0, len);
+				if (operation == 0) {
+					mu_assert_true (r_reg_set_value_bytes (reg, item, result, len), "byte write materializes snapshot");
+				} else if (operation == 1) {
+					mu_assert_true (r_reg_set_pack (reg, item, 0, 1, 1), "predicate write materializes snapshot");
+				} else {
+					mu_assert_true (r_reg_set_value (reg, item, 0x42), "scalar write materializes wide snapshot");
+					for (i = 0; i < len / 8; i++) {
+						mu_assert_eq (r_reg_get_pack (reg, item, i, 64), i? 0: 0x42, "scalar write clears every upper chunk");
+					}
+				}
+				mu_assert_false (reg->regset[item->arena].arena->shared, "write owns its storage");
+				r_reg_arena_pop (reg);
+				mu_assert_true (r_reg_get_value_bytes (reg, item, result, len), "read restored snapshot");
+				mu_assert_memeq (result, bytes, len, "snapshot is unchanged by register write");
+			}
+			item->ro = true;
+			memset (result, 0, len);
+			mu_assert_true (r_reg_set_value_bytes (reg, item, result, len), "read-only byte write is a no-op");
+			mu_assert_true (r_reg_set_pack (reg, item, 0, 64, 0), "read-only packed write is a no-op");
+			mu_assert_true (r_reg_get_value_bytes (reg, item, result, len), "read read-only register");
+			mu_assert_memeq (result, bytes, len, "read-only register unchanged");
+			mu_assert_eq (r_reg_getv (reg, "before"), 0xaabb, "preceding register intact");
+			mu_assert_eq (r_reg_getv (reg, "after"), 0xccdd, "following register intact");
+			r_unref (item);
+			r_reg_free (reg);
+		}
+	}
+	mu_end;
+}
+
+bool test_r_reg_checked_lanes(void) {
+	int endian, bits, index, bit, i;
+	for (endian = 0; endian < 2; endian++) {
+		RReg *reg = r_reg_new ();
+		r_reg_set_endian (reg, endian? R_SYS_ENDIAN_BIG: R_SYS_ENDIAN_LITTLE);
+		mu_assert_true (r_reg_set_profile_string (reg, "fpu pred .136 8 .1\n"), "predicate with partial final chunk");
+		RRegItem *item = r_reg_get (reg, "pred", -1);
+		ut8 canonical[17], raw[17], expected[17], actual[17];
+		for (i = 0; i < sizeof (canonical); i++) {
+			canonical[i] = 0x31 + 7 * i;
+		}
+		r_write_ble64 (raw, r_read_le64 (canonical), endian);
+		r_write_ble64 (raw + 8, r_read_le64 (canonical + 8), endian);
+		raw[16] = canonical[16];
+		for (bits = 1; bits <= 64; bits++) {
+			for (index = 0; index < item->size / bits; index++) {
+				mu_assert_true (r_reg_set_value_bytes (reg, item, raw, sizeof (raw)), "initialize lane data");
+				ut64 want = 0, value = 0;
+				for (bit = 0; bit < bits; bit++) {
+					const int pos = index * bits + bit;
+					want |= (ut64)((canonical[pos / 8] >> (pos & 7)) & 1) << bit;
+				}
+				mu_assert_true (r_reg_get_pack_checked (reg, item, index, bits, &value), "read valid lane");
+				mu_assert_eq (value, want, "lane agrees with logical bit numbering");
+				mu_assert_eq (r_reg_get_pack (reg, item, index, bits), want, "legacy getter uses checked path");
+				memcpy (expected, canonical, sizeof (expected));
+				for (bit = 0; bit < bits; bit++) {
+					const int pos = index * bits + bit;
+					expected[pos / 8] ^= 1U << (pos & 7);
+				}
+				mu_assert_true (r_reg_set_pack (reg, item, index, bits, ~want), "write lane including chunk boundaries");
+				mu_assert_true (r_reg_get_value_bytes (reg, item, actual, sizeof (actual)), "inspect entire register after lane write");
+				mu_assert_eq (r_read_ble64 (actual, endian), r_read_le64 (expected), "write preserves neighbors in first chunk");
+				mu_assert_eq (r_read_ble64 (actual + 8, endian), r_read_le64 (expected + 8), "write preserves neighbors in second chunk");
+				mu_assert_eq (actual[16], expected[16], "write preserves partial final chunk");
+			}
+		}
+		mu_assert_true (r_reg_set_value (reg, item, 0), "clear predicate register");
+		ut64 value = 0x1234;
+		mu_assert_true (r_reg_get_pack_checked (reg, item, 135, 0, &value), "default one-bit predicate access");
+		mu_assert_eq (value, 0, "valid zero is successful");
+		mu_assert_true (r_reg_set_pack (reg, item, 135, 0, 1), "write final predicate bit");
+		mu_assert_eq (r_reg_getv (reg, "pred[2]"), 0x80, "predicate bit aliases partial chunk");
+		const int invalid[][2] = {{-1, 1}, {136, 1}, {INT_MAX, 64}, {0, -1}, {0, 65}, {0, 128}, {0, INT_MAX}};
+		for (i = 0; i < R_ARRAY_SIZE (invalid); i++) {
+			value = 0x1234;
+			mu_assert_false (r_reg_get_pack_checked (reg, item, invalid[i][0], invalid[i][1], &value), "invalid lane rejected");
+			mu_assert_eq (value, 0x1234, "failed lane read leaves output unchanged");
+			mu_assert_false (r_reg_set_pack (reg, item, invalid[i][0], invalid[i][1], 0), "invalid lane write rejected");
+			mu_assert_eq (r_reg_getv (reg, "pred[2]"), 0x80, "invalid write preserves register");
+		}
+		item->packed_size = 136;
+		mu_assert_false (r_reg_get_pack_checked (reg, item, 0, 0, &value), "oversized default is not clamped");
+		RRegItem invalid_item = *item;
+		invalid_item.arena = R_REG_TYPE_LAST;
+		mu_assert_false (r_reg_get_pack_checked (reg, &invalid_item, 0, 1, &value), "invalid arena rejected");
+		invalid_item = *item;
+		invalid_item.offset = INT_MAX - 7;
+		mu_assert_false (r_reg_get_value_bytes (reg, &invalid_item, actual, sizeof (actual)), "large offset rejected without overflow");
+		invalid_item.offset = -1;
+		mu_assert_false (r_reg_set_value_bytes (reg, &invalid_item, raw, sizeof (raw)), "unbacked register rejected");
+		RRegArena *arena = reg->regset[item->arena].arena;
+		const int size = arena->size;
+		arena->size = 9;
+		mu_assert_false (r_reg_get_pack_checked (reg, item, 0, 1, &value), "truncated register rejected even for first lane");
+		mu_assert_false (r_reg_set_pack (reg, item, 0, 1, 0), "truncated arena write rejected");
+		arena->size = size;
+		r_unref (item);
+		r_reg_free (reg);
+	}
+	mu_end;
+}
+
+bool test_r_reg_value_hex(void) {
+	const char *profile = "fpu partial .80 0 0\nfpu wide .384 16 0\nfpu huge .2048 64 0\n";
+	int endian;
+	for (endian = 0; endian < 2; endian++) {
+		RReg *reg = r_reg_new ();
+		mu_assert_true (r_reg_set_profile_string (reg, profile), "hex profile");
+		reg->endian = endian? R_SYS_ENDIAN_BIG: R_SYS_ENDIAN_LITTLE;
+		RRegItem *wide = r_reg_get (reg, "wide", R_REG_TYPE_ALL);
+		mu_assert_true (r_reg_set_pack (reg, wide, 0, 64, 0x0123456789abcdefULL), "low lane");
+		mu_assert_true (r_reg_set_pack (reg, wide, 5, 64, 0xfedcba9876543210ULL), "high lane");
+		char *hex = r_reg_get_value_hex (reg, wide);
+		mu_assert_streq_free (hex,
+			"0xfedcba987654321000000000000000000000000000000000000000000000000000000000000000000123456789abcdef",
+			"384-bit hexadecimal follows logical lane order");
+		RRegItem *partial = r_reg_get (reg, "partial", R_REG_TYPE_ALL);
+		mu_assert_true (r_reg_set_pack (reg, partial, 0, 64, 0x0123456789abcdefULL), "partial register low chunk");
+		mu_assert_true (r_reg_set_pack (reg, partial, 4, 16, 0xabcd), "partial register high chunk");
+		mu_assert_streq_free (r_reg_get_value_hex (reg, partial), "0xabcd0123456789abcdef", "partial final chunk");
+		RRegItem *huge = r_reg_get (reg, "huge", R_REG_TYPE_ALL);
+		mu_assert_true (r_reg_set_pack (reg, huge, 31, 64, 1), "2048-bit high lane");
+		mu_assert_true (r_reg_set_pack (reg, huge, 0, 64, 0x22), "2048-bit low lane");
+		char *zeros = r_str_pad (NULL, 0, '0', 480);
+		char *expected = r_str_newf ("0x0000000000000001%s0000000000000022", zeros);
+		mu_assert_streq_free (r_reg_get_value_hex (reg, huge), expected, "hexadecimal is not truncated by a fixed buffer");
+		r_reg_arena_push (reg);
+		mu_assert_true (r_reg_set_value_hex (reg, huge, "0Xabc"), "odd uppercase-prefixed literal");
+		mu_assert_eq (r_reg_get_pack (reg, huge, 0, 64), 0xabc, "short literal sets low bits");
+		mu_assert_eq (r_reg_get_pack (reg, huge, 31, 64), 0, "short literal clears high bits");
+		mu_assert_true (r_reg_set_value_hex (reg, huge, expected), "full 2048-bit write");
+		mu_assert_streq_free (r_reg_get_value_hex (reg, huge), expected, "full-width round trip");
+		r_reg_arena_pop (reg);
+		mu_assert_streq_free (r_reg_get_value_hex (reg, huge), expected, "snapshot remains intact");
+		free (expected);
+		free (zeros);
+		mu_assert_true (r_reg_set_value_hex (reg, partial, "abcd0123456789abcdef"), "partial chunk without prefix");
+		mu_assert_eq (r_reg_get_pack (reg, partial, 4, 16), 0xabcd, "partial high chunk written in target byte order");
+		const char *invalid[] = { "", "0x", "0x100000000000000000000", "0x123g", "0x12 34", "-1", "0x1+2" };
+		int i;
+		for (i = 0; i < R_ARRAY_SIZE (invalid); i++) {
+			mu_assert_false (r_reg_set_value_hex (reg, partial, invalid[i]), "reject invalid hexadecimal");
+			mu_assert_streq_free (r_reg_get_value_hex (reg, partial), "0xabcd0123456789abcdef", "invalid write is atomic");
+		}
+		partial->ro = true;
+		mu_assert_true (r_reg_set_value_hex (reg, partial, "0"), "read-only write is a successful no-op");
+		mu_assert_streq_free (r_reg_get_value_hex (reg, partial), "0xabcd0123456789abcdef", "read-only value preserved");
+		RRegArena *arena = reg->regset[wide->arena].arena;
+		const int saved_size = arena->size;
+		arena->size = 63;
+		mu_assert_null (r_reg_get_value_hex (reg, wide), "reject truncated storage");
+		mu_assert_false (r_reg_set_value_hex (reg, wide, "0"), "reject truncated write");
+		arena->size = saved_size;
+		wide->offset++;
+		mu_assert_null (r_reg_get_value_hex (reg, wide), "reject unaligned storage");
+		mu_assert_false (r_reg_set_value_hex (reg, wide, "0"), "reject unaligned write");
+		wide->offset = INT_MAX - 7;
+		mu_assert_null (r_reg_get_value_hex (reg, wide), "reject overflowing extent");
+		r_unref (wide);
+		r_unref (partial);
+		r_unref (huge);
+		r_reg_free (reg);
+	}
+	mu_end;
+}
+
+bool test_r_reg_next_diff_bounds(void) {
+	RReg *reg = r_reg_new ();
+	mu_assert_true (r_reg_set_profile_string (reg,
+		"vec128@fpu first .128 8 0\nvec512@fpu last .512 24 0\n"), "diff profile");
+	RRegItem *first = r_reg_get (reg, "first", R_REG_TYPE_ALL);
+	RRegItem *last = r_reg_get (reg, "last", R_REG_TYPE_ALL);
+	ut8 previous[88] = {0};
+	mu_assert_true (r_reg_set_pack (reg, first, 1, 64, 1), "upper 128-bit change");
+	mu_assert_true (r_reg_set_pack (reg, last, 7, 64, 2), "upper 512-bit change");
+	mu_assert_ptreq (r_reg_next_diff (reg, R_REG_TYPE_FPU, previous, sizeof (previous), NULL, 64), first, "first full-width change");
+	mu_assert_ptreq (r_reg_next_diff (reg, R_REG_TYPE_FPU, previous, sizeof (previous), first, 64), last, "next full-width change");
+	mu_assert_null (r_reg_next_diff (reg, R_REG_TYPE_FPU, previous, sizeof (previous), last, 64), "end of changes");
+	mu_assert_null (r_reg_next_diff (reg, R_REG_TYPE_FPU, previous, 23, NULL, 64), "short comparison buffer");
+	mu_assert_null (r_reg_next_diff (reg, R_REG_TYPE_FPU, previous, 87, first, 64), "short upper register");
+	RRegArena *arena = reg->regset[R_REG_TYPE_FPU].arena;
+	const int saved_size = arena->size;
+	arena->size = 23;
+	mu_assert_null (r_reg_next_diff (reg, R_REG_TYPE_FPU, previous, sizeof (previous), NULL, 64), "short current arena");
+	arena->size = saved_size;
+	r_unref (first);
+	r_unref (last);
+	r_reg_free (reg);
+	mu_end;
+}
+
 int all_tests(void) {
+	mu_run_test (test_r_reg_value_hex);
+	mu_run_test (test_r_reg_next_diff_bounds);
+	mu_run_test (test_r_reg_wide_access);
+	mu_run_test (test_r_reg_checked_lanes);
+	mu_run_test (test_r_reg_profile_to_cc);
 	mu_run_test (test_r_reg_x87_multi_offset);
 	mu_run_test (test_r_reg_vbank);
+	mu_run_test (test_r_reg_vector_bank);
+	mu_run_test (test_r_reg_vector_alias_endian);
 	mu_run_test (test_r_reg_clone);
 	mu_run_test (test_r_reg_set_name);
 	mu_run_test (test_r_reg_set_profile_string);
@@ -764,7 +1143,9 @@ int all_tests(void) {
 	mu_run_test (test_r_reg_cfloat_endian);
 	mu_run_test (test_r_reg_cfloat_half);
 	mu_run_test (test_r_reg_get_value_gpr);
+	mu_run_test (test_r_reg_nibbles);
 	mu_run_test (test_r_reg_get_value_flag);
+	mu_run_test (test_r_reg_set_endian);
 	mu_run_test (test_r_reg_get);
 	mu_run_test (test_r_reg_get_list);
 	mu_run_test (test_r_reg_get_pack);

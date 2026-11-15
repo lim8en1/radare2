@@ -44,13 +44,8 @@ static map_file_t mapping_file = { 0, 0 };
 static note_info_t note_info[NT_LENGHT_T];
 
 static bool is_a_kernel_mapping(const char *name) {
-	return !(name
-		&& strcmp (name, "[vdso]")
-		&& strcmp (name, "[vsyscall]")
-		&& strcmp (name, "[vvar]")
-		&& strcmp (name, "[heap]")
-		&& strcmp (name, "[vectors]")
-		&& strncmp (name, "[stack", strlen ("[stack")));
+	return !name || R_STR_CMP_ANY (name, "[vdso]", "[vsyscall]", "[vvar]", "[heap]", "[vectors]")
+		|| r_str_startswith (name, "[stack");
 }
 
 static char *prpsinfo_get_psargs(char *buffer, int len) {
@@ -273,10 +268,7 @@ static bool has_map_deleted_part(char *name) {
 	return false;
 }
 
-static bool getAnonymousValue(char *keyw) {
-	if (!keyw) {
-		return false;
-	}
+static bool getAnonymousValue(const char *keyw) {
 	keyw = strchr (keyw, ' ');
 	if (!keyw) {
 		return false;
@@ -287,19 +279,13 @@ static bool getAnonymousValue(char *keyw) {
 	return *keyw && *keyw != '0';
 }
 
-static char *isAnonymousKeyword(const char *pp) {
-	if (!pp) {
-		return NULL;
-	}
-	char *keyw = strstr (pp, "Anonymous:");
-	if (!keyw) {
-		keyw = strstr (pp, "AnonHugePages:");
-	}
-	return keyw;
+static const char *isAnonymousKeyword(const char *pp) {
+	const char *keyw = strstr (pp, "Anonymous:");
+	return keyw? keyw: strstr (pp, "AnonHugePages:");
 }
 
 static bool has_map_anonymous_content(char *buff_smaps, unsigned long start_addr, unsigned long end_addr) {
-	char *pp, *extern_tok = NULL, *keyw = NULL;
+	char *pp, *extern_tok = NULL;
 	char *identity = r_str_newf (fmt_addr, start_addr, end_addr);
 	char *str = strdup (buff_smaps);
 	char *p = strtok_r (str, "\n", &extern_tok);
@@ -307,7 +293,8 @@ static bool has_map_anonymous_content(char *buff_smaps, unsigned long start_addr
 		if (strstr (p, identity)) {
 			pp = strtok_r (NULL, "\n", &extern_tok);
 			for (; pp ; pp = strtok_r (NULL, "\n", &extern_tok)) {
-				if ((keyw = isAnonymousKeyword (pp))) {
+				const char *keyw = isAnonymousKeyword (pp);
+				if (keyw) {
 					bool r = getAnonymousValue (keyw);
 					free (identity);
 					free (str);
@@ -752,6 +739,19 @@ static bool dump_elf_note(RBuffer *dest, void *note_data, size_t note_section_si
 	return r_buf_append_bytes (dest, (const ut8*)note_data, note_section_size);
 }
 
+static bool read_debug_memory(RDebug *dbg, ut64 addr, ut8 *buf, size_t size) {
+	while (size > 0) {
+		const int chunk_size = size > ST32_MAX? ST32_MAX: (int)size;
+		if (dbg->iob.read_at (dbg->iob.io, addr, buf, chunk_size) != chunk_size) {
+			return false;
+		}
+		addr += chunk_size;
+		buf += chunk_size;
+		size -= chunk_size;
+	}
+	return true;
+}
+
 static bool dump_elf_map_content(RDebug *dbg, RBuffer *dest, linux_map_entry_t *head, pid_t pid) {
 	linux_map_entry_t *p;
 	ut8 *map_content;
@@ -769,8 +769,7 @@ static bool dump_elf_map_content(RDebug *dbg, RBuffer *dest, linux_map_entry_t *
 		if (!map_content) {
 			return false;
 		}
-		ret = dbg->iob.read_at (dbg->iob.io, p->start_addr, map_content, size);
-		if (!ret) {
+		if (!read_debug_memory (dbg, p->start_addr, map_content, size)) {
 			eprintf ("Problems reading %"PFMTSZd" bytes at %"PFMT64x"\n", size, (ut64)p->start_addr);
 		} else {
 			ret = r_buf_append_bytes (dest, (const ut8*)map_content, size);

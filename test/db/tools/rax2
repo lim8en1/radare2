@@ -199,7 +199,23 @@ NAME=rax2 Fx40551ed8
 FILE=-
 CMDS=!rax2 Fx40551ed8
 EXPECT=<<EOF
-3.330008f
+3.33000755f
+EOF
+RUN
+
+NAME=rax2 Fx small and large floats
+FILE=-
+CMDS=<<EOF
+!rax2 Fx33d6bf95
+!rax2 Fx00000001
+!rax2 Fx7f7fffff
+!rax2 Fx3f800000
+EOF
+EXPECT=<<EOF
+1.00000001e-07f
+1.40129846e-45f
+3.40282347e+38f
+1f
 EOF
 RUN
 
@@ -295,6 +311,68 @@ NAME=echo "414141" | rax2 -s
 FILE=-
 CMDS=!printf 414141 | rax2 -s
 EXPECT=AAA
+RUN
+
+NAME=rax2 converts every line read from stdin
+FILE=-
+CMDS=<<EOF
+!printf '10\n0x20\n30\n' | rax2 -
+!printf '1f\r\n' | rax2 -
+EOF
+EXPECT=<<EOF
+0xa
+32
+0x1e
+Fx3f800000
+EOF
+RUN
+
+NAME=rax2 -s with C escapes on stdin
+FILE=-
+CMDS=!printf '%s' '\x41\x42' | rax2 -s
+EXPECT=AB
+RUN
+
+NAME=rax2 -s mixed plain and C escapes
+FILE=-
+CMDS=!printf '%s' '41\x42' | rax2 -s
+EXPECT=AB
+RUN
+
+NAME=rax2 -s binary C escapes
+FILE=-
+CMDS=!printf '%s' '\x00\xff' | rax2 -s | rax2 -S
+EXPECT=<<EOF
+00ff
+EOF
+RUN
+
+NAME=rax2 -s truncated C escape rejected
+FILE=-
+CMDS=!printf '%s' '\x41\x4' | rax2 -s
+EXPECT=
+RUN
+
+NAME=rax2 -s invalid C escape rejected
+FILE=-
+CMDS=!printf '%s' '\x4\x41' | rax2 -s
+EXPECT=
+RUN
+
+NAME=rax2 -s C escapes with endian swap
+FILE=-
+CMDS=!printf '%s' '\x11\x22\x33\x44\x55\x66\x77\x88' | rax2 -esb 32 | rax2 -S
+EXPECT=<<EOF
+4433221188776655
+EOF
+RUN
+
+NAME=rax2 endian swap hex stream
+FILE=-
+CMDS=!printf 1122334455667788 | rax2 -esb 32 | rax2 -S
+EXPECT=<<EOF
+4433221188776655
+EOF
 RUN
 
 NAME=rax2 -Z 01000101 01110110
@@ -458,8 +536,8 @@ NAME=rax2 -H linux osx
 FILE=-
 CMDS=!rax2 -H linux osx
 EXPECT=<<EOF
-0x5ca62a43
-0xad593a1
+0x90d3ced7
+0xda90d7cd
 EOF
 RUN
 
@@ -508,6 +586,28 @@ FILE=-
 CMDS=!rax2 -0xf
 EXPECT=<<EOF
 -15
+EOF
+RUN
+
+NAME=rax2 flags with negative numbers
+FILE=-
+CMDS=<<EOF
+!rax2 -d -1
+!rax2 -k -0x10
+!rax2 -f -1.5
+!rax2 -1.5g
+!rax2 -101d
+!rax2 -r -1 | grep ^int64
+!rax2 -j -1 | grep -o '"int64":"[^"]*"'
+EOF
+EXPECT=<<EOF
+-1
+0xfffffffffffffff0
+-1.5
+Gxbfc0
+-5
+int64   -1
+"int64":"-1"
 EOF
 RUN
 
@@ -576,6 +676,30 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=rax2 -w picks the width that holds the value
+FILE=-
+CMDS=<<EOF
+!rax2 -w 0x7f 0x80 0xff 0x100 0x1234 0x8000 0xffff 0x10000
+!rax2 -w 0x7fffffff 0x80000000 0xffffffff 0x100000000 0x7fffffffffffffff 0xffffffffffffffff
+EOF
+EXPECT=<<EOF
+127
+-128
+-1
+256
+4660
+-32768
+-1
+65536
+2147483647
+-2147483648
+-1
+4294967296
+9223372036854775807
+-1
+EOF
+RUN
+
 NAME=rax2 -K
 FILE=-
 CMDS=!printf 1 | rax2 -K | grep -c 0x00000001
@@ -613,7 +737,24 @@ NAME=rax2 -j 0x1234
 FILE=-
 CMDS=!rax2 -j 0x1234
 EXPECT=<<EOF
-{"int32":"4660","uint32":"4660","int64":"4660","uint64":"4660","hex":"0x00001234","octal":"011064","unit":"4.6K","segment":"0000:0234","fvalue":"4660.0","float":"0.000000f","bf16":"Gx0000","double":"0.000000","binary":"0b0001001000110100","base36":"0_3lg","ternary":"0t20101121"}
+{"int32":"4660","uint32":"4660","int64":"4660","uint64":"4660","hex":"0x00001234","octal":"011064","unit":"4.6K","segment":"0000:1234","fvalue":"4660.0","float":"0.000000f","bf16":"Gx0000","double":"0.000000","binary":"0b0001001000110100","base36":"0_3lg","ternary":"0t20101121"}
+EOF
+RUN
+
+NAME=rax2 -r segment
+FILE=-
+CMDS=!rax2 -r 0xfffff 0x12345 | grep segment
+EXPECT=<<EOF
+segment f000:ffff
+segment 1000:2345
+EOF
+RUN
+
+NAME=rax2 -j segment
+FILE=-
+CMDS=!rax2 -j 0xfffff | grep -o '"segment":"[^"]*"'
+EXPECT=<<EOF
+"segment":"f000:ffff"
 EOF
 RUN
 
@@ -622,5 +763,148 @@ FILE=-
 CMDS=!rax2 -v | grep -c birth
 EXPECT=<<EOF
 1
+EOF
+RUN
+
+NAME=rax2 unsigned hex literals and expressions
+FILE=-
+CMDS=!rax2 0x0u 0X1U 0x1_0000U '0x1U+0x2u' 0xffff_ffff_ffff_ffffU 0xff..abcd
+EXPECT=<<EOF
+0
+1
+65536
+3
+-1
+-21555
+EOF
+RUN
+
+NAME=rax2 rejects malformed hex literals
+FILE=-
+CMDS=<<EOF
+!rax2 0x0x123
+!rax2 0x0_x123U
+!rax2 0x0X1u
+!rax2 0x
+!rax2 0xU
+!rax2 0x1UU
+!rax2 0x1Ujunk
+!rax2 0x1_00U
+!rax2 0x10000000000000000U
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+ERROR: invalid hex number
+ERROR: invalid hex number
+ERROR: invalid hex number
+ERROR: invalid hex number
+ERROR: invalid hex number
+ERROR: invalid hex number
+ERROR: invalid hex number
+ERROR: misplaced underscore in hex literal
+ERROR: number won't fit into 64 bits
+EOF
+RUN
+
+NAME=rax2 hex float expressions
+FILE=-
+CMDS=!rax2 -b f 0x1.8 0X1.8P2 '0x1.8p2+0x1.8' 0.0 1.5 1.5K
+EXPECT=<<EOF
+1.5
+6.0
+7.5
+0.0
+1.5
+1.5
+EOF
+RUN
+
+NAME=rax2 rejects malformed and overflowing hex floats
+FILE=-
+CMDS=<<EOF
+!rax2 -b f 0x1.8p2junk
+!rax2 -b f 0x0x1.8
+!rax2 -b f 0x1.8U
+!rax2 -b f 0x1.0p64
+!rax2 -b f 0x1.0p9999
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+ERROR: invalid hex number
+ERROR: invalid hex number
+ERROR: invalid hex number
+ERROR: number won't fit into 64 bits
+ERROR: number won't fit into 64 bits
+EOF
+RUN
+
+NAME=rax2 -K reads only the seed bytes it allocated
+FILE=-
+CMDS=!rax2 -K 0b
+EXPECT=<<EOF
++--[0x0000000b]---+
+|                 |
+|                 |
+|                 |
+|                 |
+|      E S        |
+|       . .       |
+|        .        |
+|                 |
+|                 |
++-----------------+
+EOF
+RUN
+
+NAME=rax2 -p pack 12bit le units
+FILE=-
+CMDS=<<EOF
+!printf 'bc0aef0d' | rax2 -s | rax2 -p 12 | rax2 -S
+!printf 'bc0aef0d' | rax2 -s | rax2 -p 12 | rax2 -P 12 | rax2 -S
+EOF
+EXPECT=<<EOF
+bcfade
+bc0aef0d
+EOF
+RUN
+
+NAME=rax2 -p pack 12bit be units
+FILE=-
+CMDS=<<EOF
+!printf '0abc0def' | rax2 -s | rax2 -ep 12 | rax2 -S
+!printf 'abcdef' | rax2 -s | rax2 -eP 12 | rax2 -S
+EOF
+EXPECT=<<EOF
+abcdef
+0abc0def
+EOF
+RUN
+
+NAME=rax2 -P unpack 9bit units
+FILE=-
+CMDS=<<EOF
+!printf 'abc' | rax2 -P 9 | rax2 -S
+!printf 'abc' | rax2 -eP 9 | rax2 -S
+EOF
+EXPECT=<<EOF
+6100b101
+00c20189
+EOF
+RUN
+
+NAME=rax2 -p errors
+FILE=-
+CMDS=<<EOF
+!printf 'abcd' | rax2 -p 12
+!printf 'abc' | rax2 -p 12
+!rax2 -p 65 < /dev/null
+!rax2 -p < /dev/null
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+ERROR: Input has values wider than 12 bits
+ERROR: Input size is not a multiple of 2 bytes
+ERROR: Invalid unit size, expected 1 to 64 bits
+ERROR: Packing with -p or -P requires the unit size in bits
 EOF
 RUN

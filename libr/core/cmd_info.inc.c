@@ -4,11 +4,11 @@
 
 // R2R db/formats/dwarf
 // R2R db/cmd/cmd_i
+// R2R db/cmd/cmd_iw
 
 #include "../bin/format/pdb/pdb_downloader.h"
 
-R_IPI bool bin_strings(RCore *core, PJ *pj, int mode, int va, ut64 skip, ut64 count);
-R_IPI bool bin_raw_strings(RCore *core, PJ *pj, int mode, int va, ut64 skip, ut64 count);
+#include "cbin.h"
 
 // clang-format off
 static RCoreHelpMessage help_msg_ih = {
@@ -37,6 +37,50 @@ static RCoreHelpMessage help_msg_is = {
 	NULL
 };
 
+static RCoreHelpMessage help_msg_iw = {
+	"Usage: iw", "[?jq*.cfF+-]", "Manage try/catch/finally blocks in the selected binary",
+	"iw", "", "list exception regions",
+	"iw.", "", "list exception regions for the current function",
+	"iwj", "", "list exception regions in JSON",
+	"iwj.", "", "list exception regions for the current function in JSON",
+	"iw.j", "", "same as iwj.",
+	"iwq", "", "list try start, exclusive end and handler addresses",
+	"iw*", "", "print exception region flags as r2 commands",
+	"iwc", " from to handler [type [typefilter]]", "add catch at current source (type * for catch-all)",
+	"iwf", " from to handler", "add a cleanup landing pad at current source",
+	"iwF", " from to handler filter [type [typefilter]]", "add filter at current source",
+	"iw+", " source from to handler [attr ...]", "append an exception region (iw+? for attributes)",
+	"iw-", " index", "delete the region with the given iw index (last region moves to this index)",
+	"iw-*", "", "delete all exception regions in the selected binary",
+	NULL
+};
+
+static RCoreHelpMessage help_msg_iwadd = {
+	"Usage: iw", "[cfF] from to handler ... [@ source]", "Add exception regions at the current source address",
+	"iwc", " from to handler [type [typefilter]]", "add a catch handler",
+	"iwf", " from to handler", "add a cleanup landing pad",
+	"iwF", " from to handler filter [type [typefilter]]", "add a filter handler",
+	"", "from to", "try start and exclusive end; addresses accept expressions",
+	"", "type", "quoted type name, * for catch-all, or an empty string for no type",
+	"", "typefilter", "signed type filter value (default: 0)",
+	"", "@ source", "owning function address (default: current seek)",
+	"", "iw+?", "full form with explicit source and optional attributes",
+	NULL
+};
+
+static RCoreHelpMessage help_msg_iwplus = {
+	"Usage: iw+", " source from to handler [attr ...]", "Append an exception region; addresses accept expressions",
+	"", "source", "function address owning the region",
+	"", "from to", "try start and exclusive end (from < to)",
+	"", "handler", "catch, finally or filter handler address",
+	"", "kind=catch|cleanup|finally|filter", "region kind (default: catch; finally is a funclet outside the function)",
+	"", "filter=expr", "filter address (default: 0)",
+	"", "typefilter=expr", "signed type filter value (default: 0)",
+	"", "type=name", "exception type name (quote names containing spaces)",
+	"", "catchall", "mark a catch-all handler",
+	NULL
+};
+
 static RCoreHelpMessage help_msg_ic = {
 	"Usage: ic", "[.-+clgjsq][jq]", "Display class information",
 	"ic", "", "List classes, methods and fields (icj for json)",
@@ -46,11 +90,13 @@ static RCoreHelpMessage help_msg_ic = {
 	"ic-", "[klass.method]", "delete method",
 	"ic-", "[klass..field]", "delete field",
 	"ic-", "[klass:base]", "delete inheritance relation",
-	"ic+", "[klass]", "add new class at current seek",
+	"ic+", "[klass]", "add new class at current seek (see ic+?)",
 	"ic+", "[klass.method]", "add new method at current seek",
 	"ic+", "[klass..field] [type]", "add new field at current seek",
 	"ic+", "[klass:base]", "add inheritance relation",
-	"icc", " [lang]", "List classes, methods and fields in Header Format (see bin.lang=swift,java,objc,cxx)",
+	"icc", " [lang]", "List classes, methods and fields in Header Format",
+	"iccj", "", "List classes, methods and fields in JSON format",
+	"iccl", "[j]", "List supported icc languages",
 	"icg", " [str]", "List classes hirearchy graph with agn/age (match str if provided)",
 	"icq", "", "List classes, in quiet mode (just the classname)",
 	"icqq", "", "List classes, in quieter mode (only show non-system classnames)",
@@ -59,10 +105,72 @@ static RCoreHelpMessage help_msg_ic = {
 	NULL
 };
 
+static RCoreHelpMessage help_msg_icplus = {
+	"Usage: ic+", "[klass](.method|..field) ([attr ..])", "Add classes, methods and fields",
+	"ic+", "[klass] ([attr ..])", "add new class at current seek",
+	"ic+", "[klass.method] ([attr ..])", "add new method at current seek",
+	"ic+", "[klass..field] [type] ([attr ..])", "add new field at current seek",
+	"ic+", "[klass:base]", "add inheritance relation",
+	"ic+??", "", "show usage examples",
+	"", "[attr]", "attribute words: getter, static, final, ..",
+	"", "key=value", "numeric or string keys: size=, offset=, ns=, lang=",
+	"", "names", "nonempty UTF-8 names without control characters",
+	NULL
+};
+
+static RCoreHelpMessage help_msg_icplus_examples = {
+	"Examples:", "", "",
+	"ic+Foo", " size=32 abstract", "class Foo with 32 byte instances, abstract",
+	"ic+Foo:Bar", "", "class Foo extends Bar",
+	"ic+Foo.get_x", " getter @ 0x1234", "getter method at the given address",
+	"ic+Foo._new", " factory", "factory method (static constructor)",
+	"ic+Foo..count", " int offset=0x10 final", "final int field at struct offset 0x10",
+	"ic+Foo..name", " property static", "static property",
+	"'ic+Foo.~Foo", "", "raw command preserves syntax characters such as ~",
+	NULL
+};
+
+static const char *classdump_langs[] = {
+	"c",
+	"objc",
+	"java",
+	"kotlin",
+	"swift",
+	"cxx",
+	"c++",
+	"dart",
+	"cil",
+	"dotnet",
+	"csharp",
+	NULL
+};
+
+static void icc_langs(RCore *core, bool json) {
+	const char **lang = classdump_langs;
+	if (json) {
+		PJ *pj = pj_new ();
+		if (!pj) {
+			return;
+		}
+		pj_a (pj);
+		for (; *lang; lang++) {
+			pj_s (pj, *lang);
+		}
+		pj_end (pj);
+		char *s = pj_drain (pj);
+		r_cons_print (core->cons, s);
+		free (s);
+	} else {
+		for (; *lang; lang++) {
+			r_cons_println (core->cons, *lang);
+		}
+	}
+}
+
 static RCoreHelpMessage help_msg_ii = {
 	"Usage: ii", "[+-?cj*,]", "List/edit imports (volatile, does not modify the binary)",
 	"ii", "", "list imports",
-	"ii,", "[table-query]", "query imports with table syntax",
+	"ii,", "[table-query]", "query imports with table syntax (sig: can resolve a function prototype)",
 	"ii*", "", "list imports as radare2 commands",
 	"iij", "", "list imports as JSON",
 	"iiq", "", "list imports in quiet mode",
@@ -79,23 +187,25 @@ static RCoreHelpMessage help_msg_iy = {
 };
 
 static RCoreHelpMessage help_msg_iz = {
-	"Usage: iz", "[?jq*] ([skip] [count])", "List strings",
+	"Usage: iz", "[?jq*auwWb] ([skip] [count])", "List strings",
 	"iz", " ([skip]) ([count])", "strings in data sections (skip N strings, show count)",
 	"iz.", "", "show string at current address",
 	"iz,", "[:help]", "perform a table query on strings listing",
-	"iz-", " ([addr]) ([len]) ([type])", "delete string at address (uses current seek if addr not specified, len/type for matching)",
+	"iz-", " ([addr]) ([len]) ([type])", "delete string (or current seek)",
 	"iz+", " [addr] ([len]) ([type])", "add string manually (len=auto, type=auto-detect)",
 	"iz*", "", "print flags and comments r2 commands for all the strings",
+	"iz[auwWb]", "", "filter by string type (ascii, utf8, utf16, utf32, base64)",
 	"izc", "", "count the strings in data sections",
 	"izj", "", "strings in data sections in JSON format",
 	"izj.", "", "show string at current address in JSON",
 	"izjq", "", "strings in data sections in quiet JSON (just vaddr and string)",
 	"izq", "[q]", "strings in data sections in quiet (and quieter) mode",
 	"izq.", "", "show string at current address (quiet)",
-	"izz", "[jq*] ([skip]) ([count])", "search for strings in the whole binary",
+	"izz", "[jq*auwWb] ([skip]) ([count])", "search for strings in the whole binary",
+	"izz[auwWb]", "", "filter by string type (ascii, utf8, utf16, utf32, base64)",
 	"izzc", "", "count the strings in the whole binary",
 	"izzz", "[jq]", "dump strings from whole binary to r2 shell (for huge files)",
-	"izzzc", "", "count the strings dumped from the whole binary",
+	"izzzc", "", "count strings dumped from the whole binary",
 	NULL
 };
 
@@ -121,14 +231,16 @@ static RCoreHelpMessage help_msg_iS = {
 };
 
 static RCoreHelpMessage help_msg_iic = {
-	"Usage: iic", "[jkq*]", "info import classes",
-	"iic", " [symname]", "show all imports matching a class",
+	"Usage: iic", "[jklq*]", "info import classes",
 	"iic", "", "list imports grouped by class",
+	"iic", " [symname]", "show the classes of the given import name (iic strcpy)",
 	"iic.", "", "show classes associated with the import in the current address",
-	"iicc", " [type]", "show kind of given symbol name",
-	"iiccx", " [type]", "show functions calling the imports of this class",
-	"iicj", "", "list grouped imports in json",
+	"iic*", "", "add comments at each import address with its classes",
+	"iicj", "", "list imports grouped by class in json",
 	"iick", "", "group imports by class, listed in key/value format",
+	"iicl", "[j] [class]", "list imports matching the given class (iicl string)",
+	"iiclx", " [class]", "show functions calling the imports of this class",
+	"iicq", "", "list the classes found in the imported symbols",
 	NULL
 };
 
@@ -156,7 +268,7 @@ static RCoreHelpMessage help_msg_i = {
 	"ih", "[?]", "show binary headers (see iH)",
 	"iH", "[?]", "show binary headers fields",
 	"ii", "[?][cj*,]", "list the symbols imported from other libraries",
-	"iic", "[?][jqk*] ([type])", "classify imports",
+	"iic", "[?][jklq*] ([type])", "classify imports",
 	"iI", "", "binary info", // deprecate imho, may confuse with il and its already in `i`
 	"ik", " [query]", "key-value database from RBinObject",
 	"il", "", "libraries",
@@ -173,7 +285,7 @@ static RCoreHelpMessage help_msg_i = {
 	"it", "", "file hashes", // hashes in it? wtf, thats a pretty bad subcommand
 	"iT", "", "file signature", // iT for signatures omg thats worst
 	"iv", "", "display file version info", // wtf why not iv
-	"iw", "", "show try/catch blocks", // bad naming..
+	"iw", "[?jq*cfF+-]", "list or edit try/catch/finally blocks",
 	"iz", "[?]", "strings in data sections (in JSON/Base64)",
 	NULL
 };
@@ -262,7 +374,7 @@ static void classdump_keys(RCore *core, RBinObject *bo) {
 			r_cons_printf (core->cons, "klass.%s.field.%s.%s=0x%" PFMT64x "\n", kname, kind, fname, addr);
 		}
 		R_VEC_FOREACH (&k->methods, m) {
-			char *attr = r_bin_attr_tostring (m->attr, true);
+			char *attr = r_bin_attr_tostring (m->attr.flags, true);
 			const char *mname = r_bin_name_tostring2 (m->name, 'f');
 			const ut64 addr = iova? m->vaddr: m->paddr;
 			r_cons_printf (core->cons, "klass.%s.method.%s.%s=0x%" PFMT64x "\n", kname, r_str_get (attr), mname, addr);
@@ -300,10 +412,12 @@ static void cmd_info_demangle(RCore *core, const char *input, PJ *pj, int mode) 
 		}
 		text = args;
 	}
-	int lang_type = r_bin_demangle_type (lang);
+	RBinLanguage lang_type = r_bin_demangle_type (lang);
 	if (lang_type == R_BIN_LANG_NONE) {
 		if (!pj) {
-			r_bin_demangle_list (core->bin);
+			char *s = r_bin_demangle_list (core->bin);
+			r_cons_print (core->cons, s);
+			free (s);
 		}
 		r_core_return_value (core, 1);
 	}
@@ -339,9 +453,10 @@ static void cmd_info_demangle(RCore *core, const char *input, PJ *pj, int mode) 
 		if (res) {
 			r_cons_println (core->cons, res);
 		} else {
-			R_LOG_ERROR (err);
+			R_LOG_ERROR ("%s", err);
 		}
 	}
+	free (res);
 	free (args);
 	return;
 }
@@ -456,12 +571,36 @@ static RList *uniqrefs_for(RCore *core, ut64 addr) {
 		}
 		RVecAnalRef_free (xrefs);
 		r_list_sort (res, cmpstr);
-		RList *nres = r_list_uniq (res, valstr);
-		res->free = NULL;
-		r_list_free (res);
-		return nres;
+		r_list_uniq_inplace (res, valstr);
+		return res;
 	}
 	return NULL;
+}
+
+static void pj_import_refs(RCore *core, PJ *pj, const char *name) {
+	pj_o (pj);
+	pj_ks (pj, "name", name);
+	RFlagItem *fi = get_flag_for_import (core, name);
+	if (fi) {
+		pj_kn (pj, "addr", fi->addr);
+	}
+	pj_ka (pj, "refs");
+	RVecAnalRef *xrefs = fi? r_anal_xrefs_get (core->anal, fi->addr): NULL;
+	if (xrefs) {
+		RAnalRef *xref;
+		R_VEC_FOREACH (xrefs, xref) {
+			pj_o (pj);
+			pj_kn (pj, "addr", xref->addr);
+			RAnalFunction *f = r_anal_get_fcn_in (core->anal, xref->addr, 0);
+			if (f) {
+				pj_ks (pj, "fcn", f->name);
+			}
+			pj_end (pj);
+		}
+		RVecAnalRef_free (xrefs);
+	}
+	pj_end (pj);
+	pj_end (pj);
 }
 
 static void cmd_iic2(RCore *core, int mode, const char *symname) {
@@ -497,44 +636,68 @@ static void cmd_iic2(RCore *core, int mode, const char *symname) {
 			r_list_free (keys);
 		}
 	}
-	if (mode == 'c') {
+	if (mode == 'l') {
 		char *s = sdb_querys (db, NULL, 0, symname);
-		if (s) {
+		if (R_STR_ISNOTEMPTY (s)) {
 			r_str_replace_ch (s, ',', '\n', -1);
 			r_cons_print (core->cons, s);
-			free (s);
 		}
-	} else if (mode == 'x') {
+		free (s);
+	} else if (mode == 'L') {
+		PJ *pj = r_core_pj_new (core);
+		pj_a (pj);
 		char *s = sdb_querys (db, NULL, 0, symname);
-		if (s) {
-			RListIter *iter, *iter2;
+		if (R_STR_ISNOTEMPTY (s)) {
+			r_str_trim (s);
 			const char *value;
 			RList *values = r_str_split_list (s, ",", 0);
-			RList *rrrr = NULL;
+			r_list_foreach (values, iter2, value) {
+				pj_import_refs (core, pj, value);
+			}
+			r_list_free (values);
+		}
+		free (s);
+		pj_end (pj);
+		r_cons_println (core->cons, pj_string (pj));
+		pj_free (pj);
+	} else if (mode == 'q') {
+		SdbKv *kv;
+		SdbListIter *it;
+		SdbList *keys = sdb_foreach_list (db, true);
+		ls_foreach (keys, it, kv) {
+			r_cons_println (core->cons, sdbkv_key (kv));
+		}
+		ls_free (keys);
+	} else if (mode == 'x') {
+		char *s = sdb_querys (db, NULL, 0, symname);
+		RList *res = r_list_newf (free);
+		if (R_STR_ISNOTEMPTY (s)) {
+			r_str_trim (s);
+			const char *value;
+			RList *values = r_str_split_list (s, ",", 0);
 			r_list_foreach (values, iter2, value) {
 				RFlagItem *fi = get_flag_for_import (core, value);
 				if (fi) {
 					RList *refs = uniqrefs_for (core, fi->addr);
-					if (refs && rrrr) {
-						r_list_join (rrrr, refs);
-					} else if (refs && !rrrr) {
-						rrrr = refs;
-					} else if (!rrrr) {
-						rrrr = r_list_newf (free);
+					if (refs) {
+						r_list_join (res, refs);
+						r_list_free (refs);
 					}
 				} else {
 					R_LOG_WARN ("Cannot resolve %s", value);
 				}
 			}
-			r_list_sort (rrrr, cmpstr);
-			RList *nres = r_list_uniq (rrrr, valstr);
-			char *ref;
-			r_list_foreach (nres, iter, ref) {
-				r_cons_println (core->cons, ref);
-			}
-			free (s);
-			r_list_free (rrrr);
+			r_list_free (values);
 		}
+		r_list_sort (res, cmpstr);
+		r_list_uniq_inplace (res, valstr);
+		RListIter *iter;
+		char *ref;
+		r_list_foreach (res, iter, ref) {
+			r_cons_println (core->cons, ref);
+		}
+		r_list_free (res);
+		free (s);
 	} else if (mode == '*') {
 		SdbKv *kv;
 		SdbListIter *it;
@@ -567,35 +730,21 @@ static void cmd_iic2(RCore *core, int mode, const char *symname) {
 		SdbListIter *it;
 		SdbList *keys = sdb_foreach_list (db, true);
 		ls_foreach (keys, it, kv) {
-			const char *k = sdbkv_key (kv);
 			char *v = strdup (sdbkv_value (kv));
-			pj_ko (pj, k);
+			pj_ka (pj, sdbkv_key (kv));
 			const char *value;
 			RList *values = r_str_split_list (v, ",", 0);
 			r_list_foreach (values, iter2, value) {
-				pj_ka (pj, value);
-				RFlagItem *fi = get_flag_for_import (core, value);
-				if (fi) {
-					RList *refs = uniqrefs_for (core, fi->addr);
-					RListIter *iter;
-					char *ref;
-					r_list_foreach (refs, iter, ref) {
-						pj_s (pj, ref);
-					}
-					r_list_free (refs);
-				} else {
-					R_LOG_WARN ("Cannot resolve %s", value);
-				}
-				pj_end (pj);
+				pj_import_refs (core, pj, value);
 			}
 			pj_end (pj);
 			free (v);
 			r_list_free (values);
 		}
+		ls_free (keys);
 		pj_end (pj);
-		char *s = pj_drain (pj);
-		r_cons_print (core->cons, s);
-		free (s);
+		r_cons_println (core->cons, pj_string (pj));
+		pj_free (pj);
 	} else {
 		SdbKv *kv;
 		SdbListIter *it;
@@ -650,15 +799,15 @@ static int cmd_iic(RCore *core, const char *input) {
 	case ' ': // "iic "
 		cmd_iic2 (core, 0, r_str_trim_head_ro (input + 3));
 		break;
-	case 'c': // "iicc"
-		if (input[3] == 'x') { // "iiccx"
-			cmd_iic2 (core, 'x', r_str_trim_head_ro (input + 4));
-		} else if (input[3] == ' ') { // "iicc"
-			cmd_iic2 (core, 'c', r_str_trim_head_ro (input + 3));
-		} else if (input[3] == '?') { // "iicc?"
-			r_cons_cmd_help_match (core->cons, help_msg_iic, "iicc", 0, false);
+	case 'l': // "iicl"
+		if (input[3] == 'x' && input[4] == ' ') { // "iiclx"
+			cmd_iic2 (core, 'x', r_str_trim_head_ro (input + 5));
+		} else if (input[3] == 'j' && input[4] == ' ') { // "iiclj"
+			cmd_iic2 (core, 'L', r_str_trim_head_ro (input + 5));
+		} else if (input[3] == ' ') { // "iicl"
+			cmd_iic2 (core, 'l', r_str_trim_head_ro (input + 4));
 		} else {
-			r_core_return_invalid_command (core, "iicc", input[3]);
+			r_cons_cmd_help_match (core->cons, help_msg_iic, "iicl", 0, false);
 		}
 		break;
 	case '?': // "iic?"
@@ -981,6 +1130,14 @@ static RBinClass *cmd_ic_find_class(RList *klasses, const char *klass_name) {
 	return NULL;
 }
 
+static void cmd_ic_set_default_lang(RCore *core, RBinAttr *attr) {
+	const char *name = r_config_get (core->config, "bin.lang");
+	RBinLanguage lang = r_bin_lang_fromstring (name);
+	if (lang) {
+		attr->lang = lang;
+	}
+}
+
 static RBinClass *cmd_ic_get_or_add_class(RCore *core, RList *klasses, const char *klass_name) {
 	RBinClass *klass = cmd_ic_find_class (klasses, klass_name);
 	if (klass) {
@@ -993,13 +1150,18 @@ static RBinClass *cmd_ic_get_or_add_class(RCore *core, RList *klasses, const cha
 	klass = r_bin_file_add_class (bf, klass_name, NULL, 0);
 	if (klass) {
 		klass->origin = R_BIN_CLASS_ORIGIN_USER;
+		cmd_ic_set_default_lang (core, &klass->attr);
 	}
 	return klass;
 }
 
 static char *cmd_ic_single_colon(char *s) {
 	char *p = s;
+	const char *method = strchr (s, '.');
 	while ((p = strchr (p, ':'))) {
+		if (method && p > method) {
+			return NULL;
+		}
 		if ((p == s || p[-1] != ':') && p[1] != ':') {
 			return p;
 		}
@@ -1107,8 +1269,13 @@ static void cmd_ic_sub(RCore *core, const char *input) {
 			if (field_name || super_name || method_name) {
 				klass = k;
 			} else {
-				// delete class!
+				// drop the name lookup first or ic+ gets the freed class back
+				RBinObject *bo = r_bin_cur_object (core->bin);
+				if (bo && k->name && ht_pp_find (bo->classes_ht, k->name->oname, NULL) == k) {
+					ht_pp_delete (bo->classes_ht, k->name->oname);
+				}
 				r_list_delete (klasses, iter);
+				cmd_ic_invalidate_method_cache (core);
 				free (klass_name);
 				return;
 			}
@@ -1146,10 +1313,42 @@ static void cmd_ic_sub(RCore *core, const char *input) {
 	free (klass_name);
 }
 
+static void cmd_ic_field_update(RBinField *f, const char *s) {
+	char *type = r_bin_attr_update (&f->attr, s);
+	if (type) {
+		r_bin_name_free (f->type);
+		f->type = r_bin_name_new (type);
+		free (type);
+	}
+}
+
+static bool cmd_ic_check_name(const char *name) {
+	const ut8 *p = (const ut8 *)name;
+	if (*p) {
+		while (*p) {
+			RRune ch;
+			int size = r_utf8_decode (p, -1, &ch);
+			if (!size || ch <= 0x20 || (ch >= 0x7f && ch <= 0x9f) || ch == 0x2028 || ch == 0x2029) {
+				break;
+			}
+			p += size;
+		}
+		if (!*p) {
+			return true;
+		}
+	}
+	R_LOG_ERROR ("Invalid class or member name; see ic+?");
+	return false;
+}
+
 void cmd_ic_add(RCore *core, const char *input) {
 	const char ch0 = *input;
 	if (ch0 == 0 || ch0 == '?') {
-		r_cons_cmd_help_match (core->cons, help_msg_ic, "ic+", 0, true);
+		if (ch0 == '?' && input[1] == '?') {
+			r_cons_cmd_help (core->cons, help_msg_icplus_examples);
+		} else {
+			r_cons_cmd_help (core->cons, help_msg_icplus);
+		}
 		return;
 	}
 	RList *klasses = r_bin_get_classes (core->bin);
@@ -1158,6 +1357,9 @@ void cmd_ic_add(RCore *core, const char *input) {
 		return;
 	}
 	char *klass_name = strdup (input);
+	if (!klass_name) {
+		return;
+	}
 	char *tail = (char *)r_str_trim_head_wp (klass_name);
 	if (*tail) {
 		*tail++ = 0;
@@ -1172,6 +1374,10 @@ void cmd_ic_add(RCore *core, const char *input) {
 			free (klass_name);
 			return;
 		}
+		if (!cmd_ic_check_name (klass_name) || !cmd_ic_check_name (field_name)) {
+			free (klass_name);
+			return;
+		}
 		RBinClass *klass = cmd_ic_get_or_add_class (core, klasses, klass_name);
 		if (!klass) {
 			R_LOG_ERROR ("Cannot add class %s", klass_name);
@@ -1182,18 +1388,19 @@ void cmd_ic_add(RCore *core, const char *input) {
 		R_VEC_FOREACH (&klass->fields, f) {
 			const char *fname = r_bin_name_tostring (f->name);
 			if (fname && !strcmp (fname, field_name)) {
+				cmd_ic_field_update (f, tail);
 				free (klass_name);
 				return;
 			}
 		}
 		f = RVecRBinField_emplace_back (&klass->fields);
+		memset (f, 0, sizeof (*f));
 		f->name = r_bin_name_new (field_name);
-		if (R_STR_ISNOTEMPTY (tail)) {
-			f->type = r_bin_name_new (tail);
-		}
 		f->paddr = core->addr;
 		f->vaddr = core->addr;
-		f->kind = R_BIN_FIELD_KIND_FIELD;
+		f->attr.kind = R_BIN_FIELD_KIND_FIELD;
+		cmd_ic_set_default_lang (core, &f->attr);
+		cmd_ic_field_update (f, tail);
 		free (klass_name);
 		return;
 	}
@@ -1202,6 +1409,10 @@ void cmd_ic_add(RCore *core, const char *input) {
 		*super_name++ = 0;
 		if (R_STR_ISEMPTY (klass_name) || R_STR_ISEMPTY (super_name)) {
 			R_LOG_ERROR ("Usage: ic+[klassname]:[supername]");
+			free (klass_name);
+			return;
+		}
+		if (!cmd_ic_check_name (klass_name) || !cmd_ic_check_name (super_name)) {
 			free (klass_name);
 			return;
 		}
@@ -1218,14 +1429,20 @@ void cmd_ic_add(RCore *core, const char *input) {
 		return;
 	}
 	char *method_name = r_str_after (klass_name, '.');
+	if (!cmd_ic_check_name (klass_name) || (method_name && !cmd_ic_check_name (method_name))) {
+		free (klass_name);
+		return;
+	}
 	RBinClass *klass = cmd_ic_get_or_add_class (core, klasses, klass_name);
 	if (!klass) {
 		R_LOG_ERROR ("Cannot add class %s", klass_name);
 		free (klass_name);
 		return;
 	}
+	char *rest = NULL;
 	if (method_name == NULL) {
 		klass->addr = core->addr;
+		rest = r_bin_attr_update (&klass->attr, tail);
 	} else {
 		ut64 pa = core->addr; // XXX
 		ut64 va = core->addr;
@@ -1239,13 +1456,20 @@ void cmd_ic_add(RCore *core, const char *input) {
 			}
 		}
 		if (!found) {
-			RBinSymbol *sym = RVecRBinSymbol_emplace_back (&klass->methods);
-			sym->name = r_bin_name_new (method_name);
-			sym->paddr = pa;
-			sym->vaddr = va;
+			m = RVecRBinSymbol_emplace_back (&klass->methods);
+			memset (m, 0, sizeof (*m));
+			m->name = r_bin_name_new (method_name);
+			m->paddr = pa;
+			m->vaddr = va;
+			cmd_ic_set_default_lang (core, &m->attr);
 			cmd_ic_invalidate_method_cache (core);
 		}
+		rest = r_bin_attr_update (&m->attr, tail);
 	}
+	if (R_STR_ISNOTEMPTY (rest)) {
+		R_LOG_WARN ("Ignored unknown tokens: %s", rest);
+	}
+	free (rest);
 	free (klass_name);
 }
 
@@ -1389,6 +1613,25 @@ static bool isjvm(RCore *core) {
 	} \
 	r_core_bin_info (core, x, pj, mode, va, NULL, y);
 
+static char *cmd_ic_sdb_name(const char *name) {
+	char *safe = r_str_sanitize_sdb_key (name);
+	if (safe && !strcmp (safe, name) && !r_str_startswith (name, "r2name_")) {
+		return safe;
+	}
+	free (safe);
+	if (!name) {
+		return NULL;
+	}
+	size_t len = strlen (name);
+	if (len > INT_MAX / 2) {
+		return NULL;
+	}
+	char *hex = r_hex_bin2strdup ((const ut8 *)name, len);
+	char *encoded = hex? r_str_newf ("r2name_%s", hex): NULL;
+	free (hex);
+	return encoded;
+}
+
 static void cmd_ic0(RCore *core, RBinObject *obj, int mode, PJ *pj, bool is_array, bool va, int idx, const char *cls_name, int *count, bool is_doublerad) {
 	const bool iova = va; // r_config_get_b (core->config, "io.va");
 	const int pref = r_config_get_b (core->config, "asm.demangle")? 'd': 0;
@@ -1406,13 +1649,22 @@ static void cmd_ic0(RCore *core, RBinObject *obj, int mode, PJ *pj, bool is_arra
 			continue;
 		}
 		if (is_doublerad) {
-			r_cons_printf (core->cons, "'ac %s\n", kname);
+			char *sk = cmd_ic_sdb_name (kname);
+			if (!sk) {
+				continue;
+			}
+			r_cons_printf (core->cons, "'ac %s\n", sk);
 			if (!names_only) {
 				R_VEC_FOREACH (&cls->methods, sym) {
-					const char *name = r_bin_name_tostring2 (sym->name, pref);
-					r_cons_printf (core->cons, "'ac %s %s 0x%08" PFMT64x "\n", kname, name, iova? sym->vaddr: sym->paddr);
+					char *name = cmd_ic_sdb_name (r_bin_name_tostring2 (sym->name, pref));
+					if (!name) {
+						continue;
+					}
+					r_cons_printf (core->cons, "'acm %s %s 0x%08" PFMT64x "\n", sk, name, iova? sym->vaddr: sym->paddr);
+					free (name);
 				}
 			}
+			free (sk);
 			continue;
 		}
 		bool listed_classes = false;
@@ -1453,7 +1705,7 @@ static void cmd_ic0(RCore *core, RBinObject *obj, int mode, PJ *pj, bool is_arra
 				r_cons_printf (core->cons, "class %s\n", kname);
 				if (!names_only) {
 					R_VEC_FOREACH (&cls->methods, sym) {
-						char *flags = r_core_bin_attr_tostring (core, sym->attr, true);
+						char *flags = r_core_bin_attr_tostring (core, sym->attr.flags, true);
 						const char *name = r_bin_name_tostring (sym->name);
 						r_cons_printf (core->cons, "0x%08" PFMT64x " method %s %-4s %s\n", iova? sym->vaddr: sym->paddr, kname, flags, name);
 						free (flags);
@@ -1473,7 +1725,7 @@ static void cmd_ic0(RCore *core, RBinObject *obj, int mode, PJ *pj, bool is_arra
 			r_cons_printf (core->cons, "class %s\n", kname);
 			if (!names_only) {
 				R_VEC_FOREACH (&cls->methods, sym) {
-					char *flags = r_core_bin_attr_tostring (core, sym->attr, true);
+					char *flags = r_core_bin_attr_tostring (core, sym->attr.flags, true);
 					const char *name = r_bin_name_tostring (sym->name);
 					r_cons_printf (core->cons, "0x%08" PFMT64x " method %s %-4s %s\n", iova? sym->vaddr: sym->paddr, kname, flags, name);
 					free (flags);
@@ -1560,6 +1812,10 @@ static void cmd_ic(RCore *core, const char *input, PJ *pj, bool is_array, bool v
 					char kcmd[] = { 'i', 'c', cmd, 0};
 					r_cons_cmd_help_match (core->cons, help_msg_ic, kcmd, 0, false);
 				}
+				break;
+			}
+			if (cmd == 'c' && input[1] == 'l') { // "iccl"
+				icc_langs (core, input[2] == 'j');
 				break;
 			}
 			const bool is_jvm = isjvm (core);
@@ -1668,10 +1924,10 @@ static void cmd_ic(RCore *core, const char *input, PJ *pj, bool is_array, bool v
 								if (at < min) {
 									min = at;
 								}
-								if (at + sym->size > max) {
-									max = at + sym->size;
+								if (at + sym->attr.size > max) {
+									max = at + sym->attr.size;
 								}
-								if (addr >= at && addr <= at + sym->size) {
+								if (addr >= at && addr <= at + sym->attr.size) {
 									method = r_bin_name_tostring (sym->name);
 								}
 							}
@@ -1689,6 +1945,11 @@ static void cmd_ic(RCore *core, const char *input, PJ *pj, bool is_array, bool v
 					}
 					break;
 				case 'c': // "icc"
+					if (input[1] == 'j') { // "iccj"
+						mode = R_MODE_JSON;
+						RBININFO ("classes", R_CORE_BIN_ACC_CLASSES, NULL, r_list_length (bo->classes));
+						break;
+					}
 					mode = R_MODE_CLASSDUMP;
 					if (mode == '*') {
 						mode |= R_MODE_RADARE;
@@ -1839,12 +2100,13 @@ static void cmd_iz(RCore *core, PJ *pj, int mode, int is_array, bool va, const c
 		r_cons_printf (core->cons, "%" PFMT64u "\n", total);
 		return;
 	}
-	// Parse command: iz[z][z][jq*] [skip] [count]
+	// Parse command: iz[z][z][jq*auwWb] [skip] [count]
 	const char *p = input + 1;
 	bool raw = false; // izz = raw strings from whole binary
 	bool rdump = false; // izzz = dump mode
 	ut64 skip = 0;
 	ut64 count = 0;
+	int type_filter = 0; // 0 = no filter, 'a'=ascii, 'u'=utf8, 'w'=wide, 'W'=wide32, 'b'=base64
 	// Count 'z' characters
 	while (*p == 'z') {
 		if (!raw) {
@@ -1863,6 +2125,25 @@ static void cmd_iz(RCore *core, PJ *pj, int mode, int is_array, bool va, const c
 			RVecRBinString_free (strings);
 		}
 		return;
+	}
+	// Parse type filter suffix (a, u, w, W, b) — not supported in izzz dump mode
+	if (!rdump) {
+		if (*p == 'a') {
+			type_filter = R_STRING_TYPE_ASCII;
+			p++;
+		} else if (*p == 'u') {
+			type_filter = R_STRING_TYPE_UTF8;
+			p++;
+		} else if (*p == 'w') {
+			type_filter = R_STRING_TYPE_WIDE;
+			p++;
+		} else if (*p == 'W') {
+			type_filter = R_STRING_TYPE_WIDE32;
+			p++;
+		} else if (*p == 'b') {
+			type_filter = R_STRING_TYPE_BASE64;
+			p++;
+		}
 	}
 	// Parse suffix (j, jq, qj, q, qq, *, ,)
 	bool local_pj = false;
@@ -1912,9 +2193,12 @@ static void cmd_iz(RCore *core, PJ *pj, int mode, int is_array, bool va, const c
 		if (list) {
 			ut64 addr = core->addr;
 			RBinString *string;
-			R_VEC_FOREACH (list, string) {
-				ut64 vaddr = va? string->vaddr: string->paddr;
-				if (vaddr == addr || string->paddr == addr) {
+		R_VEC_FOREACH (list, string) {
+			ut64 vaddr = va? string->vaddr: string->paddr;
+			if (type_filter && string->type != type_filter) {
+				continue;
+			}
+			if (vaddr == addr || string->paddr == addr) {
 					if (mode & R_MODE_JSON) {
 						PJ *lpj = r_core_pj_new (core);
 						pj_o (lpj);
@@ -1963,11 +2247,16 @@ static void cmd_iz(RCore *core, PJ *pj, int mode, int is_array, bool va, const c
 		int min = r_config_get_i (core->config, "bin.str.min");
 		if (bf) {
 			bf->strmode = mode;
-			RVecRBinString *res = r_bin_dump_strings (bf, min, 2);
-			RVecRBinString_free (res);
+			RStrBuf output = {0};
+			r_bin_dump_strings (bf, min, 2, &output);
+			size_t length = r_strbuf_length (&output);
+			if (length > 0) {
+				r_cons_write (core->cons, r_strbuf_get (&output), length);
+			}
+			r_strbuf_fini (&output);
 		}
 	} else if (raw) {
-		bin_raw_strings (core, pj, mode, va, skip, count);
+		bin_raw_strings (core, pj, mode, va, skip, count, type_filter);
 	} else {
 		RList *bfiles = r_core_bin_files (core);
 		RListIter *iter;
@@ -1975,7 +2264,7 @@ static void cmd_iz(RCore *core, PJ *pj, int mode, int is_array, bool va, const c
 		RBinFile *cur = core->bin->cur;
 		r_list_foreach (bfiles, iter, bf) {
 			core->bin->cur = bf;
-			bin_strings (core, pj, mode, va, skip, count);
+			bin_strings (core, pj, mode, va, skip, count, type_filter);
 		}
 		core->bin->cur = cur;
 		r_list_free (bfiles);
@@ -2018,9 +2307,9 @@ static void cmd_iSm(RCore *core, const char *input, PJ **_pj, int mode, const bo
 				if (inrange (sec, sym)) {
 					pj_o (pj);
 					pj_ks (pj, "name", r_bin_name_tostring (sym->name));
-					if (sym->size > 0) {
-						pj_ki (pj, "size", sym->size);
-						pj_kd (pj, "percent", (sym->size * 100) / vsize);
+					if (sym->attr.size > 0) {
+						pj_ki (pj, "size", sym->attr.size);
+						pj_kd (pj, "percent", (sym->attr.size * 100) / vsize);
 					}
 					pj_end (pj);
 				}
@@ -2043,7 +2332,7 @@ static void cmd_iSm(RCore *core, const char *input, PJ **_pj, int mode, const bo
 				r_cons_newline (core->cons);
 				R_VEC_FOREACH (symbols, sym) {
 					if (inrange (sec, sym)) {
-						r_cons_printf (core->cons, "    - %8d %s\n", sym->size, r_bin_name_tostring (sym->name));
+						r_cons_printf (core->cons, "    - %8u %s\n", sym->attr.size, r_bin_name_tostring (sym->name));
 					}
 				}
 			}
@@ -2353,12 +2642,10 @@ static void cmd_idp(RCore *core, PJ *pj, const char *input, bool is_array, int m
 
 	switch (input[2]) {
 	case ' ': // "idp file.pdb"
-		{
-			char *safe = r_str_sanitize_r2 (input + 3);
-			if (safe) {
-				r_core_callf (core, ".idpi* %s", safe);
-				free (safe);
-			}
+		if (r_str_is_r2safe (input + 3)) {
+			r_core_callf (core, ".idpi* %s", input + 3);
+		} else {
+			R_LOG_ERROR ("Invalid pdb path");
 		}
 		break;
 	case '\0': // "idp"
@@ -2397,13 +2684,9 @@ static void cmd_idp(RCore *core, PJ *pj, const char *input, bool is_array, int m
 			break;
 		}
 		info = r_bin_get_info (core->bin);
-		filename = strchr (input, ' ');
-		while (input[2]) {
-			input++;
-		}
-		if (filename) {
-			*filename++ = '\0';
-			filename = strdup (filename);
+		const char *arg = strchr (input, ' ');
+		if (arg) {
+			filename = strdup (arg + 1);
 			file_found = r_file_exists (filename);
 		} else {
 			/* Autodetect local file */
@@ -2450,7 +2733,7 @@ static void cmd_idp(RCore *core, PJ *pj, const char *input, bool is_array, int m
 			}
 		}
 		if (!file_found) {
-			if (info->debug_file_name) {
+			if (info && info->debug_file_name) {
 				const char *fn = r_file_basename (info->debug_file_name);
 				R_LOG_ERROR ("File '%s' not found in file directory or symbol store", fn);
 			} else {
@@ -2472,26 +2755,10 @@ static void cmd_idp(RCore *core, PJ *pj, const char *input, bool is_array, int m
 	}
 }
 
-static bool is_safe_r2_script_arg(const char *s) {
-	if (!R_STR_ISNOTEMPTY (s) || !r_str_is_printable (s)) {
-		return false;
-	}
-	char *safe = r_str_sanitize_r2 (s);
-	bool res = safe && !strcmp (safe, s);
-	free (safe);
-	return res;
-}
-
 static void print_obf(RCore *core, const char *file) {
-	if (is_safe_r2_script_arg (file)) {
-		r_cons_printf (core->cons, "'obf %s\n", file);
-	} else {
-		char *b64 = sdb_encode ((const ut8 *)file, -1);
-		if (b64) {
-			r_cons_printf (core->cons, "'obf base64:%s\n", b64);
-			free (b64);
-		}
-	}
+	char *arg = r_str_r2arg (file);
+	r_cons_printf (core->cons, "'obf %s\n", arg);
+	free (arg);
 }
 
 static void cmd_idl(RCore *core, const char *input) {
@@ -2515,7 +2782,12 @@ static void cmd_idl(RCore *core, const char *input) {
 		break;
 	case 'd': // "idld" // download debug info file from remote dwarf symbols server
 		if (linkname) {
-			char *url = r_str_newf ("%s/%s/debuginfo", r_config_get (core->config, "dbg.linkurl"), linkname);
+			char *encoded_name = r_str_uri_encode (linkname);
+			if (!encoded_name) {
+				break;
+			}
+			char *url = r_str_newf ("%s/%s/debuginfo", r_config_get (core->config, "dbg.linkurl"), encoded_name);
+			free (encoded_name);
 			if (input[3] == '*') {
 				r_cons_printf (core->cons, "%s\n", url);
 			} else {
@@ -2915,18 +3187,30 @@ static bool idd_sdb_function(void *user, const char *k, const char *v) {
 	return !strcmp (v, "fcn");
 }
 
-static int idd_symbol_size(RCore *core, const char *name) {
+static ut32 idd_symbol_size(RCore *core, const char *name) {
 	RVecRBinSymbol *symbols = r_bin_get_symbols_vec (core->bin);
 	if (symbols) {
 		RBinSymbol *sym;
 		R_VEC_FOREACH (symbols, sym) {
 			const char *sname = r_bin_name_tostring2 (sym->name, 'o');
 			if (!strcmp (sname, name) || (r_str_startswith (sname, "sym.") && !strcmp (sname + 4, name))) {
-				return sym->size;
+				return sym->attr.size;
 			}
 		}
 	}
 	return 0;
+}
+
+static void idd_print_flag(RCore *core, const char *name, ut32 size, ut64 addr) {
+	bool valid_name = r_name_check_utf8 (name, core->flags->utf8);
+	char *flagname = valid_name? NULL: strdup (name);
+	if (flagname) {
+		r_flag_name_filter (core->flags, flagname);
+	}
+	if (valid_name || flagname) {
+		r_cons_printf (core->cons, "'@0x%08" PFMT64x "'f sym.%s %u\n", addr, flagname? flagname: name, size);
+	}
+	free (flagname);
 }
 
 static void cmd_iddlf(RCore *core) {
@@ -2944,8 +3228,7 @@ static void cmd_iddlf(RCore *core) {
 			name = key;
 		}
 		ut64 addr = sdb_num_getf (dwarf_sdb, NULL, "fcn.%s.addr", key);
-		int size = idd_symbol_size (core, name);
-		r_cons_printf (core->cons, "f sym.%s %d @ 0x%" PFMT64x "\n", name, size, addr);
+		idd_print_flag (core, name, idd_symbol_size (core, name), addr);
 	}
 	ls_free (l);
 }
@@ -2958,7 +3241,7 @@ static void cmd_iddlg(RCore *core) {
 	Sdb *seen = sdb_new0 ();
 	RBinSymbol *sym;
 	R_VEC_FOREACH (symbols, sym) {
-		if (sym->is_imported || !sym->type || strcmp (sym->type, R_BIN_TYPE_OBJECT_STR) || sym->size < 1) {
+		if (sym->is_imported || !sym->type || strcmp (sym->type, R_BIN_TYPE_OBJECT_STR) || sym->attr.size < 1) {
 			continue;
 		}
 		if (!sym->bind || strcmp (sym->bind, "GLOBAL")) {
@@ -2972,7 +3255,7 @@ static void cmd_iddlg(RCore *core) {
 			continue;
 		}
 		sdb_set (seen, name, "1", 0);
-		r_cons_printf (core->cons, "f sym.%s %u @ 0x%" PFMT64x "\n", name, sym->size, sym->vaddr);
+		idd_print_flag (core, name, sym->attr.size, sym->vaddr);
 	}
 	sdb_free (seen);
 }
@@ -3419,8 +3702,203 @@ static void cmd_ie(RCore *core, const char *input, PJ *pj, int mode, bool is_arr
 	}
 }
 
+static bool cmd_iw_num(RCore *core, const char *arg, ut64 *value) {
+	const char *err = NULL;
+	*value = r_num_math_err (core->num, arg, &err);
+	if (!*arg || err || core->num->dbz) {
+		R_LOG_ERROR ("Invalid exception region expression: %s", arg);
+		return false;
+	}
+	return true;
+}
+
+static bool cmd_iw_edit(RCore *core, const char *input) {
+	const bool add = *input != '-';
+	const bool compact = add && *input != '+';
+	const char *arg = r_str_trim_head_ro (input + 1);
+	if (!*arg || *arg == '?') {
+		if (compact) {
+			r_cons_cmd_help (core->cons, help_msg_iwadd);
+		} else if (add) {
+			r_cons_cmd_help (core->cons, help_msg_iwplus);
+		} else {
+			r_cons_cmd_help_match (core->cons, help_msg_iw, "iw-", 0, true);
+		}
+		return true;
+	}
+	RBinFile *bf = r_bin_cur (core->bin);
+	if (!bf || !bf->bo) {
+		R_LOG_ERROR ("No current binary");
+		return false;
+	}
+	const RVecRBinTrycatch *regions = r_bin_file_get_trycatch (bf);
+	if (!regions) {
+		return false;
+	}
+	if (!add && !strcmp (arg, "*")) {
+		const RBinTrycatch *tc;
+		size_t index = 0;
+		r_flag_space_push (core->flags, R_FLAGS_FS_TRYCATCH);
+		R_VEC_FOREACH (regions, tc) {
+			bin_trycatch_flag (core, tc, index++, false);
+		}
+		r_flag_space_pop (core->flags);
+		return r_bin_trycatch_clear (bf);
+	}
+	int argc;
+	char **argv = r_str_argv (arg, &argc);
+	bool success = false;
+	RBinTrycatch region = { .kind = R_BIN_TRYCATCH_CATCH };
+	if (!argv) {
+		return false;
+	}
+	if (!add) {
+		ut64 index;
+		if (argc != 1) {
+			R_LOG_ERROR ("Usage: iw- index");
+			goto beach;
+		}
+		if (!cmd_iw_num (core, argv[0], &index)) {
+			goto beach;
+		}
+		if (index >= RVecRBinTrycatch_length (regions)) {
+			R_LOG_ERROR ("Invalid exception region index: %"PFMT64u, index);
+			goto beach;
+		}
+		size_t last_index = RVecRBinTrycatch_length (regions) - 1;
+		RBinTrycatch removed = *RVecRBinTrycatch_at (regions, (size_t)index);
+		RBinTrycatch last = *RVecRBinTrycatch_at (regions, last_index);
+		if (!r_bin_trycatch_delete (bf, (size_t)index)) {
+			goto beach;
+		}
+		r_flag_space_push (core->flags, R_FLAGS_FS_TRYCATCH);
+		bin_trycatch_flag (core, &removed, (size_t)index, false);
+		if (index != last_index) {
+			bin_trycatch_flag (core, &last, last_index, false);
+			bin_trycatch_flag (core, &last, (size_t)index, true);
+		}
+		r_flag_space_pop (core->flags);
+	} else {
+		const int first = compact? 1: 0;
+		const int required = compact? (*input == 'F'? 4: 3): 4;
+		if (compact && (argc < required || argc > required + (*input == 'f'? 0: 2))) {
+			R_LOG_ERROR ("Invalid arguments for iw%c (see iw%c?)", *input, *input);
+			goto beach;
+		}
+		if (argc < required) {
+			R_LOG_ERROR ("Usage: iw+ source from to handler [attr ...]");
+			goto beach;
+		}
+		region.source = core->addr;
+		ut64 *addresses[] = { &region.source, &region.from, &region.to, &region.handler };
+		int i;
+		for (i = first; i < 4; i++) {
+			if (!cmd_iw_num (core, argv[i - first], addresses[i])) {
+				goto beach;
+			}
+		}
+		if (region.from >= region.to) {
+			R_LOG_ERROR ("Exception region start must precede its exclusive end");
+			goto beach;
+		}
+		if (compact) {
+			if (*input == 'f') {
+				region.kind = R_BIN_TRYCATCH_CLEANUP;
+			} else if (*input == 'F') {
+				region.kind = R_BIN_TRYCATCH_FILTER;
+				if (!cmd_iw_num (core, argv[3], &region.filter)) {
+					goto beach;
+				}
+			}
+			if (argc > required) {
+				const char *type = argv[required];
+				if (!strcmp (type, "*")) {
+					region.catch_all = true;
+				} else if (*type) {
+					region.type = strdup (type);
+					if (!region.type) {
+						goto beach;
+					}
+				}
+			}
+			if (argc > required + 1) {
+				ut64 value;
+				if (!cmd_iw_num (core, argv[required + 1], &value)) {
+					goto beach;
+				}
+				region.type_filter = (st64)value;
+			}
+		} else {
+			for (i = 4; i < argc; i++) {
+				const char *attr = argv[i];
+				if (r_str_startswith (attr, "kind=")) {
+					const char *kind = attr + 5;
+					if (!strcmp (kind, "catch")) {
+						region.kind = R_BIN_TRYCATCH_CATCH;
+					} else if (!strcmp (kind, "cleanup")) {
+						region.kind = R_BIN_TRYCATCH_CLEANUP;
+					} else if (!strcmp (kind, "finally")) {
+						region.kind = R_BIN_TRYCATCH_FINALLY;
+					} else if (!strcmp (kind, "filter")) {
+						region.kind = R_BIN_TRYCATCH_FILTER;
+					} else {
+						R_LOG_ERROR ("Invalid exception region kind: %s", kind);
+						goto beach;
+					}
+				} else if (r_str_startswith (attr, "filter=")) {
+					if (!cmd_iw_num (core, attr + 7, &region.filter)) {
+						goto beach;
+					}
+				} else if (r_str_startswith (attr, "typefilter=")) {
+					ut64 value;
+					if (!cmd_iw_num (core, attr + 11, &value)) {
+						goto beach;
+					}
+					region.type_filter = (st64)value;
+				} else if (r_str_startswith (attr, "type=")) {
+					free (region.type);
+					region.type = strdup (attr + 5);
+					if (!region.type) {
+						goto beach;
+					}
+				} else if (!strcmp (attr, "catchall")) {
+					region.catch_all = true;
+				} else {
+					R_LOG_ERROR ("Invalid exception region attribute: %s", attr);
+					goto beach;
+				}
+			}
+		}
+		size_t index = RVecRBinTrycatch_length (regions);
+		if (!r_bin_trycatch_insert (bf, &region)) {
+			goto beach;
+		}
+		r_flag_space_push (core->flags, R_FLAGS_FS_TRYCATCH);
+		bin_trycatch_flag (core, &region, index, true);
+		r_flag_space_pop (core->flags);
+	}
+	success = true;
+beach:
+	r_bin_trycatch_fini (&region);
+	r_str_argv_free (argv);
+	return success;
+}
+
+static bool cmd_info_bin_plugin(RCore *core, const char *cmd) {
+	char *res = r_bin_cmd (core->bin, cmd);
+	if (!res) {
+		return false;
+	}
+	r_cons_print (core->cons, res);
+	free (res);
+	return true;
+}
+
 static int cmd_info(void *data, const char *input) {
 	RCore *core = (RCore *)data;
+	if (!strcmp (input, "qqc") || !strcmp (input, "qcq")) {
+		input = "cqq";
+	}
 	int i, fd = r_io_fd_get_current (core->io);
 	RIODesc *desc = r_io_desc_get (core->io, fd);
 	const bool va = core->io->va || r_config_get_b (core->config, "cfg.debug");
@@ -3470,7 +3948,7 @@ static int cmd_info(void *data, const char *input) {
 	if (!strcmp (input, "*")) {
 		input = "I*";
 	}
-	char *question = strchr (input, '?');
+	const char *question = strchr (input, '?');
 	const char *space = strchr (input, ' ');
 	if (!space && question) {
 		space = question + 1;
@@ -3500,6 +3978,9 @@ static int cmd_info(void *data, const char *input) {
 		case 'z': // "iz?"
 			r_cons_cmd_help (core->cons, help_msg_iz);
 			break;
+		case 'w': // "iw?"
+			r_cons_cmd_help (core->cons, help_msg_iw);
+			break;
 		case 'c': // "ic?"
 			r_cons_cmd_help (core->cons, help_msg_ic);
 			break;
@@ -3515,6 +3996,11 @@ static int cmd_info(void *data, const char *input) {
 		case 'e': // "ie?"
 			r_cons_cmd_help (core->cons, help_msg_ie);
 			break;
+		case ':': // "i:?"
+			if (cmd_info_bin_plugin (core, "?")) {
+				break;
+			}
+			// fallthrough
 		default:
 			r_cons_cmd_help_match (core->cons, help_msg_i, cmd, 0, false);
 			break;
@@ -3630,13 +4116,36 @@ static int cmd_info(void *data, const char *input) {
 	break;
 	case 'w': // "iw"
 	{
+		if (input[1] == '+' || input[1] == '-' || input[1] == 'c' || input[1] == 'f' || input[1] == 'F') {
+			if (!cmd_iw_edit (core, input + 1)) {
+				r_core_return_value (core, R_CMD_RC_FAILURE);
+			}
+			break;
+		}
+		bool here = input[1] == '.'; // "iw." and "iw.j" (json mode for "iw.j" comes from the arg parser)
+		if (input[1] == 'j' && input[2] == '.') { // "iwj."
+			here = true;
+			mode = R_MODE_JSON; // the mode parser only checks the last char, so "j." is not detected
+			INIT_PJ ();
+		}
 		RList *objs = r_core_bin_files (core);
 		RListIter *iter;
 		RBinFile *bf;
 		RBinFile *cur = core->bin->cur;
 		r_list_foreach (objs, iter, bf) {
 			core->bin->cur = bf;
-			RBININFO ("trycatch", R_CORE_BIN_ACC_TRYCATCH, NULL, 0);
+			if (here) {
+				RAnalFunction *fcn = r_anal_get_fcn_in (core->anal, core->addr, 0);
+				if (fcn) {
+					RCoreBinFilter filter = { .addr = fcn->addr };
+					r_core_bin_info (core, R_CORE_BIN_ACC_TRYCATCH, pj, mode, va, &filter, NULL);
+				} else if (pj) {
+					pj_a (pj);
+					pj_end (pj);
+				}
+			} else {
+				RBININFO ("trycatch", R_CORE_BIN_ACC_TRYCATCH, NULL, 0);
+			}
 		}
 		core->bin->cur = cur;
 		r_list_free (objs);
@@ -3694,11 +4203,11 @@ static int cmd_info(void *data, const char *input) {
 		} else if (input[1] == 'j') {
 			RTable *t = r_core_table_new (core, "archs");
 			pj_o (pj); // weird
-			r_bin_list_archs (core->bin, pj, t, 'j');
+			print_owned (core, r_bin_list_archs (core->bin, pj, t, 'j'));
 			pj_end (pj);
 		} else {
 			RTable *t = r_core_table_new (core, "archs");
-			r_bin_list_archs (core->bin, NULL, t, 1);
+			print_owned (core, r_bin_list_archs (core->bin, NULL, t, 1));
 		}
 		break;
 	case 'e': // "ie"
@@ -3740,6 +4249,8 @@ static int cmd_info(void *data, const char *input) {
 	case 'H': // "iH"
 		if (question) {
 			r_cons_cmd_help (core->cons, help_msg_iH);
+		} else if (mode & R_MODE_RADARE) {
+			RBININFO ("fields", R_CORE_BIN_ACC_FIELDS, NULL, 0);
 		} else if (!bin_header (core, mode, pj)) {
 			/// XXX header vs fields wtf
 			if (!r_core_bin_info (core, R_CORE_BIN_ACC_HEADER, pj, mode, va, NULL, NULL)) {
@@ -3752,16 +4263,16 @@ static int cmd_info(void *data, const char *input) {
 		break;
 	case 'L': // "iL"
 	{
-		char *ptr = strchr (input, ' ');
+		const char *ptr = strchr (input, ' ');
 		int json = input[1] == 'j'? 'j': 0;
 		if (ptr && ptr[0] && ptr[1]) {
 			const char *plugin_name = ptr + 1;
 			if (is_array) {
 				pj_k (pj, "plugin");
 			}
-			r_bin_list_plugin (core->bin, plugin_name, pj, json);
+			r_core_list_bin_plugin (core, plugin_name, pj, json);
 		} else {
-			r_bin_list (core->bin, pj, json);
+			r_core_list_bin (core, pj, json);
 		}
 		break;
 	}
@@ -3834,7 +4345,7 @@ static int cmd_info(void *data, const char *input) {
 		cmd_info_demangle (core, input, pj, mode);
 		break;
 	case ':': // "i:"
-		if (!r_bin_cmd (core->bin, input)) {
+		if (!cmd_info_bin_plugin (core, input + 1)) {
 			R_LOG_ERROR ("Unhandled RBinPlugin.cmd");
 		}
 		break;

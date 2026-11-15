@@ -5,6 +5,7 @@
 #include <r_util/r_json.h>
 #include <r_util/r_strbuf.h>
 #include <sdb/sdb.h>
+#include "private.h"
 
 // R2R db/cmd/cons_grep
 
@@ -51,6 +52,7 @@ static RCoreHelpMessage help_detail_tilde = {
 	" :)",       "", "parse C-like output from decompiler",
 	" :))",      "", "code syntax highlight",
 	" :}",       "", "indent C code honoring braces",
+	" :D",       "", "render Markdown as text",
 	" <50",      "", "perform zoom to the given text width on the buffer",
 	" <>",       "", "xml indentation",
 	" {:",       "", "human friendly indentation (yes, it's a smiley)",
@@ -76,6 +78,7 @@ static RCoreHelpMessage help_detail_tilde = {
 	" pd~mov",   "", "disasm and grep for mov",
 	" pi~[0]",   "", "show only opcode",
 	" i~0x400$", "", "show lines ending with 0x400",
+	" cat README.md~:D", "", "render a Markdown file",
 	NULL
 };
 
@@ -87,6 +90,7 @@ static void grep_word_free(RConsGrepWord *gw) {
 }
 
 static bool grep_token_parse_columns(RCons *cons, RConsGrep *grep, char *str);
+static int grep_line(RCons *cons, char *buf, int len);
 
 R_API void r_cons_grep_help(RCons *cons) {
 	r_cons_cmd_help (cons, help_detail_tilde);
@@ -171,6 +175,9 @@ R_API void r_cons_grep_expression(RCons *cons, const char *str) {
 					ptr++;
 				} else if (ptr[1] == '}') { // ":}"
 					grep->codindent = true;
+					ptr++;
+				} else if (ptr[1] == 'D') { // ":D"
+					grep->markdown = true;
 					ptr++;
 				}
 				goto while_end;
@@ -644,21 +651,18 @@ static bool grep_token_selected(RConsGrep *grep, int col, int cols) {
 
 static void colorcode(RCons *cons) {
 	char *res = r_str_ndup (cons->context->buffer, cons->context->buffer_len);
+	if (!res) {
+		return;
+	}
+	r_str_ansi_strip (res);
 	RConsCodeColors codepal = r_cons_codecolors (cons);
 	char *cres = r_print_code_tocolor (res, &codepal);
 	free (res);
-	free (cons->context->buffer);
-	cons->context->buffer = cres;
-	cons->context->buffer_len = strlen (cres);
-	cons->context->buffer_sz = cons->context->buffer_len;
+	cons_buffer_set (cons->context, cres);
 }
 
 static void grep_set_count(RCons *cons, int count) {
-	RConsContext *ctx = cons->context;
-	free (ctx->buffer);
-	ctx->buffer = r_str_newf ("%d\n", count);
-	ctx->buffer_len = ctx->buffer? strlen (ctx->buffer): 0;
-	ctx->buffer_sz = ctx->buffer_len + 1;
+	cons_buffer_set (cons->context, r_str_newf ("%d\n", count));
 	if (cons->num) {
 		cons->num->value = count;
 	}
@@ -671,11 +675,27 @@ R_API void r_cons_grepbuf(RCons *cons) {
 	bool count_range = grep->charCounter && grep->range_line != 2;
 	bool generated_range = false;
 	const char *in = buf;
-	int ret, l = 0, tl = 0;
+	int ret, tl = 0;
+	size_t l = 0;
 	bool show = false;
 	if (cons->context->filter) {
-		cons->context->buffer_len = 0;
-		R_FREE (cons->context->buffer);
+		cons_buffer_set (cons->context, NULL);
+		return;
+	}
+	if (grep->markdown) {
+		char *sbuf = r_str_ndup (buf, len);
+		if (sbuf) {
+			RMarkdownOptions options = {
+				.color = cons->context->color_mode > 0,
+				.utf8 = cons->use_utf8,
+				.utf8_curvy = cons->use_utf8_curvy,
+			};
+			char *res = r_str_md2txt_ex (sbuf, &options, r_cons_get_size (cons, NULL), true);
+			free (sbuf);
+			if (res) {
+				cons_buffer_set (cons->context, res);
+			}
+		}
 		return;
 	}
 	if (grep->codindent) {
@@ -684,10 +704,7 @@ R_API void r_cons_grepbuf(RCons *cons) {
 			char *res = r_print_code_indent (sbuf);
 			free (sbuf);
 			if (res) {
-				cons->context->buffer_len = strlen (res);
-				cons->context->buffer_sz = cons->context->buffer_len;
-				free (cons->context->buffer);
-				cons->context->buffer = res;
+				cons_buffer_set (cons->context, res);
 			}
 		}
 		return;
@@ -709,23 +726,13 @@ R_API void r_cons_grepbuf(RCons *cons) {
 			char *nres = r_print_json_indent (res, I(context->color_mode), "  ", NULL);
 			free (res);
 			free (sbuf);
-			if (nres) {
-				nres = r_str_append (nres, "\n");
-				free (cons->context->buffer);
-				cons->context->buffer = nres;
-				cons->context->buffer_len = strlen (nres);
-				cons->context->buffer_sz = cons->context->buffer_len;
-			} else {
-				cons->context->buffer_len = 0;
-				cons->context->buffer_sz = 0;
-				free (cons->context->buffer);
-				cons->context->buffer = strdup ("");
-			}
+			cons_buffer_set (cons->context, nres? r_str_append (nres, "\n"): strdup (""));
 		}
 		return;
 	}
 
-	if ((!len || R_STR_ISEMPTY (buf)) && (grep->json || grep->less)) {
+	if ((!len || R_STR_ISEMPTY (buf)) && (grep->gron || grep->json || grep->less)) {
+		grep->gron = false;
 		grep->json = false;
 		grep->hud = false;
 		grep->less = 0;
@@ -733,22 +740,17 @@ R_API void r_cons_grepbuf(RCons *cons) {
 	}
 	if (grep->ascart) {
 		char *sbuf = r_str_ndup (cons->context->buffer, cons->context->buffer_len);
-		r_str_ansi_filter (sbuf, NULL, NULL, -1);
-		char *out = r_str_ss (sbuf, NULL, 0);
-		free (sbuf);
-		free (cons->context->buffer);
-		cons->context->buffer = out;
-		cons->context->buffer_len = strlen (out);
-		cons->context->buffer_sz = cons->context->buffer_len;
+		if (sbuf) {
+			r_str_ansi_filter (sbuf, NULL, NULL, -1);
+			cons_buffer_set (cons->context, r_str_ss (sbuf, NULL, 0));
+			free (sbuf);
+		}
 		return;
 	}
 	if (grep->zoom) {
 		char *out = r_str_scale (in, grep->zoom * 2, grep->zoomy? grep->zoomy: grep->zoom);
 		if (out) {
-			free (cons->context->buffer);
-			cons->context->buffer = out;
-			cons->context->buffer_len = strlen (out);
-			cons->context->buffer_sz = cons->context->buffer_len;
+			cons_buffer_set (cons->context, out);
 		}
 		grep->zoom = 0;
 		grep->zoomy = 0;
@@ -763,20 +765,15 @@ R_API void r_cons_grepbuf(RCons *cons) {
 		gron (sb, node, "json");
 		char *out = r_strbuf_drain (sb);
 		r_json_free (node);
-		free (cons->context->buffer);
-		in = buf = cons->context->buffer = out;
-		len = cons->context->buffer_len = strlen (out);
-		cons->context->buffer_sz = len + 1;
+		cons_buffer_set (cons->context, out);
+		in = buf = out;
+		len = cons->context->buffer_len;
 		goto continuation;
 	}
 	if (grep->xml) {
 		// parse and indent xml
 		char *x = r_str_ndup (buf, len);
-		char *xi = r_xml_indent (x);
-		free (cons->context->buffer);
-		in = buf = cons->context->buffer = xi;
-		len = cons->context->buffer_len = strlen (xi);
-		cons->context->buffer_sz = len + 1;
+		cons_buffer_set (cons->context, r_xml_indent (x));
 		free (x);
 		return;
 	}
@@ -784,10 +781,7 @@ R_API void r_cons_grepbuf(RCons *cons) {
 		if (grep->json_path) {
 			char *u = sdb_json_get_str (cons->context->buffer, grep->json_path);
 			if (u) {
-				free (cons->context->buffer);
-				cons->context->buffer = u;
-				cons->context->buffer_len = strlen (u);
-				cons->context->buffer_sz = cons->context->buffer_len + 1;
+				cons_buffer_set (cons->context, u);
 				grep->json = false;
 				r_cons_newline (cons);
 			}
@@ -810,10 +804,7 @@ R_API void r_cons_grepbuf(RCons *cons) {
 			if (!out) {
 				return;
 			}
-			free (cons->context->buffer);
-			cons->context->buffer = out;
-			cons->context->buffer_len = strlen (out);
-			cons->context->buffer_sz = cons->context->buffer_len + 1;
+			cons_buffer_set (cons->context, out);
 			grep->json = false;
 			in = buf = out;
 			len = cons->context->buffer_len;
@@ -821,7 +812,7 @@ R_API void r_cons_grepbuf(RCons *cons) {
 			cons->context->grep_color = false;
 			if (grep->hud) {
 				grep->hud = false;
-				r_cons_hud_string (cons, cons->context->buffer);
+				free (r_cons_hud_string (cons, cons->context->buffer));
 				return;
 			}
 			if (grep->less) {
@@ -857,9 +848,7 @@ R_API void r_cons_grepbuf(RCons *cons) {
 			}
 		} else {
 			r_cons_less_str (cons, buf, NULL);
-			cons->context->buffer_len = 0;
-			cons->context->buffer_sz = 0;
-			R_FREE (cons->context->buffer);
+			cons_buffer_set (cons->context, NULL);
 		}
 		return;
 	}
@@ -871,9 +860,9 @@ continuation:
 	// if we modify cons->lines we should update I.context->buffer too
 	cons->lines = 0;
 	// resolve negative line ranges
-	if (grep->range_line != 2) {
+	if (grep->range_line != 2 && (grep->f_line < 0 || grep->l_line <= 0)) {
 		int total_lines = 0;
-		while ((int) (size_t) (in - buf) < len) {
+		while ((size_t)(in - buf) < len) {
 			const char *p = strchr (in, '\n');
 			if (!p) {
 				break;
@@ -894,17 +883,24 @@ continuation:
 		}
 	}
 	bool is_range_line_grep_only = grep->range_line != 2 && grep->str && *grep->str == '\0';
+	const bool sort = grep->sort != -1 || grep->sort_invert;
+	RStrBuf line = {0};
 
 	in = buf;
-	while ((int) (size_t) (in - buf) < len) {
+	while ((size_t)(in - buf) < len) {
 		const char *p = strchr (in, '\n');
 		if (!p) {
 			break;
 		}
 		l = p - in;
 		if ((!l && is_range_line_grep_only) || l > 0) {
-			char *tline = r_str_ndup (in, l);
-			if (cons->context->grep_color) {
+			if (!r_strbuf_setbin (&line, (const ut8 *)in, l)) {
+				r_strbuf_fini (&line);
+				r_strbuf_free (ob);
+				return;
+			}
+			char *tline = r_strbuf_get (&line);
+			if (cons->context->grep_color || !memchr (tline, '\x1b', l)) {
 				tl = l;
 			} else {
 				tl = r_str_ansi_filter (tline, NULL, NULL, l);
@@ -912,7 +908,7 @@ continuation:
 			if (tl < 0) {
 				ret = -1;
 			} else {
-				ret = r_cons_grep_line (cons, tline, tl);
+				ret = grep_line (cons, tline, tl);
 				if (grep->range_line != 2) {
 					if (grep->f_line == cons->lines) {
 						show = true;
@@ -928,7 +924,7 @@ continuation:
 				if (grep->charCounter && show) {
 					char_count += ret + 1;
 				}
-				if (show && !grep->counter) {
+				if (show && !grep->counter && !sort) {
 					if (cons->context->grep_highlight) {
 						char *str = r_str_ndup (tline, ret);
 						RListIter *iter;
@@ -959,22 +955,19 @@ continuation:
 			} else if (!ret && is_range_line_grep_only && grep->range_line < 0) {
 				cons->lines++;
 			} else if (ret < 0) {
-				free (tline);
+				r_strbuf_fini (&line);
 				r_strbuf_free (ob);
 				return;
 			}
 			if (grep->counter && !count_range) {
 				show = false;
 			}
-			free (tline);
 			in += l + 1;
 		} else {
 			in++;
 		}
 	}
-
-	int ob_len = r_strbuf_length (ob);
-	cons->context->buffer_len = ob_len;
+	r_strbuf_fini (&line);
 
 	// count before uniq
 	if (grep->counter && !grep->sort_uniq) {
@@ -982,31 +975,10 @@ continuation:
 		r_strbuf_free (ob);
 		return;
 	}
-	if (ob_len >= cons->context->buffer_sz) {
-		cons->context->buffer_sz = ob_len + 1;
-		cons->context->buffer = r_strbuf_drain (ob);
-	} else {
-		memcpy (cons->context->buffer, r_strbuf_getbin (ob, NULL), ob_len);
-		cons->context->buffer[ob_len] = 0;
-		r_strbuf_free (ob);
-	}
+	cons_buffer_set (cons->context, r_strbuf_drain (ob));
 	ob = NULL;
-	if (grep->sort != -1 || grep->sort_invert) {
-#define INSERT_LINES(list) \
-		if (list) { \
-			*ptr = 0; \
-			r_list_foreach (list, iter, str) { \
-				int slen = strlen (str); \
-				if (slen > 0) { \
-					memcpy (ptr, str, slen); \
-					memcpy (ptr + slen, "\n", 2); \
-					ptr += slen + 1; \
-					output_lines++; \
-				} \
-			} \
-		}
+	if (sort) {
 		RListIter *iter;
-		char *ptr = cons->context->buffer;
 		char *str;
 		int output_lines = 0;
 		RConsContext *ctx = cons->context;
@@ -1024,10 +996,19 @@ continuation:
 				r_list_free (ctx->unsorted_lines);
 				ctx->unsorted_lines = NULL;
 			}
-			cons->context->buffer_len = 0;
-			INSERT_LINES (ctx->unsorted_lines);
-			INSERT_LINES (ctx->sorted_lines);
-			cons->context->buffer_len = (ptr - cons->context->buffer);
+			RStrBuf *sb = r_strbuf_new ("");
+			RList *lists[2] = { ctx->unsorted_lines, ctx->sorted_lines };
+			int i;
+			for (i = 0; i < 2; i++) {
+				r_list_foreach (lists[i], iter, str) {
+					if (*str) {
+						r_strbuf_append (sb, str);
+						r_strbuf_append (sb, "\n");
+						output_lines++;
+					}
+				}
+			}
+			cons_buffer_set (ctx, r_strbuf_drain (sb));
 			cons->lines = output_lines;
 			r_list_free (ctx->sorted_lines);
 			ctx->sorted_lines = NULL;
@@ -1041,23 +1022,14 @@ continuation:
 	}
 }
 
-R_API int r_cons_grep_line(RCons *cons, char *buf, int len) {
-	R_RETURN_VAL_IF_FAIL (buf && len >= 0, 0);
+static int grep_line(RCons *cons, char *buf, int len) {
 	RConsGrep *grep = &cons->context->grep;
 	const char *delims = " |,;=\t";
-	char *tok = NULL;
-	char *save_ptr = NULL;
 	bool hit = true;
 	int outlen = 0;
 	bool use_tok = false;
 	size_t i;
 
-	char *in = calloc (1, len + 1);
-	if (!in) {
-		return 0;
-	}
-	char *out = NULL;
-	memcpy (in, buf, len);
 	const bool have_strings = !r_list_empty (grep->strings);
 
 	if (have_strings) {
@@ -1074,13 +1046,16 @@ R_API int r_cons_grep_line(RCons *cons, char *buf, int len) {
 				group = gw->group;
 				group_hit = gw->amp || gw->neg;
 			}
-			const char *p = gw->icase? r_str_casestr (in, gw->str): r_strstr_ansi (in, gw->str);
+			if ((gw->amp || gw->neg)? !group_hit: group_hit) {
+				continue;
+			}
+			const char *p = gw->icase? r_str_casestr (buf, gw->str): r_strstr_ansi (buf, gw->str);
 			bool word_hit = p != NULL;
 			if (word_hit && gw->begin) {
-				word_hit = p == in;
+				word_hit = p == buf;
 			}
 			if (word_hit && gw->end) {
-				word_hit = gw->icase? r_str_iendswith (in, gw->str): r_str_endswith (in, gw->str);
+				word_hit = gw->icase? r_str_iendswith (buf, gw->str): r_str_endswith (buf, gw->str);
 			}
 			word_hit = gw->neg? !word_hit: word_hit;
 			group_hit = gw->amp || gw->neg
@@ -1102,55 +1077,33 @@ R_API int r_cons_grep_line(RCons *cons, char *buf, int len) {
 			use_tok = true;
 		}
 		if (use_tok && grep->tokens_used) {
-			out = calloc (1, len + 2);
-			if (!out) {
-				free (in);
-				return 0;
-			}
 			int cols_count = 0;
-			while (true) {
-				tok = r_str_tok_r (cols_count? NULL: in, delims, &save_ptr);
-				if (!tok) {
-					break;
-				}
+			const char *tok = buf + strspn (buf, delims);
+			while (*tok) {
 				cols_count++;
+				tok += strcspn (tok, delims);
+				tok += strspn (tok, delims);
 			}
-			memcpy (in, buf, len);
-			save_ptr = NULL;
+			tok = buf + strspn (buf, delims);
 			for (i = 0; i < cols_count; i++) {
-				tok = r_str_tok_r (i? NULL: in, delims, &save_ptr);
-				if (!tok) {
-					break;
+				const size_t toklen = strcspn (tok, delims);
+				const char *next = tok + toklen;
+				next += strspn (next, delims);
+				if (grep_token_selected (grep, i, cols_count)) {
+					if (outlen) {
+						buf[outlen++] = ' ';
+					}
+					memmove (buf + outlen, tok, toklen);
+					outlen += toklen;
 				}
-				if (!grep_token_selected (grep, i, cols_count)) {
-					continue;
-				}
-				const size_t toklen = strlen (tok);
-				memcpy (out + outlen, tok, toklen);
-				memcpy (out + outlen + toklen, " ", 2);
-				outlen += toklen + 1;
+				tok = next;
 			}
-			if (!outlen) {
-				free (in);
-				free (out);
-				return 0;
-			}
-			outlen = outlen > 0? outlen - 1: 0;
-			if (outlen > len) { // should never happen
-				R_LOG_ERROR ("r_cons_grep_line: wtf, how you reach this?");
-				free (in);
-				free (out);
-				return -1;
-			}
-			memcpy (buf, out, len);
 			len = outlen;
 		}
 	} else {
 		len = 0;
 	}
-	free (in);
-	free (out);
-	if (grep->sort_invert && grep->sort == -1) {
+	if (len > 0 && (!grep->counter || grep->sort_uniq) && (grep->sort != -1 || grep->sort_invert)) {
 		const char ch = buf[len];
 		buf[len] = 0;
 		if (!ctx->sorted_lines) {
@@ -1159,24 +1112,29 @@ R_API int r_cons_grep_line(RCons *cons, char *buf, int len) {
 		if (!ctx->unsorted_lines) {
 			ctx->unsorted_lines = r_list_newf (free);
 		}
-		r_list_append (ctx->sorted_lines, strdup (buf));
-		buf[len] = ch;
-	} else if (grep->sort != -1) {
-		const char ch = buf[len];
-		buf[len] = 0;
-		if (!ctx->sorted_lines) {
-			ctx->sorted_lines = r_list_newf (free);
-		}
-		if (!ctx->unsorted_lines) {
-			ctx->unsorted_lines = r_list_newf (free);
-		}
-		RList *target = (cons->lines >= grep->sort_row)?
+		RList *target = (grep->sort == -1 || cons->lines >= grep->sort_row)?
 			ctx->sorted_lines: ctx->unsorted_lines;
 		r_list_append (target, strdup (buf));
 		buf[len] = ch;
 	}
 
 	return len;
+}
+
+R_API int r_cons_grep_line(RCons *cons, char *buf, int len) {
+	R_RETURN_VAL_IF_FAIL (buf && len >= 0, 0);
+	char *line = malloc ((size_t)len + 1);
+	if (!line) {
+		return 0;
+	}
+	memcpy (line, buf, len);
+	line[len] = '\0';
+	int ret = grep_line (cons, line, len);
+	if (ret > 0) {
+		memcpy (buf, line, ret);
+	}
+	free (line);
+	return ret;
 }
 
 #if 0

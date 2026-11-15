@@ -9,6 +9,8 @@
 #define MICROSOFT_NAME_LEN (256)
 #define MICROSOFR_CLASS_NAMESPACE_LEN (256)
 #define IMPOSSIBLE_LEN (MICROSOFT_NAME_LEN + MICROSOFR_CLASS_NAMESPACE_LEN)
+// types, templates and nested names recurse into each other, bound it like the cxx2 demanglers
+#define MICROSOFT_MAX_DEPTH (256)
 
 // TODO: it will be good to change this to some kind of map data structure
 typedef enum EObjectType {
@@ -64,6 +66,7 @@ typedef struct STypeCodeStr {
 	char *type_str;
 	size_t type_str_len;
 	size_t curr_pos;
+	bool overflow;
 } STypeCodeStr;
 
 typedef struct SStateInfo {
@@ -202,49 +205,31 @@ static void run_state(SDemangler *sd, SStateInfo *state_info, STypeCodeStr *type
 }
 
 static int copy_string(STypeCodeStr *type_code_str, const char *str_for_copy, size_t copy_len) {
-	int res = 1; // all is OK
 	size_t str_for_copy_len = (copy_len == 0 && str_for_copy) ? strlen (str_for_copy) : copy_len;
-	if (type_code_str->curr_pos >= type_code_str->type_str_len) {
+	if (type_code_str->overflow || type_code_str->curr_pos >= type_code_str->type_str_len) {
 		return 0;
 	}
 	size_t free_space = type_code_str->type_str_len - type_code_str->curr_pos - 1;
-
 	if (free_space < str_for_copy_len) {
-		int newlen = type_code_str->type_str_len + (str_for_copy_len << 1) + 1;
-		if (newlen < 1 || newlen > UT16_MAX) {
-			R_FREE (type_code_str->type_str);
-			goto copy_string_err;
-		}
-		type_code_str->type_str_len = newlen;
-		char *type_str = (char *) realloc (type_code_str->type_str, newlen);
+		size_t newlen = type_code_str->type_str_len + (str_for_copy_len << 1) + 1;
+		char *type_str = (newlen > UT16_MAX)? NULL: realloc (type_code_str->type_str, newlen);
 		if (!type_str) {
-			R_FREE (type_code_str->type_str);
-			goto copy_string_err;
+			// keep the caller-owned buffer valid, just stop appending to it
+			type_code_str->overflow = true;
+			return 0;
 		}
 		type_code_str->type_str = type_str;
-		if (!type_code_str->type_str) {
-			res = 0;
-			goto copy_string_err;
-		}
+		type_code_str->type_str_len = newlen;
 	}
-
 	char *dst = type_code_str->type_str + type_code_str->curr_pos;
-	if (!dst) {
-		return 0;
-	}
-
 	if (str_for_copy) {
-		r_str_ncpy  (dst, str_for_copy, str_for_copy_len + 1);
+		r_str_ncpy (dst, str_for_copy, str_for_copy_len + 1);
 	} else {
 		memset (dst, 0, str_for_copy_len);
 	}
 	type_code_str->curr_pos += str_for_copy_len;
-	if (type_code_str->type_str) {
-		type_code_str->type_str[type_code_str->curr_pos] = '\0';
-	}
-
-copy_string_err:
-	return res;
+	type_code_str->type_str[type_code_str->curr_pos] = '\0';
+	return 1;
 }
 
 static int get_template_params(SDemangler *sd, const char *sym, size_t *amount_of_read_chars, char **str_type_code) {
@@ -297,13 +282,17 @@ static int get_template_params(SDemangler *sd, const char *sym, size_t *amount_o
 			SDataType data_type;
 			if (isdigit ((unsigned char)*sym)) {
 				err = parse_data_type (sd, sym, &data_type, &ret);
-				*str_type_code = r_str_newf ("&%s %s%s", data_type.left, str.type_str, data_type.right);
+				if (err == eDemanglerErrOK) {
+					*str_type_code = r_str_newf ("&%s %s%s", data_type.left, str.type_str, data_type.right);
+				}
 				free (data_type.left);
 				free (data_type.right);
 			} else {
 				char *tmp = NULL;
 				err = parse_function (sd, sym, &str, &tmp, &ret);
-				*str_type_code = r_str_newf ("&%s", tmp);
+				if (err == eDemanglerErrOK) {
+					*str_type_code = r_str_newf ("&%s", tmp);
+				}
 				free (tmp);
 			}
 			sym = str_skip_n (sym, ret);
@@ -505,7 +494,6 @@ static size_t get_operator_code(SDemangler *sd, const char *buf, RList *names_l,
 				size_t len;
 				char *str = NULL;
 				if (parse_microsoft_rtti_mangled_name (sd, str_skip_n (buf, 2), &str, &len) != eDemanglerErrOK) {
-					r_list_free (names_l);
 					return 0;
 				}
 				read_len += len + 2;
@@ -526,15 +514,16 @@ static size_t get_operator_code(SDemangler *sd, const char *buf, RList *names_l,
 					free (b);
 					free (c);
 					free (d);
-					r_list_free (names_l);
 					return 0;
 				}
 				read_len += state.amount_of_read_chars + 1;
-				r_str_newf ("`RTTI Base Class Descriptor at (%s,%s,%s,%s)'", a, b, c, d);
+				char *str = r_str_newf ("`RTTI Base Class Descriptor at (%s,%s,%s,%s)'", a, b, c, d);
 				free (a);
 				free (b);
 				free (c);
 				free (d);
+				SET_OPERATOR_CODE (str);
+				free (str);
 				break;
 			}
 			case '2': SET_OPERATOR_CODE ("`RTTI Base Class Array'"); break;
@@ -550,13 +539,11 @@ static size_t get_operator_code(SDemangler *sd, const char *buf, RList *names_l,
 		case 'X': SET_OPERATOR_CODE ("placement_new_closure"); break;
 		case 'Y': SET_OPERATOR_CODE ("placement_delete_closure"); break;
 		default:
-			r_list_free (names_l);
 			return 0;
 		}
 		read_len++;
 		break;
 	default:
-		r_list_free (names_l);
 		return 0;
 	}
 	read_len++;
@@ -570,6 +557,10 @@ static size_t get_template(SDemangler *sd, const char *buf, SStrInfo *str_info, 
 	char *str_type_code = NULL;
 	STypeCodeStr type_code_str;
 	// RListIter *it = NULL;
+	if (sd->depth > MICROSOFT_MAX_DEPTH) {
+		return 0;
+	}
+	sd->depth++;
 	RList *saved_abbr_names = sd->abbr_names;
 	RList *new_abbr_names = r_list_newf (free);
 
@@ -582,12 +573,15 @@ static size_t get_template(SDemangler *sd, const char *buf, SStrInfo *str_info, 
 		if (!names_l) {
 			free_type_code_str_struct (&type_code_str);
 			r_list_free (new_abbr_names);
+			sd->depth--;
 			return 0;
 		}
 		size_t i = get_operator_code (sd, buf, names_l, memorize);
 		if (!i) {
+			r_list_free (names_l);
 			free_type_code_str_struct (&type_code_str);
 			r_list_free (new_abbr_names);
+			sd->depth--;
 			return 0;
 		}
 		buf = str_skip_report (buf, &len, i);
@@ -595,7 +589,7 @@ static size_t get_template(SDemangler *sd, const char *buf, SStrInfo *str_info, 
 		copy_string (&type_code_str, name->str_ptr, name->len);
 		r_list_free (names_l);
 	} else {
-		char *tmp = strchr(buf, '@');
+		const char *tmp = strchr (buf, '@');
 		if (!tmp) {
 			goto get_template_err;
 		}
@@ -652,6 +646,7 @@ get_template_err:
 	if (!len) {
 		free_type_code_str_struct (&type_code_str);
 	}
+	sd->depth--;
 	return len;
 }
 
@@ -660,18 +655,24 @@ get_template_err:
 /// \param buf Current buffer position with mangled name
 /// \param type_code_str String with got name and namespaces
 /// \param amount_of_names Amount of names that was in list
-/// \return Return amount of processed chars
+/// \return Return amount of processed chars, 0 if the name does not parse
 ///
 static size_t get_namespace_and_name(SDemangler *sd, const char *buf, STypeCodeStr *type_code_str, size_t *amount_of_names, bool memorize) {
 	const char *tmp = NULL;
 	RListIter *it = NULL;
 	SStrInfo *str_info = NULL;
 	size_t read_len = 0, tmp_len = 0;
+	if (sd->depth > MICROSOFT_MAX_DEPTH) {
+		return 0;
+	}
+	sd->depth++;
 	RList *names_l = r_list_newf ((RListFree)sstrinfo_free);
 
 	if (*buf == '?') {
 		size_t res = get_operator_code (sd, buf, names_l, memorize);
 		if (!res) {
+			r_list_free (names_l);
+			sd->depth--;
 			return 0;
 		}
 		memorize = true;
@@ -700,12 +701,12 @@ static size_t get_namespace_and_name(SDemangler *sd, const char *buf, STypeCodeS
 		// TODO:maybe add check of name correctness? like name can not start
 		//		with number
 		if ((len <= 0) || (len >= MICROSOFT_NAME_LEN)) {
-			goto get_namespace_and_name_err;
+			goto beach;
 		}
 
 		str_info = R_NEW (SStrInfo);
 		if (!str_info) {
-			break;
+			goto beach;
 		}
 
 		// check is it teamplate???
@@ -714,7 +715,7 @@ static size_t get_namespace_and_name(SDemangler *sd, const char *buf, STypeCodeS
 			i = get_template (sd, tmp + 2, str_info, memorize);
 			if (!i) {
 				R_FREE (str_info);
-				goto get_namespace_and_name_err;
+				goto beach;
 			}
 			r_list_append (names_l, str_info);
 
@@ -729,13 +730,13 @@ static size_t get_namespace_and_name(SDemangler *sd, const char *buf, STypeCodeS
 			STypeCodeStr str;
 			if (!init_type_code_str_struct (&str)) {
 				R_FREE (str_info);
-				break;
+				goto beach;
 			}
 			size_t i = get_namespace_and_name (sd, tmp + 2, &str, NULL, true);
 			if (!i) {
 				free_type_code_str_struct (&str);
 				R_FREE (str_info);
-				break;
+				goto beach;
 			}
 			prev_pos = str_skip_report (tmp, &read_len, i + 3);
 			curr_pos = strchr (prev_pos, '@');
@@ -746,8 +747,11 @@ static size_t get_namespace_and_name(SDemangler *sd, const char *buf, STypeCodeS
 			continue;
 		}
 
+		// anonymous namespace ?A0x<hash>@, the hash is not shown
+		const bool anonymous = (*tmp == '?') && (*(tmp + 1) == 'A');
+
 		// Nested name
-		if (*tmp == '?') {
+		if (*tmp == '?' && !anonymous) {
 			read_len++;
 			// Optional sequence number
 			char *num = NULL;
@@ -762,7 +766,7 @@ static size_t get_namespace_and_name(SDemangler *sd, const char *buf, STypeCodeS
 			if (parse_microsoft_mangled_name (sd, str_skip_n (tmp, 2), &demangled, &len) != eDemanglerErrOK) {
 				free (num);
 				R_FREE (str_info);
-				break;
+				goto beach;
 			}
 			read_len += len + 1;
 			if (num) {
@@ -779,15 +783,16 @@ static size_t get_namespace_and_name(SDemangler *sd, const char *buf, STypeCodeS
 			break;
 		}
 
-		if (isdigit ((ut8)*tmp)) {
+		const bool backref = isdigit ((ut8)*tmp);
+		if (backref) {
 			tmp = r_list_get_n (sd->abbr_names, *tmp - '0');
 			if (!tmp) {
 				R_FREE (str_info);
-				break;
+				goto beach;
 			}
 			len = 1;
 		} else {
-			tmp = r_str_ndup (prev_pos, len);
+			tmp = anonymous? strdup ("`anonymous namespace'"): r_str_ndup (prev_pos, len);
 			r_list_append (sd->abbr_names, (void*)tmp);
 		}
 
@@ -799,7 +804,9 @@ static size_t get_namespace_and_name(SDemangler *sd, const char *buf, STypeCodeS
 		memorize = true;
 
 		read_len += len;
-		if (len == 1) {
+		if (backref) {
+			// a back reference stands for "name@", so it carries no separator
+			// of its own. A one letter name does and must take the path below
 			if (*(prev_pos + 1) == '@') {
 				prev_pos = curr_pos;
 			} else {
@@ -827,7 +834,14 @@ get_namespace_and_name_err:
 		}
 	}
 	r_list_free (names_l);
+	sd->depth--;
 	return read_len;
+
+beach:
+	// a partial length would make callers resume inside the failed name and walk it again
+	r_list_free (names_l);
+	sd->depth--;
+	return 0;
 }
 
 #define SINGLEQUOTED_Dollar '$'
@@ -1285,8 +1299,11 @@ static EDemanglerErr parse_function_args(SDemangler *sd, const char *sym, char *
 	}
 
 	copy_string (&func_str, ")", 0);
+	if (func_str.overflow && err == eDemanglerErrOK) {
+		err = eDemanglerErrMemoryAllocation;
+	}
 
-	if (demangled_args) {
+	if (demangled_args && err == eDemanglerErrOK) {
 		*demangled_args = strdup (func_str.type_str);
 	}
 
@@ -1372,8 +1389,13 @@ static void parse_pointer(SDemangler *sd, SStateInfo *state, STypeCodeStr *type_
 				state->err = eTCStateMachineErrAlloc;
 				return;
 			};
-			size_t read = get_namespace_and_name (sd, state->buff_for_parsing, &func_str, NULL, true) + 1;
-			state_skip_n (state, read);
+			size_t read = get_namespace_and_name (sd, state->buff_for_parsing, &func_str, NULL, true);
+			if (!read) {
+				free_type_code_str_struct (&func_str);
+				state->err = eTCStateMachineErrUncorrectTypeCode;
+				return;
+			}
+			state_skip_n (state, read + 1);
 			copy_string (&func_str, "::", 2);
 			copy_string (&func_str, pointer_str, 0);
 			pf (sd, state, type_code_str, func_str.type_str);
@@ -1436,7 +1458,7 @@ DEF_STATE_ACTION(Dollar) {
 		state->state = eTCStateEnd;
 		break;
 	case 'T':
-		copy_string (type_code_str, "std::nullptr_t", 15);
+		copy_string (type_code_str, "std::nullptr_t", 0);
 		state->state = eTCStateEnd;
 		break;
 	case 'V':
@@ -1519,26 +1541,19 @@ static void init_state_struct(SStateInfo *state, const char *buff_for_parsing) {
 	state->err = eTCStateMachineErrOK;
 }
 
-static bool init_type_code_str_struct(STypeCodeStr *type_coder_str) {
-#define TYPE_STR_LEN 1024
-	// 1 - initialization finish with success, else - 0
-	type_coder_str->type_str_len = TYPE_STR_LEN;
-
-	type_coder_str->type_str = (char *) calloc (TYPE_STR_LEN, sizeof (char));
-	if (!type_coder_str->type_str) {
-		return false;
-	}
-	memset (type_coder_str->type_str, 0, TYPE_STR_LEN * sizeof (char));
-	type_coder_str->curr_pos = 0; // strlen ("unknown type");
-//	strncpy (type_coder_str->type_str, "unknown_type", type_coder_str->curr_pos);
-#undef TYPE_STR_LEN
-	return true;
+static bool init_type_code_str_struct(STypeCodeStr *type_code_str) {
+	const size_t len = 1024;
+	type_code_str->type_str = calloc (len, 1);
+	type_code_str->type_str_len = type_code_str->type_str? len: 0;
+	type_code_str->curr_pos = 0;
+	type_code_str->overflow = false;
+	return type_code_str->type_str != NULL;
 }
 
 static void free_type_code_str_struct(STypeCodeStr *type_code_str) {
 	if (type_code_str) {
-		R_FREE (type_code_str->type_str);
-		type_code_str->type_str_len = 0;
+		free (type_code_str->type_str);
+		memset (type_code_str, 0, sizeof (*type_code_str));
 	}
 }
 
@@ -1548,16 +1563,21 @@ static void free_type_code_str_struct(STypeCodeStr *type_code_str) {
 
 static EDemanglerErr get_type_code_string(SDemangler *sd, const char *sym, size_t *amount_of_read_chars, char **str_type_code) {
 	EDemanglerErr err = eDemanglerErrOK;
-	char *tmp_sym = strdup (sym);
 	STypeCodeStr type_code_str;
 	SStateInfo state;
 
+	if (sd->depth > MICROSOFT_MAX_DEPTH) {
+		*str_type_code = NULL;
+		*amount_of_read_chars = 0;
+		return eDemanglerErrUncorrectMangledSymbol;
+	}
+	sd->depth++;
 	if (!init_type_code_str_struct (&type_code_str)) {
 		err = eDemanglerErrMemoryAllocation;
 		goto get_type_code_string_err;
 	}
 
-	init_state_struct (&state, tmp_sym);
+	init_state_struct (&state, sym);
 
 	while (state.state != eTCStateEnd) {
 		run_state (sd, &state, &type_code_str);
@@ -1578,11 +1598,15 @@ static EDemanglerErr get_type_code_string(SDemangler *sd, const char *sym, size_
 		}
 	}
 
-	*str_type_code = strdup (type_code_str.type_str);
+	// a failed copy_string truncates the buffer, report that as an allocation error
+	*str_type_code = type_code_str.overflow? NULL: strdup (type_code_str.type_str);
 	*amount_of_read_chars = state.amount_of_read_chars;
+	if (!*str_type_code) {
+		err = eDemanglerErrMemoryAllocation;
+	}
 
 get_type_code_string_err:
-	free (tmp_sym);
+	sd->depth--;
 	free_type_code_str_struct (&type_code_str);
 	return err;
 }
@@ -1687,7 +1711,6 @@ static EDemanglerErr parse_data_type(SDemangler *sd, const char *sym, SDataType 
 			}
 			curr_pos++;
 
-			data_type->left = r_str_newf ("%s%s%s", storage_class, modifier.left , modifier.right);
 			if (*curr_pos != '@') {
 				STypeCodeStr str;
 				if (!init_type_code_str_struct (&str)) {
@@ -1721,6 +1744,7 @@ static EDemanglerErr parse_data_type(SDemangler *sd, const char *sym, SDataType 
 			} else {
 				data_type->right = strdup ("");
 			}
+			data_type->left = r_str_newf ("%s%s%s", storage_class, modifier.left, modifier.right);
 		}
 		break;
 	}
@@ -1806,7 +1830,7 @@ static EDemanglerErr parse_function(SDemangler *sd, const char *sym, STypeCodeSt
 	char *demangled_args;
 	char *ret_type = NULL;
 	const char *curr_pos = sym;
-	SDataType data_type;
+	SDataType data_type = { "", "" };
 	const char *__64ptr = NULL;
 	size_t len;
 
@@ -1920,7 +1944,6 @@ static EDemanglerErr parse_function(SDemangler *sd, const char *sym, STypeCodeSt
 
 	if (*data_type.right) {
 		copy_string (&func_str, data_type.right, 0);
-		free (data_type.right);
 	}
 
 	copy_string (&func_str, demangled_args, 0);
@@ -1935,6 +1958,10 @@ static EDemanglerErr parse_function(SDemangler *sd, const char *sym, STypeCodeSt
 		copy_string (&func_str, __64ptr, 0);
 	}
 
+	if (func_str.overflow) {
+		err = eDemanglerErrMemoryAllocation;
+		goto parse_function_err;
+	}
 	if (ret_type) {
 		if (strstr (func_str.type_str, "#{return_type}")) {
 			func_str.type_str = r_str_replace (func_str.type_str, "#{return_type}", ret_type, 0);
@@ -1953,6 +1980,9 @@ parse_function_err:
 	}
 	free_type_code_str_struct (&func_str);
 	free (ret_type);
+	if (*data_type.right) {
+		free (data_type.right);
+	}
 	return err;
 }
 

@@ -231,7 +231,7 @@ static RI8051Reg registers[] = {
 #define flag_b "8,$b,c,:=,"
 #define flag_ac "3,$c,ac,:=,"
 #define flag_ab "3,$b,ac,:=,"
-#define flag_ov "6,$c,ov,:=,"
+#define flag_ov "7,$c,6,$c,^,ov,:=,"
 #define flag_ob "7,$b,6,$b,^,ov,:=,"
 #define flag_p "0xff,a,&=,$p,!,p,:=,"
 
@@ -582,12 +582,12 @@ static void analop_esil(RArchSession *as, RAnalOp *op, ut64 addr, const ut8 *buf
 		bit_r; xi (c, "&");
 		break;
 	case 0x83: /* movc a, @a+pc */
-		r_strbuf_append (&op->esil, "a,pc,--,+,[1],a,=,0xff,a,&=,$p,!,p,:=,");
+		r_strbuf_append (&op->esil, "a,pc,+,[1],a,=,0xff,a,&=,$p,!,p,:=,");
 		break;
 	case 0x84: /* div ab */
 		// note: escape % if this becomes a format string
 		r_strbuf_append (&op->esil,
-			"b,!,ov,:=,b,a,%,b,a,/=,b,=,0,c,=,0xff,a,&=,$p,!,p,:=,");
+			"b,!,ov,:=,b,?{,b,a,%,b,a,/=,b,=,},0,c,=,0xff,a,&=,$p,!,p,:=,");
 		break;
 	case 0x85: /* mov direct, direct */
 		exr_dir1 (op, buf[1]);

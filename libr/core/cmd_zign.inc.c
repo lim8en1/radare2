@@ -139,6 +139,35 @@ static bool r_sign_add_next(RAnal *a, const char *name, const char *nextname) {
 	return retval;
 }
 
+static inline bool valid_collision(const char *col) {
+	return (col[0] == R_SIGN_BYTES || col[0] == R_SIGN_GRAPH) && col[1] == ':' && r_name_check (col + 2);
+}
+
+static bool add_collisions(RAnal *a, const char *name, char *sig) {
+	RList *cols = r_str_split_list (sig, " ", 0);
+	r_list_sort (cols, (RListComparator)strcmp);
+	RListIter *iter, *tmp;
+	char *col;
+	const char *prev = NULL;
+	bool ok = true;
+	r_list_foreach_safe (cols, iter, tmp, col) {
+		if (!*col || (prev && !strcmp (prev, col))) {
+			r_list_delete (cols, iter);
+		} else {
+			ok = ok && valid_collision (col);
+			prev = col;
+		}
+	}
+	RSignItem *it = (ok && !r_list_empty (cols))? item_new_named (a, name): NULL;
+	ok = it && (it->collisions = r_str_list_join (cols, ",")) && r_sign_add_item (a, it);
+	if (!ok) {
+		R_LOG_ERROR ("Invalid collisions for zignature %s", name);
+	}
+	r_sign_item_free (it);
+	r_list_free (cols);
+	return ok;
+}
+
 static inline bool za_add(RCore *core, const char *input) {
 	char *args = r_str_trim_dup (input + 1);
 	if (!args) {
@@ -181,7 +210,7 @@ static inline bool za_add(RCore *core, const char *input) {
 		{
 			RSignItem *it = item_new_named (core->anal, name);
 			if (it) {
-				char *dec = (char *)r_base64_decode_dyn (sig, -1, NULL);
+				char *dec = (char *)r_base64_decode_dyn (sig, -1, NULL, false);
 				if (dec) {
 					if (t == R_SIGN_RAWNAME) {
 						it->rawname = dec;
@@ -189,13 +218,8 @@ static inline bool za_add(RCore *core, const char *input) {
 						it->demangled = dec;
 					}
 					ret = r_sign_add_item (core->anal, it);
-					if (!ret) {
-						free (dec);
-						r_sign_item_free (it);
-					}
-				} else {
-					r_sign_item_free (it);
 				}
+				r_sign_item_free (it); // owns dec
 			}
 			break;
 		}
@@ -226,6 +250,9 @@ static inline bool za_add(RCore *core, const char *input) {
 		// TODO
 		ret = r_sign_add_next (core->anal, name, sig);
 		break;
+	case R_SIGN_COLLISIONS:
+		ret = add_collisions (core->anal, name, sig);
+		break;
 	default:
 		R_LOG_ERROR ("Unknown zignature type: %s", stype);
 	}
@@ -247,6 +274,7 @@ static void cmd_za_detailed_help(RCore *core) {
 			"  x: cross references\n"
 			"  h: bbhash (hashing of fcn basic blocks)\n"
 			"  v: vars (and args)\n"
+			"  C: collisions, as listed by z* (zac recomputes them)\n"
 			"Bytes patterns:\n"
 			"  bytes can contain '..' (dots) to specify a binary mask\n\n"
 			"Graph metrics:\n"
@@ -439,7 +467,11 @@ static int cmd_zf(void *data, const char *input) {
 			r_cons_cmd_help_match (core->cons, help_msg_zf, "zfd", 0, false);
 			return false;
 		}
-		r_sign_flirt_dump (core->anal, input + 2);
+		char *dump = r_sign_flirt_dump (core->anal, input + 2);
+		if (dump) {
+			r_cons_print (core->cons, dump);
+			free (dump);
+		}
 		break;
 	case 'l': // "zfl"
 		{
@@ -557,20 +589,15 @@ static void apply_name(RCore *core, RAnalFunction *fcn, RSignItem *it, bool rad)
 		}
 		return;
 	}
-	RFlagItem *flag = r_flag_get (core->flags, fcn->name);
-	if (flag && flag->space && strcmp (flag->space->name, R_FLAGS_FS_FUNCTIONS)) {
-		r_flag_rename (core->flags, flag, name);
+	if (!r_anal_function_rename (fcn, name)) {
+		return;
 	}
-	r_anal_function_rename (fcn, name);
 	// set alternate spelling as realname for the function flag if available
 	if (R_STR_ISNOTEMPTY (alt)) {
 		RFlagItem *nf = r_flag_get (core->flags, fcn->name);
 		if (nf) {
 			r_flag_item_set_realname (core->flags, nf, alt);
 		}
-	}
-	if (core->anal->cb.on_fcn_rename) {
-		core->anal->cb.on_fcn_rename (core->anal, core->anal->user, fcn, name);
 	}
 }
 
@@ -1255,6 +1282,7 @@ static bool cmd_zd(void *data, const char *input) {
 
 static int cmd_zc(void *data, const char *input) {
 	int result = true;
+	char *diff = NULL;
 	RCore *core = (RCore *)data;
 	const char *raw_bytes_thresh = r_config_get (core->config, "zign.diff.bthresh");
 	const char *raw_graph_thresh = r_config_get (core->config, "zign.diff.gthresh");
@@ -1267,7 +1295,8 @@ static int cmd_zc(void *data, const char *input) {
 			result = false;
 			break;
 		}
-		result = r_sign_diff (core->anal, options, input + 1);
+		diff = r_sign_diff (core->anal, options, input + 1);
+		result = diff != NULL;
 		break;
 	case 'n':
 		switch (input[1]) {
@@ -1277,7 +1306,8 @@ static int cmd_zc(void *data, const char *input) {
 				result = false;
 				break;
 			}
-			result = r_sign_diff_by_name (core->anal, options, input + 2, false);
+			diff = r_sign_diff_by_name (core->anal, options, input + 2, false);
+			result = diff != NULL;
 			break;
 		case '!': // "zcn!"
 			if (input[2] != ' ' || !input[3]) {
@@ -1285,7 +1315,8 @@ static int cmd_zc(void *data, const char *input) {
 				result = false;
 				break;
 			}
-			result = r_sign_diff_by_name (core->anal, options, input + 3, true);
+			diff = r_sign_diff_by_name (core->anal, options, input + 3, true);
+			result = diff != NULL;
 			break;
 		default:
 			r_cons_cmd_help_match (core->cons, help_msg_zc, "zcn", 0, false);
@@ -1299,6 +1330,10 @@ static int cmd_zc(void *data, const char *input) {
 		r_core_return_invalid_command (core, "zc", *input);
 		result = false;
 		break;
+	}
+	if (diff) {
+		r_cons_print (core->cons, diff);
+		free (diff);
 	}
 
 	r_sign_options_free (options);
@@ -1470,8 +1505,10 @@ static int cmd_zign(void *data, const char *input) {
 			}
 			ut64 oaddr = core->addr;
 			core->addr = naddr; // XXX R2_600 - this is a hack because we cant break the abi
-			r_sign_list (core->anal, *input);
+			char *list = r_sign_list (core->anal, *input);
 			core->addr = oaddr;
+			r_cons_print (core->cons, list);
+			free (list);
 		}
 		break;
 	case ',': // "z,"

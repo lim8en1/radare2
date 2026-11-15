@@ -142,6 +142,7 @@ typedef struct qjs_plugin_manager_t {
 	RVecArchPlugin arch_plugins;
 	RVecIoPlugin io_plugins;
 	RVecAsmPlugin asm_plugins;
+	int cmd_depth; // r2 commands issued from JS that have not returned yet
 } QjsPluginManager;
 
 static bool plugin_manager_init(QjsPluginManager *pm, RCore *core, JSRuntime *rt) {
@@ -228,7 +229,9 @@ static bool plugin_manager_remove_parse_plugin(QjsPluginManager *pm, const char 
 
 	size_t index = RVecAsmPlugin_find_index (&pm->asm_plugins, (void *)name, compare_parse_plugin_name);
 	if (index != SZT_MAX) {
+		pm->cmd_depth++;
 		pm->core->lang->cmdf (pm->core, "Lp-%s", name);
+		pm->cmd_depth--;
 		RVecAsmPlugin_remove (&pm->asm_plugins, index);
 		return true;
 	}
@@ -241,7 +244,9 @@ static bool plugin_manager_remove_core_plugin(QjsPluginManager *pm, const char *
 
 	size_t index = RVecCorePlugin_find_index (&pm->core_plugins, (void *)name, compare_core_plugin_name);
 	if (index != SZT_MAX) {
+		pm->cmd_depth++;
 		pm->core->lang->cmdf (pm->core, "L-%s", name);
+		pm->cmd_depth--;
 		// JS_FreeValue (pm->default_ctx.ctx, pm->default_ctx.call_func);
 		RVecCorePlugin_remove (&pm->core_plugins, index);
 		return true;
@@ -278,7 +283,9 @@ static bool plugin_manager_remove_arch_plugin(QjsPluginManager *pm, const char *
 	size_t index = RVecArchPlugin_find_index (&pm->arch_plugins, (void *)arch, compare_arch_plugin_arch);
 	if (index != SZT_MAX) {
 		QjsArchPlugin *ap = RVecArchPlugin_at (&pm->arch_plugins, index);
+		pm->cmd_depth++;
 		pm->core->lang->cmdf (pm->core, "L-%s", ap->name);
+		pm->cmd_depth--;
 		RVecArchPlugin_remove (&pm->arch_plugins, index);
 		return true;
 	}
@@ -314,6 +321,9 @@ static void plugin_manager_fini(QjsPluginManager *pm) {
 	RVecAsmPlugin_fini (&pm->asm_plugins);
 }
 
+static void js_std_dump_error(JSContext *ctx);
+static void eval_result(JSContext *ctx, JSValueConst result);
+
 #include "qjs/loader.c"
 #include "qjs/arch.c"
 #include "qjs/core.c"
@@ -331,6 +341,7 @@ static void eval_jobs(JSContext *ctx) {
 		int res = JS_ExecutePendingJob (rt, &pctx);
 		if (res == -1) {
 			R_LOG_ERROR ("Exception in pending job");
+			js_std_dump_error (pctx);
 		}
 	} while (pctx);
 }
@@ -338,7 +349,15 @@ static void eval_jobs(JSContext *ctx) {
 static void r2qjs_dump_obj(JSContext *ctx, JSValueConst val) {
 	const char *str = JS_ToCString (ctx, val);
 	if (str) {
-		R_LOG_ERROR ("%s", str);
+		RList *lines = r_str_split_duplist (str, "\n", false);
+		RListIter *iter;
+		const char *line;
+		r_list_foreach (lines, iter, line) {
+			if (*line) {
+				R_LOG_ERROR ("%s", line);
+			}
+		}
+		r_list_free (lines);
 		JS_FreeCString (ctx, str);
 	} else {
 		R_LOG_ERROR ("[exception]");
@@ -361,6 +380,26 @@ static void js_std_dump_error(JSContext *ctx) {
 	JSValue exception_val = JS_GetException (ctx);
 	js_std_dump_error1 (ctx, exception_val);
 	JS_FreeValue (ctx, exception_val);
+}
+
+static void eval_result(JSContext *ctx, JSValueConst result) {
+	if (JS_IsException (result)) {
+		js_std_dump_error (ctx);
+	}
+	eval_jobs (ctx);
+	if (JS_PromiseState (ctx, result) == JS_PROMISE_REJECTED) {
+		JSValue error = JS_PromiseResult (ctx, result);
+		js_std_dump_error1 (ctx, error);
+		JS_FreeValue (ctx, error);
+	}
+}
+
+static JSValue js_console_error(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+	int i;
+	for (i = 0; i < argc; i++) {
+		js_std_dump_error1 (ctx, argv[i]);
+	}
+	return JS_UNDEFINED;
 }
 
 static JSValue r2log(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -448,6 +487,66 @@ static JSValue r2plugin_unload(JSContext *ctx, JSValueConst this_val, int argc, 
 	return JS_NewBool (ctx, res);
 }
 
+// Use the same HTTP transport and sandbox checks as C callers.
+static JSValue r2http(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+	if (argc < 3) {
+		return JS_ThrowTypeError (ctx, "http(method, url, headers, data?)");
+	}
+	const char *method = JS_ToCString (ctx, argv[0]);
+	const char *url = JS_ToCString (ctx, argv[1]);
+	const char *fields = JS_ToCString (ctx, argv[2]);
+	const char *data = argc > 3? JS_ToCString (ctx, argv[3]): NULL;
+	char *body = NULL;
+	const char **headers = NULL;
+	char *buffer = NULL;
+	int code = 0, length = 0;
+	JSValue result = JS_EXCEPTION;
+	if (!method || !url || !fields || (argc > 3 && !data)) {
+		goto beach;
+	}
+	buffer = strdup (fields);
+	if (!buffer) {
+		JS_ThrowOutOfMemory (ctx);
+		goto beach;
+	}
+	int count = r_str_split (buffer, '\n');
+	headers = R_NEWS0 (const char *, (size_t)count + 1);
+	if (!headers) {
+		JS_ThrowOutOfMemory (ctx);
+		goto beach;
+	}
+	int i;
+	char *field = buffer;
+	for (i = 0; i < count; i++) {
+		headers[i] = field;
+		field += strlen (field) + 1;
+	}
+	if (!strcmp (method, "GET")) {
+		body = r_socket_http_get (url, (const char **)headers, &code, &length);
+	} else if (!strcmp (method, "POST")) {
+		body = r_socket_http_post (url, (const char **)headers, data? data: "", &code, &length);
+	} else {
+		JS_ThrowTypeError (ctx, "Expected GET or POST");
+		goto beach;
+	}
+	if (!body) {
+		JS_ThrowInternalError (ctx, "HTTP request failed or denied");
+		goto beach;
+	}
+	result = JS_NewObject (ctx);
+	JS_SetPropertyStr (ctx, result, "status", JS_NewInt32 (ctx, code));
+	JS_SetPropertyStr (ctx, result, "body", JS_NewStringLen (ctx, body, length));
+beach:
+	free (headers);
+	free (buffer);
+	free (body);
+	JS_FreeCString (ctx, method);
+	JS_FreeCString (ctx, url);
+	JS_FreeCString (ctx, fields);
+	JS_FreeCString (ctx, data);
+	return result;
+}
+
 static JSValue r2fdump(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
 	size_t plen;
 	const char *a0 = NULL;
@@ -527,9 +626,11 @@ static JSValue r2cmd0(JSContext *ctx, JSValueConst this_val, int argc, JSValueCo
 	const char *n = JS_ToCStringLen2 (ctx, &plen, argv[0], false);
 	int ret = 0;
 	if (R_STR_ISNOTEMPTY (n)) {
+		pm->cmd_depth++;
 		pm->core->lang->cmdf (pm->core, "'e scr.null=true");
 		ret = pm->core->lang->cmdf (pm->core, "%s", n);
 		pm->core->lang->cmdf (pm->core, "'e scr.null=false");
+		pm->cmd_depth--;
 	}
 	JS_FreeCString (ctx, n);
 	return JS_NewInt32 (ctx, ret);
@@ -543,9 +644,11 @@ static JSValue r2call0(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
 	const char *n = JS_ToCStringLen2 (ctx, &plen, argv[0], false);
 	int ret = 0;
 	if (R_STR_ISNOTEMPTY (n)) {
+		pm->cmd_depth++;
 		pm->core->lang->cmdf (pm->core, "'e scr.null=true");
 		ret = pm->core->lang->cmdf (pm->core, "'%s", n);
 		pm->core->lang->cmdf (pm->core, "'e scr.null=false");
+		pm->cmd_depth--;
 	}
 	JS_FreeCString (ctx, n);
 	return JS_NewInt32 (ctx, ret);
@@ -558,7 +661,9 @@ static JSValue r2cmd(JSContext *ctx, JSValueConst this_val, int argc, JSValueCon
 	const char *n = JS_ToCStringLen2 (ctx, &plen, argv[0], false);
 	char *ret = NULL;
 	if (R_STR_ISNOTEMPTY (n)) {
+		pm->cmd_depth++;
 		ret = pm->core->lang->cmd_str (pm->core, n);
+		pm->cmd_depth--;
 	}
 	JSValue res = JS_NewString (ctx, r_str_get (ret));
 	JS_FreeCString (ctx, n);
@@ -578,7 +683,9 @@ static JSValue r2callAt(JSContext *ctx, JSValueConst this_val, int argc, JSValue
 	char *ret = NULL;
 	if (R_STR_ISNOTEMPTY (n)) {
 		ut64 at = r_num_math (pm->core->num, n);
+		pm->cmd_depth++;
 		ret = pm->core->lang->call_at (pm->core, at, c);
+		pm->cmd_depth--;
 	}
 	JSValue res = JS_NewString (ctx, r_str_get (ret));
 	JS_FreeCString (ctx, c);
@@ -691,6 +798,7 @@ static const JSCFunctionListEntry js_r2_funcs[] = {
 	JS_CFUNC_DEF ("callAt", 2, r2callAt),
 	JS_CFUNC_DEF ("syscmd", 1, r2syscmd),
 	JS_CFUNC_DEF ("syscmds", 1, r2syscmds),
+	JS_CFUNC_DEF ("http", 4, r2http),
 	// disk
 	JS_CFUNC_DEF ("fdump", 2, r2fdump),
 	JS_CFUNC_DEF ("fload", 1, r2fload),
@@ -835,6 +943,7 @@ static int js_r2pipe_init(JSContext *ctx, JSModuleDef *m) {
 static JSModuleDef *js_init_module_r2pipe(JSContext *ctx) {
 	JSModuleDef *m = JS_NewCModule (ctx, "r2pipe", js_r2pipe_init);
 	if (m) {
+		JS_AddModuleExportList (ctx, m, js_r2pipe_funcs, countof (js_r2pipe_funcs));
 		JSValue global = JS_GetGlobalObject (ctx);
 		JSValue v = JS_NewObject (ctx);
 		JS_SetPropertyFunctionList (ctx, v, js_r2pipe_funcs, countof (js_r2pipe_funcs));
@@ -850,6 +959,9 @@ static void register_helpers(JSContext *ctx) {
 	js_init_module_r2pipe (ctx);
 	r2qjs_modules (ctx);
 	JSValue global_obj = JS_GetGlobalObject (ctx);
+	JSValue error = JS_GetPropertyStr (ctx, global_obj, "Error");
+	JS_SetPropertyStr (ctx, error, "stackTraceLimit", JS_NewInt32 (ctx, 64));
+	JS_FreeValue (ctx, error);
 	// JS_SetPropertyStr (ctx, global_obj, "r2", global_obj); // JS_NewCFunction (ctx, b64, "b64", 1));
 	JS_SetPropertyStr (ctx, global_obj, "b64", JS_NewCFunction (ctx, b64, "b64", 1));
 	// r2cmd deprecate . we have r2.cmd already same for r2log
@@ -867,6 +979,11 @@ static void register_helpers(JSContext *ctx) {
 		"{console.log ((typeof x==='string')?x:JSON.stringify (x, null, 2));}"
 		"}");
 	eval (ctx, "var console = { log:print, error:print, debug:print };");
+	global_obj = JS_GetGlobalObject (ctx);
+	JSValue console = JS_GetPropertyStr (ctx, global_obj, "console");
+	JS_SetPropertyStr (ctx, console, "error", JS_NewCFunction (ctx, js_console_error, "error", 1));
+	JS_FreeValue (ctx, console);
+	JS_FreeValue (ctx, global_obj);
 	eval (ctx, "r2._cmd2 = (x, a, j) => {"
 		"const cmd = (a === undefined || a === null)? x: x + ' @ ' + a;"
 		"const req = { cmd: cmd };"
@@ -927,7 +1044,7 @@ static JSContext *JS_NewCustomContext(JSRuntime *rt) {
 	return ctx;
 }
 
-static bool eval(JSContext *ctx, const char *code) {
+static bool eval_code(JSContext *ctx, const char *code, const char *filename) {
 	if (R_STR_ISEMPTY (code)) {
 		return false;
 	}
@@ -953,14 +1070,8 @@ static bool eval(JSContext *ctx, const char *code) {
 		flags = JS_EVAL_TYPE_GLOBAL | JS_EVAL_TYPE_MODULE; //  | JS_EVAL_FLAG_STRICT;
 		code++;
 	}
-	JSValue v = JS_Eval (ctx, code, strlen (code), "-", flags);
-	if (JS_IsException (v)) {
-		js_std_dump_error (ctx);
-		JSValue e = JS_GetException (ctx);
-		r2qjs_dump_obj (ctx, e);
-		JS_FreeValue (ctx, e);
-	}
-	eval_jobs (ctx);
+	JSValue v = JS_Eval (ctx, code, strlen (code), filename, flags);
+	eval_result (ctx, v);
 	if (wantRaw) {
 		r_cons_set_raw (cons, false);
 	}
@@ -975,9 +1086,17 @@ static bool eval(JSContext *ctx, const char *code) {
 	return true;
 }
 
+static bool eval(JSContext *ctx, const char *code) {
+	return eval_code (ctx, code, "-");
+}
+
 static bool lang_quickjs_run(RLangSession *s, const char *code, int len) {
 	R_RETURN_VAL_IF_FAIL (s && s->plugin_data && code, false);
 	QjsPluginManager *pm = s->plugin_data;
+	const int loaded = r2qjs_loader (pm->default_ctx.ctx, code);
+	if (loaded) {
+		return loaded == 1;
+	}
 	return eval (pm->default_ctx.ctx, code);
 }
 
@@ -996,7 +1115,7 @@ static bool lang_quickjs_file(RLangSession *s, const char *file) {
 			rc = false;
 		} else {
 			// not a package
-			eval (qctx->ctx, code);
+			eval_code (qctx->ctx, code, file);
 			rc = true;
 		}
 		free (code);
@@ -1053,6 +1172,11 @@ static bool fini(RLangSession *s) {
 	R_RETURN_VAL_IF_FAIL (s && s->plugin_data, false);
 
 	QjsPluginManager *pm = s->plugin_data;
+	if (pm->cmd_depth > 0) {
+		// reached from r2.cmd() and friends: the runtime is still executing
+		R_LOG_ERROR ("Cannot reset the JavaScript VM while a script is running");
+		return false;
+	}
 
 	QjsContext *qctx = &pm->default_ctx;
 	plugin_manager_fini (pm);

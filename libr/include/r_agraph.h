@@ -9,6 +9,7 @@ extern "C" {
 #include <r_cons.h>
 #include <r_util/r_graph.h>
 #include <r_vec.h>
+#include <sdb/ht_uu.h>
 
 typedef struct r_agraph_location {
 	int x;
@@ -16,14 +17,6 @@ typedef struct r_agraph_location {
 } RAGraphLocation;
 
 R_VEC_TYPE (RVecAGraphLocation, RAGraphLocation);
-
-typedef struct r_agraph_dist {
-	const RGraphNode *from;
-	const RGraphNode *to;
-	int dist;
-} RAGraphDist;
-
-R_VEC_TYPE (RVecAGraphDist, RAGraphDist);
 
 typedef struct r_ascii_node_t {
 	RGraphNode *gnode;
@@ -111,9 +104,10 @@ typedef struct r_ascii_graph_t {
 	RList *long_edges;
 	struct layer_t *layers;
 	unsigned int n_layers;
-	RVecAGraphDist *dists;
+	HtUU *dists; // explicit node distances, keyed by node index pair
 	RList *edges; /* RList<AEdge> */
 	RAGraphHits ghits;
+	struct r_agraph_edge_routes_t *edge_routes; // cached edge drawing after layout
 } RAGraph;
 
 typedef struct r_ascii_graph_transition_callbacks_t {
@@ -134,6 +128,7 @@ R_API void r_agraph_add_edge(const RAGraph *g, RANode *a, RANode *b, bool highli
 R_API void r_agraph_add_edge_at(const RAGraph *g, RANode *a, RANode *b, int nth);
 R_API void r_agraph_del_edge(const RAGraph *g, RANode *a, RANode *b);
 R_API void r_agraph_print(RAGraph *g, void *core);
+R_API char *r_agraph_tostring(RAGraph *g, void *core);
 R_API void r_agraph_print_json(RAGraph *g, PJ *pj);
 R_API Sdb *r_agraph_get_sdb(RAGraph *g);
 R_API void r_agraph_foreach(RAGraph *g, RANodeCallback cb, void *user);

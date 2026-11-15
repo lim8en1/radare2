@@ -15,12 +15,12 @@ static RCoreHelpMessage help_msg_w = {
 	"w8", " [hexpairs]", "alias for wx",
 	"wa", "[?] push ebp", "write opcode, separated by ';' (use '\"' around the command)",
 	"waf", " f.asm", "assemble file and write bytes",
-	"waF", " f.asm", "assemble file and write bytes and show 'wx' op with hexpair bytes of assembled code",
+	"waF", " f.asm", "assemble file, write bytes and show wx with hexpair output",
 	"wao", "[?] op", "modify opcode (change conditional of jump. nop, etc) (RArch.patch)",
 	//"wA", "[?] r 0", "alter/modify opcode at current seek (see wA?)",
 	"wb", " 011001", "write bits in bit big endian (see pb)",
 	"wB", "[-]0xVALUE", "set or unset bits with given value (also wB-0x2000)",
-	"wc", "[?][jir+-*?]", "write cache list/undo/commit/reset (io.cache)",
+	"wc", "[?][jirx+-*?]", "write cache list/undo/commit/reset (io.cache)",
 	"wd", " [off] [n]", "copy 'n' bytes from 'off' to $$ (memcpy) (see y?)",
 	"we", "[?] [nNsxX] [arg]", "extend write operations (insert instead of replace)",
 	"wf", "[fs] -|file", "write contents of file at current offset",
@@ -62,7 +62,7 @@ static RCoreHelpMessage help_msg_wao = {
 };
 
 static RCoreHelpMessage help_msg_ws = {
-	"Usage:", "ws[124?] [string]", "Pascal strings are not null terminated and store the length in binary at the beginning",
+	"Usage:", "ws[124?] [string]", "Pascal strings: length stored in first byte",
 	"ws", " str", "write pascal string using first byte as length",
 	"ws1", " str", "same as above",
 	"ws2", " str", "same as above but using ut16 as length (honors cfg.bigendian)",
@@ -79,14 +79,14 @@ static RCoreHelpMessage help_msg_wa = {
 	"wa*", " mov eax, 33", "show 'wx' op with hexpair bytes of assembled opcode",
 	"'wa nop;nop", "" , "assemble more than one instruction (note the single quote)",
 	"waf", " f.asm" , "assemble file and write bytes",
-	"waF", " f.asm", "assemble file and write bytes and show 'wx' op with hexpair bytes of assembled code",
-	"waF*", " f.asm", "assemble file and show 'wx' op with hexpair bytes of assembled code",
+	"waF", " f.asm", "assemble file, write bytes and show wx with hexpair output",
+	"waF*", " f.asm", "assemble file, show wx with hexpair bytes",
 	"wao?", "", "show help for assembler operation on current opcode (hack)",
 	NULL
 };
 
 static RCoreHelpMessage help_msg_wc = {
-	"Usage:", "wc[jir+-*?]", "  # See `e io.cache = true`",
+	"Usage:", "wc[jirx+-*?]", "  # See `e io.cache = true`",
 	"wc", "", "list all write changes in the current cache layer",
 	"wc*", "", "print write commands to replicate the patches in the current cache layer",
 	"wc**", "", "same as 'wc*' but for all the cache layers",
@@ -102,11 +102,12 @@ static RCoreHelpMessage help_msg_wc = {
 	"wcj", "", "list all write changes in JSON",
 	"wcl", "", "list io cache layers",
 	"wcp", " [fd]", "list all cached write-operations on p-layer for specified fd or current fd",
-	"wcp*", " [fd]", "list all cached write-operations on p-layer in radare commands",
+	"wcp*", " [fd]", "list cached write-operations on p-layer in radare commands",
 	"wcpi", " [fd]", "commit and invalidate pcache for specified fd or current fd",
 	"wcr", "", "revert all writes in the cache",
 	"wcs", "", "squash the consecutive write ops",
 	"wcu", "", "undo last change",
+	"wcx", "", "show all cached writes as two-column hexdiffs (before / after)",
 	NULL
 };
 
@@ -205,6 +206,7 @@ static RCoreHelpMessage help_msg_wv = {
 
 static RCoreHelpMessage help_msg_wx = {
 	"Usage:", "wx[f] [arg]", "",
+	"wx", " 31..88", "write hexpairs, preserving nibbles marked as '.' or '?'",
 	"wx", " 3.", "write the left nibble of the current byte",
 	"wx", " .5", "write the right nibble of the current byte",
 	"wx+", " 9090", "write hexpairs and seek forward",
@@ -219,24 +221,59 @@ static void cmd_write_fail(RCore *core) {
 	r_core_return_value (core, R_CMD_RC_FAILURE);
 }
 
+static bool write_num(RCore *core, const char *s, ut64 *n, ut64 max) {
+	const char *err = NULL;
+	*n = r_num_math_err (core->num, s, &err);
+	if (err || *n > max) {
+		R_LOG_ERROR ("Invalid expression '%s'%s%s", s, err? ": ": "", err? err: "");
+		r_core_return_value (core, R_CMD_RC_FAILURE);
+		return false;
+	}
+	return true;
+}
+
 R_API int cmd_write_hexpair(RCore* core, const char* pairs) {
 	R_RETURN_VAL_IF_FAIL (core && pairs, 0);
 
 	const ut64 addr = core->addr;
+	bool masked = strpbrk (pairs, ".?") != NULL;
 	ut8 *buf = (ut8*)strdup (pairs);
-	int len = r_hex_str2bin (pairs, buf);
+	ut8 *mask = masked? (ut8*)strdup (pairs): NULL;
+	if (!buf || (masked && !mask)) {
+		goto beach;
+	}
+	int len = masked? r_hex_str2binmask (pairs, buf, mask): r_hex_str2bin (pairs, buf);
 	if (len != 0) {
 		if (len < 0) {
 			len = -len;
-			ut8 byte = 0;
-			if (r_io_read_at (core->io, addr + len - 1, &byte, 1)) {
-				buf[len - 1] |= byte & 0xf;
+			if (!masked) {
+				ut8 byte = 0;
+				if (r_io_read_at (core->io, addr + len - 1, &byte, 1)) {
+					buf[len - 1] |= byte & 0xf;
+				}
 			}
+		}
+		if (masked) {
+			ut8 *original = malloc (len);
+			if (!original) {
+				goto beach;
+			}
+			if (r_io_nread_at (core->io, addr, original, len) != len) {
+				R_LOG_ERROR ("Cannot read bytes to preserve masked nibbles");
+				free (original);
+				goto beach;
+			}
+			int i;
+			for (i = 0; i < len; i++) {
+				buf[i] = (buf[i] & mask[i]) | (original[i] & ~mask[i]);
+			}
+			free (original);
 		}
 		if (r_core_write_at (core, addr, buf, len)) {
 			WSEEK (core, len);
 			r_core_block_read (core);
 			r_free (buf);
+			free (mask);
 			r_core_return_value (core, R_CMD_RC_SUCCESS);
 			return len;
 		}
@@ -244,8 +281,10 @@ R_API int cmd_write_hexpair(RCore* core, const char* pairs) {
 	} else {
 		R_LOG_ERROR ("invalid hexpair string");
 	}
+beach:
 	r_core_return_value (core, R_CMD_RC_FAILURE);
 	r_free (buf);
+	free (mask);
 	return 0;
 }
 
@@ -256,7 +295,7 @@ static void write_encrypted_block(RCore *core, const char *algo, const char *key
 		binkey = (ut8*)strdup (key + 2);
 		keylen = strlen (key + 2);
 	} else if (r_str_startswith (key, "base64:")) {
-		binkey = r_base64_decode_dyn (key + 7, -1, (int *)&keylen);
+		binkey = r_base64_decode_dyn (key + 7, -1, (int *)&keylen, false);
 	} else {
 		binkey = (ut8 *)strdup (key);
 		keylen = r_hex_str2bin (key, binkey);
@@ -310,7 +349,7 @@ static void write_block_signature(RCore *core, const char *algo, const char *key
 		binkey = (ut8 *)strdup (key + 2);
 		keylen = strlen (key + 2);
 	} else if (r_str_startswith (key, "base64:")) {
-		binkey = r_base64_decode_dyn (key + 7, -1, (int *)&keylen);
+		binkey = r_base64_decode_dyn (key + 7, -1, (int *)&keylen, false);
 	} else {
 		binkey = (ut8 *)strdup (key);
 		keylen = r_hex_str2bin (key, binkey);
@@ -429,23 +468,18 @@ static int cmd_wo(void *data, const char *input) {
 	case 'D': // "woD" decrypt
 		{
 			int direction = (input[0] == 'E') ? R_MUTA_OP_ENCRYPT : R_MUTA_OP_DECRYPT;
-			const char *algo = NULL;
-			const char *key = NULL;
-			const char *iv = NULL;
-			char *space, *args = strdup (r_str_trim_head_ro (input+1));
-			space = strchr (args, ' ');
-			if (space) {
-				*space++ = 0;
-				key = space;
-				space = strchr (key, ' ');
-				if (space) {
-					*space++ = 0;
-					iv = space;
+			char *args = strdup (r_str_trim_head_ro (input + 1));
+			char *iv = NULL;
+			char *key = strchr (args, ' ');
+			if (key) {
+				*key++ = 0;
+				iv = strchr (key, ' ');
+				if (iv) {
+					*iv++ = 0;
 				}
 			}
-			algo = args;
-			if (R_STR_ISNOTEMPTY (algo) && key) {
-				write_encrypted_block (core, algo, key, direction, iv);
+			if (*args && key) {
+				write_encrypted_block (core, args, key, direction, iv);
 			} else {
 				char *s = r_muta_list (core->muta, R_MUTA_TYPE_CRYPTO, 0);
 				r_cons_print (core->cons, s);
@@ -457,18 +491,13 @@ static int cmd_wo(void *data, const char *input) {
 		break;
 		case 'S': // "woS" sign
 		{
-			const char *algo = NULL;
-			const char *key = NULL;
-			char *space, *args = strdup (r_str_trim_head_ro (input + 1));
-			space = strchr (args, ' ');
-			if (space) {
-				*space++ = 0;
-				key = space;
-				space = strchr (key, ' ');
+			char *args = strdup (r_str_trim_head_ro (input + 1));
+			char *key = strchr (args, ' ');
+			if (key) {
+				*key++ = 0;
 			}
-			algo = args;
-			if (R_STR_ISNOTEMPTY (algo) && key) {
-				write_block_signature (core, algo, key);
+			if (*args && key) {
+				write_block_signature (core, args, key);
 			} else {
 				char *s = r_muta_list (core->muta, R_MUTA_TYPE_SIGN, 0);
 				r_cons_print (core->cons, s);
@@ -481,7 +510,7 @@ static int cmd_wo(void *data, const char *input) {
 		switch (input[1]) {
 		case 'D': // "wopD"
 			{
-				char *sp = strchr (input, ' ');
+				const char *sp = strchr (input, ' ');
 				len = sp? r_num_math (core->num, sp + 1): core->blocksize;
 			}
 			if (len > 0) {
@@ -631,8 +660,8 @@ static void cmd_write_value(RCore *core, const char *input) {
 	char *cinp;
 	RListIter *iter;
 	r_list_foreach (list, iter, cinp) {
-		if (input[0] && input[1]) {
-			off = r_num_math (core->num, cinp);
+		if (input[0] && input[1] && !write_num (core, cinp, &off, UT64_MAX)) {
+			break;
 		}
 		if (core->io->desc) {
 			r_io_use_fd (core->io, core->io->desc->fd);
@@ -729,14 +758,16 @@ static bool cmd_wff(RCore *core, const char *input) {
 	if (size < 1) {
 		// nothing to write
 	} else if (buf) {
-		int u_offset = 0;
-		ut64 u_size = r_num_math (core->num, p);
-		if (u_size < 1) u_size = (ut64)size;
+		ut64 u_offset = 0;
+		ut64 u_size = size;
 		if (p) {
-			*p++ = 0;
-			u_offset = r_num_math (core->num, p);
-			if (u_offset > size) {
-				R_LOG_ERROR ("Invalid offset");
+			char *off = strchr (p, ' ');
+			if (off) {
+				*off++ = 0;
+			}
+			if (!write_num (core, p, &u_size, size)
+				|| (off && !write_num (core, off, &u_offset, size))
+				|| u_size > size - u_offset) {
 				free (a);
 				free (buf);
 				return false;
@@ -781,12 +812,20 @@ static bool cmd_wfx(RCore *core, const char *input) {
 	char *args = r_str_trim_dup (input);
 	char *arg = strchr (args, ' ');
 	int len = core->blocksize;
+	ut64 n, src;
 	if (arg) {
 		*arg = 0;
-		len = r_num_math (core->num, arg + 1);
+		if (!write_num (core, arg + 1, &n, INT_MAX)) {
+			free (args);
+			return false;
+		}
+		len = n;
 	}
 	ut64 dst = core->addr;
-	ut64 src = r_num_math (core->num, args);
+	if (!write_num (core, args, &src, UT64_MAX)) {
+		free (args);
+		return false;
+	}
 	if (len > 0) {
 		// cache dest, memcpy, write cache
 		ut8 *buf = calloc (1, len);
@@ -862,7 +901,7 @@ static bool cmd_wfs(RCore *core, const char *input) {
 		}
 		r_socket_free (c);
 		if (r_io_write_at (core->io, core->addr, buf, done)) {
-			R_LOG_INFO ("Written %d bytes", done);
+			R_LOG_INFO ("Written %" PFMT64u " bytes", done);
 		} else {
 			cmd_write_fail (core);
 		}
@@ -894,11 +933,19 @@ static int cmd_wf(void *data, const char *input) {
 	char *args = r_str_trim_dup (input);
 	char *arg = strchr (args, ' ');
 	int len = core->blocksize;
+	ut64 n, addr;
 	if (arg) {
 		*arg++ = 0;
-		len = r_num_math (core->num, arg);
+		if (!write_num (core, arg, &n, INT_MAX)) {
+			free (args);
+			return -1;
+		}
+		len = n;
 	}
-	ut64 addr = r_num_math (core->num, args);
+	if (!write_num (core, args, &addr, UT64_MAX)) {
+		free (args);
+		return -1;
+	}
 	ioMemcpy (core, core->addr, addr, len);
 	free (args);
 	r_core_block_read (core);
@@ -1049,8 +1096,8 @@ static int cmd_w6(void *data, const char *input) {
 			buf = malloc (str_len);
 			if (buf) {
 				len = r_base64_decode (buf, str, -1, false);
-				if (len < 0) {
-					R_LOG_WARN ("Invalid hexpair string");
+				if (len < 1) {
+					R_LOG_WARN ("Invalid base64 string");
 					R_FREE (buf);
 					fail = true;
 				}
@@ -1111,7 +1158,7 @@ static int cmd_w6(void *data, const char *input) {
 
 static int cmd_wh(RCore *core, const char *input) {
 	R_RETURN_VAL_IF_FAIL (core && input, -1);
-	char *space = strchr (input, ' ');
+	const char *space = strchr (input, ' ');
 	const char *arg = space? r_str_trim_head_ro (space): NULL;
 	if (arg) {
 		char *path = r_file_path (arg);
@@ -1480,6 +1527,22 @@ static void cmd_wcf(RCore *core, const char *dfn) {
 	free (sfn);
 }
 
+static bool parse_cache_range(RCore *core, const char *arg, ut64 *from, ut64 *to) {
+	char *s = strdup (arg);
+	char *sp = strchr (s, ' ');
+	if (sp) {
+		*sp++ = 0;
+	}
+	*from = r_num_math (core->num, s);
+	*to = sp? r_num_math (core->num, sp): *from + core->blocksize;
+	free (s);
+	if (*to < *from) {
+		R_LOG_ERROR ("Invalid range (from > to)");
+		return false;
+	}
+	return true;
+}
+
 static int cmd_wc(void *data, const char *input) {
 	RCore *core = (RCore *)data;
 	switch (input[0]) {
@@ -1490,6 +1553,12 @@ static int cmd_wc(void *data, const char *input) {
 			free (res);
 		}
 		break;
+	case 'x': // "wcx"
+		if (input[1] == '?') {
+			r_cons_cmd_help_match (core->cons, help_msg_wc, "wcx", 0, true);
+			break;
+		}
+		// fall through
 	case 'd':
 		{
 			RIOCacheLayer *layer;
@@ -1499,6 +1568,11 @@ static int cmd_wc(void *data, const char *input) {
 				// list (io, layer, pj, rad);
 				R_VEC_FOREACH (layer->vec, iter) {
 					RIOCacheItem *ci = *iter;
+					if (input[0] == 'x') {
+						r_print_hexdiff (core->print, ci->itv.addr, ci->odata,
+							ci->itv.addr, ci->data, ci->itv.size, true);
+						continue;
+					}
 					r_cons_printf (core->cons, "0x%08"PFMT64x":\n", ci->itv.addr);
 					char *a = r_hex_bin2strdup (ci->data, ci->itv.size);
 					char *b = r_hex_bin2strdup (ci->odata, ci->itv.size);
@@ -1580,18 +1654,9 @@ static int cmd_wc(void *data, const char *input) {
 		} else if (input[1] == '?') {
 			r_cons_cmd_help_match (core->cons, help_msg_wc, "wc+", 0, false);
 		} else if (input[1] == ' ') { // "wc+ "
-			ut64 to;
-			ut64 from = r_num_math (core->num, input + 2);
-			char *p = strchr (input + 2, ' ');
-			if (p) {
-				*p = 0;
-				to = r_num_math (core->num, input + 2);
-				if (to < from) {
-					R_LOG_ERROR ("Invalid range (from > to)");
-					return 0;
-				}
-			} else {
-				to = from + core->blocksize;
+			ut64 from, to;
+			if (!parse_cache_range (core, input + 2, &from, &to)) {
+				return 0;
 			}
 			r_io_cache_commit (core->io, from, to, false);
 		} else {
@@ -1613,18 +1678,8 @@ static int cmd_wc(void *data, const char *input) {
 		} else {
 			ut64 from, to;
 			if (input[1] == ' ') { // "wc- "
-				char *p = strchr (input + 2, ' ');
-				if (p) {
-					*p = 0;
-					from = r_num_math (core->num, input+2);
-					to = r_num_math (core->num, p+1);
-					if (to < from) {
-						R_LOG_ERROR ("Invalid range (from > to)");
-						return 0;
-					}
-				} else {
-					from = r_num_math (core->num, input+2);
-					to = from + core->blocksize;
+				if (!parse_cache_range (core, input + 2, &from, &to)) {
+					return 0;
 				}
 			} else {
 				R_LOG_INFO ("Invalidate write cache at 0x%08"PFMT64x, core->addr);
@@ -1824,12 +1879,13 @@ static int cmd_wt(RCore *core, const char *input) {
 			ut64 sent = 0;
 			R_LOG_INFO ("Connection created. Sending data to TCP socket");
 			while (sent < sz) {
-				bool sockret = r_socket_write (sock, buf + sent, sz - sent);
-				if (!sockret) {
+				const int n = r_socket_write (sock, buf + sent, (int)R_MIN (sz - sent, INT_MAX));
+				if (n < 1) {
 					R_LOG_ERROR ("Socket write error");
 					ret = 1;
 					break;
 				}
+				sent += n;
 			}
 		} else {
 			R_LOG_ERROR ("Connection to %s failed", host_port);
@@ -1888,7 +1944,7 @@ static int cmd_wt(RCore *core, const char *input) {
 
 			if (r_str_startswith (filename, "base64:")) {
 				const char *b64str = filename + strlen ("base64:");
-				ut8 *decoded = r_base64_decode_dyn (b64str , strlen (b64str), NULL);
+				ut8 *decoded = r_base64_decode_dyn (b64str, strlen (b64str), NULL, true);
 				if (!decoded) {
 					R_LOG_ERROR ("Couldn't decode b64 filename");
 					ret = 1;
@@ -1950,13 +2006,9 @@ static int cmd_wt(RCore *core, const char *input) {
 			free_buf = true;
 		}
 
-		if (append) {
-			if (r_cmd_alias_append_raw (core->rcmd, filename, buf, sz)) {
-				R_LOG_ERROR ("Will not append to command alias \"$%s\"", filename);
-				ret = 1;
-			}
-		} else {
-			r_cmd_alias_set_raw (core->rcmd, filename, buf, sz);
+		if (!r_cmd_alias_set_raw (core->rcmd, filename, buf, sz, append)) {
+			R_LOG_ERROR ("Cannot write to alias \"$%s\"", filename);
+			ret = 1;
 		}
 
 		if (free_buf) {
@@ -2153,9 +2205,14 @@ static int cmd_wa(void *data, const char *input) {
 		case ' ':
 		case '*':
 		case 'l':
-		case '+':
-			asm_patch (core, r_str_trim_head_ro (input + 1), input[1]);
+		case '+': {
+			char *operation = r_str_trim_dup (input + 1);
+			if (operation) {
+				asm_patch (core, operation, input[1]);
+				free (operation);
+			}
 			break;
+		}
 		default:
 			r_cons_cmd_help (core->cons, help_msg_wao);
 			break;
@@ -2379,7 +2436,9 @@ static int cmd_wb(void *data, const char *input) {
 
 	// Write any possible remaining ui bits
 	if (bits_read != 0) {
-		ut8 b = core->block[block_offset];
+		// read through io, block_offset can be past the block
+		ut8 b = 0;
+		r_io_read_at (core->io, core->addr + block_offset, &b, 1);
 		// Shift left and right to zero bits_read most significant bits
 		b <<= bits_read;
 		b >>= bits_read;
@@ -2455,15 +2514,11 @@ static int cmd_wd(void *data, const char *input) {
 		char *arg, *inp = strdup (input + 1);
 		arg = strchr (inp, ' ');
 		if (arg) {
-			*arg = 0;
-			ut64 addr = r_num_math (core->num, input + 1);
-			st64 len = r_num_math (core->num, arg + 1);
-			if (len < 1) {
-				R_LOG_ERROR ("Invalid length for wd");
-				return 0;
-			}
-			if (len > 0xfffff) {
-				R_LOG_TODO ("Region is too large for wd, implement block copy");
+			*arg++ = 0;
+			ut64 addr, len;
+			if (!write_num (core, inp, &addr, UT64_MAX)
+				|| !write_num (core, arg, &len, 0xfffff) || !len) {
+				free (inp);
 				return 0;
 			}
 			ut8 *data = malloc (len);

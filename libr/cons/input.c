@@ -2,12 +2,45 @@
 
 #include <r_cons.h>
 
+// Keep the read head private without changing InputState's layout.
+typedef struct {
+	int head;
+} RConsReadBuffer;
+
+static RConsReadBuffer *readbuffer_get(InputState *is) {
+	return is->readbuffer? (RConsReadBuffer *)is->readbuffer - 1: NULL;
+}
+
+static bool readbuffer_grow(InputState *is, int len) {
+	if (len < 1 || len > ST32_MAX - is->readbuffer_length) {
+		return false;
+	}
+	size_t size;
+	if (r_add_overflow_size_t (sizeof (RConsReadBuffer), (size_t)is->readbuffer_length + len, &size)) {
+		return false;
+	}
+	RConsReadBuffer *buffer = readbuffer_get (is);
+	if (buffer && buffer->head) {
+		memmove (is->readbuffer, is->readbuffer + buffer->head, is->readbuffer_length);
+		buffer->head = 0;
+	}
+	buffer = realloc (buffer, size);
+	if (!buffer) {
+		return false;
+	}
+	buffer->head = 0;
+	is->readbuffer = (char *)(buffer + 1);
+	return true;
+}
+
 R_API int r_cons_controlz(RCons *cons, int ch) {
 #if R2__UNIX__
 	if (ch == 0x1a) {
 		r_cons_show_cursor (cons, true);
 		r_cons_enable_mouse (cons, false);
+		r_cons_set_raw (cons, false);
 		r_sys_stop ();
+		r_cons_set_raw (cons, true);
 		return 0;
 	}
 #endif
@@ -55,11 +88,15 @@ static bool readpush_front(RCons *cons, int ch) {
 		return true;
 	}
 	InputState *is = &cons->input_state;
-	char *res = realloc (is->readbuffer, is->readbuffer_length + 1);
-	if (!res) {
+	RConsReadBuffer *buffer = readbuffer_get (is);
+	if (buffer && buffer->head) {
+		is->readbuffer[--buffer->head] = ch;
+		is->readbuffer_length++;
+		return true;
+	}
+	if (!readbuffer_grow (is, 1)) {
 		return false;
 	}
-	is->readbuffer = res;
 	memmove (is->readbuffer + 1, is->readbuffer, is->readbuffer_length);
 	is->readbuffer[0] = ch;
 	is->readbuffer_length++;
@@ -155,16 +192,18 @@ static int r_cons_sgr_mouse_event(RCons *cons) {
 	ypos[i] = 0;
 	cons->mouse_event = true;
 	int b = atoi (button);
+	int x = atoi (xpos);
+	int y = atoi (ypos);
 	int wheel = r_cons_mouse_wheel_key (b);
 	if (wheel) {
 		return wheel;
 	}
 	switch (b) {
 	case 2: // right click
+		cons->click_x = x;
+		cons->click_y = y;
 		return ch == 'M'? INT8_MAX: -INT8_MAX;
 	}
-	int x = atoi (xpos);
-	int y = atoi (ypos);
 	if (cons->drag_enabled) {
 		if (b & 32) { // motion while a button is held
 			if (!cons->dragging) {
@@ -693,8 +732,7 @@ R_API int r_cons_readchar_timeout(RCons *cons, ut32 msec) {
 	if (select (1, &fdset, NULL, &errset, &tv) == 1) {
 		return r_cons_readchar (cons);
 	}
-	r_cons_set_raw (cons, false);
-	// timeout
+	// Like r_cons_readchar, leave raw mode active until the caller restores it.
 	return -1;
 #else
 	return  readchar_w32 (cons, msec);
@@ -703,21 +741,21 @@ R_API int r_cons_readchar_timeout(RCons *cons, ut32 msec) {
 
 R_API bool r_cons_readpush(RCons *cons, const char *str, int len) {
 	InputState *is = &cons->input_state;
-	char *res = (len + is->readbuffer_length > 0)
-		? realloc (is->readbuffer, len + is->readbuffer_length)
-		: NULL;
-	if (res) {
-		is->readbuffer = res;
-		memmove (is->readbuffer + is->readbuffer_length, str, len);
-		is->readbuffer_length += len;
-		return true;
+	if (!len) {
+		return is->readbuffer_length > 0;
 	}
-	return false;
+	if (!str || !readbuffer_grow (is, len)) {
+		return false;
+	}
+	memmove (is->readbuffer + is->readbuffer_length, str, len);
+	is->readbuffer_length += len;
+	return true;
 }
 
 R_API void r_cons_readflush(RCons *cons) {
 	InputState *is = &cons->input_state;
-	R_FREE (is->readbuffer);
+	free (readbuffer_get (is));
+	is->readbuffer = NULL;
 	is->readbuffer_length = 0;
 }
 
@@ -735,9 +773,12 @@ R_API int r_cons_readchar(RCons *cons) {
 	buf[0] = -1;
 	InputState *input_state = &cons->input_state;
 	if (input_state->readbuffer_length > 0) {
-		int ch = *input_state->readbuffer;
+		RConsReadBuffer *buffer = readbuffer_get (input_state);
+		int ch = input_state->readbuffer[buffer->head++];
 		input_state->readbuffer_length--;
-		memmove (input_state->readbuffer, input_state->readbuffer + 1, input_state->readbuffer_length);
+		if (!input_state->readbuffer_length) {
+			buffer->head = 0;
+		}
 		return ch;
 	}
 	r_cons_set_raw (cons, true);
@@ -765,13 +806,24 @@ R_API int r_cons_readchar(RCons *cons) {
 	fd_set readfds;
 	sigset_t sigmask;
 	sigemptyset (&sigmask);
-	FD_ZERO (&readfds);
-	FD_SET (STDIN_FILENO, &readfds);
-	r_signal_sigmask (0, NULL, &sigmask);
-	sigdelset (&sigmask, SIGWINCH);
-	while (pselect (STDIN_FILENO + 1, &readfds, NULL, NULL, NULL, &sigmask) == -1) {
-		if (errno == EBADF) {
-			R_LOG_ERROR ("r_cons_readchar (cons): EBADF");
+	sigset_t blocked;
+	sigemptyset (&blocked);
+	sigaddset (&blocked, SIGUSR1);
+	sigaddset (&blocked, SIGUSR2);
+	r_signal_sigmask (SIG_BLOCK, &blocked, &sigmask);
+	sigset_t waitmask = sigmask;
+	sigdelset (&waitmask, SIGWINCH);
+	for (;;) {
+		r_cons_sleep_end (cons, bed);
+		bed = r_cons_sleep_begin (cons);
+		FD_ZERO (&readfds);
+		FD_SET (STDIN_FILENO, &readfds);
+		if (pselect (STDIN_FILENO + 1, &readfds, NULL, NULL, NULL, &waitmask) != -1) {
+			break;
+		}
+		if (errno != EINTR) {
+			r_signal_sigmask (SIG_SETMASK, &sigmask, NULL);
+			r_cons_sleep_end (cons, bed);
 			return -1;
 		}
 		if (sigwinchFlag) {
@@ -779,6 +831,7 @@ R_API int r_cons_readchar(RCons *cons) {
 			resizeWin (cons);
 		}
 	}
+	r_signal_sigmask (SIG_SETMASK, &sigmask, NULL);
 
 	ret = read (STDIN_FILENO, buf, 1);
 	r_cons_sleep_end (cons, bed);

@@ -10,6 +10,7 @@
 #include "../format/mach0/mach064_is_kernelcache.c"
 
 typedef bool(*ROnRebaseFunc)(ut64 offset, ut64 decorated_addr, void *user_data);
+typedef int (*RIOReadFunc)(RIO *io, RIODesc *fd, ut8 *buf, int count);
 
 typedef struct _RKernelCacheObj {
 	RBuffer *cache_buf;
@@ -19,7 +20,7 @@ typedef struct _RKernelCacheObj {
 	struct _RKextIndex *kexts;
 	struct MACH0_(obj_t) * mach0;
 	struct _RRebaseInfo *rebase_info;
-	int (*original_io_read) (RIO *io, RIODesc *fd, ut8 *buf, int count);
+	R_UNOWNED RIOPlugin *swizzled_io_plugin;
 	bool rebase_info_populated;
 	bool rebasing_buffer;
 	bool kexts_initialized;
@@ -79,8 +80,16 @@ typedef struct _RRebaseInfo {
 	ut64 kernel_base;
 } RRebaseInfo;
 
+// io plugins are shared process-wide, keep the replaced read callback until the last kernelcache using it is freed
+typedef struct _RSwizzledIOPlugin {
+	RIOPlugin *plugin;
+	RIOReadFunc original_io_read;
+	int users;
+} RSwizzledIOPlugin;
+
 typedef struct _RRebaseCtx {
 	ut64 off, eob;
+	ut64 end; // end of the range being walked, its tail is covered by another range
 	ut8 *buf;
 	int count;
 	RKernelCacheObj *obj;
@@ -99,6 +108,7 @@ typedef struct {
 	ut64 va;
 	ut32 slots_total;
 	ut32 slots_own;
+	bool sized;
 } RIOKitVTable;
 
 typedef struct {
@@ -178,15 +188,16 @@ static void r_rebase_info_free(RRebaseInfo *info);
 static void r_rebase_info_populate(RRebaseInfo *info, RKernelCacheObj *obj);
 static ut64 iterate_rebase_list(RBuffer *cache_buf, ut64 multiplier, ut64 start_offset, ROnRebaseFunc func, void *user_data);
 static ut64 r_rebase_offset_to_paddr(RKernelCacheObj *obj, const RVecSection *sections, ut64 offset);
-static void swizzle_io_read(RKernelCacheObj *obj, RIO *io);
+static void swizzle_io_read(RKernelCacheObj *obj, RBinFile *bf);
+static void unswizzle_io_read(RKernelCacheObj *obj);
 static int kernelcache_io_read(RIO *io, RIODesc *fd, ut8 *buf, int count);
 static void rebase_buffer(RKernelCacheObj *obj, ut64 off, RIODesc *fd, ut8 *buf, int count);
 static void rebase_buffer_fixup(RKernelCacheObj *kobj, ut64 off, RIODesc *fd, ut8 *buf, int count);
 
 static RPrelinkRange *get_prelink_info_range_from_mach0(struct MACH0_(obj_t) * mach0);
-static RList *filter_kexts(RKernelCacheObj *obj, RBinFile *bf);
+static R_OWNED RList *filter_kexts(RKernelCacheObj *obj, RBinFile *bf);
 static RList *carve_kexts(RKernelCacheObj *obj, RBinFile *bf);
-static RList *kexts_from_load_commands(RKernelCacheObj *obj, RBinFile *bf);
+static R_OWNED RList *kexts_from_load_commands(RKernelCacheObj *obj, RBinFile *bf);
 
 static bool sections_from_mach0(struct MACH0_(obj_t) *mach0, RBinFile *bf, ut64 paddr, char *prefix, RKernelCacheObj *obj);
 static void handle_data_sections(RBinSection *sect);
@@ -206,8 +217,8 @@ static ut64 *build_sorted_vtable_starts(RList *classes, size_t *out_n);
 static int ut64_compare(const void *pa, const void *pb);
 static ut64 next_vtable_after(const ut64 *arr, size_t n, ut64 self_start);
 static bool load_kext_text_blob(RBinFile *bf, RKext *kext, RKextTextBlob *blob);
-static const ut8 *text_ptr(const RKextTextBlob *tb, ut64 va);
-static const ut8 *text_ptr_n(const RKextTextBlob *tb, ut64 va, size_t n);
+static R_UNOWNED const ut8 *text_ptr(const RKextTextBlob *tb, ut64 va);
+static R_UNOWNED const ut8 *text_ptr_n(const RKextTextBlob *tb, ut64 va, size_t n);
 static bool try_read_exec_va(RBinFile *bf, RKext *kext, ut64 va, void *dst, size_t len);
 static bool try_read_data_va(RBinFile *bf, RKext *kext, ut64 va, void *dst, size_t len);
 static bool try_read_printable_cstr(RBinFile *bf, RKext *kext, ut64 va, char **cstr);
@@ -246,6 +257,12 @@ static ut64 undecorate_ios12(ut64 p, const RKernelCacheObj *obj);
 static void ensure_kexts_initialized(RKernelCacheObj *obj, RBinFile *bf);
 
 static void r_kernel_cache_free(RKernelCacheObj *obj);
+
+// section sizes come from the file, check them against the buffer before allocating
+static bool range_in_buf(RBuffer *b, ut64 offset, ut64 size) {
+	const ut64 bsz = r_buf_size (b);
+	return offset <= bsz && size <= bsz - offset;
+}
 
 static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
 	RBuffer *fbuf = r_ref (buf);
@@ -309,8 +326,7 @@ static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
 	}
 
 	if (rebase_info || main_mach0->chained_starts) {
-		RIO *io = bf->rbin->iob.io;
-		swizzle_io_read (obj, io);
+		swizzle_io_read (obj, bf);
 	}
 
 	return true;
@@ -420,33 +436,37 @@ static RPrelinkRange *get_prelink_info_range_from_mach0(struct MACH0_(obj_t) * m
 
 	RPrelinkRange *prelink_range = R_NEW0 (RPrelinkRange);
 
-	int incomplete = 3;
+	enum { PRELINK_INFO = 1, PRELINK_TEXT = 2, PRELINK_DATA = 4 };
+	ut32 missing = PRELINK_INFO | PRELINK_TEXT | PRELINK_DATA;
 	struct section_t *section;
 	R_VEC_FOREACH (sections, section) {
 		if (strstr (section->name, "__PRELINK_INFO.__info")) {
 			prelink_range->range.offset = section->paddr;
 			prelink_range->range.size = section->size;
-			if (!--incomplete) {
+			missing &= ~PRELINK_INFO;
+			if (!missing) {
 				break;
 			}
 		}
 
 		if (strstr (section->name, "__PRELINK_TEXT.__text")) {
 			prelink_range->pa2va_exec = section->vaddr - section->paddr;
-			if (!--incomplete) {
+			missing &= ~PRELINK_TEXT;
+			if (!missing) {
 				break;
 			}
 		}
 
 		if (strstr (section->name, "__PRELINK_DATA.__data")) {
 			prelink_range->pa2va_data = section->vaddr - section->paddr;
-			if (!--incomplete) {
+			missing &= ~PRELINK_DATA;
+			if (!missing) {
 				break;
 			}
 		}
 	}
 
-	if (incomplete == 1 && !prelink_range->pa2va_data) {
+	if (missing == PRELINK_DATA) {
 		struct MACH0_(segment_command) * seg;
 		int nsegs = R_MIN (mach0->nsegs, 128);
 		size_t i;
@@ -454,26 +474,28 @@ static RPrelinkRange *get_prelink_info_range_from_mach0(struct MACH0_(obj_t) * m
 			seg = &mach0->segs[i];
 			if (!strcmp (seg->segname, "__DATA")) {
 				prelink_range->pa2va_data = seg->vmaddr - seg->fileoff;
-				incomplete--;
+				missing &= ~PRELINK_DATA;
 				break;
 			}
 		}
 	}
 
-	if (incomplete) {
+	if (missing) {
 		R_FREE (prelink_range);
 	}
 
 	return prelink_range;
 }
 
-static RList *filter_kexts(RKernelCacheObj *obj, RBinFile *bf) {
+static R_OWNED RList *filter_kexts(RKernelCacheObj *obj, RBinFile *bf) {
 	RCFValueArray *kext_array = NULL;
 	RListIter *iter;
 	RCFKeyValue *item;
 	r_list_foreach (obj->prelink_info->pairs, iter, item) {
 		if (!strcmp (item->key, "_PrelinkInfoDictionary")) {
-			kext_array = (RCFValueArray *)item->value;
+			if (item->value->type == R_CF_ARRAY) {
+				kext_array = (RCFValueArray *)item->value;
+			}
 			break;
 		}
 	}
@@ -491,6 +513,9 @@ static RList *filter_kexts(RKernelCacheObj *obj, RBinFile *bf) {
 	RKext *prev_kext = NULL;
 	RCFValueDict *kext_item;
 	r_list_foreach (kext_array->values, iter, kext_item) {
+		if (kext_item->type != R_CF_DICT) {
+			continue;
+		}
 		RKext *kext = R_NEW0 (RKext);
 		int kext_incomplete = 5;
 		RListIter *internal_iter;
@@ -718,7 +743,7 @@ beach:
 	return NULL;
 }
 
-static RList *kexts_from_load_commands(RKernelCacheObj *obj, RBinFile *bf) {
+static R_OWNED RList *kexts_from_load_commands(RKernelCacheObj *obj, RBinFile *bf) {
 	RList *kexts = r_list_newf ((RListFree)&r_kext_free);
 	RBuffer *cache_buf = obj->cache_buf;
 	ut32 i, ncmds = r_buf_read_le32_at (cache_buf, 16);
@@ -744,7 +769,8 @@ static RList *kexts_from_load_commands(RKernelCacheObj *obj, RBinFile *bf) {
 			continue;
 		}
 		st32 padded_name_length = (st32) (cmdsize - 32);
-		char *padded_name = calloc (1, padded_name_length);
+		// the name may fill the command without a NUL, so keep a terminator after it
+		char *padded_name = calloc (1, padded_name_length + 1);
 		if (!padded_name) {
 			goto beach;
 		}
@@ -1033,7 +1059,7 @@ static void create_initterm_syms_vec(RVecRBinSymbol *symbols, RBinFile *bf, RKex
 			r_str_newf ("%s.%s.%d", kext_short_name (kext), (type == R_BIN_ENTRY_TYPE_INIT)? "init": "fini", count++));
 		sym->vaddr = func_vaddr;
 		sym->paddr = func_vaddr - kext->pa2va_exec;
-		sym->size = 0;
+		sym->attr.size = 0;
 		sym->forwarder = "NONE";
 		sym->bind = "GLOBAL";
 		sym->type = "FUNC";
@@ -1064,11 +1090,11 @@ static void process_constructors(RKernelCacheObj *obj, struct MACH0_(obj_t) * ma
 			continue;
 		}
 
-		ut8 *buf = calloc (section->size, 1);
+		ut8 *buf = range_in_buf (obj->cache_buf, section->paddr + paddr, section->size)? calloc (section->size, 1): NULL;
 		if (!buf) {
 			break;
 		}
-		if (r_buf_read_at (obj->cache_buf, section->paddr + paddr, buf, section->size) < section->size) {
+		if (r_buf_read_at (obj->cache_buf, section->paddr + paddr, buf, section->size) != section->size) {
 			free (buf);
 			break;
 		}
@@ -1088,7 +1114,7 @@ static void process_constructors(RKernelCacheObj *obj, struct MACH0_(obj_t) * ma
 					r_str_newf ("%s.%s.%d", prefix, (type == R_BIN_ENTRY_TYPE_INIT)? "init": "fini", count++));
 				sym->vaddr = addr64;
 				sym->paddr = paddr64;
-				sym->size = 0;
+				sym->attr.size = 0;
 				sym->forwarder = "NONE";
 				sym->bind = "GLOBAL";
 				sym->type = "FUNC";
@@ -1120,11 +1146,11 @@ static void process_constructors_vec(RVecRBinSymbol *symbols, RBinFile *bf, RKer
 			continue;
 		}
 
-		ut8 *buf = calloc (section->size, 1);
+		ut8 *buf = range_in_buf (obj->cache_buf, section->paddr, section->size)? calloc (section->size, 1): NULL;
 		if (!buf) {
 			break;
 		}
-		if (r_buf_read_at (obj->cache_buf, section->paddr, buf, section->size) < section->size) {
+		if (r_buf_read_at (obj->cache_buf, section->paddr, buf, section->size) != section->size) {
 			free (buf);
 			break;
 		}
@@ -1145,7 +1171,7 @@ static void process_constructors_vec(RVecRBinSymbol *symbols, RBinFile *bf, RKer
 					r_str_newf ("%s.%s.%d", prefix, (type == R_BIN_ENTRY_TYPE_INIT)? "init": "fini", count++));
 				sym.vaddr = addr64;
 				sym.paddr = paddr64;
-				sym.size = 0;
+				sym.attr.size = 0;
 				sym.forwarder = "NONE";
 				sym.bind = "GLOBAL";
 				sym.type = "FUNC";
@@ -1164,6 +1190,9 @@ static void bin_symbol_copy(RBinSymbol *dst, const RBinSymbol *src) {
 	}
 	if (src->classname) {
 		dst->classname = strdup (src->classname);
+	}
+	if (src->attr.ns) {
+		dst->attr.ns = strdup (src->attr.ns);
 	}
 }
 
@@ -1403,7 +1432,7 @@ static bool symbols_vec(RBinFile *bf) {
 		switch (magic) {
 		case MH_MAGIC_64:
 			if (MACH0_(load_symbols) (kext->mach0)) {
-				R_LOG_DEBUG ("--> %d / %d", RVecRBinSymbol_length (kext->mach0->symbols_vec), RVecRBinSymbol_length (&symbols));
+				R_LOG_DEBUG ("--> %" PFMTSZu " / %" PFMTSZu, RVecRBinSymbol_length (kext->mach0->symbols_vec), RVecRBinSymbol_length (&symbols));
 				RVecRBinSymbol_append (&symbols, kext->mach0->symbols_vec, &bin_symbol_copy);
 			}
 
@@ -1454,7 +1483,7 @@ static RList *classes(RBinFile *bf) {
 		r_list_foreach (kext->classes, iter, c) {
 			RIOKitClass *parent = ht_up_find (obj->class_by_handle, c->supermeta_va, NULL);
 			RBinClass *klass = r_bin_class_new (c->name, parent? parent->name: "", R_BIN_ATTR_PUBLIC);
-			klass->instance_size = c->size;
+			klass->attr.size = c->size;
 			klass->addr = c->meta_va;
 			klass->origin = R_BIN_CLASS_ORIGIN_BIN;
 			r_list_append (list, klass);
@@ -1516,11 +1545,11 @@ static RList *resolve_syscalls(RKernelCacheObj *obj, ut64 enosys_addr) {
 		}
 	}
 
-	data_const = malloc (data_const_size);
+	data_const = range_in_buf (obj->cache_buf, data_const_offset, data_const_size)? malloc (data_const_size): NULL;
 	if (!data_const) {
 		goto beach;
 	}
-	if (r_buf_read_at (obj->cache_buf, data_const_offset, data_const, data_const_size) < data_const_size) {
+	if (r_buf_read_at (obj->cache_buf, data_const_offset, data_const, data_const_size) != data_const_size) {
 		goto beach;
 	}
 
@@ -1588,7 +1617,7 @@ static RList *resolve_syscalls(RKernelCacheObj *obj, ut64 enosys_addr) {
 	sym->name = r_bin_name_new ("sysent");
 	sym->vaddr = sysent_vaddr;
 	sym->paddr = cursor - data_const + data_const_offset;
-	sym->size = 0;
+	sym->attr.size = 0;
 	sym->forwarder = "NONE";
 	sym->bind = "GLOBAL";
 	sym->type = "OBJECT";
@@ -1608,7 +1637,7 @@ static RList *resolve_syscalls(RKernelCacheObj *obj, ut64 enosys_addr) {
 			sym->name = r_bin_name_new_from (r_str_newf ("syscall.%d.%s", i, item->name));
 			sym->vaddr = addr;
 			sym->paddr = addr;
-			sym->size = 0;
+			sym->attr.size = 0;
 			sym->forwarder = "NONE";
 			sym->bind = "GLOBAL";
 			sym->type = "FUNC";
@@ -1689,11 +1718,11 @@ static RList *resolve_mig_subsystem(RKernelCacheObj *obj) {
 		goto beach;
 	}
 
-	data_const = malloc (data_const_size);
+	data_const = range_in_buf (obj->cache_buf, data_const_offset, data_const_size)? malloc (data_const_size): NULL;
 	if (!data_const) {
 		goto beach;
 	}
-	if (r_buf_read_at (obj->cache_buf, data_const_offset, data_const, data_const_size) < data_const_size) {
+	if (r_buf_read_at (obj->cache_buf, data_const_offset, data_const, data_const_size) != data_const_size) {
 		goto beach;
 	}
 
@@ -1774,7 +1803,7 @@ static RList *resolve_mig_subsystem(RKernelCacheObj *obj) {
 
 				sym->vaddr = routine_p;
 				sym->paddr = sym->vaddr - text_exec_vaddr + text_exec_offset;
-				sym->size = 0;
+				sym->attr.size = 0;
 				sym->forwarder = "NONE";
 				sym->bind = "GLOBAL";
 				sym->type = "OBJECT";
@@ -1852,7 +1881,7 @@ static void symbols_from_stubs_vec(RVecRBinSymbol *symbols, RBinFile *bf, HtPP *
 		while (!found && level-- > 0) {
 			ut64 offset_in_got = addr_in_got - obj->pa2va_exec;
 			ut8 buf[sizeof (ut64)];
-			if (r_buf_read_at (cache_buf, offset_in_got, buf, sizeof (buf)) < sizeof (buf)) {
+			if (r_buf_read_at (cache_buf, offset_in_got, buf, sizeof (buf)) != sizeof (buf)) {
 				break;
 			}
 			ut64 addr = r_read_le64 (buf);
@@ -1870,7 +1899,7 @@ static void symbols_from_stubs_vec(RVecRBinSymbol *symbols, RBinFile *bf, HtPP *
 				sym->name = r_bin_name_new_from (r_str_newf ("stub.%s", name));
 				sym->vaddr = vaddr;
 				sym->paddr = stubs_cursor;
-				sym->size = 12;
+				sym->attr.size = 12;
 				sym->forwarder = "NONE";
 				sym->bind = "LOCAL";
 				sym->type = "FUNC";
@@ -1897,7 +1926,7 @@ static void symbols_from_stubs_vec(RVecRBinSymbol *symbols, RBinFile *bf, HtPP *
 			r_str_newf ("exp.%s.0x%" PFMT64x, kext_short_name (remote_kext), target_addr));
 		remote_sym->vaddr = target_addr;
 		remote_sym->paddr = target_addr - obj->pa2va_exec;
-		remote_sym->size = 0;
+		remote_sym->attr.size = 0;
 		remote_sym->forwarder = "NONE";
 		remote_sym->bind = "GLOBAL";
 		remote_sym->type = "FUNC";
@@ -1908,7 +1937,7 @@ static void symbols_from_stubs_vec(RVecRBinSymbol *symbols, RBinFile *bf, HtPP *
 		local_sym->name = r_bin_name_new_from (r_str_newf ("stub.%s.0x%" PFMT64x, kext_short_name (remote_kext), target_addr));
 		local_sym->vaddr = vaddr;
 		local_sym->paddr = stubs_cursor;
-		local_sym->size = 12;
+		local_sym->attr.size = 12;
 		local_sym->forwarder = "NONE";
 		local_sym->bind = "GLOBAL";
 		local_sym->type = "FUNC";
@@ -1967,7 +1996,7 @@ static RList *resolve_iokit_classes(RVecRBinSymbol *symbols, ut64 start_offset, 
 		sym->name = r_bin_name_new_from (r_str_newf ("%s::gMetaClass", c->name));
 		sym->vaddr = c->meta_va;
 		sym->paddr = c->meta_va - kext->pa2va_exec;
-		sym->size = 8;
+		sym->attr.size = 8;
 		sym->forwarder = "NONE";
 		sym->bind = "GLOBAL";
 		sym->type = "OBJECT";
@@ -1983,7 +2012,7 @@ static RList *resolve_iokit_classes(RVecRBinSymbol *symbols, ut64 start_offset, 
 			{
 				/* avoid overflow-before-widen: promote before multiply */
 				ut64 slots = (ut64) (c->vt.instance.slots_total? c->vt.instance.slots_total: 1U);
-				vsym->size = slots * 8ULL;
+				vsym->attr.size = slots * 8ULL;
 			}
 			vsym->forwarder = "NONE";
 			vsym->bind = "GLOBAL";
@@ -2001,7 +2030,7 @@ static RList *resolve_iokit_classes(RVecRBinSymbol *symbols, ut64 start_offset, 
 			{
 				/* avoid overflow-before-widen: promote before multiply */
 				ut64 slots = (ut64) (c->vt.metaclass.slots_total? c->vt.metaclass.slots_total: 1U);
-				msym->size = slots * 8ULL;
+				msym->attr.size = slots * 8ULL;
 			}
 			msym->forwarder = "NONE";
 			msym->bind = "GLOBAL";
@@ -2148,7 +2177,7 @@ static void find_class_vtables(RList *classes, RBinFile *bf, RKext *kext) {
 	const int meta_back = 256;
 
 	ut64 pc;
-	for (pc = tb.va; pc + 16 <= tb.va + tb.size; pc += 4) {
+	for (pc = tb.va; text_ptr_n (&tb, pc, 16); pc += 4) {
 		const ut32 insn = r_read_le32 (text_ptr (&tb, pc));
 
 		int reg_n;
@@ -2298,9 +2327,11 @@ static void compute_class_vtable_sizes(RList *classes, RBinFile *bf, RKext *kext
 }
 
 static void compute_vtable_sizes_for_class(RBinFile *bf, RKext *kext, RIOKitClass *c, const ut64 *vt_sorted, size_t n_sorted) {
-	if (!c->vt.instance.va || c->vt.instance.slots_total) {
+	if (!c->vt.instance.va || c->vt.instance.sized) {
 		return;
 	}
+	// set before visiting the parent: the parent chain comes from the file and may loop
+	c->vt.instance.sized = true;
 
 	ut32 total = scan_vtable_total_slots (bf, kext, c->vt.instance.va, vt_sorted, n_sorted);
 	c->vt.instance.slots_total = total;
@@ -2318,9 +2349,11 @@ static void compute_vtable_sizes_for_class(RBinFile *bf, RKext *kext, RIOKitClas
 }
 
 static void compute_metaclass_vtable_sizes_for_class(RBinFile *bf, RKext *kext, RIOKitClass *c, const ut64 *vt_sorted, size_t n_sorted) {
-	if (!c->vt.metaclass.va || c->vt.metaclass.slots_total) {
+	if (!c->vt.metaclass.va || c->vt.metaclass.sized) {
 		return;
 	}
+	// set before visiting the parent: the parent chain comes from the file and may loop
+	c->vt.metaclass.sized = true;
 
 	ut32 total = scan_vtable_total_slots (bf, kext, c->vt.metaclass.va, vt_sorted, n_sorted);
 	c->vt.metaclass.slots_total = total;
@@ -2356,7 +2389,10 @@ static ut32 scan_vtable_total_slots(RBinFile *bf, RKext *kext, ut64 start, const
 	}
 
 	ut8 *buf = malloc (span);
-	if (r_buf_read_at (obj->cache_buf, start_off, buf, span) < span) {
+	if (!buf) {
+		return 0;
+	}
+	if (r_buf_read_at (obj->cache_buf, start_off, buf, span) != span) {
 		free (buf);
 		return 0;
 	}
@@ -2442,8 +2478,11 @@ static bool load_kext_text_blob(RBinFile *bf, RKext *kext, RKextTextBlob *blob) 
 		return false;
 	}
 
-	ut8 *buf = malloc (kext->text_range.size);
-	if (r_buf_read_at (obj->cache_buf, kext->text_range.offset, buf, kext->text_range.size) < kext->text_range.size) {
+	ut8 *buf = range_in_buf (obj->cache_buf, kext->text_range.offset, kext->text_range.size)? malloc (kext->text_range.size): NULL;
+	if (!buf) {
+		return false;
+	}
+	if (r_buf_read_at (obj->cache_buf, kext->text_range.offset, buf, kext->text_range.size) != kext->text_range.size) {
 		free (buf);
 		return false;
 	}
@@ -2453,18 +2492,20 @@ static bool load_kext_text_blob(RBinFile *bf, RKext *kext, RKextTextBlob *blob) 
 	return true;
 }
 
-static const ut8 *text_ptr(const RKextTextBlob *tb, ut64 va) {
-	if (va < tb->va || va + 4 > tb->va + tb->size) {
-		return NULL;
-	}
-	return tb->buf + (va - tb->va);
+static R_UNOWNED const ut8 *text_ptr(const RKextTextBlob *tb, ut64 va) {
+	return text_ptr_n (tb, va, 4);
 }
 
-static const ut8 *text_ptr_n(const RKextTextBlob *tb, ut64 va, size_t n) {
-	if (va < tb->va || va + n > tb->va + tb->size) {
+static R_UNOWNED const ut8 *text_ptr_n(const RKextTextBlob *tb, ut64 va, size_t n) {
+	if (va < tb->va) {
 		return NULL;
 	}
-	return tb->buf + (va - tb->va);
+	// compare offsets, va + n and tb->va + tb->size can overflow
+	const ut64 off = va - tb->va;
+	if (off > tb->size || n > tb->size - off) {
+		return NULL;
+	}
+	return tb->buf + off;
 }
 
 static bool try_read_exec_va(RBinFile *bf, RKext *kext, ut64 va, void *dst, size_t len) {
@@ -2704,6 +2745,7 @@ static void r_kernel_cache_free(RKernelCacheObj *obj) {
 		obj->rebase_info = NULL;
 	}
 
+	unswizzle_io_read (obj);
 	r_list_free (obj->pending_bin_files);
 
 	R_FREE (obj);
@@ -2788,32 +2830,60 @@ static void r_rebase_info_free(RRebaseInfo *info) {
 	}
 }
 
-static void r_rebase_info_populate(RRebaseInfo *info, RKernelCacheObj *obj) {
-	const RVecSection *sections = NULL;
-	int i = 0;
+typedef struct {
+	ut8 *visited; // one bit per 4 bytes of the file
+	ut64 nbits;
+	ut64 last; // last link walked by the current chain
+} RRebaseWalk;
 
+static bool on_populate_link(ut64 offset, ut64 decorated_addr, RRebaseWalk *walk) {
+	const ut64 bit = offset >> 2;
+	if (walk->visited && bit < walk->nbits) {
+		const ut8 mask = 1 << (bit & 7);
+		if (walk->visited[bit >> 3] & mask) {
+			// the rest of this chain was already walked by another start
+			return false;
+		}
+		walk->visited[bit >> 3] |= mask;
+	}
+	walk->last = offset;
+	return true;
+}
+
+static int rebase_range_cmp(const void *a, const void *b) {
+	const ut64 oa = ((const RFileRange *)a)->offset;
+	const ut64 ob = ((const RFileRange *)b)->offset;
+	return (oa > ob) - (oa < ob);
+}
+
+static void r_rebase_info_populate(RRebaseInfo *info, RKernelCacheObj *obj) {
 	if (obj->rebase_info_populated) {
 		return;
 	}
 	obj->rebase_info_populated = true;
-
-	for (; i < info->n_ranges; i++) {
-		if (info->ranges[i].size != UT64_MAX) {
-			return;
-		} else if (sections == NULL) {
-			sections = MACH0_(load_sections) (obj->mach0);
-			if (!sections) {
-				return;
-			}
-		}
-		info->ranges[i].offset = r_rebase_offset_to_paddr (obj, sections, info->ranges[i].offset);
-		ut64 end = iterate_rebase_list (obj->cache_buf, info->multiplier, info->ranges[i].offset, NULL, NULL);
-		if (end != UT64_MAX) {
-			info->ranges[i].size = end - info->ranges[i].offset + 8;
-		} else {
-			info->ranges[i].size = 0;
-		}
+	const RVecSection *sections = MACH0_(load_sections) (obj->mach0);
+	if (!sections) {
+		return;
 	}
+	ut64 i;
+	for (i = 0; i < info->n_ranges; i++) {
+		info->ranges[i].offset = r_rebase_offset_to_paddr (obj, sections, info->ranges[i].offset);
+	}
+	// walk chains in file order so repeated starts are found as visited links
+	qsort (info->ranges, info->n_ranges, sizeof (RFileRange), rebase_range_cmp);
+	RRebaseWalk walk = { .nbits = r_buf_size (obj->cache_buf) / 4 + 1 };
+	walk.visited = calloc (1, walk.nbits / 8 + 1);
+	// read the links raw instead of through kernelcache_io_read
+	const bool was_rebasing = obj->rebasing_buffer;
+	obj->rebasing_buffer = true;
+	for (i = 0; i < info->n_ranges; i++) {
+		walk.last = UT64_MAX;
+		const ut64 start = info->ranges[i].offset;
+		ut64 end = iterate_rebase_list (obj->cache_buf, info->multiplier, start, (ROnRebaseFunc)on_populate_link, &walk);
+		info->ranges[i].size = (end == UT64_MAX || walk.last == UT64_MAX)? 0: walk.last - start + 8;
+	}
+	obj->rebasing_buffer = was_rebasing;
+	free (walk.visited);
 }
 
 static ut64 r_rebase_offset_to_paddr(RKernelCacheObj *obj, const RVecSection *sections, ut64 offset) {
@@ -2855,28 +2925,92 @@ static ut64 iterate_rebase_list(RBuffer *cache_buf, ut64 multiplier, ut64 start_
 	return cursor;
 }
 
-static void swizzle_io_read(RKernelCacheObj *obj, RIO *io) {
-	R_RETURN_IF_FAIL (io && io->desc && io->desc->plugin);
-	RIOPlugin *plugin = io->desc->plugin;
-	obj->original_io_read = plugin->read;
-	plugin->read = &kernelcache_io_read;
+static RSwizzledIOPlugin swizzled_io_plugins[8];
+
+static RSwizzledIOPlugin *get_swizzled_io_plugin(RIOPlugin *plugin) {
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (swizzled_io_plugins); i++) {
+		if (swizzled_io_plugins[i].plugin == plugin) {
+			return &swizzled_io_plugins[i];
+		}
+	}
+	return NULL;
+}
+
+static void swizzle_io_read(RKernelCacheObj *obj, RBinFile *bf) {
+	RIOBind *iob = &bf->rbin->iob;
+	if (!iob->io || !iob->desc_get) {
+		return;
+	}
+	// the plugin serving this kernelcache, not the one of the current io->desc
+	RIODesc *desc = iob->desc_get (iob->io, bf->fd);
+	if (!desc || !desc->plugin || !desc->plugin->read) {
+		return;
+	}
+	RIOPlugin *plugin = desc->plugin;
+	RSwizzledIOPlugin *swizzled = get_swizzled_io_plugin (plugin);
+	if (!swizzled) {
+		if (plugin->read == &kernelcache_io_read) {
+			return;
+		}
+		swizzled = get_swizzled_io_plugin (NULL); // free slot
+		if (!swizzled) {
+			R_LOG_WARN ("Too many swizzled io plugins, pointers will not be rebased");
+			return;
+		}
+		swizzled->plugin = plugin;
+		swizzled->original_io_read = plugin->read;
+		plugin->read = &kernelcache_io_read;
+	}
+	swizzled->users++;
+	obj->swizzled_io_plugin = plugin;
+}
+
+static void unswizzle_io_read(RKernelCacheObj *obj) {
+	if (!obj->swizzled_io_plugin) {
+		return;
+	}
+	RSwizzledIOPlugin *swizzled = get_swizzled_io_plugin (obj->swizzled_io_plugin);
+	obj->swizzled_io_plugin = NULL;
+	if (swizzled && --swizzled->users < 1) {
+		if (swizzled->plugin->read == &kernelcache_io_read) {
+			swizzled->plugin->read = swizzled->original_io_read;
+		}
+		memset (swizzled, 0, sizeof (RSwizzledIOPlugin));
+	}
+}
+
+static bool is_kernelcache_bf(RBinFile *bf, int fd) {
+	if (bf->fd != fd || !bf->bo || !bf->bo->bin_obj || !bf->bo->plugin) {
+		return false;
+	}
+	return !strcmp (bf->bo->plugin->meta.name, "kernelcache");
 }
 
 static int kernelcache_io_read(RIO *io, RIODesc *fd, ut8 *buf, int count) {
 	R_RETURN_VAL_IF_FAIL (io, -1);
 	RCore *core = (RCore *)io->coreb.core;
 
-	if (!fd || !core || !core->bin || !core->bin->binfiles) {
+	if (!fd || !fd->plugin) {
 		return -1;
 	}
+	RSwizzledIOPlugin *swizzled = get_swizzled_io_plugin (fd->plugin);
+	if (!swizzled || !swizzled->original_io_read) {
+		return -1;
+	}
+	RIOReadFunc original_io_read = swizzled->original_io_read;
+	if (!core || !core->bin || !core->bin->binfiles) {
+		return original_io_read (io, fd, buf, count);
+	}
 
+	// the hooked plugin serves every file, only rebase the kernelcache ones
 	RKernelCacheObj *cache = NULL;
 	RListIter *iter;
 	RBinFile *bf;
 	RBinFile *bf2;
 	RListIter *iter2;
 	r_list_foreach (core->bin->binfiles, iter, bf) {
-		if (bf->fd == fd->fd && bf->bo && bf->bo->bin_obj) {
+		if (is_kernelcache_bf (bf, fd->fd)) {
 			cache = bf->bo->bin_obj;
 			if (cache->pending_bin_files) {
 				RListIter *to_remove = r_list_contains (cache->pending_bin_files, bf);
@@ -2890,7 +3024,7 @@ static int kernelcache_io_read(RIO *io, RIODesc *fd, ut8 *buf, int count) {
 
 	if (!cache) {
 		r_list_foreach (core->bin->binfiles, iter, bf) {
-			if (bf->fd == fd->fd && bf->bo && bf->bo->bin_obj) {
+			if (is_kernelcache_bf (bf, fd->fd)) {
 				RKernelCacheObj *obj = bf->bo->bin_obj;
 				if (obj->pending_bin_files) {
 					r_list_foreach (obj->pending_bin_files, iter2, bf2) {
@@ -2906,30 +3040,13 @@ static int kernelcache_io_read(RIO *io, RIODesc *fd, ut8 *buf, int count) {
 			}
 		}
 	}
-	if (!cache || !cache->original_io_read || cache->rebasing_buffer) {
-		if (cache) {
-			if ((!cache->rebasing_buffer && fd->plugin->read == &kernelcache_io_read) ||
-				(cache->rebasing_buffer && !cache->original_io_read)) {
-				return -1;
-			}
-			if (cache->rebasing_buffer) {
-				return cache->original_io_read (io, fd, buf, count);
-			}
-		}
-		if (fd->plugin->read == kernelcache_io_read) {
-			if (core->bin->options.verbose) {
-				R_LOG_ERROR ("Avoid recursive reads");
-			}
-			return -1;
-		}
-		return fd->plugin->read (io, fd, buf, count);
+	if (!cache || !cache->swizzled_io_plugin || cache->rebasing_buffer) {
+		// nothing to rebase, read as the io plugin did before being swizzled
+		return original_io_read (io, fd, buf, count);
 	}
 
 	if (cache->rebase_info) {
 		r_rebase_info_populate (cache->rebase_info, cache);
-	}
-	if (!cache->original_io_read) {
-		return -1;
 	}
 
 	// move into
@@ -2945,7 +3062,7 @@ static int kernelcache_io_read(RIO *io, RIODesc *fd, ut8 *buf, int count) {
 		}
 	}
 	ut64 io_off = io->off;
-	int result = cache->original_io_read (io, fd, cache->internal_buffer, count);
+	int result = original_io_read (io, fd, cache->internal_buffer, count);
 	if (result == count) {
 		if (cache->mach0->chained_starts) {
 			rebase_buffer_fixup (cache, io_off, fd, cache->internal_buffer, count);
@@ -2959,6 +3076,9 @@ static int kernelcache_io_read(RIO *io, RIODesc *fd, ut8 *buf, int count) {
 }
 
 static bool on_rebase_pointer(ut64 offset, ut64 decorated_addr, RRebaseCtx *ctx) {
+	if (offset >= ctx->end) {
+		return false;
+	}
 	if (offset < ctx->off) {
 		return true;
 	}
@@ -2994,10 +3114,14 @@ static void rebase_buffer(RKernelCacheObj *obj, ut64 off, RIODesc *fd, ut8 *buf,
 	ctx.count = count;
 	ctx.obj = obj;
 
+	// ranges are sorted by start offset
 	for (; i < obj->rebase_info->n_ranges; i++) {
 		ut64 start = obj->rebase_info->ranges[i].offset;
-		ut64 end = start + obj->rebase_info->ranges[i].size;
-		if (end >= off && start <= eob) {
+		if (start > eob) {
+			break;
+		}
+		ctx.end = start + obj->rebase_info->ranges[i].size;
+		if (ctx.end > start && ctx.end >= off) {
 			iterate_rebase_list (obj->cache_buf, obj->rebase_info->multiplier, start, (ROnRebaseFunc)on_rebase_pointer, &ctx);
 		}
 	}
@@ -3039,7 +3163,9 @@ static void rebase_buffer_fixup(RKernelCacheObj *kobj, ut64 off, RIODesc *fd, ut
 					continue;
 				}
 				ut64 cursor = start + page_idx * page_size + page_start;
-				while (cursor < eob && cursor < end) {
+				// chained fixups never leave their page, threaded bind starts span the segment
+				const ut64 chain_end = obj->chained_starts[i]->threaded? end: R_MIN (end, start + (page_idx + 1) * page_size);
+				while (cursor < eob && cursor < chain_end) {
 					ut64 raw_ptr = 0;
 					ut64 in_buf = 0;
 					const bool is_in_buf = cursor >= off && (in_buf = cursor - off) + 8 <= count64;

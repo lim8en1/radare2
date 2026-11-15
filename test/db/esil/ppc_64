@@ -2244,3 +2244,677 @@ EXPECT=<<EOF
 0xffffffff87654321
 EOF
 RUN
+
+NAME=bcl 20,31,+4 sets lr to the next instruction and leaves ctr alone
+FILE=malloc://32
+ARGS=-a ppc -b 64 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 429f0005 429f0004
+aei
+ar lr=0xa5a5a5a5a5a5a5a5
+ar ctr=7
+ar pc=0
+aes
+ar lr
+ar ctr
+ar pc
+aes
+ar ctr
+ar pc
+EOF
+EXPECT=<<EOF
+0x00000004
+0x00000007
+0x00000004
+0x00000007
+0x00000008
+EOF
+RUN
+
+NAME=mullw multiplies the sign-extended low words ppc-64
+FILE=malloc://0x100
+ARGS=-a ppc -b 64 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 7c6429d6
+aei
+aeim
+ar r4=0xa5a5000400000002
+ar r5=0xa5a5000500000003
+aepc 0
+aes
+ar r3
+ar r4=0xa5a50004ffffffff
+ar r5=0xa5a5000500000002
+aepc 0
+aes
+ar r3
+EOF
+EXPECT=<<EOF
+0x00000006
+0xfffffffffffffffe
+EOF
+RUN
+
+NAME=sraw and srad take the low count bits ppc-64
+FILE=malloc://0x100
+ARGS=-a ppc -b 64 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 7c832e307c832e34
+aei
+aeim
+ar r4=0xa5a5000480000005
+ar r5=0xa5a5000500000040
+aepc 0
+aes
+ar r3
+ar ca
+ar r4=0xa5a5000480000001
+ar r5=0xa5a5000500000004
+aepc 0
+aes
+ar r3
+ar ca
+ar r4=0x8000000000000005
+ar r5=64
+aepc 4
+aes
+ar r3
+ar ca
+EOF
+EXPECT=<<EOF
+0xffffffff80000005
+0x00000000
+0xfffffffff8000000
+0x00000001
+0xffffffffffffffff
+0x00000001
+EOF
+RUN
+
+NAME=rotate-insert and high multiply emulation ppc-64
+FILE=malloc://0x100
+ARGS=-a ppc -b 64 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 5083221e508327067883440c788322087c6428967c6428167c6428927c642812
+aei
+aeim
+ar r3=0xa5a5000389abcdef
+ar r4=0xa5a50004123456f8
+aepc 0
+aes
+ar r3
+ar r3=0xa5a5000389abcdef
+ar r4=0xa5a5000412345678
+aepc 4
+aes
+ar r3
+ar r3=0x89abcdef01234567
+ar r4=0x123456789abcdef0
+aepc 8
+aes
+ar r3
+ar r4=0x123456789abcdef0
+aepc 0xc
+aes
+ar r3
+ar r4=0xa5a50004ffffffff
+ar r5=0xa5a5000500000002
+aepc 0x10
+aes
+ar r3
+aepc 0x14
+aes
+ar r3
+ar r4=0xffffffffffffffff
+ar r5=0xa5a5000500000002
+aepc 0x18
+aes
+ar r3
+aepc 0x1c
+aes
+ar r3
+ar r4=0x8000000000000000
+ar r5=0x8000000000000000
+aepc 0x18
+aes
+ar r3
+EOF
+EXPECT=<<EOF
+0xa5a500038945cdef
+0x2345678129abcde1
+0x89ab789abcdef067
+0x456789abcdef00
+0xffffffff
+0x00000001
+0x00000000
+0xa5a5000500000001
+0x4000000000000000
+EOF
+RUN
+
+NAME=mfxer reads carry overflow and summary flag updates ppc-64
+FILE=malloc://0x100
+ARGS=-a ppc -b 64 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 7c6102a6
+aei
+aeim
+ar xer=0xe00000ff
+ar ca=1
+ar ov=0
+ar so=0
+aepc 0
+aes
+ar r3
+ar xer=0xe00000ff
+ar ca=0
+ar ov=1
+ar so=0
+aepc 0
+aes
+ar r3
+ar xer=0xe00000ff
+ar ca=0
+ar ov=0
+ar so=1
+aepc 0
+aes
+ar r3
+EOF
+EXPECT=<<EOF
+0x200000ff
+0x400000ff
+0x800000ff
+EOF
+RUN
+
+NAME=mtxer writes XER and its carry overflow and summary bits ppc-64
+FILE=malloc://0x100
+ARGS=-a ppc -b 64 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 7c6103a6
+aei
+aeim
+ar ca=0
+ar ov=0
+ar so=0
+ar r3=0x20000005
+aepc 0
+aes
+ar ca
+ar ov
+ar so
+ar r3=0x40000005
+aepc 0
+aes
+ar ca
+ar ov
+ar so
+ar r3=0xffffffff80000005
+aepc 0
+aes
+ar ca
+ar ov
+ar so
+ar xer
+EOF
+EXPECT=<<EOF
+0x00000001
+0x00000000
+0x00000000
+0x00000000
+0x00000001
+0x00000000
+0x00000000
+0x00000000
+0x00000001
+0x80000005
+EOF
+RUN
+
+NAME=cntlzw, cntlzd and the popcnt family
+FILE=malloc://32
+ARGS=-a ppc -b 64 -e cfg.bigendian=true
+CMDS=<<EOF
+aei
+wx 7c830034
+aer r4=0x00001000
+aer pc=0
+s 0
+aes
+aer r3
+wx 7c830035
+aer r4=0
+aer cr0=0
+aer pc=0
+s 0
+aes
+aer r3
+aer cr0
+wx 7c830074
+aer r4=0x00001000
+aer pc=0
+s 0
+aes
+aer r3
+wx 7c8300f4
+aer r4=0xf0f0ff01
+aer pc=0
+s 0
+aes
+aer r3
+wx 7c8302f4
+aer r4=0xf0f0ff01
+aer pc=0
+s 0
+aes
+aer r3
+wx 7c8303f4
+aer r4=0xf0f0ff01
+aer pc=0
+s 0
+aes
+aer r3
+EOF
+EXPECT=<<EOF
+0x00000013
+0x00000020
+0x00000001
+0x00000033
+0x04040801
+0x00000011
+0x00000011
+EOF
+RUN
+
+NAME=ppc64 big endian XER flags share register state
+FILE=malloc://16
+ARGS=-a ppc -b 64 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 7c6102a67c6103a6
+aei
+ar xer=0xe0000042
+aes
+ar r3
+ar ca
+ar ov
+ar so
+ar r3=0x20000055
+aes
+ar xer
+ar ca
+ar ov
+ar so
+ar r3=0x4000002a
+ar pc=4
+aes
+ar xer
+ar ca
+ar ov
+ar so
+ar r3=0x8000000f
+ar pc=4
+aes
+ar xer
+ar ca
+ar ov
+ar so
+ara+
+ar xer=0x42
+ar ca
+ar ov
+ar so
+ara-
+ar xer
+ar so
+ar ca=1
+ar ov=1
+ar so=0
+ar xer
+ar pc=0
+aes
+ar r3
+EOF
+EXPECT=<<EOF
+0xe0000042
+0x00000001
+0x00000001
+0x00000001
+0x20000055
+0x00000001
+0x00000000
+0x00000000
+0x4000002a
+0x00000000
+0x00000001
+0x00000000
+0x8000000f
+0x00000000
+0x00000000
+0x00000001
+0x00000000
+0x00000000
+0x00000000
+0x8000000f
+0x00000001
+0x6000000f
+0x6000000f
+EOF
+RUN
+
+NAME=ppc64 little endian XER flags share register state
+FILE=malloc://16
+ARGS=-a ppc -b 64 -e cfg.bigendian=false
+CMDS=<<EOF
+wx a602617ca603617c
+aei
+ar xer=0xe0000042
+aes
+ar r3
+ar ca
+ar ov
+ar so
+ar r3=0x20000055
+aes
+ar xer
+ar ca
+ar ov
+ar so
+ar r3=0x4000002a
+ar pc=4
+aes
+ar xer
+ar ca
+ar ov
+ar so
+ar r3=0x8000000f
+ar pc=4
+aes
+ar xer
+ar ca
+ar ov
+ar so
+ara+
+ar xer=0x42
+ar ca
+ar ov
+ar so
+ara-
+ar xer
+ar so
+ar ca=1
+ar ov=1
+ar so=0
+ar xer
+ar pc=0
+aes
+ar r3
+EOF
+EXPECT=<<EOF
+0xe0000042
+0x00000001
+0x00000001
+0x00000001
+0x20000055
+0x00000001
+0x00000000
+0x00000000
+0x4000002a
+0x00000000
+0x00000001
+0x00000000
+0x8000000f
+0x00000000
+0x00000000
+0x00000001
+0x00000000
+0x00000000
+0x00000000
+0x8000000f
+0x00000001
+0x6000000f
+0x6000000f
+EOF
+RUN
+
+NAME=ppc64 XER aliases follow cfg.bigendian changes
+FILE=malloc://16
+ARGS=-a ppc -b 64 -e cfg.bigendian=false
+CMDS=<<EOF
+aei
+ar r4=0x1122334455667788
+ara+
+ar r4=0x1020304050607080
+e cfg.bigendian=true
+ar r4
+e cfg.bigendian=true
+ar r4
+wx 7c6102a6
+ar pc=0
+ar xer=0
+ar ca=1
+aes
+ar r3
+ar xer=0xe0000042
+ar ca
+ar ov
+ar so
+ar ca=0
+ar ov=0
+ar so=0
+ar xer
+e cfg.bigendian=false
+ar r4
+e cfg.bigendian=false
+ar r4
+wx a602617c
+ar pc=0
+ar xer=0
+ar ca=1
+aes
+ar r3
+ar xer=0xe0000042
+ar ca
+ar ov
+ar so
+ar ca=0
+ar ov=0
+ar so=0
+ar xer
+ara-
+ar r4
+ara-
+ar r4=0x1122334455667788
+e cfg.bigendian=true
+ar r4
+e cfg.bigendian=false
+ar r4
+EOF
+EXPECT=<<EOF
+0x8070605040302010
+0x8070605040302010
+0x20000000
+0x00000001
+0x00000001
+0x00000001
+0x00000042
+0x1020304050607080
+0x1020304050607080
+0x20000000
+0x00000001
+0x00000001
+0x00000001
+0x00000042
+0x1122334455667788
+0x8877665544332211
+0x1122334455667788
+EOF
+RUN
+
+NAME=ppc64 XER aliases follow arch.endian changes
+FILE=malloc://16
+ARGS=-a ppc -b 64 -e cfg.bigendian=false
+CMDS=<<EOF
+aei
+ar r4=0x1122334455667788
+ara+
+ar r4=0x1020304050607080
+e arch.endian=big
+ar r4
+e arch.endian=big
+ar r4
+wx 7c6102a6
+ar pc=0
+ar xer=0
+ar ca=1
+aes
+ar r3
+ar xer=0xe0000042
+ar ca
+ar ov
+ar so
+ar ca=0
+ar ov=0
+ar so=0
+ar xer
+e arch.endian=little
+ar r4
+e arch.endian=little
+ar r4
+wx a602617c
+ar pc=0
+ar xer=0
+ar ca=1
+aes
+ar r3
+ar xer=0xe0000042
+ar ca
+ar ov
+ar so
+ar ca=0
+ar ov=0
+ar so=0
+ar xer
+ara-
+ar r4
+ara-
+ar r4=0x1122334455667788
+e arch.endian=big
+ar r4
+e arch.endian=little
+ar r4
+EOF
+EXPECT=<<EOF
+0x8070605040302010
+0x8070605040302010
+0x20000000
+0x00000001
+0x00000001
+0x00000001
+0x00000042
+0x1020304050607080
+0x1020304050607080
+0x20000000
+0x00000001
+0x00000001
+0x00000001
+0x00000042
+0x1122334455667788
+0x8877665544332211
+0x1122334455667788
+EOF
+RUN
+
+NAME=AltiVec logarithm applies to all four lanes ppc-64
+FILE=malloc://16
+ARGS=-a ppc -b 64 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 102011ca
+aei
+ar v2w0=0x3f800000
+ar v2w1=0x40000000
+ar v2w2=0x3f000000
+ar v2w3=0x41000000
+aes
+ar v1w0
+ar v1w1
+ar v1w2
+ar v1w3
+ar v2w3
+EOF
+EXPECT=<<EOF
+0x00000000
+0x3f800000
+0xbf800000
+0x40400000
+0x41000000
+EOF
+RUN
+
+NAME=AltiVec logarithm and exponent special values ppc-64
+FILE=malloc://16
+ARGS=-a ppc -b 64 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 102011ca1020118a
+aei
+ar v2w0=0
+ar v2w1=0x7f800000
+ar v2w2=0xbf800000
+ar v2w3=0x7fc00000
+aes
+ar v1w0
+ar v1w1
+ae 32,v1w2,F2D,NAN
+ae 32,v1w3,F2D,NAN
+ar pc=4
+ar v2w0=0xff800000
+ar v2w1=0x7f800000
+ar v2w2=0x43000000
+ar v2w3=0x7fc00000
+aes
+ar v1w0
+ar v1w1
+ar v1w2
+ae 32,v1w3,F2D,NAN
+EOF
+EXPECT=<<EOF
+0xff800000
+0x7f800000
+0x1
+0x1
+0x00000000
+0x7f800000
+0x7f800000
+0x1
+EOF
+RUN
+
+NAME=unsigned floating-point conversions respect destination width ppc-64
+FILE=malloc://32
+ARGS=-a ppc -b 64 -e cfg.bigendian=true
+CMDS=<<EOF
+wx fc20175efc20175cfc20175efc20111cfc20111e
+aei
+ar f2=0x43e0000000000000
+aes
+ar f1
+aes
+ar f1
+ar f2=0x400c000000000000
+aes
+ar f1
+ar f2=0x41f0000000000000
+aes
+ar f1
+ar f2=0xbff0000000000000
+aes
+ar f1
+EOF
+EXPECT=<<EOF
+0x8000000000000000
+0x8000000000000000
+0x00000003
+0xffffffff
+0x00000000
+EOF
+RUN

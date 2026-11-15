@@ -44,10 +44,12 @@ typedef struct R_STREAM_FILE_{
 struct stpi_stream_t;
 // XXX awful names
 typedef void (*free_func)(struct stpi_stream_t *, void *);
-typedef void (*get_value_name)(struct stpi_stream_t *, void *type, char **res_name);
+typedef void (*get_value_name)(struct stpi_stream_t *, void *type, R_OUT R_UNOWNED char **res_name);
+// unlike get_value_name the printed type name is allocated
+typedef void (*get_print_type_)(struct stpi_stream_t *, void *type, R_OUT R_OWNED char **res_name);
 typedef void (*get_value)(struct stpi_stream_t *, void *type, int *res);
 typedef void (*get_value_name_len)(struct stpi_stream_t *, void *type, int *res);
-typedef void (*get_member_list)(struct stpi_stream_t *, void *type, RList **l);
+typedef void (*get_member_list)(struct stpi_stream_t *, void *type, R_OUT R_UNOWNED RList **l);
 typedef int (*get_arg_type_)(struct stpi_stream_t *, void *type, void **ret_type);
 typedef int (*get_val_type)(struct stpi_stream_t *, void *type, void **ret_type);
 
@@ -65,7 +67,6 @@ typedef get_arg_type_ get_index_;
 typedef get_arg_type_ get_mlist_;
 typedef get_arg_type_ get_modified_type_;
 typedef get_value get_index_val;
-typedef get_value_name get_print_type_;
 
 // start of refactoring the simple type to mode and kind
 typedef enum {
@@ -698,68 +699,23 @@ typedef struct {
 
 R_PACKED(
 typedef struct {
-	char *name;
+	R_OWNED char *name;
 	ut32 size;
 }) SCString;
 
-R_PACKED(
-typedef struct {
-	SCString name;
-}) SNoVal;
-
-R_PACKED(
-typedef struct {
-	char value;
-	SCString name;
-}) SVal_LF_CHAR;
-
-R_PACKED(
-typedef struct {
-	st16 value;
-	SCString name;
-}) SVal_LF_SHORT;
-
-R_PACKED(
-typedef struct {
-	ut16 value;
-	SCString name;
-}) SVal_LF_USHORT;
-
-typedef struct {
-	st32 value;
-	SCString name;
-} SVal_LF_LONG;
-
-typedef struct {
-	ut32 value;
-	SCString name;
-} SVal_LF_ULONG;
-
+// numeric leaf (inline below LF_CHAR or LF_CHAR..LF_UQUADWORD) and the name that follows it
 typedef struct {
 	st64 value;
 	SCString name;
-} SVal_LF_QUADWORD;
+} SVal;
 
-typedef struct {
-	ut64 value;
-	SCString name;
-} SVal_LF_UQUADWORD;
-
-R_PACKED(
-typedef struct {
-	ut16 value_or_type;
-	void *name_or_val;
-}) SVal;
-
-R_PACKED(
 typedef struct {
 	ut32 element_type;
 	ut32 index_type;
 	SVal size;
 	ut8 pad;
-}) SLF_ARRAY;
+} SLF_ARRAY;
 
-R_PACKED(
 typedef struct {
 	ut16 count;
 	UCV_PROPERTY prop; // // property attribute field
@@ -768,16 +724,15 @@ typedef struct {
 	ut32 vshape; // type index of vshape table for this class
 	SVal size;
 	ut8 pad;
-}) SLF_STRUCTURE, SLF_CLASS;
+} SLF_STRUCTURE, SLF_CLASS;
 
-R_PACKED(
 typedef struct {
 	ut16 count;
 	UCV_PROPERTY prop;
 	ut32 field_list;
 	SVal size;
 	ut32 pad;
-}) SLF_UNION;
+} SLF_UNION;
 
 R_PACKED(
 typedef struct {
@@ -804,14 +759,13 @@ typedef struct {
 	ut8 pad;
 }) SLF_ENUM;
 
-R_PACKED(
 typedef struct {
 	UCV_fldattr fldattr;
 	SVal enum_value;
 	ut8 pad;
 
 	free_func free_;
-}) SLF_ENUMERATE;
+} SLF_ENUMERATE;
 
 R_PACKED(
 typedef struct {
@@ -832,7 +786,6 @@ typedef struct {
 	free_func free_;
 }) SLF_METHOD;
 
-R_PACKED(
 typedef struct {
 	UCV_fldattr fldattr;
 	ut32 index;
@@ -841,7 +794,7 @@ typedef struct {
 
 	// TODO: remove free_
 	free_func free_;
-}) SLF_MEMBER;
+} SLF_MEMBER;
 
 R_PACKED(
 typedef struct {
@@ -1121,6 +1074,7 @@ typedef struct {
 typedef struct {
 	unsigned int base_idx;
 	RList *types_list;
+	int print_depth; // nested get_print_type calls
 } STpiContext;
 
 typedef struct stpi_stream_t {
@@ -1345,7 +1299,8 @@ typedef struct {
 }) SIMAGE_SECTION_HEADER;
 
 typedef struct {
-	RList *sections_hdrs;
+	SIMAGE_SECTION_HEADER *sections_hdrs;
+	int sections_count;
 } SPEStream;
 // end PE stream structures
 
@@ -1356,9 +1311,14 @@ typedef struct {
 } SOmapEntry;
 
 typedef struct {
-	RList *omap_entries;
-	ut32 *froms;
+	SOmapEntry *entries;
+	int count;
 } SOmapStream;
 // end of omap structures
+
+// symbols index sections by number, so they are looked up in an array
+static inline SIMAGE_SECTION_HEADER *pdb_pe_section(const SPEStream *pe_stream, int index) {
+	return (index >= 0 && index < pe_stream->sections_count)? &pe_stream->sections_hdrs[index]: NULL;
+}
 
 #endif // PDB_TYPES_H

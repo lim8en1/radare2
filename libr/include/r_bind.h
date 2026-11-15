@@ -14,14 +14,14 @@ typedef const char * const RCoreHelpMessage[];
 #endif
 
 typedef int (*RCoreCmd)(void *core, const char *cmd);
-typedef int (*RCoreCmdF)(void *user, const char *fmt, ...);
+typedef int (*RCoreCmdF)(void *user, const char *fmt, ...) R_PRINTF_CHECK(2, 3);
 typedef char *(*RCoreCallAt)(void *user, ut64 addr, const char *cmd);
 typedef int (*RCoreDebugBpHit)(void *core, void *bp);
 typedef void (*RCoreDebugSyscallHit)(void *core);
 typedef char* (*RCoreCmdStr)(void *core, const char *cmd);
 typedef char* (*RCoreBindHelp)(void *core, RCoreHelpMessage help);
 typedef char* (*RCoreCmdStrF)(void *core, const char *cmd, ...);
-typedef void (*RCorePuts)(const char *cmd);
+typedef void (*RCorePuts)(void *core, const char *str);
 typedef void (*RCoreSetArchBits)(void *core, const char *arch, int bits);
 typedef bool (*RCoreIsMapped)(void *core, ut64 addr, int perm);
 typedef bool (*RCoreDebugMapsSync)(void *core);
@@ -31,6 +31,7 @@ typedef void (*RCoreSeekArchBits)(void *core, ut64 addr);
 typedef bool (*RCoreConfigGetB)(void *core, const char *key);
 typedef ut64 (*RCoreConfigGetI)(void *core, const char *key);
 typedef const char *(*RCoreConfigGet)(void *core, const char *key);
+typedef bool (*RCoreConfigSet)(void *core, const char *key, const char *value);
 typedef ut64 (*RCoreNumGet)(void *core, const char *str);
 typedef void *(*RCorePJWithEncoding)(void *core);
 
@@ -52,6 +53,7 @@ typedef struct r_core_bind_t {
 	RCoreConfigGetB cfgGetB;
 	RCoreConfigGetI cfgGetI;
 	RCoreConfigGet cfgGet;
+	RCoreConfigSet cfgSet;
 	RCoreNumGet numGet;
 	RCoreIsMapped isMapped;
 	RCoreDebugMapsSync syncDebugMaps;

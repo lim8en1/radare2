@@ -129,6 +129,7 @@ void r_bin_mdmp_free(struct r_bin_mdmp_obj *obj) {
 
 	r_list_free (obj->pe32_bins);
 	r_list_free (obj->pe64_bins);
+	RVecRBinReloc_fini (&obj->relocs);
 
 	r_unref (obj->b);
 	free (obj->hdr);
@@ -558,6 +559,10 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 			break;
 		}
 		thread_list.number_of_threads = r_buf_read_le32_at (obj->b, entry->location.rva);
+		// pf consumes the list format lengths on load, clamp them to the stream
+		offset = entry->location.rva + sizeof (thread_list);
+		ut32 max_threads = safe_loop_count (offset, thread_list.number_of_threads,
+			sizeof (struct minidump_thread), stream_end, "Thread");
 
 		sdb_set (obj->kv, "mdmp_thread.format", "ddddq?? "
 			"ThreadId SuspendCount PriorityClass Priority "
@@ -566,15 +571,18 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 		sdb_num_set (obj->kv, "mdmp_thread_list.offset",
 			entry->location.rva, 0);
 		sdb_set (obj->kv, "mdmp_thread_list.format",
-			r_strf ("d[%d]? "
+			r_strf ("d[%u]? "
 				"NumberOfThreads (mdmp_thread)Threads",
-				thread_list.number_of_threads),
+				max_threads),
 			0);
 
 		/* TODO: Not yet fully parsed or utilised */
 		break;
 	case MODULE_LIST_STREAM:
 		module_list.number_of_modules = r_buf_read_le32_at (obj->b, entry->location.rva);
+		offset = entry->location.rva + sizeof (module_list);
+		ut32 max_modules = safe_loop_count (offset, module_list.number_of_modules,
+			sizeof (struct minidump_module), stream_end, "Module");
 
 		sdb_set (obj->kv, "mdmp_module.format", "qddtd???qq "
 			"BaseOfImage SizeOfImage CheckSum "
@@ -586,14 +594,11 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 		sdb_num_set (obj->kv, "mdmp_module_list.offset",
 			entry->location.rva, 0);
 		sdb_set (obj->kv, "mdmp_module_list.format",
-			r_strf ("d[%d]? "
+			r_strf ("d[%u]? "
 				"NumberOfModule (mdmp_module)Modules",
-				module_list.number_of_modules),
+				max_modules),
 			0);
 
-		offset = entry->location.rva + sizeof (module_list);
-		ut32 max_modules = safe_loop_count (offset, module_list.number_of_modules,
-			sizeof (struct minidump_module), stream_end, "Module");
 		for (i = 0; i < max_modules; i++) {
 			struct minidump_module *module = read_module (obj->b, offset);
 			if (!module) {
@@ -608,19 +613,19 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 			break;
 		}
 		memory_list.number_of_memory_ranges = r_buf_read_le32_at (obj->b, entry->location.rva);
+		offset = entry->location.rva + sizeof (memory_list);
+		ut32 max_memory_ranges = safe_loop_count (offset, memory_list.number_of_memory_ranges,
+			sizeof (struct minidump_memory_descriptor), stream_end, "Memory");
 
 		sdb_num_set (obj->kv, "mdmp_memory_list.offset",
 			entry->location.rva, 0);
 		sdb_set (obj->kv, "mdmp_memory_list.format",
-			r_strf ("d[%d]? "
+			r_strf ("d[%u]? "
 				"NumberOfMemoryRanges "
 				"(mdmp_memory_descriptor)MemoryRanges ",
-				memory_list.number_of_memory_ranges),
+				max_memory_ranges),
 			0);
 
-		offset = entry->location.rva + sizeof (memory_list);
-		ut32 max_memory_ranges = safe_loop_count (offset, memory_list.number_of_memory_ranges,
-			sizeof (struct minidump_memory_descriptor), stream_end, "Memory");
 		for (i = 0; i < max_memory_ranges; i++) {
 			struct minidump_memory_descriptor *desc = R_NEW (struct minidump_memory_descriptor);
 			if (!desc) {
@@ -636,13 +641,14 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 		break;
 	case EXCEPTION_STREAM:
 		/* TODO: Not yet fully parsed or utilised */
-		obj->streams.exception = R_NEW (struct minidump_exception_stream);
-		if (!obj->streams.exception) {
-			break;
+		if (obj->streams.exception) {
+			break; // keep the first one
 		}
+		obj->streams.exception = R_NEW (struct minidump_exception_stream);
 
 		r = r_buf_fread_at (obj->b, entry->location.rva, (ut8 *)obj->streams.exception, "4i2l2i15l2i", 1);
 		if (r != sizeof (*obj->streams.exception)) {
+			R_FREE (obj->streams.exception);
 			break;
 		}
 
@@ -663,11 +669,12 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 
 		break;
 	case SYSTEM_INFO_STREAM:
-		obj->streams.system_info = R_NEW (struct minidump_system_info);
-		if (!obj->streams.system_info) {
-			break;
+		if (obj->streams.system_info) {
+			break; // keep the first one
 		}
+		obj->streams.system_info = R_NEW (struct minidump_system_info);
 		if (!read_system_info (obj->b, entry->location.rva, obj->streams.system_info)) {
+			R_FREE (obj->streams.system_info);
 			break;
 		}
 
@@ -687,6 +694,9 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 			break;
 		}
 		thread_ex_list.number_of_threads = r_buf_read_le32_at (obj->b, entry->location.rva);
+		offset = entry->location.rva + sizeof (thread_ex_list);
+		ut32 max_ex_threads = safe_loop_count (offset, thread_ex_list.number_of_threads,
+			sizeof (struct minidump_thread_ex), stream_end, "Thread");
 
 		sdb_set (obj->kv, "mdmp_thread_ex.format", "ddddq??? "
 			"ThreadId SuspendCount PriorityClass Priority "
@@ -696,15 +706,12 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 		sdb_num_set (obj->kv, "mdmp_thread_ex_list.offset",
 			entry->location.rva, 0);
 		sdb_set (obj->kv, "mdmp_thread_ex_list.format",
-			r_strf ("d[%d]? NumberOfThreads "
+			r_strf ("d[%u]? NumberOfThreads "
 				"(mdmp_thread_ex)Threads",
-				thread_ex_list.number_of_threads),
+				max_ex_threads),
 			0);
 
-		offset = entry->location.rva + sizeof (thread_ex_list);
-		ut32 max_threads = safe_loop_count (offset, thread_ex_list.number_of_threads,
-			sizeof (struct minidump_thread_ex), stream_end, "Thread");
-		for (i = 0; i < max_threads; i++) {
+		for (i = 0; i < max_ex_threads; i++) {
 			struct minidump_thread_ex *thread = R_NEW (struct minidump_thread_ex);
 			if (!thread) {
 				break;
@@ -719,20 +726,20 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 		break;
 	case MEMORY_64_LIST_STREAM:
 		read_memory64_list (obj->b, entry->location.rva, &memory64_list);
+		offset = entry->location.rva + sizeof (memory64_list);
+		ut32 max_memory64_ranges = safe_loop_count (offset, memory64_list.number_of_memory_ranges,
+			sizeof (struct minidump_memory_descriptor64), stream_end, "Memory64");
 
 		sdb_num_set (obj->kv, "mdmp_memory64_list.offset",
 			entry->location.rva, 0);
 		sdb_set (obj->kv, "mdmp_memory64_list.format",
-			r_strf ("qq[%"PFMT64d"]? NumberOfMemoryRanges "
+			r_strf ("qq[%u]? NumberOfMemoryRanges "
 				"BaseRva "
 				"(mdmp_memory_descriptor64)MemoryRanges",
-				memory64_list.number_of_memory_ranges),
+				max_memory64_ranges),
 			0);
 
 		obj->streams.memories64.base_rva = memory64_list.base_rva;
-		offset = entry->location.rva + sizeof (memory64_list);
-		ut32 max_memory64_ranges = safe_loop_count (offset, memory64_list.number_of_memory_ranges,
-			sizeof (struct minidump_memory_descriptor64), stream_end, "Memory64");
 		for (i = 0; i < max_memory64_ranges; i++) {
 			struct minidump_memory_descriptor64 *desc = R_NEW (struct minidump_memory_descriptor64);
 			if (!desc) {
@@ -745,7 +752,7 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 		break;
 	case COMMENT_STREAM_A:
 		/* TODO: Not yet fully parsed or utilised */
-		if (entry->location.data_size < 1 || entry->location.data_size > r_buf_size (obj->b)) {
+		if (obj->streams.comments_a || entry->location.data_size < 1 || entry->location.data_size > r_buf_size (obj->b)) {
 			break;
 		}
 		obj->streams.comments_a = R_NEWS (ut8, entry->location.data_size);
@@ -754,6 +761,7 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 		}
 		r = r_buf_read_at (obj->b, entry->location.rva, obj->streams.comments_a, entry->location.data_size);
 		if (r != entry->location.data_size) {
+			R_FREE (obj->streams.comments_a);
 			break;
 		}
 
@@ -765,7 +773,7 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 		break;
 	case COMMENT_STREAM_W:
 		/* TODO: Not yet fully parsed or utilised */
-		if (entry->location.data_size < 1 || entry->location.data_size > r_buf_size (obj->b)) {
+		if (obj->streams.comments_w || entry->location.data_size < 1 || entry->location.data_size > r_buf_size (obj->b)) {
 			break;
 		}
 		obj->streams.comments_w = R_NEWS (ut8, entry->location.data_size);
@@ -774,6 +782,7 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 		}
 		r = r_buf_read_at (obj->b, entry->location.rva, obj->streams.comments_w, entry->location.data_size);
 		if (r != entry->location.data_size) {
+			R_FREE (obj->streams.comments_w);
 			break;
 		}
 
@@ -785,12 +794,13 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 		break;
 	case HANDLE_DATA_STREAM:
 		/* TODO: Not yet fully parsed or utilised */
-		obj->streams.handle_data = R_NEW (struct minidump_handle_data_stream);
-		if (!obj->streams.handle_data) {
-			break;
+		if (obj->streams.handle_data) {
+			break; // keep the first one
 		}
+		obj->streams.handle_data = R_NEW (struct minidump_handle_data_stream);
 		r = r_buf_read_at (obj->b, entry->location.rva, (ut8 *)obj->streams.handle_data, sizeof (*obj->streams.handle_data));
 		if (r != sizeof (*obj->streams.handle_data)) {
+			R_FREE (obj->streams.handle_data);
 			break;
 		}
 
@@ -802,12 +812,13 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 		break;
 	case FUNCTION_TABLE_STREAM:
 		/* TODO: Not yet fully parsed or utilised */
-		obj->streams.function_table = R_NEW (struct minidump_function_table_stream);
-		if (!obj->streams.function_table) {
-			break;
+		if (obj->streams.function_table) {
+			break; // keep the first one
 		}
+		obj->streams.function_table = R_NEW (struct minidump_function_table_stream);
 		r = r_buf_read_at (obj->b, entry->location.rva, (ut8 *)obj->streams.function_table, sizeof (*obj->streams.function_table));
 		if (r != sizeof (*obj->streams.function_table)) {
+			R_FREE (obj->streams.function_table);
 			break;
 		}
 
@@ -875,6 +886,9 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 		if (!read_memory_info_list (obj->b, entry->location.rva, &memory_info_list)) {
 			break;
 		}
+		offset = entry->location.rva + sizeof (memory_info_list);
+		ut32 max_mem_infos = safe_loop_count (offset, memory_info_list.number_of_entries,
+			sizeof (struct minidump_memory_info), stream_end, "MemoryInfo");
 
 		sdb_set (obj->kv, "mdmp_memory_info.format",
 			"qq[4]Edq[4]E[4]E[4]Ed BaseAddress AllocationBase "
@@ -884,14 +898,11 @@ static bool r_bin_mdmp_init_directory_entry(struct r_bin_mdmp_obj *obj, struct m
 		sdb_num_set (obj->kv, "mdmp_memory_info_list.offset",
 			entry->location.rva, 0);
 		sdb_set (obj->kv, "mdmp_memory_info_list.format",
-			r_strf ("ddq[%"PFMT64d"]? SizeOfHeader SizeOfEntry "
+			r_strf ("ddq[%u]? SizeOfHeader SizeOfEntry "
 				"NumberOfEntries (mdmp_memory_info)MemoryInfo",
-				memory_info_list.number_of_entries),
+				max_mem_infos),
 			0);
 
-		offset = entry->location.rva + sizeof (memory_info_list);
-		ut32 max_mem_infos = safe_loop_count (offset, memory_info_list.number_of_entries,
-			sizeof (struct minidump_memory_info), stream_end, "MemoryInfo");
 		for (i = 0; i < max_mem_infos; i++) {
 			struct minidump_memory_info *info = R_NEW (struct minidump_memory_info);
 			if (!info) {
@@ -1109,70 +1120,78 @@ static int check_pe64_buf(RBuffer *buf, ut64 length) {
 	return ret;
 }
 
+static bool r_bin_mdmp_has_pe_bin(struct r_bin_mdmp_obj *obj, ut64 vaddr) {
+	struct Pe32_r_bin_mdmp_pe_bin *pe32_bin;
+	struct Pe64_r_bin_mdmp_pe_bin *pe64_bin;
+	RListIter *it;
+
+	r_list_foreach (obj->pe32_bins, it, pe32_bin) {
+		if (pe32_bin->vaddr == vaddr) {
+			return true;
+		}
+	}
+	r_list_foreach (obj->pe64_bins, it, pe64_bin) {
+		if (pe64_bin->vaddr == vaddr) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static bool r_bin_mdmp_init_pe_bins(struct r_bin_mdmp_obj *obj, const char *sdbdir) {
-	ut64 paddr;
 	struct minidump_module *module;
-	struct Pe32_r_bin_mdmp_pe_bin *pe32_bin, *pe32_dup;
-	struct Pe64_r_bin_mdmp_pe_bin *pe64_bin, *pe64_dup;
-	RListIter *it, *it_dup;
+	struct Pe32_r_bin_mdmp_pe_bin *pe32_bin;
+	struct Pe64_r_bin_mdmp_pe_bin *pe64_bin;
+	RListIter *it;
+	const ut64 bufsz = r_buf_size (obj->b);
+	// real module images are disjoint regions of the dump, aliased ones must not multiply its size
+	ut64 left = bufsz;
 
 	r_list_foreach (obj->streams.modules, it, module) {
-		if (!(paddr = r_bin_mdmp_get_paddr (obj, module->base_of_image))) {
+		ut64 paddr = r_bin_mdmp_get_paddr (obj, module->base_of_image);
+		if (!paddr || paddr >= bufsz || !module->size_of_image || r_bin_mdmp_has_pe_bin (obj, module->base_of_image)) {
 			continue;
 		}
-		if (!module->size_of_image) {
-			continue;
+		ut64 size = R_MIN (module->size_of_image, bufsz - paddr);
+		if (size > left) {
+			R_LOG_WARN ("Module images exceed the dump size, ignoring the remaining modules");
+			break;
 		}
-		ut8 *b = R_NEWS (ut8, module->size_of_image);
+		ut8 *b = R_NEWS (ut8, size);
 		if (!b) {
 			continue;
 		}
-		st64 r = r_buf_read_at (obj->b, paddr, b, module->size_of_image);
+		st64 r = r_buf_read_at (obj->b, paddr, b, size);
 		RBuffer *buf = r_buf_new_with_bytes (b, r < 0? 0: r);
 		free (b);
 		if (!buf) {
 			continue;
 		}
-		bool dup = false;
-		if (check_pe32_buf (buf, module->size_of_image)) {
-			r_list_foreach (obj->pe32_bins, it_dup, pe32_dup) {
-				if (pe32_dup->vaddr == module->base_of_image) {
-					dup = true;
-					break;
-				}
+		if (check_pe32_buf (buf, size)) {
+			pe32_bin = R_NEW0 (struct Pe32_r_bin_mdmp_pe_bin);
+			r_bin_mdmp_patch_pe_headers (buf);
+			pe32_bin->vaddr = module->base_of_image;
+			pe32_bin->paddr = paddr;
+			pe32_bin->bin = Pe32_r_bin_pe_new_buf (buf, 0);
+			if (pe32_bin->bin) {
+				pe32_bin->bin->sdbdir = R_STR_ISNOTEMPTY (sdbdir)? strdup (sdbdir): NULL;
+				r_list_append (obj->pe32_bins, pe32_bin);
+				left -= size;
+			} else {
+				free (pe32_bin);
 			}
-			if (!dup) {
-				pe32_bin = R_NEW0 (struct Pe32_r_bin_mdmp_pe_bin);
-				r_bin_mdmp_patch_pe_headers (buf);
-				pe32_bin->vaddr = module->base_of_image;
-				pe32_bin->paddr = paddr;
-				pe32_bin->bin = Pe32_r_bin_pe_new_buf (buf, 0);
-				if (pe32_bin->bin) {
-					pe32_bin->bin->sdbdir = R_STR_ISNOTEMPTY (sdbdir)? strdup (sdbdir): NULL;
-					r_list_append (obj->pe32_bins, pe32_bin);
-				} else {
-					free (pe32_bin);
-				}
-			}
-		} else if (check_pe64_buf (buf, module->size_of_image)) {
-			r_list_foreach (obj->pe64_bins, it_dup, pe64_dup) {
-				if (pe64_dup->vaddr == module->base_of_image) {
-					dup = true;
-					break;
-				}
-			}
-			if (!dup) {
-				pe64_bin = R_NEW0 (struct Pe64_r_bin_mdmp_pe_bin);
-				r_bin_mdmp_patch_pe_headers (buf);
-				pe64_bin->vaddr = module->base_of_image;
-				pe64_bin->paddr = paddr;
-				pe64_bin->bin = Pe64_r_bin_pe_new_buf (buf, 0);
-				if (pe64_bin->bin) {
-					pe64_bin->bin->sdbdir = R_STR_ISNOTEMPTY (sdbdir)? strdup (sdbdir): NULL;
-					r_list_append (obj->pe64_bins, pe64_bin);
-				} else {
-					free (pe64_bin);
-				}
+		} else if (check_pe64_buf (buf, size)) {
+			pe64_bin = R_NEW0 (struct Pe64_r_bin_mdmp_pe_bin);
+			r_bin_mdmp_patch_pe_headers (buf);
+			pe64_bin->vaddr = module->base_of_image;
+			pe64_bin->paddr = paddr;
+			pe64_bin->bin = Pe64_r_bin_pe_new_buf (buf, 0);
+			if (pe64_bin->bin) {
+				pe64_bin->bin->sdbdir = R_STR_ISNOTEMPTY (sdbdir)? strdup (sdbdir): NULL;
+				r_list_append (obj->pe64_bins, pe64_bin);
+				left -= size;
+			} else {
+				free (pe64_bin);
 			}
 		}
 		r_unref (buf);
@@ -1206,6 +1225,7 @@ struct r_bin_mdmp_obj *r_bin_mdmp_new_buf(RBuffer *buf, const char *sdbdir) {
 	struct r_bin_mdmp_obj *obj = R_NEW0 (struct r_bin_mdmp_obj);
 	obj->kv = sdb_new0 ();
 	obj->size = (ut32) r_buf_size (buf);
+	RVecRBinReloc_init (&obj->relocs);
 
 	fail |= (!(obj->streams.ex_threads = r_list_newf ((RListFree)free)));
 	fail |= (!(obj->streams.memories = r_list_newf ((RListFree)free)));

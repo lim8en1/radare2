@@ -5,18 +5,32 @@
 #include <r_util.h>
 #include <r_types.h>
 
+R_IPI void r_bin_reloc_slot_row(RVecRBinReloc *relocs, const RBinReloc *site, ut64 vaddr);
 R_IPI RBinFile *r_bin_file_new(RBin *bin, const char *file, ut64 file_sz, RBinFileOptions *opt, Sdb *sdb, bool steal_ptr);
 R_IPI RBinObject *r_bin_file_object_find_by_id(RBinFile *binfile, ut32 binobj_id);
-R_IPI RVecRBinString *r_bin_file_get_strings(RBinFile *a, int min, int dump, int raw);
+R_IPI RVecRBinString *r_bin_file_get_strings(RBinFile *a, int min, int raw, RStrBuf *output);
 R_IPI RBinFile *r_bin_file_find_by_object_id(RBin *bin, ut32 binobj_id);
 R_IPI RBinFile *r_bin_file_find_by_id(RBin *bin, ut32 binfile_id);
 R_IPI bool r_bin_file_set_obj(RBin *bin, RBinFile *bf, RBinObject *obj);
 R_IPI RBinFile *r_bin_file_xtr_load_bytes(RBin *bin, RBinXtrPlugin *xtr, const char *filename, const ut8 *bytes, ut64 sz, ut64 file_sz, ut64 baseaddr, ut64 loadaddr, int idx, int fd, int rawstr);
 R_IPI bool r_bin_file_set_bytes(RBinFile *binfile, const ut8 *bytes, ut64 sz, bool steal_ptr);
 
+static inline ut64 r_bin_file_get_buffer_offset(RBinFile *bf, ut64 paddr) {
+	RBinObject *bo = bf->bo;
+	if (bo && (r_sub_overflow (paddr, bo->loadaddr, &paddr)
+			|| r_sub_overflow (paddr, bo->boffset, &paddr))) {
+		return UT64_MAX;
+	}
+	return paddr;
+}
+
 R_IPI RBinPlugin *r_bin_get_binplugin_any(RBin *bin);
 
 static inline Sdb *open_ordinalsdb(const char *sdbdir, const char *mod) {
+	// the module name comes from the binary and must not leave sdbdir
+	if (R_STR_ISEMPTY (mod) || strpbrk (mod, "/\\")) {
+		return NULL;
+	}
 	char *sfn = r_str_newf ("%s%s%s.sdb",
 			r_str_get_fail (sdbdir, "."), R_SYS_DIR, mod);
 	Sdb *db = r_file_exists (sfn)? sdb_new (NULL, sfn, 0): NULL;
@@ -37,7 +51,9 @@ static inline bool limit_reached_vec_imports(const RVecRBinImport *vec, int limi
 }
 
 R_IPI void r_bin_object_free(void /*RBinObject*/ *o_);
+R_IPI void r_bin_trycatch_free(void *store);
 R_IPI ut64 r_bin_object_get_baddr(RBinObject *o);
+R_IPI RBinSymbol *r_bin_object_get_symbol_at(RBinObject *o, ut64 addr);
 R_IPI void r_bin_object_filter_strings(RBinObject *bo);
 
 static inline void r_bin_strings_index_insert(HtUP *index, ut64 vaddr, size_t string_index) {
@@ -129,12 +145,14 @@ static inline void r_bin_object_drop_strings_db(RBinObject *bo) {
 R_IPI RBinObject *r_bin_object_new(RBinFile *binfile, RBinPlugin *plugin, ut64 baseaddr, ut64 loadaddr, ut64 offset, ut64 sz);
 R_IPI RBinObject *r_bin_object_get_cur(RBin *bin);
 R_IPI RBinObject *r_bin_object_find_by_arch_bits(RBinFile *binfile, const char *arch, int bits, const char *name);
-R_IPI RRBTree *r_bin_object_patch_relocs(RBinFile *binfile, RBinObject *o);
+R_IPI RVecRBinReloc *r_bin_object_patch_relocs(RBinFile *binfile, RBinObject *o);
 
 R_IPI bool r_bin_name_is_unnamed(const char *name);
 
-R_IPI const char *r_bin_lang_tostring(int lang);
-R_IPI int r_bin_lang_type(RBinFile *binfile, const char *def, const char *sym);
+R_IPI const char *r_bin_lang_tostring(RBinLanguage lang);
+R_IPI RBinLanguage r_bin_lang_type(RBinFile *binfile, const char *def, const char *sym);
+R_IPI RBinLanguage r_bin_lang_from_symbol_name(const char *sym);
+R_IPI void r_bin_register_symbol_language(RBinFile *binfile, RBinSymbol *symbol);
 R_IPI bool r_bin_lang_rustv0(const char *sym);
 R_IPI bool r_bin_lang_swift(RBinFile *binfile);
 
@@ -144,5 +162,14 @@ R_IPI void r_bin_class_add_field(RBinFile *binfile, const char *classname, const
 
 R_IPI RBinFile *r_bin_file_xtr_load(RBin *bin, RBinXtrPlugin *xtr, const char *filename, RBuffer *buf, ut64 baseaddr, ut64 loadaddr, int idx, int fd, int rawstr);
 R_IPI RBinFile *r_bin_file_new_from_buffer(RBin *bin, const char *file, RBuffer *buf, RBinFileOptions *opt);
+
+// state shared by all the LSDAs of one file
+typedef struct r_bin_lsda_parser_t RBinLsdaParser;
+R_IPI RBinLsdaParser *r_bin_dwarf_lsda_new(RBinFile *bf, RVecRBinTrycatch *result);
+R_IPI void r_bin_dwarf_lsda_free(RBinLsdaParser *lp);
+// parse the Itanium C++ ABI LSDA at lsda_addr filling result with RBinTrycatch entries
+R_IPI void r_bin_dwarf_parse_lsda(RBinLsdaParser *lp, ut64 fcn_addr, ut64 lsda_addr);
+// walk the FDEs in the eh_frame section parsing the LSDA referenced by each one
+R_IPI void r_bin_dwarf_parse_eh_frame(RBinFile *bf, RVecRBinTrycatch *result);
 
 #endif

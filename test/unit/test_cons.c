@@ -1,6 +1,87 @@
+#define _GNU_SOURCE
 #include <r_cons.h>
 #include <r_util/r_time.h>
 #include "minunit.h"
+
+#if R2__UNIX__ && LIBC_HAVE_FORK && !__wasi__
+#include <sys/wait.h>
+
+static bool test_cons_suspend_raw(void) {
+	int master = posix_openpt (O_RDWR | O_NOCTTY);
+	mu_assert ("open pseudo-terminal", master >= 0);
+	mu_assert_eq (grantpt (master), 0, "grant pseudo-terminal");
+	mu_assert_eq (unlockpt (master), 0, "unlock pseudo-terminal");
+	int slave = open (ptsname (master), O_RDWR | O_NOCTTY);
+	mu_assert ("open slave terminal", slave >= 0);
+	struct termios cooked;
+	mu_assert_eq (tcgetattr (slave, &cooked), 0, "read terminal mode");
+	cooked.c_lflag |= ICANON | ECHO | ISIG;
+	mu_assert_eq (tcsetattr (slave, TCSANOW, &cooked), 0, "initialize cooked mode");
+	pid_t child = fork ();
+	mu_assert ("fork console reader", child >= 0);
+	if (!child) {
+		alarm (5);
+		// Only stop the test child, never the test runner's process group.
+		if (setpgid (0, 0) || dup2 (slave, STDIN_FILENO) < 0) {
+			_exit (1);
+		}
+		close (master);
+		close (slave);
+		r_sys_signal (SIGTSTP, SIG_DFL);
+		RCons *cons = r_cons_new ();
+		r_cons_set_raw (cons, true);
+		int i;
+		for (i = 0; i < 2; i++) {
+			if (r_cons_controlz (cons, 0x1a) != 0) {
+				_exit (2);
+			}
+			struct termios resumed;
+			if (tcgetattr (STDIN_FILENO, &resumed) || (resumed.c_lflag & (ICANON | ECHO | ISIG))) {
+				_exit (3);
+			}
+			int ch = i? r_cons_readchar_timeout (cons, 1000): r_cons_readchar (cons);
+			if (ch != 'x') {
+				_exit (4);
+			}
+		}
+		r_cons_set_raw (cons, false);
+		r_cons_free (cons);
+		_exit (0);
+	}
+	int status = 0, stops = 0;
+	bool cooked_while_stopped = true;
+	pid_t waited;
+	for (;;) {
+		waited = waitpid (child, &status, WUNTRACED);
+		if (waited < 0 && errno == EINTR) {
+			continue;
+		}
+		if (waited != child || !WIFSTOPPED (status)) {
+			break;
+		}
+		stops++;
+		struct termios stopped;
+		cooked_while_stopped &= !tcgetattr (slave, &stopped)
+			&& (stopped.c_lflag & (ICANON | ECHO | ISIG)) == (ICANON | ECHO | ISIG);
+		// Simulate the shell restoring its terminal settings before fg.
+		tcsetattr (slave, TCSANOW, &cooked);
+		write (master, "x", 1);
+		kill (child, SIGCONT);
+	}
+	struct termios restored;
+	bool cooked_on_exit = !tcgetattr (slave, &restored)
+		&& (restored.c_lflag & (ICANON | ECHO | ISIG)) == (ICANON | ECHO | ISIG);
+	close (slave);
+	close (master);
+	mu_assert_eq (waited, child, "reap console reader");
+	mu_assert_true (WIFEXITED (status), "console reader exits normally");
+	mu_assert_eq (WEXITSTATUS (status), 0, "console reader exits successfully");
+	mu_assert_eq (stops, 2, "repeated suspend and resume");
+	mu_assert_true (cooked_while_stopped, "release raw mode before stopping");
+	mu_assert_true (cooked_on_exit, "restore cooked mode on exit");
+	mu_end;
+}
+#endif
 
 bool test_r_cons(void) {
 	// NOTE: not initializing a value here results in UB
@@ -352,6 +433,77 @@ bool test_cons_empty_drain_reuses_buffer(void) {
 	mu_end;
 }
 
+static bool cons_write_self(size_t length) {
+	RCons *cons = r_cons_new ();
+	char *expect = malloc (length * 2);
+	mu_assert_notnull (expect, "expected output");
+	size_t i;
+	for (i = 0; i < length; i++) {
+		expect[i] = expect[length + i] = 'a' + i % 26;
+	}
+	// tight buffer like the one left by grep filters, with a neighbour so realloc moves it
+	RConsContext *ctx = cons->context;
+	free (ctx->buffer);
+	ctx->buffer = r_str_ndup (expect, length);
+	ctx->buffer_len = length;
+	ctx->buffer_sz = length + 1;
+	char *blocker = malloc (length);
+	mu_assert_true (r_cons_write (cons, ctx->buffer, length), "append the buffer to itself");
+	free (blocker);
+	mu_assert_eq (ctx->buffer_len, length * 2, "self append length");
+	mu_assert_true (!memcmp (ctx->buffer, expect, length * 2), "self append content");
+	free (expect);
+	r_cons_free (cons);
+	mu_end;
+}
+
+bool test_cons_write_self(void) {
+	return cons_write_self (64 * 1024);
+}
+
+bool test_cons_write_self_chunks(void) {
+	return cons_write_self (16 * 1024 * 1024 + 3);
+}
+
+bool test_cons_output_chunks(void) {
+	RCons *cons = r_cons_new ();
+	char *filename = NULL;
+	int fd = r_file_mkstemp ("r2-cons-output", &filename);
+	mu_assert ("temporary output file", fd >= 0);
+	cons->fdout = fd;
+	cons->context->is_interactive = false;
+	const size_t length = 2 * 64 * 1024 + 3;
+	char *buffer = malloc (length);
+	mu_assert_notnull (buffer, "output buffer");
+	size_t i;
+	for (i = 0; i < length; i++) {
+		buffer[i] = i % 256;
+	}
+	mu_assert_true (r_cons_write (cons, buffer, length), "buffer binary output");
+	r_cons_flush (cons);
+	mu_assert_eq (cons->context->buffer_len, 0, "flush drains all chunks");
+
+	cons->columns = 2;
+	cons->rows = 1;
+	cons->break_lines = false;
+	char cropped[] = "abcdef\n";
+	r_cons_visual_write (cons, cropped);
+	close (fd);
+	size_t output_length;
+	char *output = r_file_slurp (filename, &output_length);
+	r_file_rm (filename);
+	free (filename);
+	mu_assert_notnull (output, "read flushed output");
+	const char suffix[] = "ab" R_CONS_CLEAR_FROM_CURSOR_TO_END Color_RESET;
+	mu_assert_eq (output_length, length + sizeof (suffix) - 1, "all chunks and clear sequence are written");
+	mu_assert_memeq ((const ut8 *)output, (const ut8 *)buffer, length, "chunk boundaries preserve binary output");
+	mu_assert_memeq ((const ut8 *)output + length, (const ut8 *)suffix, sizeof (suffix) - 1, "clipping writes the complete clear sequence");
+	free (buffer);
+	free (output);
+	r_cons_free (cons);
+	mu_end;
+}
+
 typedef struct {
 	RThreadSemaphore *ready;
 	RThreadSemaphore *release;
@@ -477,7 +629,7 @@ bool test_cons_grep_icase_does_not_mutate_word(void) {
 	mu_end;
 }
 
-static const RCoreHelpMessage test_help_message = {
+static RCoreHelpMessage test_help_message = {
 	"Usage: h", "", "help test",
 	"ha", "", "first command",
 	"hab", "", "second command",
@@ -552,13 +704,487 @@ bool test_cons_cmd_help_match(void) {
 	mu_end;
 }
 
+bool test_cons_canvas_attribute_lifetime(void) {
+	RCons *cons = r_cons_new ();
+	cons->use_utf8 = false;
+	RConsCanvas *canvas = r_cons_canvas_new (cons, 8, 2, 0);
+	mu_assert_notnull (canvas, "canvas");
+	canvas->color = true;
+	char *color = strdup (Color_RED);
+	RCanvasLineStyle style = {
+		.color = LINE_TRUE,
+		.symbol = LINE_NONE,
+		.ansicolor = color
+	};
+	r_cons_canvas_line_square (canvas, 0, 0, 7, 0, &style);
+	free (color);
+	const char *attribute = r_cons_canvas_attribute_at (canvas, 0, 0);
+	mu_assert_streq (attribute, Color_RED, "custom color survives its input");
+	int x;
+	for (x = 1; x < 8; x++) {
+		mu_assert_ptreq (r_cons_canvas_attribute_at (canvas, x, 0), attribute, "line cells share one color");
+	}
+	char *output = r_cons_canvas_tostring (canvas);
+	mu_assert_streq_free (output, Color_RED "." Color_RED "-" Color_RED "-" Color_RED "-"
+		Color_RED "-" Color_RED "-" Color_RED "-" Color_RED ".\n", "colored line output");
+
+	r_cons_canvas_clear (canvas, R_CONS_CANVAS_FLAG_DEFAULT);
+	mu_assert_streq (attribute, Color_RED, "clearing attributes retains pooled strings");
+	color = strdup (Color_BLUE);
+	canvas->attr = color;
+	r_cons_canvas_write_at (canvas, "a", 0, 0);
+	free (color);
+	mu_assert_streq (r_cons_canvas_attribute_at (canvas, 0, 0), Color_BLUE, "direct attribute is retained");
+
+	r_cons_canvas_background (canvas, Color_BGBLUE);
+	r_cons_canvas_write_at (canvas, "b\nc", 1, 0);
+	r_cons_canvas_background (canvas, Color_BGRED);
+	mu_assert_streq (r_cons_canvas_attribute_at (canvas, 1, 0), Color_BGBLUE, "newline retains the old background");
+	mu_assert_streq (r_cons_canvas_attribute_at (canvas, 1, 1), Color_BGBLUE, "next row retains the old background");
+
+	r_cons_canvas_clear (canvas, R_CONS_CANVAS_FLAG_DEFAULT);
+	cons->context->color_mode = COLOR_MODE_16;
+	r_cons_pal_reload (cons);
+	char *palette_color = strdup (cons->context->pal.graph_true);
+	style.ansicolor = NULL;
+	r_cons_canvas_line_square (canvas, 0, 0, 7, 0, &style);
+	cons->context->color_mode = COLOR_MODE_256;
+	r_cons_pal_reload (cons);
+	mu_assert_streq (r_cons_canvas_attribute_at (canvas, 0, 0), palette_color, "palette reload retains existing colors");
+	free (palette_color);
+	r_cons_canvas_free (canvas);
+	r_cons_free (cons);
+	mu_end;
+}
+
+bool test_cons_canvas_long_attribute(void) {
+	RCons *cons = r_cons_new ();
+	RConsCanvas *canvas = r_cons_canvas_new (cons, 1, 1, 0);
+	mu_assert_notnull (canvas, "canvas");
+	canvas->color = true;
+	RStrBuf *text = r_strbuf_new (NULL);
+	int i;
+	for (i = 0; i < 100; i++) {
+		r_strbuf_append (text, Color_RED);
+	}
+	r_strbuf_append (text, "x");
+	r_cons_canvas_write (canvas, r_strbuf_get (text));
+	char *output = r_cons_canvas_tostring (canvas);
+	mu_assert_streq_free (output, r_strbuf_get (text), "output includes the complete ANSI attribute");
+	r_strbuf_free (text);
+	r_cons_canvas_free (canvas);
+	r_cons_free (cons);
+	mu_end;
+}
+
+bool test_cons_canvas_vertical_clipping(void) {
+	RCons *cons = r_cons_new ();
+	const int endpoints[][2] = {
+		{ -100, 100 }, { -100, -90 }, { 20, 30 }, { -1, -1 }, { 3, 3 }, { 0, 2 }
+	};
+	const char *units[] = { RUNECODESTR_LINE_VERT, "┊", "╵" };
+	int utf8, dot_style, shift, edge;
+	for (utf8 = 0; utf8 < 2; utf8++) {
+		cons->use_utf8 = utf8;
+		cons->dotted_lines = true;
+		for (dot_style = DOT_STYLE_NORMAL; dot_style <= DOT_STYLE_BACKEDGE; dot_style++) {
+			for (shift = 0; shift < 2; shift++) {
+				for (edge = 0; edge < R_ARRAY_SIZE (endpoints); edge++) {
+					int flags = utf8? R_CONS_CANVAS_FLAG_UTF8: 0;
+					RConsCanvas *canvas = r_cons_canvas_new (cons, 8, 5, flags);
+					RConsCanvas *reference = r_cons_canvas_new (cons, 8, 5, flags);
+					mu_assert_notnull (canvas, "clipped canvas");
+					mu_assert_notnull (reference, "reference canvas");
+					canvas->linemode = true;
+					canvas->color = reference->color = true;
+					canvas->sx = reference->sx = -shift;
+					canvas->sy = reference->sy = -3 * shift;
+					RCanvasLineStyle style = {
+						.color = LINE_NONE,
+						.symbol = LINE_NONE,
+						.dot_style = dot_style,
+						.ansicolor = Color_GREEN
+					};
+					int y = endpoints[edge][0], y2 = endpoints[edge][1];
+					r_cons_canvas_line_square_defined (canvas, 3, y, 3, y2, &style, 0, true);
+					reference->attr = Color_GREEN;
+					int row;
+					for (row = y + 1; row <= y2 + 1; row++) {
+						r_cons_canvas_write_at (reference, utf8? units[dot_style]: "|", 3, row);
+					}
+					char *output = r_cons_canvas_tostring (canvas);
+					char *expected = r_cons_canvas_tostring (reference);
+					mu_assert_streq (output, expected, "vertical clipping preserves cells and colors");
+					free (output);
+					free (expected);
+					r_cons_canvas_free (canvas);
+					r_cons_canvas_free (reference);
+				}
+			}
+		}
+	}
+	r_cons_free (cons);
+	mu_end;
+}
+
+bool test_cons_canvas_large_output(void) {
+	RConsCanvas *canvas = r_cons_canvas_new (NULL, 8191, 8192, 0);
+	mu_assert_notnull (canvas, "large canvas");
+	r_cons_canvas_fill (canvas, 0, 0, canvas->w, canvas->h, 'x');
+	char *output = r_cons_canvas_tostring (canvas);
+	mu_assert_notnull (output, "large serialized canvas");
+	const ut64 length = (ut64)(canvas->w + 1) * canvas->h - 1;
+	mu_assert_eq (strlen (output), length, "large output length");
+	mu_assert_eq (output[0], 'x', "first output cell");
+	mu_assert_eq (output[canvas->w], '\n', "row separator");
+	mu_assert_eq (output[length - 1], 'x', "last output cell");
+	free (output);
+	r_cons_canvas_free (canvas);
+	mu_end;
+}
+
+bool test_cons_canvas_dimension_bounds(void) {
+	mu_assert_null (r_cons_canvas_new (NULL, ST32_MAX, 1, 0), "row capacity must fit int");
+	RConsCanvas *canvas = r_cons_canvas_new (NULL, 1, 1, 0);
+	mu_assert_notnull (canvas, "canvas");
+	mu_assert_false (r_cons_canvas_resize (canvas, ST32_MAX, 1), "reject overflowing row capacity");
+	r_cons_canvas_write (canvas, "x");
+	char *output = r_cons_canvas_tostring (canvas);
+	mu_assert_streq_free (output, "x", "rejected resize preserves the canvas");
+	r_cons_canvas_free (canvas);
+	mu_end;
+}
+
+bool test_cons_canvas_resize_reuses_rows(void) {
+	RConsCanvas *canvas = r_cons_canvas_new (NULL, 4, 2, 0);
+	RConsCanvas *reference = r_cons_canvas_new (NULL, 4, 2, 0);
+	mu_assert_notnull (canvas, "canvas");
+	mu_assert_notnull (reference, "reference canvas");
+	r_cons_canvas_write_at (canvas, "\xe2\x94\x80\xe2\x94\x80", 0, 0);
+	r_cons_canvas_write_at (canvas, "z", 1, 1);
+	mu_assert_true (canvas->blen[0] > canvas->w, "utf8 expands the row bytes");
+	char *row = canvas->b[0];
+	mu_assert_true (r_cons_canvas_resize (canvas, 4, 2), "same size resize");
+	mu_assert_ptreq (canvas->b[0], row, "same size resize reuses rows");
+	mu_assert_eq (canvas->blen[0], canvas->w, "row length is reset");
+	mu_assert_eq (canvas->x, 0, "cursor x is reset");
+	mu_assert_eq (canvas->y, 0, "cursor y is reset");
+	r_cons_canvas_write_at (canvas, "ab", 0, 0);
+	r_cons_canvas_write_at (reference, "ab", 0, 0);
+	char *output = r_cons_canvas_tostring (canvas);
+	char *expected = r_cons_canvas_tostring (reference);
+	mu_assert_streq (output, expected, "reused canvas matches a fresh one");
+	free (output);
+	free (expected);
+	r_cons_canvas_free (canvas);
+	r_cons_canvas_free (reference);
+	mu_end;
+}
+
+bool test_cons_canvas_many_attributes(void) {
+	RCons *cons = r_cons_new ();
+	RConsCanvas *canvas = r_cons_canvas_new (cons, 300, 2, 0);
+	mu_assert_notnull (canvas, "canvas");
+	canvas->color = true;
+	int x;
+	for (x = 0; x < 300; x++) {
+		char *s = r_str_newf ("\x1b[38;2;%d;%d;0mx", x % 256, x / 256);
+		r_cons_canvas_write_at (canvas, s, x, 0);
+		free (s);
+	}
+	for (x = 0; x < 300; x++) {
+		char *expected = r_str_newf ("\x1b[38;2;%d;%d;0m", x % 256, x / 256);
+		mu_assert_streq (r_cons_canvas_attribute_at (canvas, x, 0), expected, "each cell keeps its own style past 255 styles");
+		free (expected);
+	}
+	char *output = r_cons_canvas_tostring (canvas);
+	mu_assert_true (r_str_startswith (output, "\x1b[38;2;0;0;0mx\x1b[38;2;1;0;0mx"), "serialized styles");
+	mu_assert_notnull (strstr (output, "\x1b[38;2;43;1;0mx"), "serialized wide style");
+	free (output);
+	r_cons_canvas_write_at (canvas, "y", 5, 0);
+	mu_assert_streq (r_cons_canvas_attribute_at (canvas, 5, 0), "\x1b[38;2;43;1;0m", "plain write uses the current style");
+	r_cons_canvas_clear (canvas, R_CONS_CANVAS_FLAG_DEFAULT);
+	mu_assert_null (r_cons_canvas_attribute_at (canvas, 299, 0), "clear removes styles");
+	mu_assert_true (r_cons_canvas_resize (canvas, 4, 1), "resize");
+	mu_assert_null (r_cons_canvas_attribute_at (canvas, 0, 0), "resize removes styles");
+	r_cons_canvas_free (canvas);
+	r_cons_free (cons);
+	mu_end;
+}
+
+bool test_cons_canvas_print_rows(void) {
+	RCons *cons = r_cons_new ();
+	RConsCanvas *canvas = r_cons_canvas_new (cons, 6, 6, 0);
+	mu_assert_notnull (canvas, "canvas");
+	canvas->color = true;
+	r_cons_canvas_write_at (canvas, Color_RED "a", 0, 0);
+	r_cons_canvas_write_at (canvas, "\t", 2, 1);
+	r_cons_canvas_write_at (canvas, Color_BLUE "b \t", 1, 2);
+	r_cons_canvas_write_at (canvas, "\t", 0, 4);
+	char *expected = r_cons_canvas_tostring (canvas);
+	mu_assert_notnull (expected, "serialized canvas");
+	size_t len;
+	r_cons_reset (cons);
+	r_cons_canvas_print (canvas);
+	mu_assert_streq (r_cons_get_buffer (cons, &len), expected, "print streams every row");
+	r_str_trim_tail (expected);
+	r_cons_reset (cons);
+	r_cons_canvas_print_region (canvas);
+	mu_assert_streq (r_cons_get_buffer (cons, &len), expected, "print_region trims only the output tail");
+	free (expected);
+	r_cons_canvas_clear (canvas, R_CONS_CANVAS_FLAG_DEFAULT);
+	r_cons_reset (cons);
+	r_cons_canvas_print_region (canvas);
+	const char *empty = r_cons_get_buffer (cons, &len);
+	mu_assert_true (!empty || !*empty, "blank canvas prints nothing");
+	r_cons_canvas_free (canvas);
+	r_cons_free (cons);
+	mu_end;
+}
+
+bool test_cons_less_mouse_scroll(void) {
+	const char *text = "one\ntwo\nthree\nfour\nfive";
+	const char *keys[] = {
+		"\x1b[<64;1;1Mjjjj\x1b[<65;1;1M\x1b[<65;1;1M"
+		"\x1b[<66;1;1M\x1b[<67;1;1Mq",
+		"G\x1b[<64;1;1M\x1b[<65;1;1Mq",
+		"Ghlq",
+		"\x1b[<64;1;1M\x1b[<65;1;1M\x1b[<66;1;1M\x1b[<67;1;1Mq"
+	};
+	const char *expected[] = {
+		"\rone\ntwo\nthree\rtwo\nthree\nfour\rthree\nfour\nfive\rfour\nfive\rfive",
+		"\rone\ntwo\nthree\rthree\nfour\nfive\rtwo\nthree\nfour\rthree\nfour\nfive",
+		"\rone\ntwo\nthree\rthree\nfour\nfive\rone\ntwo\nthree\rfour\nfive",
+		"\rone"
+	};
+	int i;
+	for (i = 0; i < R_ARRAY_SIZE (keys); i++) {
+		RCons *cons = r_cons_new ();
+		cons->force_columns = 8;
+		cons->force_rows = 3;
+		cons->context->is_interactive = true;
+		cons->context->noflush = true;
+		mu_assert_true (r_cons_readpush (cons, keys[i], strlen (keys[i])), "queue pager keys");
+		mu_assert_eq (r_cons_less_str (cons, i == 3? "one": text, NULL), 0, "pager exits");
+		char *output = strdup (cons->context->buffer);
+		r_cons_free (cons);
+		r_str_ansi_strip (output);
+		mu_assert_streq_free (output, expected[i], "wheel boundaries stay still and keyboard paging still works");
+	}
+	mu_end;
+}
+
+static RCons *cons_less_test_new(void) {
+	RCons *cons = r_cons_new ();
+	cons->force_columns = 8;
+	cons->force_rows = 3;
+	cons->context->is_interactive = true;
+	cons->context->noflush = true;
+	cons->line->echo = false;
+	r_line_set_prompt (cons->line, "original> ");
+	return cons;
+}
+
+static bool cons_less_count_errors(void *user, int type, const char *origin, const char *message) {
+	if (type == R_LOG_LEVEL_ERROR && message) {
+		(*(int *)user)++;
+	}
+	return true;
+}
+
+bool test_cons_less_commands(void) {
+	const struct {
+		const char *keys;
+		bool quit;
+		int errors;
+	} cases[] = {
+		{ ":q\nX", true, 0 },
+		{ ":\njX", false, 0 },
+		{ ":   \njX", false, 0 },
+		{ ":unknown\nq\nX", true, 1 },
+		{ ":w\nw   \nqx\nq\nX", true, 3 },
+		{ ":\x03jX", false, 0 },
+		{ ":\x04jX", false, 0 }
+	};
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		RCons *cons = cons_less_test_new ();
+		mu_assert_true (r_cons_readpush (cons, cases[i].keys, strlen (cases[i].keys)), "queue pager commands");
+		int errors = 0;
+		r_log_add_callback (cons_less_count_errors, &errors);
+		int ret = r_cons_less_str (cons, "one\ntwo\nthree\nfour\nfive", "X");
+		r_log_del_callback (cons_less_count_errors);
+		mu_assert_eq (ret, cases[i].quit? 0: 'X', "quit or return to pager navigation");
+		mu_assert_eq (errors, cases[i].errors, "invalid commands report errors and prompt again");
+		mu_assert_eq (cons->input_state.readbuffer_length, cases[i].quit? 1: 0, "consume only command input");
+		mu_assert_streq (cons->line->state.prompt, "original> ", "restore caller prompt");
+		if (!cases[i].quit) {
+			char *output = strdup (cons->context->buffer);
+			r_str_ansi_strip (output);
+			mu_assert_notnull (strstr (output, "two\nthree\nfour"), "navigation works after leaving command mode");
+			free (output);
+		}
+		r_cons_free (cons);
+	}
+	mu_end;
+}
+
+bool test_cons_less_write(void) {
+	char *path = NULL;
+	int fd = r_file_mkstemp ("r2 less dump", &path);
+	mu_assert ("create pager output file with spaces in its name", fd >= 0);
+	close (fd);
+	mu_assert_true (r_file_dump (path, (const ut8 *)"old output that must be replaced completely", -1, false), "initialize existing output");
+	const char *text = "one\ntwo\n" Color_RED "three" Color_RESET "\nfour\nfive";
+	char *keys = r_str_newf ("G:w %s/missing\nw %s\n\nX", path, path);
+	RCons *cons = cons_less_test_new ();
+	mu_assert_true (r_cons_readpush (cons, keys, strlen (keys)), "queue failed write, retry and return to pager");
+	free (keys);
+	r_cons_print (cons, text);
+	int errors = 0;
+	r_log_add_callback (cons_less_count_errors, &errors);
+	int ret = r_cons_less_str (cons, cons->context->buffer, "X");
+	r_log_del_callback (cons_less_count_errors);
+	char *output = r_file_slurp (path, NULL);
+	r_file_rm (path);
+	free (path);
+	mu_assert_eq (ret, 'X', "empty command returns to pager after writing");
+	mu_assert_eq (errors, 1, "failed write reports an error before retrying");
+	mu_assert_streq (cons->line->state.prompt, "original> ", "restore prompt after writing");
+	r_cons_free (cons);
+	mu_assert_notnull (output, "read saved pager contents");
+	mu_assert_streq_free (output, text, "dump entire original buffer without clipping, highlighting or an extra newline");
+	mu_end;
+}
+
+static void *cons_less_sandbox_write(void *user) {
+	r_cons_less_str (user, "sandbox output", NULL);
+	return user;
+}
+
+bool test_cons_less_write_sandbox(void) {
+	char *path = NULL;
+	int fd = r_file_mkstemp ("r2-less-sandbox", &path);
+	mu_assert ("create sandbox output fixture", fd >= 0);
+	close (fd);
+	mu_assert_true (r_file_dump (path, (const ut8 *)"untouched", -1, false), "initialize sandbox output");
+	const int grains[] = { R_SANDBOX_GRAIN_NONE, R_SANDBOX_GRAIN_DISK, R_SANDBOX_GRAIN_ALL };
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (grains); i++) {
+		RCons *cons = cons_less_test_new ();
+		char *keys = r_str_newf (":w %s\nq\nX", path);
+		mu_assert_true (r_cons_readpush (cons, keys, strlen (keys)), "queue sandbox write and quit");
+		free (keys);
+		int errors = 0;
+		r_log_add_callback (cons_less_count_errors, &errors);
+		r_sandbox_run (grains[i], cons_less_sandbox_write, cons);
+		r_log_del_callback (cons_less_count_errors);
+		mu_assert_eq (errors, 1, "sandbox write denial reports an error");
+		mu_assert_eq (cons->input_state.readbuffer_length, 1, "denied write stays in command mode until q");
+		r_cons_free (cons);
+		char *output = r_file_slurp (path, NULL);
+		mu_assert_notnull (output, "sandbox preserves output file");
+		mu_assert_streq_free (output, "untouched", "sandbox prevents truncating existing output");
+	}
+	r_file_rm (path);
+	RCons *cons = cons_less_test_new ();
+	char *keys = r_str_newf (":w %s\nq\n", path);
+	mu_assert_true (r_cons_readpush (cons, keys, strlen (keys)), "queue sandbox file creation");
+	free (keys);
+	r_sandbox_run (R_SANDBOX_GRAIN_NONE, cons_less_sandbox_write, cons);
+	bool exists = r_file_exists (path);
+	r_file_rm (path);
+	free (path);
+	r_cons_free (cons);
+	mu_assert_false (exists, "sandbox prevents creating output files");
+	mu_end;
+}
+
+bool test_cons_string_palette_alias(void) {
+	mu_assert_eq (r_offsetof (RConsPalette, str), r_offsetof (RConsPalette, ai_ascii), "color field alias preserves layout");
+	mu_assert_eq (r_offsetof (RConsPrintablePalette, str), r_offsetof (RConsPrintablePalette, ai_ascii), "printable field alias preserves layout");
+	RCons *cons = r_cons_new ();
+	mu_assert_true (r_cons_pal_set (cons, "str", "rgb:123456"), "set string color");
+	RColor color = r_cons_pal_get (cons, "ai.ascii");
+	mu_assert_eq (color.r, 0x12, "legacy key reads red");
+	mu_assert_eq (color.g, 0x34, "legacy key reads green");
+	mu_assert_eq (color.b, 0x56, "legacy key reads blue");
+	mu_assert_true (r_cons_pal_set (cons, "ai.ascii", "rgb:abcdef"), "set legacy string color");
+	color = r_cons_pal_get (cons, "str");
+	mu_assert_eq (color.r, 0xab, "canonical key reads red");
+	mu_assert_eq (color.g, 0xcd, "canonical key reads green");
+	mu_assert_eq (color.b, 0xef, "canonical key reads blue");
+	r_cons_pal_reload (cons);
+	RConsCodeColors codecolors = r_cons_codecolors (cons);
+	mu_assert_ptreq (codecolors.string, cons->context->pal.str, "syntax highlighter uses string color");
+	mu_assert_ptreq (codecolors.string, cons->context->pal.ai_ascii, "legacy printable field shares string color");
+	r_cons_free (cons);
+	mu_end;
+}
+
+bool test_cons_image_pixel_rows(void) {
+	const ut8 pixels[] = {
+		255, 0, 0, 0, 255, 0,
+		0, 0, 255, 255, 255, 255
+	};
+	char *output = r_cons_image (pixels, sizeof (pixels), 2, 'r', 3);
+	mu_assert_streq_free (output,
+		"\x1b[38;2;255;0;0m\x1b[48;2;0;0;255m▀"
+		"\x1b[38;2;0;255;0m\x1b[48;2;255;255;255m▀\x1b[0m\n",
+		"RGB pixels use foreground for the upper half and background for the lower half");
+	const ut8 grayscale[] = { 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0 };
+	output = r_cons_image (grayscale, sizeof (grayscale), 2, 'g', 3);
+	mu_assert_streq_free (output,
+		"\x1b[38;5;232m\x1b[48;5;255m▀"
+		"\x1b[38;5;255m\x1b[48;5;232m▀\x1b[0m\n",
+		"grayscale preserves pixel row order");
+	output = r_cons_image (grayscale, sizeof (grayscale), 2, 'A', 3);
+	mu_assert_streq_free (output, "\x1b[30m\x1b[47m▀\x1b[37m\x1b[40m▀\x1b[0m\n", "ANSI pixels set both half colors");
+	mu_end;
+}
+
+bool test_cons_image_color_state(void) {
+	const ut8 pixels[] = {
+		255, 255, 255, 255, 255, 255, 255, 255, 255,
+		0, 0, 0, 0, 0, 0, 255, 255, 255,
+		255, 255, 255, 255, 255, 255, 255, 255, 255,
+		255, 255, 255, 0, 0, 0, 0, 0, 0
+	};
+	char *output = r_cons_image (pixels, sizeof (pixels), 3, 'r', 3);
+	mu_assert_streq_free (output,
+		"\x1b[38;2;255;255;255m\x1b[48;2;0;0;0m▀▀\x1b[48;2;255;255;255m▀\x1b[0m\n"
+		"\x1b[38;2;255;255;255m\x1b[48;2;255;255;255m▀\x1b[48;2;0;0;0m▀▀\x1b[0m\n",
+		"reuse colors within rows and restore them after resets");
+	mu_end;
+}
+
+bool test_cons_image_width(void) {
+	const ut8 pixels[24] = {0};
+	char *output = r_cons_image (pixels, sizeof (pixels), 4, 'r', 3);
+	r_str_ansi_strip (output);
+	mu_assert_streq_free (output, "▀▀▀▀\n", "four source pixels per row");
+	output = r_cons_image (pixels, sizeof (pixels), 2, 'r', 3);
+	r_str_ansi_strip (output);
+	mu_assert_streq_free (output, "▀▀\n▀▀\n", "two source pixels per row");
+	mu_end;
+}
+
 bool all_tests(void) {
+#if R2__UNIX__ && LIBC_HAVE_FORK && !__wasi__
+	mu_run_test (test_cons_suspend_raw);
+#endif
+	mu_run_test (test_cons_image_pixel_rows);
+	mu_run_test (test_cons_image_width);
+	mu_run_test (test_cons_image_color_state);
 	mu_run_test (test_r_cons);
 	mu_run_test (test_cons_to_html);
 	mu_run_test (test_cons_child_isolation);
 	mu_run_test (test_cons_child_concurrent_merge);
 	mu_run_test (test_cons_multiple_roots_same_thread);
 	mu_run_test (test_cons_empty_drain_reuses_buffer);
+	mu_run_test (test_cons_output_chunks);
+	mu_run_test (test_cons_write_self);
+	mu_run_test (test_cons_write_self_chunks);
 	mu_run_test (test_cons_multiple_roots_across_threads);
 	mu_run_test (test_cons_timeout_keeps_earliest_deadline);
 	mu_run_test (test_cons_timeout_does_not_restart_expired_deadline);
@@ -567,6 +1193,19 @@ bool all_tests(void) {
 	mu_run_test (test_cons_cmd_help_uses_context_color);
 	mu_run_test (test_cons_push_inherits_last_output);
 	mu_run_test (test_cons_cmd_help_match);
+	mu_run_test (test_cons_canvas_attribute_lifetime);
+	mu_run_test (test_cons_canvas_long_attribute);
+	mu_run_test (test_cons_canvas_vertical_clipping);
+	mu_run_test (test_cons_canvas_large_output);
+	mu_run_test (test_cons_canvas_dimension_bounds);
+	mu_run_test (test_cons_canvas_resize_reuses_rows);
+	mu_run_test (test_cons_canvas_many_attributes);
+	mu_run_test (test_cons_canvas_print_rows);
+	mu_run_test (test_cons_less_mouse_scroll);
+	mu_run_test (test_cons_less_commands);
+	mu_run_test (test_cons_less_write);
+	mu_run_test (test_cons_less_write_sandbox);
+	mu_run_test (test_cons_string_palette_alias);
 	return tests_passed != tests_run;
 }
 

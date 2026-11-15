@@ -9,18 +9,18 @@ afv
 pdf
 EOF
 EXPECT=<<EOF
-arg int64_t argc @ sp+0x40
 var char * ptr @ sp+0x8
 var int64_t var_10h @ sp+0x10
+var int64_t var_18h @ sp+0x18
 ---
             ;-- section.0.__TEXT.__text:
             ;-- entry0:
             ;-- func.100003f68:
             ;-- pc:
-/ 56: int main (int64_t argc);
-|           ; arg int64_t argc @ sp+0x40
+/ 56: int main (int argc, char **argv, char **envp);
 |           ; var char *ptr @ sp+0x8
 |           ; var int64_t var_10h @ sp+0x10
+|           ; var int64_t var_18h @ sp+0x18
 |           0x100003f68      ff8300d1       sub sp, sp, 0x20           ; [00] -r-x section size 56 named 0.__TEXT.__text
 |           0x100003f6c      fd7b01a9       stp x29, x30, [var_10h]
 |           0x100003f70      fd430091       add x29, sp, 0x10
@@ -28,7 +28,7 @@ var int64_t var_10h @ sp+0x10
 |           0x100003f78      08b13e91       add x8, x8, 0xfac
 |           0x100003f7c      e80700f9       str x8, [ptr]
 |           0x100003f80      e10740f9       ldr x1, [ptr]              ; const char *ptr
-|           0x100003f84      20008052       mov w0, 1
+|           0x100003f84      20008052       mov w0, 1                  ; int fd
 |           0x100003f88      420180d2       mov x2, 0xa                ; size_t nbytes
 |           0x100003f8c      05000094       bl sym.imp.write           ; ssize_t write(int fd, const char *ptr, size_t nbytes)
 |           0x100003f90      00008052       mov w0, 0
@@ -100,6 +100,75 @@ struct Outer {
 struct Inner {
   char pad2[16];
   char *field_16;
+};
+EOF
+RUN
+
+NAME=arm64 field propagation follows a const interface wrapper
+FILE=malloc://64
+ARGS=-a arm -b 64 -e types.fields=true
+CMDS=<<EOF
+wa ldr x2, [x0]
+wa ldr x0, [x2, 0x10] @ 4
+wa bl 0x20 @ 8
+wa ret @ 0xc
+wa ret @ 0x20
+af @ 0x20
+afn helper @ 0x20
+af @ 0
+afn caller @ 0
+"td struct Table { char pad[16]; int slot; };"
+"td struct Wrapper { const struct Table *functions; };"
+"td typedef struct Wrapper Env;"
+afs int helper(char *s) @ 0x20
+afvt arg1 "Env *" @ 0
+aei
+aeim
+aaft
+aaft
+tsc Wrapper
+tsc Table
+EOF
+EXPECT=<<EOF
+struct Wrapper {
+  const struct Table *functions;
+};
+struct Table {
+  char pad[16];
+  char *slot;
+};
+EOF
+RUN
+
+NAME=arm64 field propagation follows a copied const interface wrapper
+FILE=malloc://64
+ARGS=-a arm -b 64 -e types.fields=true
+CMDS=<<EOF
+wa mov x19, x0
+wa ldr x2, [x19] @ 4
+wa ldr x0, [x2, 0x10] @ 8
+wa bl 0x20 @ 0xc
+wa ret @ 0x10
+wa ret @ 0x20
+af @ 0x20
+afn helper @ 0x20
+af @ 0
+afn caller @ 0
+"td struct Table { char pad[16]; int slot; };"
+"td struct Wrapper { const struct Table *functions; };"
+"td typedef struct Wrapper Env;"
+afs int helper(char *s) @ 0x20
+afvt arg1 "Env *" @ 0
+aei
+aeim
+aaft
+aaft
+tsc Table
+EOF
+EXPECT=<<EOF
+struct Table {
+  char pad[16];
+  char *slot;
 };
 EOF
 RUN
@@ -1337,5 +1406,500 @@ EOF
 EXPECT=<<EOF
 typedef
 struct Ctx
+EOF
+RUN
+
+NAME=ARM constant argument does not rename an overwritten local
+FILE=malloc://256
+ARGS=-a arm -b 32
+CMDS=<<EOF
+wa push {fp, lr} @ 0
+wa add fp, sp, 4 @ 4
+wa sub sp, sp, 8 @ 8
+wx 08001be5 @ 12
+wa mov r0, 1 @ 16
+wa bl 0x80 @ 20
+wa sub sp, fp, 4 @ 24
+wa pop {fp, pc} @ 28
+wa bx lr @ 0x80
+af @ 0x80
+afn helper @ 0x80
+af @ 0
+afn caller @ 0
+afs int helper(int options) @ 0x80
+aei
+aeim
+aaft
+afv @ 0
+EOF
+EXPECT=<<EOF
+var int32_t var_8h @ fp-0x8
+EOF
+RUN
+
+NAME=ARM constant ends an argument register copy chain
+FILE=malloc://256
+ARGS=-a arm -b 32
+CMDS=<<EOF
+wa push {fp, lr} @ 0
+wa add fp, sp, 4 @ 4
+wa sub sp, sp, 8 @ 8
+wx 08301be5 @ 12
+wa mov r3, 1 @ 16
+wa mov r0, r3 @ 20
+wa bl 0x80 @ 24
+wa sub sp, fp, 4 @ 28
+wa pop {fp, pc} @ 32
+wa bx lr @ 0x80
+af @ 0x80
+afn helper @ 0x80
+af @ 0
+afn caller @ 0
+afs int helper(int options) @ 0x80
+aei
+aeim
+aaft
+afv @ 0
+EOF
+EXPECT=<<EOF
+var int32_t var_8h @ fp-0x8
+EOF
+RUN
+
+NAME=aaft recursive call retyping a local as an array frees the traced var
+FILE=malloc://512
+ARGS=-a x86 -b 64 -m 0x401000
+TIMEOUT=10
+CMDS=<<EOF
+wx c3900f0bc3900f0b48897c24e0c3900f0b554889e54881ec0001000048897de085ff751d48b84141414141414141488945e8c645f000488d7de8e8c1ffffffeb14b80100000039c0480f447de84889c7e8bcffffffc9c3900f0b554889e54883ec20bf10000000e898ffffff488945f8488b7df8e898ffffffc9c3900f0be88effffffe8d2ffffffc3 @ 0x401000
+f sym.puts @ 0x401000
+f sym.malloc @ 0x401004
+f sym.recur @ 0x401011
+f sym.typer @ 0x40105a
+af @ sym.puts
+af @ sym.malloc
+af @ sym.recur
+af @ sym.typer
+afva @@F
+aaft
+afv @ sym.recur
+?e --
+afv @ sym.typer
+EOF
+EXPECT=<<EOF
+arg char [9] arg1 @ rdi
+var char [9] var_20h @ rbp-0x20
+--
+var void * var_8h @ rbp-0x8
+EOF
+RUN
+
+NAME=aft retyping a reg arg dst as a struct drops stack vars while iterating
+FILE=malloc://512
+ARGS=-a x86 -b 64
+TIMEOUT=10
+CMDS=<<EOF
+wx 554889e548897df0488975f80fbe45f00fbe4df101c80fbf4df201c80345f44898480345f85dc3
+af
+'td struct S { char a; char b; short c; int d; long e; };
+'afvr rdi s S
+aft
+afv
+EOF
+EXPECT=<<EOF
+arg S s @ rdi
+arg int64_t arg2 @ rsi
+var S var_10h @ rbp-0x10
+EOF
+RUN
+
+NAME=type matching bounds the trace of esil goto loops (rep movsb)
+FILE=malloc://256
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx b9ffffff7f4889e64889e7f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4f3a4c3
+af
+aft
+afi~size
+EOF
+EXPECT=<<EOF
+size: 110
+EOF
+RUN
+
+NAME=td comments and literals in a parameter list do not split it
+FILE=malloc://16
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+"td int wc1(int a /* hi */);"
+tk func.wc1.arg.0
+"td void f(int x /* ) */, int y);"
+tk func.f.args
+tk func.f.arg.1
+"td int g(char *s, int c);"
+tk func.g.args
+tk func.g.arg.1
+"td int l1(int a[')'], int y);"
+tk func.l1.args
+"td int l2(int a[','], int y);"
+tk func.l2.args
+tk func.l2.arg.1
+"td int s1(char a[sizeof \"),\"], int y);"
+tk func.s1.args
+tk func.s1.arg.1
+'td int s2(char a[sizeof "\"),"], int y)
+tk func.s2.args
+tk func.s2.arg.1
+"td int s3(char a['\''], char b[')'], int y);"
+tk func.s3.args
+tk func.s3.arg.2
+EOF
+EXPECT=<<EOF
+int,a
+2
+int,y
+2
+int,c
+2
+2
+int,y
+2
+int,y
+2
+int,y
+3
+int,y
+EOF
+RUN
+
+# C11 6.7.6.2: the brackets belong to the declarator, whatever their constant expression holds
+NAME=td array parameter size stays in the declarator
+FILE=malloc://16
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+"td int l2(int a[','], int y);"
+tk func.l2.arg.0
+tk func.l2.arg.1
+tk func.l2.args
+tk func.l2
+"td int l3(int a[']'], int y);"
+tk func.l3.arg.0
+"td int l4(int a['['], int y);"
+tk func.l4.arg.0
+"td int l5(char *a[' '][2], int y);"
+tk func.l5.arg.0
+"td int l6(char a[sizeof \"] [\"], int y);"
+tk func.l6.arg.0
+"td int e1(int a[N + 1], int y);"
+tk func.e1.arg.0
+"td int e2(int a[N + b[1]], int y);"
+tk func.e2.arg.0
+EOF
+EXPECT=<<EOF
+int,a[',']
+int,y
+2
+a[','],y
+int,a[']']
+int,a['[']
+char *,a[' '][2]
+char,a[sizeof "] ["]
+int,a[N + 1]
+int,a[N + b[1]]
+EOF
+RUN
+
+# C11 6.7.6.2: bound punctuation stays in the declarator and brackets must balance
+NAME=td array and function pointer declarators in parameters
+FILE=malloc://16
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx c3c3c3c3c3c3c3c3
+"td int h(int q[','], int y);"
+"td int f(int r[b[1,2]], int y);"
+"td int g(char s[sizeof(*p)], int y);"
+"td int m(int t[(1,2)][c[3,4]], int y);"
+"td int v(int w[\",]\"], ...);"
+"td int e(int n['\'' + ','], int y);"
+"td int b(int d[']',x]);"
+tk func.f.args
+tk func.f.arg.0
+tk func.f.arg.1
+tk func.g.args
+tk func.g.arg.0
+tk func.m.args
+tk func.m.arg.0
+"td int u1(int a[, int y);"
+tk func.u1.args
+"td int u2(int a[[1 + 2], int y);"
+tk func.u2.args
+"td int u3(int a], int y);"
+tk func.u3.args
+"td int u4(void (*cb)(int b]), int y);"
+tk func.u4.args
+"td int u5(int a[(1,2]);"
+tk func.u5.args
+"td int u7(int a[), int y]);"
+tk func.u7.args
+"td int u8(int a][, int y);"
+tk func.u8.args
+"td int u6(int a[1], int y);"
+tk func.u6.args
+"td int p1(int (*a)[(1,2)], int y);"
+tk func.p1.arg.0
+tk func.p1.args
+tfj p1
+tfc p1
+tfv p1
+"td int p2(int (*a)(int, char), int y);"
+tk func.p2.args
+tk func.p2.arg.0
+tfc p2
+tfj p2
+tfv p2
+"td int p3(int (*a)[','], int y);"
+tk func.p3.arg.0
+"td int p4(int (*a)(int b[1,2]), int y);"
+tk func.p4.arg.0
+"td int p5(int (*a)(int b[1,2], char c), int y);"
+tk func.p5.arg.0
+"td int p6(int (*a)['['](int, char), int y);"
+tk func.p6.arg.0
+af h @ 0
+af f @ 1
+af g @ 2
+af v @ 3
+af e @ 4
+af p1 @ 6
+af b @ 7
+afs @ 0
+afs @ 1
+afs @ 2
+afs @ 3
+afs @ 4
+afs @ 6
+afs @ 7
+afsj @ 6
+EOF
+EXPECT=<<EOF
+2
+int,r[b[1,2]]
+int,y
+2
+char,s[sizeof(*p)]
+2
+int,t[(1,2)][c[3,4]]
+2
+int (*)[(1,2)],a
+2
+{"name":"p1","ret":"int","cc":"cdecl","args":[{"type":"int (*)[(1,2)]","name":"a","size":8,"offset":0,"loc":"stack"},{"type":"int","name":"y","size":4,"offset":8,"loc":"stack"}],"size":12}
+int p1 (int (*)[(1,2)] a, int y);
+0x00000000 int p1 ( // cc:cdecl ret:?
+0x00000000   int (*)[(1,2)] a // stack
+0x00000008   int y // stack
+0x0000000c );
+2
+int (*)(int, char),a
+int p2 (int (*)(int, char) a, int y);
+{"name":"p2","ret":"int","cc":"cdecl","args":[{"type":"int (*)(int, char)","name":"a","size":8,"offset":0,"loc":"stack"},{"type":"int","name":"y","size":4,"offset":8,"loc":"stack"}],"size":12}
+0x00000000 int p2 ( // cc:cdecl ret:?
+0x00000000   int (*)(int, char) a // stack
+0x00000008   int y // stack
+0x0000000c );
+int (*)[','],a
+int (*)(int b[1,2]),a
+int (*)(int b[1,2], char c),a
+int (*)['['](int, char),a
+int h (int q[','], int y);
+int f (int r[b[1,2]], int y);
+int g (char s[sizeof(*p)], int y);
+int v (int w[",]"], ...);
+int e (int n['\'' + ','], int y);
+int p1 (int (*)[(1,2)] a, int y);
+int b (int d[']',x]);
+{"name":"p1","noreturn":false,"ret":"int","callconv":"amd64","argc":2,"args":[{"name":"a","type":"int (*)[(1,2)]","cc":"rdi"},{"name":"y","type":"int","cc":"rsi"}]}
+EOF
+RUN
+
+# C11 6.7.6: function pointers and unnamed arrays are unchanged, members still reject a spaced suffix, malformed rows keep the last-comma split, and types.sdb.txt stores bsearch's callback with a parenthesised comma
+NAME=td function pointers, unnamed arrays, members, unbalanced and nameless rows
+FILE=malloc://16
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx c3c3c3c3
+"td int c1(void (*cb)(int), int y);"
+tk func.c1.args
+tk func.c1.arg.0
+"td int c2(int a[2], void (*cb)(int));"
+tk func.c2.arg.1
+"td int n1(int [4], unsigned int [4], struct K [2], const size_t [3], char * [5], int const [6]);"
+tk func.n1.arg.0
+tk func.n1.arg.1
+tk func.n1.arg.2
+tk func.n1.arg.3
+tk func.n1.arg.4
+tk func.n1.arg.5
+"td int t1(int a[2] b, int y);"
+tk func.t1.arg.0
+"td struct M1 { char a [4]; int y; };"
+tk struct.M1.a
+tk struct.M1.y
+"td int k(int a, int y);"
+tk func.k.arg.0=int,a[1,2
+tk func.k.arg.1=int,b'c,d'
+af k @ 0
+afs @ 0
+tk func.b1=func
+tk func.b1.ret=int
+tk func.b1.args=1
+tk func.b1.arg.0=int,(*c)(const void *,const void *)
+tfc b1
+tfj b1
+af b1 @ 1
+afsj @ 1
+afs @ 1
+tk func.n2=func
+tk func.n2.ret=int
+tk func.n2.args=1
+tk func.n2.arg.0=void*
+tfc n2
+tfj n2
+af n2 @ 2
+afsj @ 2
+af __r1 @ 3
+tk func.__r1.args=1
+tk func.__r1.arg.0=int,x
+tfc __r1
+afsj @ 3
+EOF
+EXPECT=<<EOF
+2
+void (*)(int),cb
+void (*)(int),cb
+int,[4]
+unsigned int,[4]
+struct K,[2]
+const size_t,[3]
+char *,[5]
+int const,[6]
+int a[2],b
+int k (int,a[1 2, int,b'c d');
+int b1 (int (*c)(const void *,const void *));
+{"name":"b1","ret":"int","cc":"amd64","ret_reg":"rax","args":[{"type":"int","name":"(*c)(const void *,const void *)","size":4,"offset":0,"loc":"rdi"}],"size":4}
+{"name":"b1","noreturn":false,"ret":"int","callconv":"amd64","argc":1,"args":[{"name":"(*c)(const void *,const void *)","type":"int","cc":"rdi"}]}
+int b1 (int (*c)(const void *,const void *));
+int n2 (void* (null));
+{"name":"n2","ret":"int","cc":"amd64","ret_reg":"rax","args":[{"type":"void*","name":"(null)","size":8,"offset":0,"loc":"rdi"}],"size":8}
+{"name":"n2","noreturn":false,"ret":"int","callconv":"amd64","argc":1,"args":[{}]}
+void __r1 (int x);
+{"name":"__r1","noreturn":false,"ret":null,"callconv":"amd64","argc":1,"args":[{"name":"x","type":"int","cc":"rdi"}]}
+EOF
+RUN
+
+NAME=recovered rows of __foo stay apart from the rows of foo
+FILE=malloc://16
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx c3c3c3c3
+af __foo @ 0
+tk func.__foo.args=1
+tk func.__foo.arg.0=char,x
+tk func.foo.args=1
+tk func.foo.arg.0=double,y
+tfc __foo
+afsj @ 0
+tfc foo
+af __two @ 1
+tk func.__two.args=2
+tk func.__two.arg.0=char,x
+tk func.__two.arg.1=int,z
+tk func.two.args=1
+tk func.two.arg.0=double,y
+tfc __two
+afsj @ 1
+"td int baz(long q, char *w);"
+af __baz @ 2
+afs @ 2
+"td int dcl(long q);"
+af __dcl @ 3
+tk func.__dcl.args=2
+tk func.__dcl.arg.0=char,x
+tk func.__dcl.arg.1=int,y
+tfc __dcl
+afsj @ 3
+tfj __dcl
+afs* @ 3
+EOF
+EXPECT=<<EOF
+void __foo (char x);
+{"name":"__foo","noreturn":false,"ret":null,"callconv":"amd64","argc":1,"args":[{"name":"x","type":"char","cc":"rdi"}]}
+void foo (double y);
+void __two (char x, int z);
+{"name":"__two","noreturn":false,"ret":null,"callconv":"amd64","argc":2,"args":[{"name":"x","type":"char","cc":"rdi"},{"name":"z","type":"int","cc":"rsi"}]}
+int __baz (long q, char *w);
+void __dcl (char x, int y);
+{"name":"__dcl","noreturn":false,"ret":null,"callconv":"amd64","argc":2,"args":[{"name":"x","type":"char","cc":"rdi"},{"name":"y","type":"int","cc":"rsi"}]}
+{"name":"__dcl","ret":"void","cc":"amd64","ret_reg":"rax","args":[{"type":"char","name":"x","size":1,"offset":0,"loc":"rdi"},{"type":"int","name":"y","size":4,"offset":1,"loc":"rsi"}],"size":5}
+afc amd64
+afvr rdi x char
+afvr rsi y int
+
+EOF
+RUN
+
+NAME=td declarators without a literal size split as before
+FILE=malloc://16
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+"td int k1(int a[4], char *b, int c[2][3], int d[]);"
+tk func.k1.arg.0
+tk func.k1.arg.1
+tk func.k1.arg.2
+tk func.k1.arg.3
+tk func.k1.args
+"td int k2(int [4], int);"
+tk func.k2.arg.0
+tk func.k2.arg.1
+tk func.k2.args
+"td struct K3 { char c[4]; int y; };"
+tk struct.K3.c
+tk struct.K3.y
+EOF
+EXPECT=<<EOF
+int,a[4]
+char *,b
+int,c[2][3]
+int,d[]
+4
+int,[4]
+int,arg1
+2
+char,0,4
+int,4,0
+EOF
+RUN
+
+NAME=td unclosed block comment is still an error
+FILE=malloc://16
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+"td int uc(void); /* unclosed"
+tk func.uc.args
+"td int uc2(int x /* unclosed);"
+tk func.uc2.args
+"td int uc3(void); /* a */ /* b"
+tk func.uc3.args
+"td int s(char *p /* \"x */, int y);"
+tk func.s.args
+tk func.s.arg.1
+EOF
+EXPECT=<<EOF
+2
+int,y
+EOF
+EXPECT_ERR=<<EOF
+ERROR: at line 1: Unclosed comment
+ERROR: at line 1: Unclosed comment
+ERROR: at line 1: Unclosed comment
 EOF
 RUN

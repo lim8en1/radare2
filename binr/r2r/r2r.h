@@ -93,6 +93,7 @@ typedef struct r2r_asm_test_t {
 	ut64 line;
 	const char *arch;
 	const char *cpu;
+	const char *require;
 	int bits;
 	int mode;
 	ut64 offset;
@@ -149,6 +150,7 @@ typedef struct r2r_run_config_t {
 	const char *json_test_file;
 	ut64 timeout_ms;
 	int shallow;
+	int capstone_version;
 	bool skip_cmd;
 	bool skip_fuzz;
 	bool skip_asm;
@@ -167,8 +169,10 @@ typedef struct r2r_asm_test_output_t {
 	char *disasm;
 	ut8 *bytes;
 	size_t bytes_size;
-	bool as_timeout;
-	bool disas_timeout;
+	char *as_cmd;
+	char *disas_cmd;
+	R2RProcessOutput *as;
+	R2RProcessOutput *disas;
 } R2RAsmTestOutput;
 
 typedef enum r2r_test_result_t {
@@ -191,8 +195,8 @@ typedef struct r2r_test_result_info_t {
 	};
 } R2RTestResultInfo;
 
-static inline const char *shortpath (const char *testpath) {
-	char *shorter = strstr (testpath, "/db/");
+static inline const char *shortpath(const char *testpath) {
+	const char *shorter = strstr (testpath, "/db/");
 	if (shorter) {
 		return shorter + 1;
 	}

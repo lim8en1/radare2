@@ -1,3 +1,199 @@
+NAME=Remaining scalar and SVE checked pointer arithmetic decodes on Capstone 5
+FILE=malloc://64
+ARGS=-a arm -b 64
+REQUIRE=cs5
+CMDS=<<EOF
+wx 200c629b208c629b2008e204200ce2044000c4044000c50420d8c24420d0c244ff1fc404
+pi 9
+ao 9~type[1]
+aoj 1~{0.opex}
+aoj 1 @ 16~{0.opex}
+aoj 1 @ 24~{0.opex}
+e cfg.bigendian=true
+pi 8
+EOF
+EXPECT=<<EOF
+maddpt x0, x1, x2, x3
+msubpt x0, x1, x2, x3
+addpt z0.d, z1.d, z2.d
+subpt z0.d, z1.d, z2.d
+addpt z0.d, p0/m, z0.d, z2.d
+subpt z0.d, p0/m, z0.d, z2.d
+madpt z0.d, z2.d, z1.d
+mlapt z0.d, z1.d, z2.d
+addpt z31.d, p7/m, z31.d, z31.d
+add
+sub
+add
+sub
+add
+sub
+add
+add
+add
+{"operands":[{"type":"reg","value":"x0"},{"type":"reg","value":"x1"},{"type":"reg","value":"x2"},{"type":"reg","value":"x3"}]}
+{"operands":[{"type":"reg","value":"z0"},{"type":"reg","value":"p0"},{"type":"reg","value":"z0"},{"type":"reg","value":"z2"}]}
+{"operands":[{"type":"reg","value":"z0"},{"type":"reg","value":"z2"},{"type":"reg","value":"z1"}]}
+maddpt x0, x1, x2, x3
+msubpt x0, x1, x2, x3
+addpt z0.d, z1.d, z2.d
+subpt z0.d, z1.d, z2.d
+addpt z0.d, p0/m, z0.d, z2.d
+subpt z0.d, p0/m, z0.d, z2.d
+madpt z0.d, z2.d, z1.d
+mlapt z0.d, z1.d, z2.d
+EOF
+RUN
+
+NAME=Remaining checked pointer arithmetic keeps the reachable return in its function
+FILE=malloc://64
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 200c629b208c629b2008e204200ce2044000c4044000c50420d8c24420d0c244c0035fd6
+af all_cpa
+afij~{0.realsz}
+afij~{0.ninstrs}
+afij @ 32~{0.name}
+EOF
+EXPECT=<<EOF
+36
+9
+all_cpa
+EOF
+RUN
+
+NAME=Checked pointer fallbacks reject invalid widths and preserve ordinary arithmetic
+FILE=malloc://64
+ARGS=-a arm -b 64
+REQUIRE=cs5
+CMDS=<<EOF
+wx 200c621b2008a204200c029b2000e204
+pi 4
+ao 4~type[1]
+EOF
+EXPECT=<<EOF
+invalid
+invalid
+madd x0, x1, x2, x3
+add z0.d, z1.d, z2.d
+ill
+ill
+add
+add
+EOF
+RUN
+
+NAME=Tagged pointer subtraction has arithmetic and comparison analysis types
+FILE=malloc://64
+ARGS=-a arm -b 64
+REQUIRE=cs5
+CMDS=<<EOF
+wx e03f82d16d00c79a6d00c7baff03cdba
+pi 4
+ao 4~type[1]
+EOF
+EXPECT=<<EOF
+subg x0, sp, 0x20, 0xf
+subp x13, x3, x7
+subps x13, x3, x7
+subps xzr, sp, x13
+sub
+sub
+sub
+cmp
+EOF
+RUN
+
+NAME=Checked pointer arithmetic decodes without Capstone support
+FILE=malloc://64
+ARGS=-a arm -b 64
+REQUIRE=cs5
+CMDS=<<EOF
+wx 962e179a962e17daff231f9ae13f029a9f3e1cda962e171a
+pi 6
+ao 6~type[1]
+aoj 1~{0.opex}
+aoj 1 @ 8~{0.opex}
+e cfg.bigendian=true
+pi 2
+ao 2~type[1]
+EOF
+EXPECT=<<EOF
+addpt x22, x20, x23, lsl 3
+subpt x22, x20, x23, lsl 3
+addpt sp, sp, xzr
+addpt x1, sp, x2, lsl 7
+subpt sp, x20, x28, lsl 7
+invalid
+add
+sub
+add
+add
+sub
+ill
+{"operands":[{"type":"reg","value":"x22"},{"type":"reg","value":"x20"},{"type":"reg","value":"x23","shift":{"type":"lsl","value":3}}]}
+{"operands":[{"type":"reg","value":"sp"},{"type":"reg","value":"sp"},{"type":"reg","value":"xzr"}]}
+addpt x22, x20, x23, lsl 3
+subpt x22, x20, x23, lsl 3
+add
+sub
+EOF
+RUN
+
+NAME=Checked pointer arithmetic uses native Capstone 6 instruction IDs
+FILE=malloc://64
+ARGS=-a arm -b 64
+REQUIRE=cs6
+CMDS=<<EOF
+wx 962e179a962e17da200c629b208c629b
+pi 4
+ao 4~type[1]
+?v `aoj 1~{0.id}`!=0
+?v `aoj 1 @ 4~{0.id}`!=0
+?v `aoj 1 @ 8~{0.id}`!=0
+?v `aoj 1 @ 12~{0.id}`!=0
+EOF
+EXPECT=<<EOF
+addpt x22, x20, x23, lsl 3
+subpt x22, x20, x23, lsl 3
+maddpt x0, x1, x2, x3
+msubpt x0, x1, x2, x3
+add
+sub
+add
+sub
+0x1
+0x1
+0x1
+0x1
+EOF
+RUN
+
+NAME=Checked pointer arithmetic keeps both global stores in the function
+FILE=malloc://64
+ARGS=-a arm -b 64 -e log.level=0
+CMDS=<<EOF
+wx 962e179a160000b0c05a00f9400000b5c05a00f9c0035fd6
+o malloc://0x1000 0x1000 rw
+s 0
+af main
+aaaa
+afij @ 8~{0.name}
+afij @ 16~{0.name}
+afij @ 0~{0.realsz}
+afij @ 0~{0.ninstrs}
+axt @ 0x10b0
+EOF
+EXPECT=<<EOF
+main
+main
+24
+6
+main 0x8 [DATA:-w-] str x0, [x22, 0xb0]
+main 0x10 [DATA:-w-] str x0, [x22, 0xb0]
+EOF
+RUN
+
 NAME=rcall
 FILE=-
 CMDS=<<EOF
@@ -199,13 +395,140 @@ afvx
 EOF
 EXPECT=<<EOF
 afvR
-   var_10h  0x8,0xc
-   var_20h  0x14
+   var_10h  0xc
     var_8h  0xc
+   var_20h  0x14
 afvW
    var_10h  0x4
-   var_20h  0x0
     var_8h  0x4
+   var_20h  0x0
+EOF
+RUN
+
+NAME=Variable analysis with paired loads and stores
+FILE=-
+ARGS=-a arm -b 64 -e anal.vars.stackname=true
+CMDS=<<EOF
+wx f30f1ef8e92342a9eb334769ed3b44a8e92301a9c0035fd6
+aap
+afvx
+EOF
+EXPECT=<<EOF
+afvR
+    arg_0h  0x4
+    arg_8h  0x4
+   arg_18h  0x8
+   arg_1ch  0x8
+   arg_20h  0xc
+   arg_28h  0xc
+   var_10h
+    var_8h
+afvW
+    arg_0h
+    arg_8h
+   arg_18h
+   arg_1ch
+   arg_20h
+   arg_28h
+   var_10h  0x10
+    var_8h  0x10
+EOF
+RUN
+
+NAME=Variable analysis pair strides follow the register width
+FILE=-
+ARGS=-a arm -b 64 -e anal.vars.stackname=true
+CMDS=<<EOF
+wx e10b4229e00741ade007446de10b0a29e00703adc0035fd6
+af
+afvx
+EOF
+EXPECT=<<EOF
+afvR
+      arg1  0xc
+   arg_10h  0x0
+   arg_14h  0x0
+   arg_20h  0x4
+   arg_30h  0x4
+   arg_40h  0x8
+   arg_48h  0x8
+   arg_50h
+   arg_54h
+   arg_60h
+   arg_70h
+afvW
+      arg1
+   arg_10h
+   arg_14h
+   arg_20h
+   arg_30h
+   arg_40h
+   arg_48h
+   arg_50h  0xc
+   arg_54h  0xc
+   arg_60h  0x10
+   arg_70h  0x10
+EOF
+RUN
+
+NAME=Variable analysis matches both halves of a pair exactly
+FILE=-
+ARGS=-a arm -b 64 -e anal.vars.stackname=true
+CMDS=<<EOF
+wx e0c300f8e10b4229c0035fd6
+af
+afv~sp
+EOF
+EXPECT=<<EOF
+arg int64_t arg_ch @ sp+0xc
+arg int32_t arg_10h @ sp+0x10
+arg int32_t arg_14h @ sp+0x14
+EOF
+RUN
+
+NAME=Variable analysis with a single load and a post-indexed ldp
+FILE=-
+ARGS=-a arm -b 64 -e anal.vars.stackname=true
+CMDS=<<EOF
+wx f30f1ef8e91740f9fd7bc1a8c0035fd6
+aap
+afvx
+EOF
+EXPECT=<<EOF
+afvR
+    arg_8h  0x4
+afvW
+    arg_8h
+EOF
+RUN
+
+NAME=Stack frame with shifted immediates
+FILE=-
+ARGS=-a arm -b 64 -e anal.vars.stackname=true
+CMDS=<<EOF
+wx ff0740d1ff4301d1e02708f9e1074091ff430191ff074091200440911f044071c0035fd6
+af
+afi~stackframe
+afvx
+ao 1 @ 4~stackptr
+ao 1 @ 0x14~stackptr
+ao 1 @ 0x18~^val
+ao 1 @ 0x1c~^val
+EOF
+EXPECT=<<EOF
+stackframe: 4176
+afvR
+      arg1  0x8
+    var_8h
+   var_50h  0xc
+afvW
+      arg1
+    var_8h  0x8
+   var_50h
+stackptr: 80
+stackptr: 18446744073709547520
+val: 0x00001000
+val: 0x00001000
 EOF
 RUN
 
@@ -240,11 +563,317 @@ NAME=siguzas arm64 six rejects command suffix
 FILE=-
 CMDS=<<EOF
 a:sixref
+a:sixisland
+a:sixi0
 EOF
 EXPECT=<<EOF
 EOF
 EXPECT_ERR=<<EOF
 ERROR: Invalid command 'a:sixref'. See 'a:six?' for help
+ERROR: Invalid command 'a:sixisland'. See 'a:six?' for help
+ERROR: Invalid command 'a:sixi0'. See 'a:six?' for help
+EOF
+RUN
+
+NAME=siguzas arm64 six keeps island hints and xrefs opt-in
+FILE=malloc://0x3000
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 10080010510080d21056118b00021fd6100000d010d2089100021fd6
+a:six
+ah
+axq
+a:six 0x400100
+a:six 0x2234 0x1c
+a:sixi
+wx 1001001000021fd6 @ 0x20
+a:six
+axfq @ 0x24
+s 0x24
+ao~type,jump
+EOF
+EXPECT=<<EOF
+0x00000000 -> 0x00000100  DATA:r--
+0x00000010 -> 0x00002000  DATA:r--
+0x10: adrp x16, 0x2000; add x16, x16, 0x234
+type: rjmp
+EOF
+RUN
+
+NAME=siguzas arm64 six stub island hints
+FILE=malloc://64
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 10080010510080d21056118b00021fd6100000d010d2089100021fd6
+s 0xc
+ao~type,jump
+?e --
+a:sixi
+ao~type,jump
+?e --
+s 0x18
+ao~type,jump
+EOF
+EXPECT=<<EOF
+type: rjmp
+--
+type: jmp
+jump: 0x00400100
+--
+type: jmp
+jump: 0x00002234
+EOF
+RUN
+
+NAME=siguzas arm64 six stub island xrefs
+FILE=malloc://64
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 1001001000021fd6
+a:sixi
+axq~CODE
+EOF
+EXPECT=<<EOF
+0x00000004 -> 0x00000020  CODE:--x
+EOF
+RUN
+
+NAME=siguzas arm64 six stub island variants
+FILE=malloc://128
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 100800101f2003d5118200911f2003d520021fd6
+wx 100000b000021fd6 @ 0x20
+wx 100000b0110a409120021fd6 @ 0x40
+wx 100800105100a0d21212118b40021fd6 @ 0x60
+a:sixi
+s 0x10
+ao~type,jump
+s 0x24
+ao~type,jump
+s 0x48
+ao~type,jump
+s 0x6c
+ao~type,jump
+EOF
+EXPECT=<<EOF
+type: jmp
+jump: 0x00000120
+type: jmp
+jump: 0x00001000
+type: jmp
+jump: 0x00003000
+type: jmp
+jump: 0x00200160
+EOF
+RUN
+
+NAME=siguzas arm64 six stub target search has no side effects
+FILE=malloc://64
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 10080010510080d21056118b00021fd6100000d010d2089100021fd6
+a:sixi 0x400100
+a:sixi 0x2234 0x1c
+ah
+axq
+s 0xc
+ao~type,jump
+s 0x18
+ao~type,jump
+EOF
+EXPECT=<<EOF
+0xc: br x16; 0x400100
+0x18: br x16; 0x2234
+0x10: adrp x16, 0x2000; add x16, x16, 0x234
+type: rjmp
+type: rjmp
+EOF
+RUN
+
+NAME=siguzas arm64 six islands require explicit invocation
+FILE=malloc://64
+ARGS=-a arm -b 64
+CMDS=<<EOF
+e log.level=0
+wx 10080010510080d21056118b00021fd6
+aaa
+a:six
+ah
+s 0xc
+ao~type,jump
+a:sixi
+ao~type,jump
+EOF
+EXPECT=<<EOF
+type: rjmp
+type: jmp
+jump: 0x00400100
+EOF
+RUN
+
+NAME=siguzas arm64 six rejects clobbered and zero registers
+FILE=malloc://160
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 10080010500080d21056108b00021fd6
+wx 1f080010e0031fd6 @ 0x20
+wx 100800105f0080d210561f8b00021fd6 @ 0x40
+wx 100800101f820091e0031fd6 @ 0x60
+wx 10080010510080d21f56118be0031fd6 @ 0x80
+a:sixi
+ah
+axq~CODE
+EOF
+EXPECT=<<EOF
+EOF
+RUN
+
+NAME=siguzas arm64 six rejects unsupported stub instructions
+FILE=malloc://160
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 10080010510080d21056518b00021fd6
+wx 10080010510080d21052318b00021fd6 @ 0x20
+wx 10080010100210ca00021fd6 @ 0x40
+wx 1008001020021fd6 @ 0x60
+wx 1008003000021fd6 @ 0x80
+a:sixi
+ah
+axq~CODE
+EOF
+EXPECT=<<EOF
+EOF
+RUN
+
+NAME=siguzas arm64 six truncated stub
+FILE=malloc://15
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 10080010510080d21056118b00021f
+a:sixi
+ah
+axq~CODE
+EOF
+EXPECT=<<EOF
+EOF
+RUN
+
+NAME=siguzas arm64 six stub across chunk boundary
+FILE=malloc://0x10100
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 1008001000021fd6 @ 0xfffc
+a:sixi
+axq~CODE
+s 0x10000
+ao~type,jump
+EOF
+EXPECT=<<EOF
+0x00010000 -> 0x000100fc  CODE:--x
+type: jmp
+jump: 0x000100fc
+EOF
+RUN
+
+NAME=siguzas arm64 six skips nonexecutable map
+FILE=malloc://64
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 1001001000021fd6
+omp 1 rw
+a:sixi
+ah
+axq
+EOF
+EXPECT=<<EOF
+EOF
+EXPECT_ERR=<<EOF
+WARN: Current section or map is not executable or has invalid boundaries
+EOF
+RUN
+
+NAME=siguzas arm64 six rejects interrupted island sequences
+FILE=malloc://128
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 100800100004009400021fd6
+wx 100800100004001400021fd6 @ 0x20
+wx 10080010100040f900021fd6 @ 0x40
+wx 10080010c0035fd600021fd6 @ 0x60
+a:sixi
+ah
+axfq @ 8
+axfq @ 0x28
+axfq @ 0x48
+axfq @ 0x68
+EOF
+EXPECT=<<EOF
+EOF
+RUN
+
+NAME=siguzas arm64 six rejects narrow operands and non-BR branches
+FILE=malloc://128
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 10080010510080521056118b00021fd6
+wx 100800101082001100021fd6 @ 0x20
+wx 100800101f0a1fd6 @ 0x40
+wx 1008001000023fd6 @ 0x60
+a:sixi
+ah
+axq~CODE,CALL
+EOF
+EXPECT=<<EOF
+EOF
+RUN
+
+NAME=siguzas arm64 six island search respects length
+FILE=malloc://64
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 10080010510080d21056118b00021fd6
+a:sixi 0x400100 4
+a:sixi 0x400100 8
+a:sixi 0x400100 12
+a:sixi 0x400100 15
+a:sixi 0x400100 16
+ah
+axq
+EOF
+EXPECT=<<EOF
+0xc: br x16; 0x400100
+EOF
+RUN
+
+NAME=siguzas arm64 six islands do not cross map boundaries
+FILE=malloc://64
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 10080010510080d21056118b00021fd6
+oms 1 12
+om 3 12 4 12 rx
+a:sixi
+ah
+axq~CODE
+EOF
+EXPECT=<<EOF
+EOF
+RUN
+
+NAME=siguzas arm64 six aligns island scans inside unaligned maps
+FILE=malloc://0x2000
+ARGS=-a arm -b 64
+CMDS=<<EOF
+omv 1 1
+s 1
+wx 100000b000021fd6
+wx 100000b000021fd6 @ 0x10
+a:sixi
+axq~CODE
+EOF
+EXPECT=<<EOF
+0x00000014 -> 0x00001000  CODE:--x
 EOF
 RUN
 
@@ -269,6 +898,7 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: siguzas arm64 multi /r
 NAME=siguzas arm64 six target filters hits
 FILE=bins/mach0/BatteryLife.arm_64.1
 CMDS=<<EOF
@@ -280,6 +910,12 @@ ax-*
 a:six target
 ?e ---
 axtq target
+?e --
+e search.in=io.map
+s $S
+b $SS
+a:six
+/r    sym.imp.objc_autoreleasePoolPush  sym.imp.objc_autoreleasePoolPop
 EOF
 EXPECT=<<EOF
 0x100010f94: bl 0x1000ff5a0
@@ -289,19 +925,7 @@ EXPECT=<<EOF
 0x1000ae128: bl 0x1000ff5a0
 0x1000c699c: bl 0x1000ff5a0
 ---
-EOF
-RUN
-
-NAME=siguzas arm64 multi /r
-FILE=bins/mach0/BatteryLife.arm_64.1
-CMDS=<<EOF
-e search.in=io.map
-s $S
-b $SS
-a:six
-/r    sym.imp.objc_autoreleasePoolPush  sym.imp.objc_autoreleasePoolPop
-EOF
-EXPECT=<<EOF
+--
 (nofunc) 0x100010f94 [CALL] bl sym.imp.objc_autoreleasePoolPush
 (nofunc) 0x1000a03f8 [CALL] bl sym.imp.objc_autoreleasePoolPush
 (nofunc) 0x1000addc4 [CALL] bl sym.imp.objc_autoreleasePoolPush
@@ -317,6 +941,7 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: siguzas arm64 multi /re
 NAME=siguzas arm64 multi /rc
 FILE=bins/mach0/BatteryLife.arm_64.1
 CMDS=<<EOF
@@ -328,6 +953,18 @@ a:six
 axtq sym.imp.objc_autoreleasePoolPush
 ?e ---
 axtq sym.imp.objc_autoreleasePoolPop
+?e --
+e search.in=io.map
+s $S
+b $SS
+a:six
+ax-*
+/re    sym.imp.objc_autoreleasePoolPush  sym.imp.objc_autoreleasePoolPop
+axtq sym.imp.objc_autoreleasePoolPush
+?e ---
+axtq sym.imp.objc_autoreleasePoolPop
+?e ===
+axtq sym.imp.SCNetworkReachabilityGetFlags
 EOF
 EXPECT=<<EOF
 0x100010f94
@@ -343,25 +980,7 @@ EXPECT=<<EOF
 0x1000ae0f8
 0x1000ae1ec
 0x1000c6a40
-EOF
-RUN
-
-NAME=siguzas arm64 multi /re
-FILE=bins/mach0/BatteryLife.arm_64.1
-CMDS=<<EOF
-e search.in=io.map
-s $S
-b $SS
-a:six
-ax-*
-/re    sym.imp.objc_autoreleasePoolPush  sym.imp.objc_autoreleasePoolPop
-axtq sym.imp.objc_autoreleasePoolPush
-?e ---
-axtq sym.imp.objc_autoreleasePoolPop
-?e ===
-axtq sym.imp.SCNetworkReachabilityGetFlags
-EOF
-EXPECT=<<EOF
+--
 0x100010f94
 0x1000a03f8
 0x1000addc4
@@ -56211,13 +56830,18 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: aaex honors given size
 NAME=aae honors given size
 FILE=bins/mach0/BatteryLife.arm_64.1
 CMDS=<<EOF
 aae 0x7c @ 0x10000f5dc
 axt str.setWindow:
+?e --
+aaex 0x7c @ 0x10000f5dc
+axt str.setWindow:
 EOF
 EXPECT=<<EOF
+--
 EOF
 RUN
 
@@ -56232,16 +56856,6 @@ EXPECT=<<EOF
 0x100005eb4
 0x100006078
 0x1000060e0
-EOF
-RUN
-
-NAME=aaex honors given size
-FILE=bins/mach0/BatteryLife.arm_64.1
-CMDS=<<EOF
-aaex 0x7c @ 0x10000f5dc
-axt str.setWindow:
-EOF
-EXPECT=<<EOF
 EOF
 RUN
 
@@ -56382,5 +56996,492 @@ EOF
 EXPECT=<<EOF
 =SN	x8
 =SN	x16
+EOF
+RUN
+
+NAME=arm64 linux kernel noreturn types end the block at the bl
+FILE=malloc://512
+ARGS=-a arm -b 64 -e asm.os=linux
+CMDS=<<EOF
+tn~panic,do_exit
+wx 40000094 78563412 1f2003d5 c0035fd6 @ 0
+wx 40000094 78563412 1f2003d5 c0035fd6 @ 0x10
+wx 40000094 78563412 1f2003d5 c0035fd6 @ 0x20
+wx 40000094 1f2003d5 1f2003d5 c0035fd6 @ 0x30
+wx c0035fd6 @ 0x100
+wx c0035fd6 @ 0x110
+wx c0035fd6 @ 0x120
+wx c0035fd6 @ 0x130
+f reloc.fortify_panic @ 0x100
+f reloc.panic @ 0x110
+f reloc.do_exit @ 0x120
+f reloc.printk @ 0x130
+af @ 0
+af @ 0x10
+af @ 0x20
+af @ 0x30
+afb @ 0
+afb @ 0x10
+afb @ 0x20
+afb @ 0x30
+EOF
+EXPECT=<<EOF
+panic
+do_exit
+fortify_panic
+0x00000000 0x00000004 00:0000 4
+0x00000010 0x00000014 00:0000 4
+0x00000020 0x00000024 00:0000 4
+0x00000030 0x00000040 00:0000 16
+EOF
+RUN
+
+NAME=af ends a block at the edge of executable memory
+FILE=malloc://64
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+o malloc://64 0x40 rw-
+b 64
+wow 200080d2 @ 0
+b 60
+wow 1f2003d5 @ 0x40
+wx c0035fd6 @ 0x7c
+s 0
+af
+afb
+EOF
+EXPECT=<<EOF
+0x00000000 0x00000040 00:0000 64
+EOF
+RUN
+
+NAME=a resolved br target still sees the cmp before it
+FILE=malloc://512
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+e io.cache=true
+wx 1f080071e2030054c800001000011fd6 @ 0x100
+wx 08000014 @ 0x120
+wx 89020010ea0100102b6960384a090b8b40011fd6 @ 0x140
+wx c0035fd6c0035fd6 @ 0x180
+wx 0001 @ 0x190
+s 0x100
+af
+ab @ 0x140~cases
+afb
+EOF
+EXPECT=<<EOF
+cases: 2
+0x00000100 0x00000108 00:0000 8 j 0x00000180 f 0x00000108
+0x00000108 0x00000110 00:0000 8 j 0x00000120
+0x00000120 0x00000124 00:0000 4 j 0x00000140
+0x00000140 0x00000154 00:0000 20 s 0x00000180 s 0x00000184
+0x00000180 0x00000184 00:0000 4
+0x00000184 0x00000188 00:0000 4
+EOF
+RUN
+
+NAME=PAuth LR authentication accepts xzr
+FILE=malloc://64
+ARGS=-a arm -b 64
+REQUIRE=cs5
+CMDS=<<EOF_CMDS
+wx 1e90c1dade93c1dafe93c1da1e94c1dade97c1dafe97c1da
+pi 6
+ao 6~type[1]
+EOF_CMDS
+EXPECT=<<EOF_EXPECT
+autiasp
+autiasp
+autiasp
+autibsp
+autibsp
+autibsp
+cmp
+cmp
+cmp
+cmp
+cmp
+cmp
+EOF_EXPECT
+RUN
+
+NAME=A64 fallback instructions and preludes ignore data endianness
+FILE=malloc://64
+ARGS=-a arm -b 64 -e anal.in=io.maps
+REQUIRE=cs5
+CMDS=<<EOF_CMDS
+wx fea7c1da1f000055fe87c1da1f002055
+pi 4
+ao 4~type[1]
+aap
+aflq
+af-*
+e cfg.bigendian=true
+pi 4
+ao 4~type[1]
+aap
+aflq
+EOF_CMDS
+EXPECT=<<EOF_EXPECT
+pacibsp
+retaa
+pacibsp
+retab
+cmp
+ret
+cmp
+ret
+0x00000000
+0x00000008
+pacibsp
+retaa
+pacibsp
+retab
+cmp
+ret
+cmp
+ret
+0x00000000
+0x00000008
+EOF_EXPECT
+RUN
+
+NAME=PAuth LR PACM does not terminate function analysis
+FILE=malloc://64
+ARGS=-a arm -b 64
+REQUIRE=cs5
+CMDS=<<EOF_CMDS
+wx 000080d2ff2403d5c0035fd6
+pi 1 @ 4
+ao 1 @ 4~type[1]
+af
+afb
+e cfg.bigendian=true
+pi 1 @ 4
+ao 1 @ 4~type[1]
+EOF_CMDS
+EXPECT=<<EOF_EXPECT
+pacm
+cmp
+0x00000000 0x0000000c 00:0000 12
+pacm
+cmp
+EOF_EXPECT
+RUN
+
+NAME=A64 pointer authentication preludes cover both keys
+FILE=malloc://64
+ARGS=-a arm -b 64 -e anal.in=io.maps
+CMDS=<<EOF_CMDS
+wx 3f2303d5c0035fd67f2303d5c0035fd6fea3c1dac0035fd6fea7c1dac0035fd6fe83c1dac0035fd6fe87c1dac0035fd6
+aap
+aflq~$
+af-*
+e cfg.bigendian=true
+aap
+aflq~$
+EOF_CMDS
+EXPECT=<<EOF_EXPECT
+0x00000000
+0x00000008
+0x00000010
+0x00000018
+0x00000020
+0x00000028
+0x00000000
+0x00000008
+0x00000010
+0x00000018
+0x00000020
+0x00000028
+EOF_EXPECT
+RUN
+
+NAME=A64 consistent conditional branches split basic blocks
+FILE=malloc://64
+ARGS=-a arm -b 64
+CMDS=<<EOF_CMDS
+wx 50000054c0035fd6c0035fd6
+ao 1~type,jump,fail
+af
+afb
+aeim
+aer zf=1
+aeip
+aes
+aer pc
+aer zf=0
+s 0
+aeip
+aes
+aer pc
+wx d1ffff54 @ 8
+s 8
+ao 1~type,jump,fail
+aer zf=0
+aeip
+aes
+aer pc
+aer zf=1
+s 8
+aeip
+aes
+aer pc
+wx 5e000054 @ 0
+ao 1 @ 0~type,jump,fail
+wx 5f000054 @ 0
+ao 1 @ 0~type,jump,fail
+EOF_CMDS
+EXPECT=<<EOF_EXPECT
+type: cjmp
+jump: 0x00000008
+fail: 0x00000004
+0x00000000 0x00000004 00:0000 4 j 0x00000008 f 0x00000004
+0x00000004 0x00000008 00:0000 4
+0x00000008 0x0000000c 00:0000 4
+0x00000008
+0x00000004
+type: cjmp
+jump: 0x00000000
+fail: 0x0000000c
+0x00000000
+0x0000000c
+type: jmp
+jump: 0x00000008
+type: jmp
+jump: 0x00000008
+EOF_EXPECT
+RUN
+
+NAME=A64 CLRBHB hint keeps function analysis intact
+FILE=malloc://64
+ARGS=-a arm -b 64
+REQUIRE=cs5
+CMDS=<<EOF_CMDS
+wx 000080d2df2203d5c0035fd6
+pi 1 @ 4
+ao 1 @ 4~type,family
+af
+afb
+e cfg.bigendian=true
+pi 1 @ 4
+ao 1 @ 4~type,family
+EOF_CMDS
+EXPECT=<<EOF_EXPECT
+clrbhb
+type: sync
+family: sec
+0x00000000 0x0000000c 00:0000 12
+clrbhb
+type: sync
+family: sec
+EOF_EXPECT
+RUN
+
+NAME=A64 GCSB DSYNC hint keeps function analysis intact
+FILE=malloc://64
+ARGS=-a arm -b 64
+REQUIRE=cs5
+CMDS=<<EOF_CMDS
+wx 000080d27f2203d5c0035fd6
+pi 1 @ 4
+ao 1 @ 4~type,family
+af
+afb
+e cfg.bigendian=true
+pi 1 @ 4
+ao 1 @ 4~type,family
+EOF_CMDS
+EXPECT=<<EOF_EXPECT
+gcsb dsync
+type: sync
+family: sec
+0x00000000 0x0000000c 00:0000 12
+gcsb dsync
+type: sync
+family: sec
+EOF_EXPECT
+RUN
+
+NAME=A64 CHKFEAT hint keeps function analysis intact
+FILE=malloc://64
+ARGS=-a arm -b 64
+REQUIRE=cs5
+CMDS=<<EOF_CMDS
+wx 000080d21f2503d5c0035fd6
+pi 1 @ 4
+ao 1 @ 4~type,family
+af
+afb
+e cfg.bigendian=true
+pi 1 @ 4
+ao 1 @ 4~type,family
+EOF_CMDS
+EXPECT=<<EOF_EXPECT
+chkfeat x16
+type: mov
+family: sec
+0x00000000 0x0000000c 00:0000 12
+chkfeat x16
+type: mov
+family: sec
+EOF_EXPECT
+RUN
+
+NAME=sub with a non-sp destination keeps the stack depth
+FILE=-
+ARGS=-a arm -b 64 -e anal.vars.stackname=true
+CMDS=<<EOF
+wx ff8300d1000400d1e00300f9ff830091c0035fd6
+af
+afva
+afv
+ao 1 @ 0~stackop,stackptr
+ao 1 @ 4~stackop
+EOF
+EXPECT=<<EOF
+arg int64_t arg1 @ x0
+var int64_t var_20h @ sp+0x0
+stackop: inc
+stackptr: 32
+EOF
+RUN
+
+NAME=arm.v35 add and sub with a non-sp destination keep the stack depth
+FILE=-
+ARGS=-a arm -b 64
+REQUIRE=arm.v35
+CMDS=<<EOF
+e asm.arch=arm.v35
+wx ff8300d1000400d100040091
+ao 1 @ 0~stackop,stackptr
+ao 1 @ 4~stackop
+ao 1 @ 8~stackop
+EOF
+EXPECT=<<EOF
+stackop: inc
+stackptr: 32
+EOF
+RUN
+
+NAME=aap keeps a function whole when a prelude also hits inside it
+FILE=malloc://256
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+# clang's frame prologue: stp x29, x30, [sp, -0x20]!, then sub sp, sp, 0x280, which is a prelude too
+wx fd7bbea9fc0b00f9fd030091ff030ad1a8630091e0031f2a1f2003d5fc0b40f9fd7bc2a9ffc30a91c0035fd6
+aap
+afl
+EOF
+EXPECT=<<EOF
+0x00000000    1     44 fcn.00000000
+EOF
+RUN
+
+NAME=aap multikeyword preludes across read blocks
+FILE=malloc://256
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+e search.bsize
+e search.bsize=18
+e search.maxhits=1
+/x ffffffff
+wx fd7bbea9fc0b00f9fd030091ff030ad1a8630091e0031f2a1f2003d5fc0b40f9fd7bc2a9ffc30a91c0035fd6 @ 16
+aap
+afl
+b
+EOF
+EXPECT=<<EOF
+0x00010000
+0x00000010    1     44 fcn.00000010
+0x100
+EOF
+RUN
+
+NAME=aap multikeyword preludes across unordered maps
+FILE=malloc://256
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+e anal.in=io.maps.x
+om-*
+om 3 0x100 128 128 rwx
+om 3 0 128 0 rwx
+wx fd7bbea9fc0b00f9fd030091ff030ad1a8630091e0031f2a1f2003d5fc0b40f9fd7bc2a9ffc30a91c0035fd6
+wx fd7bbea9fc0b00f9fd030091ff030ad1a8630091e0031f2a1f2003d5fc0b40f9fd7bc2a9ffc30a91c0035fd6 @ 0x100
+aap
+afl
+EOF
+EXPECT=<<EOF
+0x00000000    1     44 fcn.00000000
+0x00000100    1     44 fcn.00000100
+EOF
+RUN
+
+NAME=aap honors anal.fcnalign for every keyword
+FILE=malloc://64
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+e anal.fcnalign=16
+e search.badpages=false
+wx fd7bbea9c0035fd6 @ 4
+wx fd7bbea9c0035fd6 @ 32
+aap
+afl
+EOF
+EXPECT=<<EOF
+0x00000020    1      8 fcn.00000020
+EOF
+RUN
+
+NAME=arm64 post-indexed structure accesses on SP account for the stack
+FILE=malloc://0x200
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx e07b9f4c @ 0
+wx e07bdf4c @ 4
+wx e08bdf4c @ 8
+wx e0cfdf4d @ 12
+wx e073404c @ 16
+wx 20789f4c @ 20
+ao 1 @ 0~type,stackop,stackptr
+ao 1 @ 4~type,stackop,stackptr
+ao 1 @ 8~type,stackop,stackptr
+ao 1 @ 12~type,stackop,stackptr
+ao 1 @ 16~type,stackop,stackptr
+ao 1 @ 20~stackop,stackptr
+EOF
+EXPECT=<<EOF
+type: store
+stackop: inc
+stackptr: 18446744073709551600
+type: load
+stackop: inc
+stackptr: 18446744073709551600
+type: load
+stackop: inc
+stackptr: 18446744073709551584
+type: load
+stackop: inc
+stackptr: 18446744073709551608
+type: load
+EOF
+RUN
+
+NAME=arm64 structure register walks on SP keep the stack depth
+FILE=malloc://0x200
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx e007c24c @ 0
+ao 1 @ 0~type,stackop,stackptr
+EOF
+EXPECT=<<EOF
+type: load
 EOF
 RUN

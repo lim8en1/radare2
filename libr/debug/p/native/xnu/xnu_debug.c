@@ -2,6 +2,7 @@
 
 #define R_LOG_ORIGIN "debug.xnu"
 
+#include <TargetConditionals.h>
 #include <r_userconf.h>
 #if DEBUGGER
 
@@ -22,6 +23,7 @@
 #include <mach/thread_status.h>
 #include <mach/vm_statistics.h>
 #include <AvailabilityMacros.h>
+#include "../reg_vector.h"
 
 #if APPLE_SDK_IPHONEOS
 kern_return_t mach_vm_protect
@@ -44,6 +46,15 @@ kern_return_t mach_vm_read
 #include <mach/mach_vm.h>
 #endif
 static task_t task_dbg = 0;
+#if !XNU_USE_PTRACE && !TARGET_OS_IPHONE && !__POWERPC__
+#define XNU_PTRACE_STEP 1
+#else
+#define XNU_PTRACE_STEP 0
+#endif
+#if XNU_PTRACE_STEP
+static bool xnu_ptrace_step = false;
+static bool xnu_ptrace_attach_stop = false;
+#endif
 #include "xnu_debug.h"
 #include "xnu_threads.c"
 #if XNU_USE_EXCTHR
@@ -172,7 +183,7 @@ static thread_t getcurthread(RDebug *dbg) {
 	} else {
 		th = -1;
 	}
-	vm_deallocate (t, (vm_address_t)threads, n_threads * sizeof (thread_act_t));
+	vm_deallocate (mach_task_self (), (vm_address_t)threads, n_threads * sizeof (thread_act_t));
 	return th;
 }
 
@@ -260,18 +271,36 @@ int xnu_wait(RDebug *dbg, int pid) {
 
 bool xnu_step(RDebug *dbg) {
 #if XNU_USE_PTRACE
-	int ret = r_debug_ptrace (dbg, PT_STEP, dbg->pid, (caddr_t)1, 0) == 0; //SIGINT
-	if (!ret) {
+	int ret = r_debug_ptrace (dbg, PT_STEP, dbg->pid, (caddr_t)1, 0);
+	if (ret == -1) {
 		r_sys_perror ("ptrace-step");
-		R_LOG_ERROR ("mach-error: %d, %s", ret, MACH_ERROR_STRING (ret));
+		return false;
 	}
-	return ret;
+	return true;
 #else
 	task_t task = pid_to_task (dbg->pid);
 	if (!task) {
 		R_LOG_ERROR ("step failed on task %d for pid %d", task, dbg->tid);
 		return false;
 	}
+#if XNU_PTRACE_STEP
+	int ret = r_debug_ptrace (dbg, PT_STEP, dbg->pid, (caddr_t)1, 0);
+	if (ret == -1) {
+		r_sys_perror ("ptrace-step");
+		return false;
+	}
+	xnu_ptrace_step = true;
+	if (!xnu_reply_pending_exception ()) {
+		xnu_ptrace_step = false;
+		return false;
+	}
+	if (task_resume (task) != KERN_SUCCESS) {
+		xnu_ptrace_step = false;
+		R_LOG_ERROR ("failed to resume task after stepping");
+		return false;
+	}
+	return true;
+#else
 	xnu_thread_t *th = get_xnu_thread (dbg, getcurthread (dbg));
 	if (!th) {
 		return false;
@@ -284,9 +313,15 @@ bool xnu_step(RDebug *dbg) {
 	task_resume (task);
 	return true;
 #endif
+#endif
 }
 
 bool xnu_attach(RDebug *dbg, int pid) {
+#if XNU_PTRACE_STEP
+	xnu_ptrace_step = false;
+	xnu_ptrace_attach_stop = false;
+	xnu_discard_pending_exception ();
+#endif
 #if XNU_USE_PTRACE
 # if PT_ATTACHEXC
 #  define MY_ATTACH PT_ATTACHEXC
@@ -315,13 +350,26 @@ bool xnu_detach(RDebug *dbg, int pid) {
 	return r_debug_ptrace (dbg, PT_DETACH, pid, NULL, 0);
 #else
 	// Not calling PT_DETACH results in a zombie
-	int r = r_debug_ptrace (dbg, PT_DETACH, pid, NULL, 0);
-	if (r < 0) {
-		r_sys_perror ("ptrace(PT_DETACH)");
+	const bool is_dead = pid < 0 || dbg->reason.type == R_DEBUG_REASON_DEAD;
+	int r = 0;
+	if (!is_dead) {
+		r = r_debug_ptrace (dbg, PT_DETACH, pid, NULL, 0);
+		if (r < 0) {
+			r_sys_perror ("ptrace(PT_DETACH)");
+		}
 	}
+#if XNU_PTRACE_STEP
+	if (is_dead) {
+		xnu_discard_pending_exception ();
+	} else if (r >= 0 && !xnu_reply_pending_exception ()) {
+		r = -1;
+	}
+	xnu_ptrace_step = false;
+	xnu_ptrace_attach_stop = false;
+#endif
 	//do the cleanup necessary
 	//XXX check for errors and ref counts
-	(void)xnu_restore_exception_ports (pid);
+	(void)xnu_restore_exception_ports (pid, is_dead);
 	kern_return_t kr = mach_port_deallocate (mach_task_self (), task_dbg);
 	if (kr != KERN_SUCCESS) {
 		R_LOG_ERROR ("xnu_detach: failed to deallocate port");
@@ -331,7 +379,7 @@ bool xnu_detach(RDebug *dbg, int pid) {
 	task_dbg = 0;
 	r_list_free (dbg->threads);
 	dbg->threads = NULL;
-	return true;
+	return r >= 0;
 #endif
 }
 
@@ -396,6 +444,23 @@ bool xnu_continue(RDebug *dbg, int pid, int tid, int sig) {
 	if (!task) {
 		return false;
 	}
+#if XNU_PTRACE_STEP
+	if (pending_exception_reply_valid) {
+		int signal = sig != -1 ? sig : dbg->reason.signum;
+		if (r_debug_ptrace (dbg, PT_CONTINUE, pid, (caddr_t)1, signal) == -1) {
+			r_sys_perror ("ptrace-continue");
+			return false;
+		}
+		if (!xnu_reply_pending_exception ()) {
+			return false;
+		}
+		if (task_resume (task) != KERN_SUCCESS) {
+			R_LOG_ERROR ("failed to resume task after continuing");
+			return false;
+		}
+		return true;
+	}
+#endif
 	//TODO free refs count threads
 	xnu_thread_t *th = get_xnu_thread (dbg, getcurthread (dbg));
 	if (!th) {
@@ -417,7 +482,71 @@ bool xnu_continue(RDebug *dbg, int pid, int tid, int sig) {
 #endif
 }
 
-char *xnu_reg_profile(RDebug *dbg) {
+#if __i386__ || __x86_64__
+typedef struct {
+	NativeX86Layout layout;
+	int flavor;
+	mach_msg_type_number_t count;
+	int bits;
+	int width;
+} XnuVectorState;
+
+#define XNU_VECTOR_STATE(type, flavor, count, bits, width, ymm, opmask, zmm, hi16) \
+	{ { offsetof (type, __fpu_fcw), ymm, opmask, zmm, hi16 }, flavor, count, bits, width }
+
+static const XnuVectorState xnu_vector_states[] = {
+#ifdef x86_AVX512_STATE64
+	XNU_VECTOR_STATE (x86_avx512_state64_t, x86_AVX512_STATE64, x86_AVX512_STATE64_COUNT, 64, 512,
+		offsetof (x86_avx512_state64_t, __fpu_ymmh0), offsetof (x86_avx512_state64_t, __fpu_k0),
+		offsetof (x86_avx512_state64_t, __fpu_zmmh0), offsetof (x86_avx512_state64_t, __fpu_zmm16)),
+	XNU_VECTOR_STATE (x86_avx512_state32_t, x86_AVX512_STATE32, x86_AVX512_STATE32_COUNT, 32, 512,
+		offsetof (x86_avx512_state32_t, __fpu_ymmh0), offsetof (x86_avx512_state32_t, __fpu_k0),
+		offsetof (x86_avx512_state32_t, __fpu_zmmh0), -1),
+#endif
+	XNU_VECTOR_STATE (x86_avx_state64_t, x86_AVX_STATE64, x86_AVX_STATE64_COUNT, 64, 256,
+		offsetof (x86_avx_state64_t, __fpu_ymmh0), -1, -1, -1),
+	XNU_VECTOR_STATE (x86_avx_state32_t, x86_AVX_STATE32, x86_AVX_STATE32_COUNT, 32, 256,
+		offsetof (x86_avx_state32_t, __fpu_ymmh0), -1, -1, -1),
+	XNU_VECTOR_STATE (x86_float_state64_t, x86_FLOAT_STATE64, x86_FLOAT_STATE64_COUNT, 64, 128, -1, -1, -1, -1),
+	XNU_VECTOR_STATE (x86_float_state32_t, x86_FLOAT_STATE32, x86_FLOAT_STATE32_COUNT, 32, 128, -1, -1, -1, -1),
+};
+#undef XNU_VECTOR_STATE
+
+static const XnuVectorState *xnu_get_vector(xnu_thread_t *th, int bits, int width, natural_t *state) {
+	int i;
+	for (i = 0; i < R_ARRAY_SIZE (xnu_vector_states); i++) {
+		const XnuVectorState *v = &xnu_vector_states[i];
+		mach_msg_type_number_t count = v->count;
+		if (v->bits == bits && (!width || width == v->width)
+				&& thread_get_state (th->port, v->flavor, state, &count) == KERN_SUCCESS && count == v->count) {
+			return v;
+		}
+	}
+	return NULL;
+}
+#endif
+
+static bool xnu_vector_regs(RDebug *dbg, xnu_thread_t *th, ut8 *buf, int size, bool write) {
+#if __i386__ || __x86_64__
+	natural_t state[THREAD_STATE_MAX];
+	const int width = native_vector_width (dbg->reg, "zmm0")? 512: native_vector_width (dbg->reg, "ymm0")? 256: 128;
+	const XnuVectorState *v = xnu_get_vector (th, dbg->bits, width, state);
+	return v && native_x86_transfer (buf, size, (ut8 *)state, v->count * sizeof (natural_t), &v->layout, dbg->bits, width, write)
+		&& (!write || thread_set_state (th->port, v->flavor, state, v->count) == KERN_SUCCESS);
+#elif __aarch64__ || __arm64__ || __arm64e__
+	if (R_SYS_BITS_CHECK (dbg->bits, 64)) {
+		arm_neon_state64_t state;
+		mach_msg_type_number_t count = ARM_NEON_STATE64_COUNT;
+		return thread_get_state (th->port, ARM_NEON_STATE64, (thread_state_t)&state, &count) == KERN_SUCCESS
+			&& count == ARM_NEON_STATE64_COUNT
+			&& native_arm64_fpsimd (buf, size, (ut8 *)&state, sizeof (state), 16, false, R_SYS_ENDIAN, write)
+			&& (!write || thread_set_state (th->port, ARM_NEON_STATE64, (thread_state_t)&state, count) == KERN_SUCCESS);
+	}
+#endif
+	return false;
+}
+
+static char *xnu_reg_profile_base(RDebug *dbg) {
 #if __i386__ || __x86_64__
 	if (R_SYS_BITS_CHECK (dbg->bits, 32)) {
 #		include "reg/darwin-x86.h"
@@ -440,16 +569,40 @@ char *xnu_reg_profile(RDebug *dbg) {
 #endif
 }
 
-//using getcurthread has some drawbacks. You lose the ability to select
-//the thread you want to write or read from. but how that feature
-//is not implemented yet i don't care so much
+char *xnu_reg_profile(RDebug *dbg) {
+	char *base = xnu_reg_profile_base (dbg);
+#if __i386__ || __x86_64__
+	int width = 128;
+	if (dbg->pid > 0) {
+		xnu_thread_t *th = get_xnu_thread (dbg, dbg->tid);
+		natural_t state[THREAD_STATE_MAX];
+		const XnuVectorState *v = th? xnu_get_vector (th, dbg->bits, 0, state): NULL;
+		if (v) {
+			width = v->width;
+		}
+	}
+	return native_x86_profile (base, dbg->bits, width);
+#elif __aarch64__ || __arm64__ || __arm64e__
+	if (R_SYS_BITS_CHECK (dbg->bits, 64)) {
+		return native_arm64_profile (base, 16, false);
+	}
+#endif
+	return base;
+}
+
 bool xnu_reg_write(RDebug *dbg, int type, const ut8 *buf, int size) {
 	bool ret;
-	xnu_thread_t *th = get_xnu_thread (dbg, getcurthread (dbg));
+	xnu_thread_t *th = get_xnu_thread (dbg, dbg->tid);
 	if (!th) {
 		return false;
 	}
 	switch (type) {
+	case R_REG_TYPE_FPU:
+	case R_REG_TYPE_VEC64:
+	case R_REG_TYPE_VEC128:
+	case R_REG_TYPE_VEC256:
+	case R_REG_TYPE_VEC512:
+		return xnu_vector_regs (dbg, th, (ut8 *)buf, size, true);
 	case R_REG_TYPE_DRX:
 #if __x86_64__
 		memcpy (&th->drx.uds.ds32, buf, R_MIN (size, sizeof (th->drx)));
@@ -466,7 +619,9 @@ bool xnu_reg_write(RDebug *dbg, int type, const ut8 *buf, int size) {
 #endif
 		ret = xnu_thread_set_drx (dbg, th);
 		break;
-	default:
+	case R_REG_TYPE_GPR:
+	case R_REG_TYPE_SEG:
+	case R_REG_TYPE_FLG:
 		//th->gpr has a header and the state we should copy on the state only
 #if __POWERPC__
 #warning TODO powerpc support here
@@ -484,16 +639,24 @@ bool xnu_reg_write(RDebug *dbg, int type, const ut8 *buf, int size) {
 #endif
 		ret = xnu_thread_set_gpr (dbg, th);
 		break;
+	default:
+		return false;
 	}
 	return ret;
 }
 
 bool xnu_reg_read(RDebug *dbg, int type, ut8 *buf, int size) {
-	xnu_thread_t *th = get_xnu_thread (dbg, getcurthread (dbg));
+	xnu_thread_t *th = get_xnu_thread (dbg, dbg->tid);
 	if (!th) {
 		return false;
 	}
 	switch (type) {
+	case R_REG_TYPE_FPU:
+	case R_REG_TYPE_VEC64:
+	case R_REG_TYPE_VEC128:
+	case R_REG_TYPE_VEC256:
+	case R_REG_TYPE_VEC512:
+		return xnu_vector_regs (dbg, th, buf, size, false);
 	case R_REG_TYPE_SEG:
 	case R_REG_TYPE_FLG:
 	case R_REG_TYPE_GPR:
@@ -623,6 +786,11 @@ static void xnu_free_threads_ports(RDebugPid *p) {
 	}
 }
 */
+
+// refreshed list of xnu_thread_t owned by dbg, NULL without a task
+RList *xnu_threads(RDebug *dbg) {
+	return xnu_update_thread_list (dbg)? dbg->threads: NULL;
+}
 
 RList *xnu_thread_list(RDebug *dbg, int pid, RList *list) {
 #if __arm64__ || __aarch_64__ || __arm64e__
@@ -1352,15 +1520,19 @@ static RList *xnu_dbg_modules(RDebug *dbg) {
 
 	if (info.all_image_info_format == TASK_DYLD_ALL_IMAGE_INFO_64) {
 		DyldAllImageInfos64 all_infos;
-		dbg->iob.read_at (dbg->iob.io, info.all_image_info_addr,
-			(ut8*)&all_infos, sizeof (DyldAllImageInfos64));
+		if (dbg->iob.read_at (dbg->iob.io, info.all_image_info_addr,
+			(ut8*)&all_infos, sizeof (DyldAllImageInfos64)) != sizeof (DyldAllImageInfos64)) {
+			return NULL;
+		}
 		info_array_count = all_infos.info_array_count;
 		info_array_size = info_array_count * DYLD_IMAGE_INFO_64_SIZE;
 		info_array_address = all_infos.info_array;
 	} else {
 		DyldAllImageInfos32 all_info;
-		dbg->iob.read_at (dbg->iob.io, info.all_image_info_addr,
-			(ut8*)&all_info, sizeof (DyldAllImageInfos32));
+		if (dbg->iob.read_at (dbg->iob.io, info.all_image_info_addr,
+			(ut8*)&all_info, sizeof (DyldAllImageInfos32)) != sizeof (DyldAllImageInfos32)) {
+			return NULL;
+		}
 		info_array_count = all_info.info_array_count;
 		info_array_size = info_array_count * DYLD_IMAGE_INFO_32_SIZE;
 		info_array_address = all_info.info_array;
@@ -1376,7 +1548,10 @@ static RList *xnu_dbg_modules(RDebug *dbg) {
 		return NULL;
 	}
 
-	dbg->iob.read_at (dbg->iob.io, info_array_address, info_array, info_array_size);
+	if (dbg->iob.read_at (dbg->iob.io, info_array_address, info_array, info_array_size) != info_array_size) {
+		free (info_array);
+		return NULL;
+	}
 
 	list = r_list_newf ((RListFree)xnu_map_free);
 	if (!list) {
@@ -1396,8 +1571,10 @@ static RList *xnu_dbg_modules(RDebug *dbg) {
 			file_path_address = info->image_file_path;
 		}
 		memset (file_path, 0, MAXPATHLEN);
-		dbg->iob.read_at (dbg->iob.io, file_path_address,
-				(ut8*)file_path, MAXPATHLEN - 1);
+		if (dbg->iob.read_at (dbg->iob.io, file_path_address,
+				(ut8*)file_path, MAXPATHLEN - 1) < 1) {
+			continue;
+		}
 		size = mach0_size (dbg, addr);
 		mr = r_debug_map_new (file_path, addr, addr + size, 7, 7);
 		if (!mr) {
