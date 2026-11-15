@@ -4,10 +4,9 @@
 #include <r_util/r_alloc.h>
 #include <r_util/r_arena.h>
 
-#if 1
-_Static_assert (sizeof (size_t) >= sizeof (void *), "size_t must fit pointer");
-_Static_assert (sizeof (uintptr_t) >= sizeof (void *), "uintptr_t must fit pointer");
-#endif
+// file-scope compile time checks without C11 _Static_assert (not supported by msvc without /std:c11)
+typedef char r_arena_size_t_must_fit_pointer[(sizeof (size_t) >= sizeof (void *))? 1: -1];
+typedef char r_arena_uintptr_t_must_fit_pointer[(sizeof (uintptr_t) >= sizeof (void *))? 1: -1];
 
 static inline uintptr_t align_address(uintptr_t address, size_t alignment) {
 	R_RETURN_VAL_IF_FAIL (alignment > 0 && (alignment &(alignment - 1)) == 0, 0);
@@ -83,17 +82,22 @@ R_API void *r_arena_alloc_aligned(RArena *arena, size_t size, size_t alignment) 
 	size_t required = aligned_offset + size;
 
 	// Check if allocation fits in current block
-	if (required > block->capacity) {
-		if (size > arena->block_size) {
+	if (required < size || required > block->capacity) {
+		// a fresh block may need alignment padding too
+		const size_t padding = alignment - 1;
+		if (size > arena->block_size || padding > arena->block_size - size) {
+			if (size > SIZE_MAX - sizeof (RArenaBlock) - padding) {
+				return NULL;
+			}
 			// Try to satisfy this allocation with huge-block
-			RArenaBlock *blk = arena_block_new (size);
+			RArenaBlock *blk = arena_block_new (size + padding);
 			if (!blk) {
 				return NULL;
 			}
 			blk->next = arena->huge;
 			arena->huge = blk;
 			arena->total_allocated += size;
-			return blk->data;
+			return (void *)align_address ((uintptr_t)blk->data, alignment);
 		}
 		RArenaBlock *new_block = arena_block_new (arena->block_size);
 		if (!new_block) {
@@ -259,7 +263,7 @@ R_API char *r_arena_move_str(RArena *arena, char *str) {
 	return copy;
 }
 
-static char *r_arena_push_vstrf(RArena *arena, const char *fmt, va_list ap) {
+static R_PRINTF_CHECK(2, 0) char *r_arena_push_vstrf(RArena *arena, const char *fmt, va_list ap) {
 	R_RETURN_VAL_IF_FAIL (arena && fmt, NULL);
 
 	if (!strchr (fmt, '%')) {

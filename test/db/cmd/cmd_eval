@@ -1,3 +1,24 @@
+NAME=rap.reverse defaults to enabled
+FILE=-
+CMDS=<<EOF
+e rap.reverse
+et rap.reverse
+EOF
+EXPECT=<<EOF
+true
+bool
+EOF
+RUN
+
+NAME=rap.reverse can be disabled with -e
+FILE=-
+ARGS=-e rap.reverse=false
+CMDS=e rap.reverse
+EXPECT=<<EOF
+false
+EOF
+RUN
+
 NAME=e,
 FILE=-
 CMDS=<<EOF
@@ -96,6 +117,22 @@ RUN
 
 NAME=e anal.gp(ppc32 shared object not seeded)
 FILE=bins/elf/dropbear_powerpc-linux-gnu_gcc_-O2
+CMDS=e anal.gp
+EXPECT=<<EOF
+0
+EOF
+RUN
+
+NAME=e anal.gp(ppc32 _SDA_BASE_ agrees with .sdata+0x8000)
+FILE=bins/elf/ppc32-sda-agree
+CMDS=e anal.gp
+EXPECT=<<EOF
+0x1000801c
+EOF
+RUN
+
+NAME=e anal.gp(ppc32 _SDA_BASE_ disagrees with .sdata+0x8000, not seeded)
+FILE=bins/elf/ppc32-sda-disagree
 CMDS=e anal.gp
 EXPECT=<<EOF
 0
@@ -300,5 +337,45 @@ EOF
 EXPECT=<<EOF
 false
 true
+EOF
+RUN
+
+NAME=bin.prefix auto takes the binfile basename and can be reset
+FILE=bins/elf/ls
+CMDS=<<EOF
+e bin.prefix=auto
+is*~_obstack_free
+e bin.prefix=pfx
+is*~_obstack_free
+e bin.prefix=
+is*~_obstack_free
+e bin.prefix=auto
+i~^file
+EOF
+EXPECT=<<EOF
+'f ls.sym._obstack_free 101 0x00015e00
+'f pfx.sym._obstack_free 101 0x00015e00
+'f sym._obstack_free 101 0x00015e00
+file     bins/elf/ls
+EOF
+RUN
+
+NAME=e bool node keeps true after int restore
+FILE=malloc://16
+ARGS=-a x86
+CMDS=<<EOF
+e io.pcache.write=true
+aaft
+e~pcache.write
+e io.pcache.write=false
+aaft
+e~pcache.write
+-b 16
+e asm.bits
+EOF
+EXPECT=<<EOF
+io.pcache.write = true
+io.pcache.write = false
+16
 EOF
 RUN

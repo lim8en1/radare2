@@ -194,130 +194,85 @@ static int count_pages(int length, int page_size) {
 
 
 static int init_pdb7_root_stream(RBinPdb *pdb, int *root_page_list, int pages_amount, EStream indx, int root_size, int page_size) {
-	R_PDB_STREAM *pdb_stream = NULL;
-	int tmp_data_max_size = 0;
-	char *tmp_data = NULL;
-	int stream_size = 0;
-	int num_streams = 0;
-	int *sizes = NULL;
-	int num_pages = 0;
-	int data_size = 0;
-	int i = 0;
-	int pos = 0;
-
-	R_PDB7_ROOT_STREAM *root_stream7;
-
 	pdb->root_stream = R_NEW0 (R_PDB7_ROOT_STREAM);
-	init_r_pdb_stream (&pdb->root_stream->pdb_stream, pdb->buf, root_page_list, pages_amount, indx, root_size, page_size);
-
-	root_stream7 = pdb->root_stream;
-	pdb_stream = &(root_stream7->pdb_stream);
-
-	data_size = stream_file_get_size (&pdb_stream->stream_file);
-	if (data_size < 1) {
+	R_PDB7_ROOT_STREAM *root_stream = pdb->root_stream;
+	init_r_pdb_stream (&root_stream->pdb_stream, pdb->buf, root_page_list, pages_amount, indx, root_size, page_size);
+	R_STREAM_FILE *stream = &root_stream->pdb_stream.stream_file;
+	int data_size = stream_file_get_size (stream);
+	if (data_size < 4) {
 		return 0;
 	}
-	char *data = (char *)calloc (1, R_MAX (data_size, 8));
+	char *data = (char *)calloc (1, data_size);
 	if (!data) {
 		return 0;
 	}
-	stream_file_get_data (&pdb_stream->stream_file, data);
-
-	const ut32 num_streams_u = r_read_le32 (data);
-	if (data_size < 4 || num_streams_u > (ut32)((data_size - 4) / 4)) {
-		R_FREE (data);
+	if (!stream_file_get_data (stream, data)) {
+		goto error;
+	}
+	ut32 num_streams = r_read_le32 (data);
+	if (num_streams > (ut32)((data_size - 4) / 4)) {
 		R_LOG_ERROR ("Too many streams: current PDB file is incorrect");
-		return 0;
+		goto error;
 	}
-	num_streams = (int)num_streams_u;
-	tmp_data = data;
-	tmp_data += 4;
-
-	root_stream7->num_streams = num_streams;
-
-	tmp_data_max_size = data_size - (num_streams * 4) - 4;
-	if (tmp_data_max_size <= 0) {
-		R_FREE (data);
-		R_LOG_ERROR ("Too many streams: current PDB file is incorrect");
-		return 0;
+	root_stream->num_streams = num_streams;
+	root_stream->streams_list = r_list_newf ((RListFree)free_stream_page);
+	if (!root_stream->streams_list) {
+		goto error;
 	}
-
-	sizes = (int *)calloc (num_streams, sizeof (int));
-	if (!sizes) {
-		R_FREE (data);
-		R_LOG_ERROR ("Size too big: current PDB file is incorrect");
-		return 0;
-	}
-
-	char *sizes_end = data + 4 + (num_streams * 4);
-	for (i = 0; i < num_streams && (tmp_data + 4 <= sizes_end); i++) {
-		stream_size = (int)r_read_le32 (tmp_data);
-		tmp_data += 4;
-		if (stream_size == UT32_MAX) {
+	char *page_data = data + 4 + (num_streams * 4);
+	int remaining = data_size - 4 - (num_streams * 4);
+	ut64 file_pages = r_buf_size (pdb->buf) / page_size;
+	ut64 free_pages = file_pages;
+	ut32 i;
+	for (i = 0; i < num_streams; i++) {
+		int stream_size = (int)r_read_le32 (data + 4 + (i * 4));
+		if (stream_size == -1) {
 			stream_size = 0;
 		}
-		sizes[i] = stream_size;
-	}
-
-	// char *tmp_file_name = (char *) malloc (strlen ("/root/test.pdb.000") + 1);
-	// short ii;
-	// FILE *tmp_file;
-	tmp_data = ((char *)data + num_streams * 4 + 4);
-	root_stream7->streams_list = r_list_newf ((RListFree)free_stream_page);
-	RList *pList = root_stream7->streams_list;
-	for (i = 0; i < num_streams; i++) {
-		num_pages = count_pages (sizes[i], page_size);
-
-		if ((pos + num_pages) > tmp_data_max_size) {
-			R_LOG_WARN ("looks like there is no correct values of stream size in PDB file");
-			free (data);
-			free (sizes);
-			return 0;
+		if (stream_size < 0) {
+			R_LOG_WARN ("Invalid PDB stream size");
+			goto error;
 		}
-		ut32 size;
-		if (r_mul_overflow (num_pages, (ut32)4, &size)) {
-			R_LOG_WARN ("num_pages overflow");
-			free (data);
-			free (sizes);
-			return 0;
+		int num_pages = count_pages (stream_size, page_size);
+		if (num_pages > free_pages) {
+			R_LOG_WARN ("PDB streams use more pages than the file has");
+			goto error;
 		}
-		if (size > UT16_MAX) {
-			R_LOG_WARN ("too many pages");
-			free (data);
-			free (sizes);
-			return 0;
+		free_pages -= num_pages;
+		if (num_pages > UT16_MAX / 4 || num_pages > remaining / 4) {
+			R_LOG_WARN ("Invalid PDB stream page count");
+			goto error;
 		}
-		int *tmp = (int *)calloc (num_pages, sizeof (int));
 		SPage *page = R_NEW0 (SPage);
-		if (num_pages != 0) {
-			if ((pos + size) > tmp_data_max_size) {
-				R_LOG_ERROR ("Data overrun by num_pages");
-				free (data);
-				free (sizes);
-				free (tmp);
-				free (page);
-				return 0;
+		if (!r_list_append (root_stream->streams_list, page)) {
+			free_stream_page (page);
+			goto error;
+		}
+		page->stream_size = stream_size;
+		page->num_pages = num_pages;
+		if (num_pages) {
+			page->stream_pages = (int *)calloc (num_pages, sizeof (int));
+			if (!page->stream_pages) {
+				goto error;
 			}
 			int j;
 			for (j = 0; j < num_pages; j++) {
-				tmp[j] = (int)r_read_le32 (tmp_data + pos + (j * 4));
+				ut32 page_index = r_read_le32 (page_data + (j * 4));
+				if (page_index > ST32_MAX || page_index >= file_pages) {
+					R_LOG_WARN ("Invalid PDB stream page index");
+					goto error;
+				}
+				page->stream_pages[j] = page_index;
 			}
-			pos += size;
-			page->stream_size = sizes[i];
-			page->stream_pages = tmp;
-			page->num_pages = num_pages;
-		} else {
-			page->stream_size = 0;
-			page->stream_pages = NULL;
-			page->num_pages = 0;
-			free (tmp);
 		}
-
-		r_list_append (pList, page);
+		page_data += num_pages * 4;
+		remaining -= num_pages * 4;
 	}
-	free (sizes);
 	free (data);
 	return 1;
+error:
+	free (data);
+	return 0;
 }
 
 static void parse_pdb_info_stream(void *parsed_pdb_stream, R_STREAM_FILE *stream) {
@@ -487,7 +442,7 @@ static int pdb_read_root(RBinPdb *pdb) {
 			}
 
 			pdb_stream = R_NEW0 (R_PDB_STREAM);
-			init_r_pdb_stream (pdb_stream, pdb->buf, (int *)page->stream_pages, root_stream->pdb_stream.pages_amount, i, page->stream_size, root_stream->pdb_stream.page_size);
+			init_r_pdb_stream (pdb_stream, pdb->buf, page->stream_pages, page->num_pages, i, page->stream_size, root_stream->pdb_stream.page_size);
 			r_list_append (pList, pdb_stream);
 			break;
 		}
@@ -501,7 +456,7 @@ static int pdb_read_root(RBinPdb *pdb) {
 
 static bool pdb7_parse(RBinPdb *pdb) {
 	char signature[PDB7_SIGNATURE_LEN + 1];
-	int *root_index_pages = NULL;
+	ut8 *root_index_data = NULL;
 	void *root_page_data = NULL;
 	int *root_page_list = NULL;
 
@@ -534,54 +489,31 @@ static bool pdb7_parse(RBinPdb *pdb) {
 		goto error;
 	}
 
-	if (root_size <= 0) {
-		R_LOG_ERROR ("Invalid root size");
+	if (root_size <= 0 || page_size < 1 || page_size > UT16_MAX) {
+		R_LOG_ERROR ("Invalid root size or page size");
 		goto error;
 	}
 
 	int num_root_pages = count_pages (root_size, page_size);
-	if (num_root_pages < 1) {
+	ut64 file_pages = r_buf_size (pdb->buf) / page_size;
+	if (num_root_pages > UT16_MAX || num_root_pages > file_pages) {
 		R_LOG_ERROR ("Invalid page count");
 		goto error;
 	}
 	int num_root_index_pages = count_pages ((num_root_pages * 4), page_size);
-	if (num_root_pages > UT16_MAX) {
-		R_LOG_ERROR ("Invalid page count");
+	if (num_root_index_pages > 4096 || num_root_index_pages > file_pages) {
+		R_LOG_ERROR ("Invalid root index page count");
 		goto error;
 	}
-	root_index_pages = (int *)calloc (sizeof (int), R_MAX (num_root_index_pages, 1));
-	if (!root_index_pages) {
-		R_LOG_ERROR ("memory allocation");
-		goto error;
-	}
-
 	int index = 4 * num_root_index_pages;
-	if (index < 1) {
-		R_LOG_ERROR ("memory allocation");
-		goto error;
-	}
-	ut8 *root_index_data = (ut8 *)calloc (num_root_index_pages, 4);
+	root_index_data = (ut8 *)calloc (num_root_index_pages, 4);
 	if (!root_index_data) {
 		R_LOG_ERROR ("memory allocation");
 		goto error;
 	}
 	bytes_read = r_buf_read (pdb->buf, root_index_data, index);
-	// fread (root_index_pages, 4, num_root_index_pages, pdb->fp);
-	if (bytes_read != 4 * num_root_index_pages) {
-		free (root_index_data);
+	if (bytes_read != index) {
 		R_LOG_ERROR ("reading root_index_pages");
-		goto error;
-	}
-	for (i = 0; i < num_root_index_pages; i++) {
-		root_index_pages[i] = (int)r_read_le32 (root_index_data + (i * 4));
-	}
-	free (root_index_data);
-	if (page_size < 1 || page_size > UT16_MAX) {
-		R_LOG_ERROR ("Invalid root index pages size");
-		goto error;
-	}
-	if (num_root_index_pages > 4096 || num_root_index_pages < 1) {
-		R_LOG_ERROR ("memory allocation of root_page_data");
 		goto error;
 	}
 	root_page_data = (int *)calloc (page_size, num_root_index_pages);
@@ -591,12 +523,12 @@ static bool pdb7_parse(RBinPdb *pdb) {
 	}
 	p_tmp = root_page_data;
 	for (i = 0; i < num_root_index_pages; i++) {
-		ut64 seek_pos;
-		if (r_mul_overflow ((ut64)root_index_pages[i], (ut64)page_size, &seek_pos)) {
-			break;
+		ut64 page_index = r_read_le32 (root_index_data + (i * 4));
+		if (page_index >= file_pages ||
+			r_buf_read_at (pdb->buf, page_index * page_size, p_tmp, page_size) != page_size) {
+			R_LOG_ERROR ("Invalid root index page");
+			goto error;
 		}
-		r_buf_seek (pdb->buf, seek_pos, R_BUF_SET);
-		r_buf_read (pdb->buf, p_tmp, page_size);
 		p_tmp = (char *)p_tmp + page_size;
 	}
 	root_page_list = (int *)calloc (sizeof (int), num_root_pages);
@@ -623,12 +555,12 @@ static bool pdb7_parse(RBinPdb *pdb) {
 
 	R_FREE (root_page_list);
 	R_FREE (root_page_data);
-	R_FREE (root_index_pages);
+	free (root_index_data);
 	return true;
 error:
 	R_FREE (root_page_list);
 	R_FREE (root_page_data);
-	R_FREE (root_index_pages);
+	free (root_index_data);
 	return false;
 }
 
@@ -972,85 +904,84 @@ static char *get_enum_base_type_name(STpiStream *ss, STypeInfo *type_info) {
 	return base_type_name;
 }
 
-static void print_struct(STpiStream *ss, const char *name, const int size, const RList *members, PrintfCallback printf) {
-	if (!name || !printf) {
-		return;
+// members without a name come from truncated records
+static bool member_info(STpiStream *ss, STypeInfo *m, R_OUT R_UNOWNED char **name, R_OUT int *val, R_OUT R_OWNED char ** R_NULLABLE type) {
+	*name = NULL;
+	*val = 0;
+	if (m->get_name) {
+		m->get_name (ss, m, name);
 	}
-	printf ("struct %s { // size 0x%x\n", name, size);
-
-	STypeInfo *type_info;
-	RListIter *member_iter;
-	r_list_foreach (members, member_iter, type_info) {
-		char *member_name = NULL;
-		if (type_info->get_name) {
-			type_info->get_name (ss, type_info, &member_name);
-		}
-		int offset = 0;
-		if (type_info->get_val) {
-			type_info->get_val (ss, type_info, &offset);
-		}
-		char *type_name = NULL;
-		if (type_info->get_print_type) {
-			type_info->get_print_type (ss, type_info, &type_name);
-		}
-		printf ("  %s %s; // offset +0x%x\n", type_name, member_name, offset);
-		R_FREE (type_name);
+	if (!*name) {
+		return false;
 	}
-	printf ("};\n");
+	if (m->get_val) {
+		m->get_val (ss, m, val);
+	}
+	if (type) {
+		*type = NULL;
+		if (m->get_print_type) {
+			m->get_print_type (ss, m, type);
+		}
+	}
+	return true;
 }
 
-static void print_union(STpiStream *ss, const char *name, const int size, const RList *members, PrintfCallback printf) {
-	if (!printf) {
+static void print_struct(STpiStream *ss, const char *name, const int size, const RList *members, RStrBuf *sb) {
+	if (!name || !sb) {
+		return;
+	}
+	r_strbuf_appendf (sb, "struct %s { // size 0x%x\n", name, size);
+	STypeInfo *m;
+	RListIter *iter;
+	r_list_foreach (members, iter, m) {
+		char *member_name, *type_name;
+		int offset;
+		if (member_info (ss, m, &member_name, &offset, &type_name)) {
+			r_strbuf_appendf (sb, "  %s %s; // offset +0x%x\n", type_name, member_name, offset);
+			free (type_name);
+		}
+	}
+	r_strbuf_append (sb, "};\n");
+}
+
+static void print_union(STpiStream *ss, const char *name, const int size, const RList *members, RStrBuf *sb) {
+	if (!sb) {
 		return;
 	}
 	const char *n = R_STR_ISEMPTY (name)? "<unnamed>": name;
-	printf ("union %s { // size 0x%x\n", n, size);
-
-	STypeInfo *type_info;
-	RListIter *member_iter;
-	r_list_foreach (members, member_iter, type_info) {
-		char *member_name = NULL;
-		if (type_info->get_name) {
-			type_info->get_name (ss, type_info, &member_name);
+	r_strbuf_appendf (sb, "union %s { // size 0x%x\n", n, size);
+	STypeInfo *m;
+	RListIter *iter;
+	r_list_foreach (members, iter, m) {
+		char *member_name, *type_name;
+		int offset;
+		if (member_info (ss, m, &member_name, &offset, &type_name)) {
+			r_strbuf_appendf (sb, "  %s %s;\n", type_name, member_name);
+			free (type_name);
 		}
-		int offset = 0;
-		if (type_info->get_val) {
-			type_info->get_val (ss, type_info, &offset);
-		}
-		char *type_name = NULL;
-		if (type_info->get_print_type) {
-			type_info->get_print_type (ss, type_info, &type_name);
-		}
-		printf ("  %s %s;\n", type_name, member_name);
-		R_FREE (type_name);
 	}
-	printf ("};\n");
+	r_strbuf_append (sb, "};\n");
 }
 
-static void print_enum(STpiStream *ss, const char *name, const char *type, const RList *members, PrintfCallback printf) {
-	if (!name || !printf) {
+static void print_enum(STpiStream *ss, const char *name, const char *type, const RList *members, RStrBuf *sb) {
+	if (!name || !sb) {
 		return;
 	}
-	printf ("enum %s { // type: %s\n", name, type);
-
-	STypeInfo *type_info;
-	RListIter *member_iter;
-	r_list_foreach (members, member_iter, type_info) {
-		char *member_name = NULL;
-		if (type_info->get_name) {
-			type_info->get_name (ss, type_info, &member_name);
+	r_strbuf_appendf (sb, "enum %s { // type: %s\n", name, type);
+	STypeInfo *m;
+	RListIter *iter;
+	r_list_foreach (members, iter, m) {
+		char *member_name;
+		int value;
+		if (member_info (ss, m, &member_name, &value, NULL)) {
+			r_strbuf_appendf (sb, "  %s = %d,\n", member_name, value);
 		}
-		int value = 0;
-		if (type_info->get_val) {
-			type_info->get_val (ss, type_info, &value);
-		}
-		printf ("  %s = %d,\n", member_name, value);
 	}
-	printf ("};\n");
+	r_strbuf_append (sb, "};\n");
 }
 
-static void print_types_regular(const RBinPdb *pdb, STpiStream *ss, const RList *types) {
-	if (!pdb || !types) {
+static void print_types_regular(STpiStream *ss, const RList *types, RStrBuf *sb) {
+	if (!types || !sb) {
 		return;
 	}
 	SType *type;
@@ -1085,13 +1016,13 @@ static void print_types_regular(const RBinPdb *pdb, STpiStream *ss, const RList 
 		switch (type_info->leaf_type) {
 		case eLF_CLASS:
 		case eLF_STRUCTURE:
-			print_struct (ss, name, size, members, pdb->cb_printf);
+			print_struct (ss, name, size, members, sb);
 			break;
 		case eLF_UNION:
-			print_union (ss, name, size, members, pdb->cb_printf);
+			print_union (ss, name, size, members, sb);
 			break;
 		case eLF_ENUM:;
-			print_enum (ss, name, get_enum_base_type_name (ss, type_info), members, pdb->cb_printf);
+			print_enum (ss, name, get_enum_base_type_name (ss, type_info), members, sb);
 			break;
 		default:
 			// Unimplemented printing of printable type
@@ -1130,6 +1061,13 @@ static void print_types_json(const RBinPdb *pdb, PJ *pj, STpiStream *ss, const R
 		if (type_info->get_name) {
 			type_info->get_name (ss, type_info, &name);
 		}
+		// nameless types come from truncated records, the regular listing skips them too
+		if (R_STR_ISEMPTY (name)) {
+			if (type_info->leaf_type != eLF_UNION) {
+				continue;
+			}
+			name = "<unnamed>";
+		}
 		int size = 0;
 		if (type_info->get_val) {
 			type_info->get_val (ss, type_info, &size);
@@ -1160,24 +1098,17 @@ static void print_types_json(const RBinPdb *pdb, PJ *pj, STpiStream *ss, const R
 					STypeInfo *minfo;
 					RListIter *member_iter;
 					r_list_foreach (members, member_iter, minfo) {
+						char *member_name, *type_name;
+						int offset;
+						if (!member_info (ss, minfo, &member_name, &offset, &type_name)) {
+							continue;
+						}
 						pj_o (pj);
-						char *member_name = NULL;
-						if (minfo->get_name) {
-							minfo->get_name (ss, minfo, &member_name);
-						}
-						int offset = 0;
-						if (minfo->get_val) {
-							minfo->get_val (ss, minfo, &offset);
-						}
-						char *type_name = NULL;
-						if (minfo->get_print_type) {
-							minfo->get_print_type (ss, minfo, &type_name);
-						}
 						pj_ks (pj, "member_type", type_name);
 						pj_ks (pj, "member_name", member_name);
 						pj_kN (pj, "offset", offset);
 						pj_end (pj);
-						R_FREE (type_name);
+						free (type_name);
 					}
 				}
 				pj_end (pj);
@@ -1196,15 +1127,12 @@ static void print_types_json(const RBinPdb *pdb, PJ *pj, STpiStream *ss, const R
 					STypeInfo *minfo;
 					RListIter *member_iter;
 					r_list_foreach (members, member_iter, minfo) {
+						char *member_name;
+						int value;
+						if (!member_info (ss, minfo, &member_name, &value, NULL)) {
+							continue;
+						}
 						pj_o (pj);
-						char *member_name = NULL;
-						if (minfo->get_name) {
-							minfo->get_name (ss, minfo, &member_name);
-						}
-						int value = 0;
-						if (minfo->get_val) {
-							minfo->get_val (ss, minfo, &value);
-						}
 						pj_ks (pj, "enum_name", member_name);
 						pj_kn (pj, "enum_val", value);
 						pj_end (pj);
@@ -1223,8 +1151,8 @@ static void print_types_json(const RBinPdb *pdb, PJ *pj, STpiStream *ss, const R
 	pj_end (pj);
 }
 
-static void print_types_format(const RBinPdb *pdb, STpiStream *ss, const RList *types) {
-	if (!pdb || !types) {
+static void print_types_format(STpiStream *ss, const RList *types, RStrBuf *sb) {
+	if (!types || !sb) {
 		return;
 	}
 	SType *type;
@@ -1291,7 +1219,7 @@ static void print_types_format(const RBinPdb *pdb, STpiStream *ss, const RList *
 		}
 		if (!failed && format.len > 0) {
 			char *sanitized_name = r_str_sanitize_sdb_key (name);
-			pdb->cb_printf ("pf.%s %s %s\n", sanitized_name, r_strbuf_get (&format), r_strbuf_get (&member_names));
+			r_strbuf_appendf (sb, "pf.%s %s %s\n", sanitized_name, r_strbuf_get (&format), r_strbuf_get (&member_names));
 			free (sanitized_name);
 		}
 		if (owned_name) {
@@ -1302,26 +1230,35 @@ static void print_types_format(const RBinPdb *pdb, STpiStream *ss, const RList *
 	}
 }
 
-static void print_types(const RBinPdb *pdb, PJ *pj, const int mode) {
+static char *print_types(const RBinPdb *pdb, PJ *pj, const int mode) {
 	RList *plist = pdb->pdb_streams;
 	STpiStream *ss = r_list_get_n (plist, ePDB_STREAM_TPI);
 	if (R_LIKELY (ss)) {
 		switch (mode) {
-		case 'd': print_types_regular (pdb, ss, ss->types); return;
-		case 'j': print_types_json (pdb, pj, ss, ss->types); return;
-		case 'r': print_types_format (pdb, ss, ss->types); return;
+		case 'd': {
+			RStrBuf sb;
+			r_strbuf_init (&sb);
+			print_types_regular (ss, ss->types, &sb);
+			return r_strbuf_drain_nofree (&sb);
+		}
+		case 'j': print_types_json (pdb, pj, ss, ss->types); return NULL;
+		case 'r': {
+			RStrBuf sb;
+			r_strbuf_init (&sb);
+			print_types_format (ss, ss->types, &sb);
+			return r_strbuf_drain_nofree (&sb);
+		}
 		}
 	} else {
 		R_LOG_ERROR ("There is no tpi stream in current pdb");
 	}
+	return NULL;
 }
 
 
-static void print_gvars(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
+static char *print_gvars(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
 	SStreamParseFunc *omap = NULL, *sctns = NULL, *sctns_orig = NULL, *gsym = NULL, *tmp;
 	SIMAGE_SECTION_HEADER *sctn_header = NULL;
-	SGDATAStream *gsym_data_stream = NULL;
-	SPEStream *pe_stream = NULL;
 	SGlobal *gdata;
 	RListIter *it;
 	char *name;
@@ -1346,25 +1283,26 @@ static void print_gvars(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
 	}
 	if (!gsym) {
 		R_LOG_ERROR ("There is no global symbols in current PDB");
-		return;
+		return NULL;
 	}
 
 	if (format == 'j') {
 		pj_ka (pj, "gvars");
 	}
-	gsym_data_stream = (SGDATAStream *)gsym->stream;
+	SGDATAStream *gsym_data_stream = (SGDATAStream *)gsym->stream;
+	SPEStream *pe_stream = NULL;
 	if ((omap != 0) && (sctns_orig != 0)) {
 		pe_stream = (SPEStream *)sctns_orig->stream;
-	} else {
-		if (sctns) {
-			pe_stream = (SPEStream *)sctns->stream;
-		}
+	} else if (sctns) {
+		pe_stream = (SPEStream *)sctns->stream;
 	}
 	if (!pe_stream) {
-		return;
+		return NULL;
 	}
+	RStrBuf sb;
+	r_strbuf_init (&sb);
 	r_list_foreach (gsym_data_stream->globals_list, it, gdata) {
-		sctn_header = r_list_get_n (pe_stream->sections_hdrs, (gdata->segment - 1));
+		sctn_header = pdb_pe_section (pe_stream, gdata->segment - 1);
 		if (sctn_header) {
 			char *filtered_name;
 			char sname[PDB_SIZEOF_SECTION_NAME + 1];
@@ -1377,7 +1315,7 @@ static void print_gvars(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
 			case 2:
 			case 'j': // JSON
 				pj_o (pj);
-				pj_kN (pj, "address", (img_base + omap_remap ((omap)? (omap->stream): 0, gdata->offset + sctn_header->virtual_address)));
+				pj_kN (pj, "address", addr);
 				pj_kN (pj, "symtype", gdata->symtype);
 				pj_ks (pj, "section_name", sname);
 				pj_ks (pj, "gdata_name", name);
@@ -1387,14 +1325,13 @@ static void print_gvars(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
 			case '*':
 			case 'r': // r2 script
 				filtered_name = r_name_filter_dup (r_str_trim_head_ro (name));
-				pdb->cb_printf ("'@0x%" PFMT64x "'f pdb.%s\n", addr, filtered_name);
+				r_strbuf_appendf (&sb, "'@0x%" PFMT64x "'f pdb.%s\n", addr, filtered_name);
 				free (filtered_name);
 				break;
 			// case 'd':
 			default:
-				pdb->cb_printf ("0x%08" PFMT64x "  %d  %s  %s\n",
-					(ut64) (img_base + omap_remap ((omap)? (omap->stream): 0, gdata->offset + sctn_header->virtual_address)),
-					gdata->symtype, sname, name);
+				r_strbuf_appendf (&sb, "0x%08" PFMT64x "  %d  %s  %s\n",
+					(ut64) addr, gdata->symtype, sname, name);
 				break;
 			}
 			free (name);
@@ -1404,11 +1341,13 @@ static void print_gvars(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
 	}
 	if (format == 'j') {
 		pj_end (pj);
+		return NULL;
 	}
+	return r_strbuf_drain_nofree (&sb);
 }
 
 
-static void print_procs(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
+static char *print_procs(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
 	SStreamParseFunc *omap = NULL, *sctns = NULL, *sctns_orig = NULL, *tmp;
 	SIMAGE_SECTION_HEADER *sctn_header = NULL;
 	SPEStream *pe_stream = NULL;
@@ -1444,17 +1383,19 @@ static void print_procs(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
 	}
 	if (!pe_stream) {
 		r_list_free (modsyms);
-		return;
+		return NULL;
 	}
 
 	if (format == 'j') {
 		pj_ka (pj, "procs");
 	}
+	RStrBuf sb;
+	r_strbuf_init (&sb);
 	RListIter *mit;
 	SModSymStream *mod_stream;
 	r_list_foreach (modsyms, mit, mod_stream) {
 		r_list_foreach (mod_stream->procs_list, it, proc) {
-			sctn_header = r_list_get_n (pe_stream->sections_hdrs, (proc->segment - 1));
+			sctn_header = pdb_pe_section (pe_stream, proc->segment - 1);
 			if (!sctn_header) {
 				R_LOG_DEBUG ("Skipping %s, segment %d does not exist", proc->name.name, (proc->segment - 1));
 				continue;
@@ -1477,23 +1418,26 @@ static void print_procs(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
 			case '*':
 			case 'r': // r2 script
 				filtered_name = r_name_filter_dup (r_str_trim_head_ro (name));
-				pdb->cb_printf ("af+ 0x%" PFMT64x " %s\n", addr, filtered_name);
+				r_strbuf_appendf (&sb, "af+ 0x%" PFMT64x " %s\n", addr, filtered_name);
 				if (proc->len > 0) {
-					pdb->cb_printf ("afb+ 0x%" PFMT64x " 0x%" PFMT64x " %u\n", addr, addr, proc->len);
+					r_strbuf_appendf (&sb, "afb+ 0x%" PFMT64x " 0x%" PFMT64x " %u\n", addr, addr, proc->len);
 				}
 				free (filtered_name);
 				break;
 			default:
-				pdb->cb_printf ("0x%08" PFMT64x "  %d  %s\n", addr, proc->len, name);
+				r_strbuf_appendf (&sb, "0x%08" PFMT64x "  %d  %s\n", addr, proc->len, name);
 				break;
 			}
 			free (name);
 		}
 	}
+	r_list_free (modsyms);
 	if (format == 'j') {
 		pj_end (pj);
+		r_strbuf_fini (&sb);
+		return NULL;
 	}
-	r_list_free (modsyms);
+	return r_strbuf_drain_nofree (&sb);
 }
 
 
@@ -1503,9 +1447,6 @@ R_API bool r_bin_pdb_parser_with_buf(RBinPdb *pdb, R_OWNED RBuffer *buf) {
 	if (!pdb) {
 		R_LOG_ERROR ("R_PDB structure is incorrect");
 		goto error;
-	}
-	if (!pdb->cb_printf) {
-		pdb->cb_printf = (PrintfCallback)printf;
 	}
 	pdb->buf = buf;
 	if (!pdb->buf) {

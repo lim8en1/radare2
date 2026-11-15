@@ -16,18 +16,28 @@ static const char *parse_alias(RReg *reg, char **tok, const int n) {
 // Sizes prepended with a dot are expressed in bits
 // strtoul with base 0 allows the input to be in decimal/octal/hex format
 
-static ut64 parse_size(char *s, char **end) {
+// bit counts are stored in ints, larger values are rejected through end
+static int parse_size(char *s, char **end) {
+	ut64 bits;
 	if (*s == '.') {
-		return strtoul (s + 1, end, 10);
+		bits = strtoull (s + 1, end, 10);
+	} else {
+		char *has_dot = strchr (s, '.');
+		if (has_dot) {
+			*has_dot++ = 0;
+		}
+		const ut64 bytes = strtoull (s, end, 0);
+		bits = (bytes > INT_MAX / 8)? UT64_MAX: bytes << 3;
+		if (has_dot) {
+			const ut64 extra = strtoull (has_dot, end, 0);
+			bits = (extra > INT_MAX)? UT64_MAX: bits + extra;
+		}
 	}
-	char *has_dot = strchr (s, '.');
-	if (has_dot) {
-		*has_dot++ = 0;
-		ut64 a = strtoul (s, end, 0) << 3;
-		ut64 b = strtoul (has_dot, end, 0);
-		return a + b;
+	if (bits > INT_MAX) {
+		*end = "!";
+		return 0;
 	}
-	return strtoul (s, end, 0) << 3;
+	return (int)bits;
 }
 
 // returns the bit offset just past the last reserved byte in the given arena.
@@ -94,15 +104,21 @@ static bool profile_has_duplicate(RReg *reg, const char *name, int count) {
 	const char prefix = name[0];
 	int i;
 	for (i = 0; i < R_REG_TYPE_LAST; i++) {
-		RListIter *iter;
-		RRegItem *ri;
-		r_list_foreach (reg->regset[i].regs, iter, ri) {
-			if (count > 0? vbank_item_match (ri->name, prefix, count): !strcmp (ri->name, name)) {
-				return true;
+		RRegSet *rs = &reg->regset[i];
+		if (count > 0) {
+			// a bank claims every item its prefix and count can name
+			RListIter *iter;
+			RRegItem *ri;
+			r_list_foreach (rs->regs, iter, ri) {
+				if (vbank_item_match (ri->name, prefix, count)) {
+					return true;
+				}
 			}
+		} else if (rs->ht_regs && ht_pp_find (rs->ht_regs, name, NULL)) {
+			return true;
 		}
 		RRegVBank *vb;
-		R_VEC_FOREACH (&reg->regset[i].vbanks, vb) {
+		R_VEC_FOREACH (&rs->vbanks, vb) {
 			if (count > 0? vb->prefix == prefix: vbank_item_match (name, vb->prefix, vb->count)) {
 				return true;
 			}
@@ -172,6 +188,9 @@ static const char *parse_def(RReg *reg, char **tok, const int n) {
 		if (*end) {
 			return "Invalid packed size";
 		}
+		if ((st64)vsize * vcount > INT_MAX - voff) {
+			return "Invalid size";
+		}
 		RRegVBank *vb = RVecRegVBank_emplace_back (&reg->regset[type2].vbanks);
 		if (!vb) {
 			return "Unable to allocate memory";
@@ -215,7 +234,7 @@ static const char *parse_def(RReg *reg, char **tok, const int n) {
 	} else {
 		item->offset = parse_size (tok[3], &end);
 	}
-	if (*end) {
+	if (*end || item->offset > INT_MAX - item->size) {
 		r_reg_item_free (item);
 		return "Invalid offset";
 	}
@@ -258,6 +277,81 @@ static const char *parse_def(RReg *reg, char **tok, const int n) {
 	// Update the overall type of registers into a regset
 	reg->regset[type2].maskregstype |= (1ULL << type);
 	return NULL;
+}
+
+static inline bool is_big(int endian) {
+	return (endian & R_SYS_ENDIAN_BIG) == R_SYS_ENDIAN_BIG;
+}
+
+static RRegItem *widest_host(RList *regs, RRegItem *bit) {
+	RRegItem *host = NULL;
+	RListIter *iter;
+	RRegItem *ri;
+	r_list_foreach (regs, iter, ri) {
+		if (ri->size <= 8 || ri->offset < 0 || ri->offset % 8) {
+			continue;
+		}
+		if (ri->offset > bit->offset || bit->offset + bit->size > ri->offset + ri->size) {
+			continue;
+		}
+		if (!host || ri->size > host->size) {
+			host = ri;
+		}
+	}
+	return host;
+}
+
+static bool mirror_vector_alias(RRegSet *regset, RRegItem *item) {
+	if ((item->size & 7) || (item->offset & 7)) {
+		return false;
+	}
+	RRegVBank *bank;
+	R_VEC_FOREACH (&regset->vbanks, bank) {
+		const int offset = item->offset - bank->offset;
+		if (!bank->packed_size || bank->size < 128 || (bank->size & 63) || offset < 0
+			|| offset + item->size > bank->size * bank->count || (offset & 63) + item->size > 64) {
+			continue;
+		}
+		// Vector chunks stay low-first; bytes inside each chunk follow endianness.
+		item->offset = bank->offset + (offset & ~63) + 64 - (offset & 63) - item->size;
+		return true;
+	}
+	return false;
+}
+
+// Aliases are declared at their little-endian byte offsets.
+static void mirror_aliases(RReg *reg) {
+	int i;
+	for (i = 0; i < R_REG_TYPE_LAST; i++) {
+		RList *regs = reg->regset[i].regs;
+		RListIter *iter;
+		RRegItem *ri;
+		r_list_foreach (regs, iter, ri) {
+			if (ri->size >= 64 || ri->offset < 0) {
+				continue;
+			}
+			if (mirror_vector_alias (&reg->regset[i], ri) || ri->size >= 8) {
+				continue;
+			}
+			RRegItem *host = widest_host (regs, ri);
+			if (!host) {
+				continue;
+			}
+			int base = host->offset / 8;
+			int last = base + (host->size + 7) / 8 - 1;
+			int byte = last - (ri->offset / 8 - base);
+			ri->offset = (byte * 8) + (ri->offset % 8);
+		}
+	}
+}
+
+R_API void r_reg_set_endian(RReg *reg, int endian) {
+	R_RETURN_IF_FAIL (reg);
+	const bool flip = is_big (reg->endian) != is_big (endian);
+	reg->endian = endian;
+	if (flip) {
+		mirror_aliases (reg);
+	}
 }
 
 #define PARSER_MAX_TOKENS 8
@@ -398,6 +492,9 @@ R_API bool r_reg_set_profile_string(RReg *reg, const char *str) {
 		}
 	} while (*p++);
 	(void)have_a0;
+	if (is_big (reg->endian)) {
+		mirror_aliases (reg);
+	}
 	reg->size = 0;
 	for (i = 0; i < R_REG_TYPE_LAST; i++) {
 		RRegSet *rs = &reg->regset[i];
@@ -600,28 +697,24 @@ R_API char *r_reg_parse_gdb_profile(const char *profile_file) {
 }
 
 R_API char *r_reg_profile_to_cc(RReg *reg) {
+	R_RETURN_VAL_IF_FAIL (reg, NULL);
 	const char *r0 = r_reg_alias_getname (reg, R_REG_ALIAS_R0);
-	const char *a0 = r_reg_alias_getname (reg, R_REG_ALIAS_A0);
-	const char *a1 = r_reg_alias_getname (reg, R_REG_ALIAS_A1);
-	const char *a2 = r_reg_alias_getname (reg, R_REG_ALIAS_A2);
-	const char *a3 = r_reg_alias_getname (reg, R_REG_ALIAS_A3);
-
 	if (!r0) {
-		r0 = a0;
+		r0 = r_reg_alias_getname (reg, R_REG_ALIAS_A0);
 	}
 	if (!r0) {
-		// it is mandatory to have at least =A0 defined in the reg profile
-		// this will be enforced in reg/profile at parsing time
 		return NULL;
 	}
-	if (a3 && a2 && a1) {
-		return r_str_newf ("%s reg(%s, %s, %s, %s)", r0, a0, a1, a2, a3);
+	RStrBuf *sb = r_strbuf_new (NULL);
+	r_strbuf_appendf (sb, "%s reg(", r0);
+	int i;
+	for (i = R_REG_ALIAS_A0; i <= R_REG_ALIAS_A9; i++) {
+		const char *arg = r_reg_alias_getname (reg, i);
+		if (!arg) {
+			break;
+		}
+		r_strbuf_appendf (sb, "%s%s", i == R_REG_ALIAS_A0? "": ", ", arg);
 	}
-	if (a2 && a1) {
-		return r_str_newf ("%s reg(%s, %s, %s)", r0, a0, a1, a2);
-	}
-	if (a1) {
-		return r_str_newf ("%s reg(%s, %s)", r0, a0, a1);
-	}
-	return r_str_newf ("%s reg(%s)", r0, a0);
+	r_strbuf_append (sb, ")");
+	return r_strbuf_drain (sb);
 }

@@ -1,4 +1,4 @@
-.PHONY: default distdeps all clean
+.PHONY: default distdeps all clean mrproper
 
 -include ../config-user.mk
 
@@ -63,7 +63,7 @@ distdeps: $(DISTDEPS)
 
 all: $(ALLDEPS)
 
-clean:
-	rm -rf $(ALLDEPS)
+clean mrproper:
+	rm -rf $(addprefix ./,$(ALLDEPS))
 
 include $(addsuffix .mk, $(ALLDEPS))

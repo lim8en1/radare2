@@ -16,7 +16,7 @@ typedef struct {
 
 static const ExtAndType eat[] = {
 	{ ".js", "application/javascript" },
-	{ ".png", "application/png" },
+	{ ".png", "image/png" },
 	{ ".jpg", "image/jpg" },
 	{ ".jpeg", "image/jpeg" },
 	{ ".gif", "image/gif" },
@@ -50,18 +50,18 @@ static char * R_NONNULL guess_filetype(const char *path) {
 	return strdup ("Content-Type: application/octet-stream\n");
 }
 
-static char *cmdstr(RCore *core, const char *cmd) {
-	R_RETURN_VAL_IF_FAIL (core && cmd, NULL);
-	char *out;
-	RConsContext *ctx = core->cons->context;
+typedef struct {
+	RCore *core;
+	const char *cmd;
+	bool capture;
+} HttpCommand;
+
+static void *http_command_run(void *user) {
+	HttpCommand *request = user;
+	RCore *core = request->core;
+	char *out = NULL;
+	RConsContext *ctx = r_core_get_cons (core)->context;
 	ctx->noflush = false;
-	bool restoreSandbox = false;
-	bool oldSandbox = r_config_get_b (core->config, "cfg.sandbox");
-	if (r_config_get_b (core->config, "http.sandbox")) {
-		//(void)r_config_get_i (core->config, "cfg.sandbox");
-		r_config_set_b (core->config, "cfg.sandbox", true);
-		restoreSandbox = true;
-	}
 #if WEBCONFIG
 	const bool orig_scr_html = r_config_get_b (core->config, "scr.html");
 	const int orig_scr_color = r_config_get_i (core->config, "scr.color");
@@ -70,20 +70,28 @@ static char *cmdstr(RCore *core, const char *cmd) {
 	r_config_set_b (core->config, "asm.bytes", false);
 	r_config_set_b (core->config, "scr.interactive", false);
 #endif
-	out = r_core_cmd_str_pipe (core, cmd);
+	if (request->capture) {
+		out = r_core_cmd_str_pipe (core, request->cmd);
+	} else {
+		r_core_cmd0 (core, request->cmd);
+	}
 #if WEBCONFIG
 	/* refresh settings - run callbacks */
 	r_config_set_b (core->config, "scr.html", orig_scr_html);
 	r_config_set_i (core->config, "scr.color", orig_scr_color);
 	r_config_set_b (core->config, "scr.interactive", orig_scr_interactive);
 #endif
-	if (restoreSandbox) {
-		if (!oldSandbox) {
-			r_sandbox_disable (true);
-		}
-		r_config_set_b (core->config, "cfg.sandbox", oldSandbox);
-	}
 	return out;
+}
+
+static void policy_fini(HttpSandboxPolicy *policy) {
+	free (policy->expression);
+	free (policy->projectdir);
+}
+
+static char *cmdstr(RCore *core, const char *cmd, bool capture, const HttpSandboxPolicy *policy) {
+	HttpCommand request = { core, cmd, capture };
+	return policy->enabled? r_sandbox_run_path (policy->grain, policy->projectdir, http_command_run, &request): http_command_run (&request);
 }
 
 static void rtr_http_request_free(RSocketHTTPRequest *rs) {
@@ -93,11 +101,31 @@ static void rtr_http_request_free(RSocketHTTPRequest *rs) {
 	}
 }
 
-static HttpRunResult r_core_rtr_http_run(RCore *core, int launch, int browse, const char *path) {
+// http.referer: the referer must start with the accepted origin, not just contain it
+static bool http_referer_ok(RCore *core, const char *port, const char *referer) {
+	const char *httpref = r_config_get (core->config, "http.referer");
+	if (R_STR_ISEMPTY (httpref)) {
+		return true;
+	}
+	if (!referer) {
+		return false;
+	}
+	char *origin = strstr (httpref, "http")? strdup (httpref): r_str_newf ("http://localhost:%d/", atoi (port));
+	bool ok = false;
+	if (origin && r_str_startswith (referer, origin)) {
+		const char next = referer[strlen (origin)];
+		ok = r_str_endswith (origin, "/") || !next || next == '/' || next == '?' || next == '#';
+	}
+	free (origin);
+	return ok;
+}
+
+static HttpRunResult r_core_rtr_http_run(RCore *core, int launch, int browse, const char *path, const HttpSandboxPolicy *policy) {
 	if (!path) {
 		return HTTP_RUN_ERROR;
 	}
 	RCorePriv *priv = core->priv;
+	RCons *cons = r_core_get_cons (core);
 	RConfig *newcfg = NULL, *origcfg = NULL;
 	char headers[128] = {0};
 	RSocketHTTPRequest *rs;
@@ -116,6 +144,7 @@ static HttpRunResult r_core_rtr_http_run(RCore *core, int launch, int browse, co
 	const char *basepath = r_config_get (core->config, "http.basepath");
 	const char *httpui = r_config_get (core->config, "http.ui");
 	const char *httpauthfile = r_config_get (core->config, "http.authfile");
+	const bool sandbox = policy->enabled;
 	char *pfile = NULL;
 
 	if (!r_file_is_directory (root)) {
@@ -123,7 +152,7 @@ static HttpRunResult r_core_rtr_http_run(RCore *core, int launch, int browse, co
 			R_LOG_ERROR ("Cannot find http.root or http.homeroot");
 		}
 	}
-	char *arg = strchr (path, ' ');
+	const char *arg = strchr (path, ' ');
 	if (arg) {
 		path = arg + 1;
 	}
@@ -166,9 +195,9 @@ static HttpRunResult r_core_rtr_http_run(RCore *core, int launch, int browse, co
 	if (browse == 'H') {
 		const char *browser = r_config_get (core->config, "http.browser");
 		char *url = r_str_newf ("http://%s:%d/%s", host, atoi (port), r_str_get (path));
-		char *eurl = r_str_escape_sh (url);
-		r_sys_cmdf ("%s \"%s\" &", browser, eurl);
-		free (eurl);
+		if (!r_sys_open (url, browser, true)) {
+			R_LOG_WARN ("Cannot launch a browser");
+		}
 		free (url);
 	}
 
@@ -188,13 +217,22 @@ static HttpRunResult r_core_rtr_http_run(RCore *core, int launch, int browse, co
 			R_LOG_ERROR ("Empty list of HTTP users");
 			return HTTP_RUN_ERROR;
 		}
-		so.timeout = r_config_get_i (core->config, "http.timeout");
 		so.accept_timeout = 1;
 	}
+	so.timeout = r_config_get_i (core->config, "http.timeout");
 
 	origcfg = core->config;
 	newcfg = r_config_clone (core->config);
 	core->config = newcfg;
+	r_config_set_b (newcfg, "http.sandbox", policy->configured);
+	r_config_set (newcfg, "http.sandbox.grain", policy->expression);
+	r_config_readonly (newcfg, "http.sandbox");
+	r_config_readonly (newcfg, "http.sandbox.grain");
+	if (sandbox) {
+		r_config_readonly (newcfg, "dir.projects");
+		r_config_readonly (newcfg, "cfg.sandbox");
+		r_config_readonly (newcfg, "cfg.sandbox.grain");
+	}
 	eprintf ("Starting http server...\n");
 	eprintf ("open http://%s:%s/\n", host, port);
 	eprintf ("r2 -C http://%s:%s/cmd/\n", host, port);
@@ -220,46 +258,40 @@ static HttpRunResult r_core_rtr_http_run(RCore *core, int launch, int browse, co
 
 	core->block = newblk;
 // TODO: handle mutex lock/unlock here
-	r_cons_break_push (core->cons, (RConsBreak)r_core_rtr_http_stop, core);
-	while (!r_cons_is_breaked (core->cons) && core->http_up) {
-		const bool in_http_context = core->config == newcfg;
-		/* restore environment */
-		core->config = origcfg;
-#if WEBCONFIG
-		r_config_set_b (origcfg, "scr.html", r_config_get_b (origcfg, "scr.html"));
-		r_config_set_i (origcfg, "scr.color", r_config_get_i (origcfg, "scr.color"));
-		r_config_set_b (origcfg, "scr.interactive", r_config_get_b (origcfg, "scr.interactive"));
-#endif
-
-		// Preserve the HTTP session state only while we are still executing in
-		// that context. Early continues after accept() leave the core in the
-		// original context, and copying that state here would alias origblk.
-		if (in_http_context) {
+	r_cons_break_push (cons, (RConsBreak)r_core_rtr_http_stop, core);
+	while (!r_cons_is_breaked (cons) && core->http_up) {
+		// Restore shell state only after using the HTTP context.
+		if (core->config == newcfg) {
 			newoff = core->addr;
 			newblk = core->block;
 			newblksz = core->blocksize;
+			core->addr = origoff;
+			core->block = origblk;
+			core->blocksize = origblksz;
+			core->config = origcfg;
+#if WEBCONFIG
+			r_config_set_b (origcfg, "scr.html", r_config_get_b (origcfg, "scr.html"));
+			r_config_set_i (origcfg, "scr.color", r_config_get_i (origcfg, "scr.color"));
+			r_config_set_b (origcfg, "scr.interactive", r_config_get_b (origcfg, "scr.interactive"));
+#endif
 		}
-
-		core->addr = origoff;
-		core->block = origblk;
-		core->blocksize = origblksz;
 
 		// backup and restore offset and blocksize
 		/* this is blocking */
 		activateDieTime (core);
 
-		void *bed = r_cons_sleep_begin (core->cons);
+		void *bed = r_cons_sleep_begin (cons);
 		rs = r_socket_http_accept (s, &so);
-		r_cons_sleep_end (core->cons, bed);
+		r_cons_sleep_end (cons, bed);
 		if (!core->http_up) {
 			rtr_http_request_free (rs);
 			break;
 		}
 
 		if (!rs) {
-			bed = r_cons_sleep_begin (core->cons);
+			bed = r_cons_sleep_begin (cons);
 			r_sys_usleep (100);
-			r_cons_sleep_end (core->cons, bed);
+			r_cons_sleep_end (cons, bed);
 			continue;
 		}
 
@@ -357,8 +389,11 @@ static HttpRunResult r_core_rtr_http_run(RCore *core, int launch, int browse, co
 		} else {
 			headers[0] = 0;
 		}
+		const bool runs_cmd = !strcmp (rs->method, "POST") || r_str_startswith (rs->path, "/cmd/");
 		if (!strcmp (rs->method, "OPTIONS")) {
 			r_socket_http_response (rs, 200, "", 0, headers);
+		} else if (runs_cmd && !http_referer_ok (core, port, rs->referer)) {
+			r_socket_http_response (rs, 503, "", 0, headers);
 		} else if (!strcmp (rs->method, "GET")) {
 			if (r_str_startswith (rs->path, "/up/")) {
 				if (r_config_get_i (core->config, "http.upget")) {
@@ -401,81 +436,62 @@ static HttpRunResult r_core_rtr_http_run(RCore *core, int launch, int browse, co
 				} else {
 					char *cmd = rs->path + 5;
 					const char *httpcmd = r_config_get (core->config, "http.uri");
-					const char *httpref = r_config_get (core->config, "http.referer");
-					const bool httpref_enabled = (httpref && *httpref);
-					char *refstr = NULL;
-					if (httpref_enabled) {
-						if (strstr (httpref, "http")) {
-							refstr = strdup (httpref);
-						} else {
-							refstr = r_str_newf ("http://localhost:%d/", atoi (port));
-						}
-					}
-
 					while (*cmd == '/') {
 						cmd++;
 					}
-					if (httpref_enabled && (!rs->referer || (refstr && !strstr (rs->referer, refstr)))) {
-						r_socket_http_response (rs, 503, "", 0, headers);
+					if (R_STR_ISNOTEMPTY (httpcmd)) {
+						int len; // do remote http query and proxy response
+						char *res, *bar = r_str_newf ("%s/%s", httpcmd, cmd);
+						bed = r_cons_sleep_begin (cons);
+						res = r_socket_http_get (bar, NULL, NULL, &len);
+						r_cons_sleep_end (cons, bed);
+						if (res) {
+							res[len] = 0;
+							r_cons_println (cons, res);
+						}
+						free (bar);
 					} else {
-						if (R_STR_ISNOTEMPTY (httpcmd)) {
-							int len; // do remote http query and proxy response
-							char *res, *bar = r_str_newf ("%s/%s", httpcmd, cmd);
-							bed = r_cons_sleep_begin (core->cons);
-							res = r_socket_http_get (bar, NULL, NULL, &len);
-							r_cons_sleep_end (core->cons, bed);
-							if (res) {
-								res[len] = 0;
-								r_cons_println (core->cons, res);
-							}
-							free (bar);
+						char *out, *cmd = rs->path + 5;
+						r_str_uri_decode (cmd);
+						// r_config_set_b (core->config, "scr.interactive", false);
+
+						// the request sandbox scope only exists inside cmdstr, so check its grain here
+						const bool can_control = (policy->grain & R_SANDBOX_GRAIN_EXEC) && r_sandbox_check (R_SANDBOX_GRAIN_EXEC);
+						if (can_control && (!strcmp (cmd, "=h*") || !strcmp (cmd, "=h--"))) {
+							out = NULL;
+						} else if (*cmd == ':') {
+							/* commands in /cmd/: starting with : do not show any output */
+							out = cmdstr (core, cmd + 1, false, policy);
 						} else {
-							char *out, *cmd = rs->path + 5;
-							r_str_uri_decode (cmd);
-							// r_config_set_b (core->config, "scr.interactive", false);
+							out = cmdstr (core, cmd, true, policy);
+						}
 
-							if (r_sandbox_check (R_SANDBOX_GRAIN_EXEC) &&
-									(!strcmp (cmd, "=h*") ||
-									 !strcmp (cmd, "=h--"))) {
-								out = NULL;
-							} else if (*cmd == ':') {
-								/* commands in /cmd/: starting with : do not show any output */
-								r_core_cmd0 (core, cmd + 1);
-								out = NULL;
-							} else {
-								out = cmdstr (core, cmd);
-							}
+						if (out) {
+							char *res = r_str_uri_encode (out);
+							char *newheaders = r_str_newf ("Content-Type: text/plain\n%s", headers);
+							r_socket_http_response (rs, 200, out, 0, newheaders);
+							free (out);
+							free (newheaders);
+							free (res);
+						} else {
+							r_socket_http_response (rs, 200, "", 0, headers);
+						}
 
-							if (out) {
-								char *res = r_str_uri_encode (out);
-								char *newheaders = r_str_newf ("Content-Type: text/plain\n%s", headers);
-								r_socket_http_response (rs, 200, out, 0, newheaders);
-								free (out);
-								free (newheaders);
-								free (res);
-							} else {
-								r_socket_http_response (rs, 200, "", 0, headers);
-							}
-
-							if (r_sandbox_check (R_SANDBOX_GRAIN_EXEC)) {
-								if (!strcmp (cmd, "=h*")) {
-									/* do stuff */
-									rtr_http_request_free (rs);
-									free (dir);
-									free (refstr);
-									ret = HTTP_RUN_RESTART;
-									goto the_end;
-								} else if (!strcmp (cmd, "=h--")) {
-									rtr_http_request_free (rs);
-									free (dir);
-									free (refstr);
-									ret = HTTP_RUN_SUCCESS;
-									goto the_end;
-								}
+						if (can_control) {
+							if (!strcmp (cmd, "=h*")) {
+								/* do stuff */
+								rtr_http_request_free (rs);
+								free (dir);
+								ret = HTTP_RUN_RESTART;
+								goto the_end;
+							} else if (!strcmp (cmd, "=h--")) {
+								rtr_http_request_free (rs);
+								free (dir);
+								ret = HTTP_RUN_SUCCESS;
+								goto the_end;
 							}
 						}
 					}
-					free (refstr);
 				}
 			} else {
 				const char *root = r_config_get (core->config, "http.root");
@@ -530,7 +546,8 @@ static HttpRunResult r_core_rtr_http_run(RCore *core, int launch, int browse, co
 					char *f = r_file_slurp (path, &sz);
 					if (f) {
 						char *ct = guess_filetype (path);
-						char *hdr = r_str_newf ("%s%s", ct, headers);
+						// no-cache avoids serving stale webuis from the browser cache after an upgrade
+						char *hdr = r_str_newf ("%sCache-Control: no-cache\n%s", ct, headers);
 						r_socket_http_response (rs, 200, f, (int)sz, hdr);
 						free (hdr);
 						free (f);
@@ -558,9 +575,31 @@ static HttpRunResult r_core_rtr_http_run(RCore *core, int launch, int browse, co
 			char buf[128];
 			if (r_str_startswith (rs->path, "/cmd")) {
 				char *out = NULL;
-				if (rs->data && rs->data_length > 0) {
-					out = cmdstr (core, (const char *)rs->data);
+				char *prefix = r_str_startswith (rs->path, "/cmd/")? rs->path + 5: NULL;
+				if (prefix) {
+					r_str_uri_decode (prefix);
 				}
+				const char *data = rs->data && rs->data_length > 0? (const char *)rs->data: "";
+				char *cmd = r_str_newf ("%s%s%s", prefix? prefix: "", prefix && *prefix && *data? " ": "", data);
+				if (!cmd) {
+					r_socket_http_response (rs, 500, "Cannot allocate command", 0, headers);
+					rtr_http_request_free (rs);
+					free (dir);
+					continue;
+				}
+				if (r_config_get_b (core->config, "http.colon") && *cmd != ':') {
+					r_socket_http_response (rs, 403, "Permission denied", 0, headers);
+					rtr_http_request_free (rs);
+					free (cmd);
+					free (dir);
+					continue;
+				}
+				if (*cmd == ':') {
+					out = cmdstr (core, cmd + 1, false, policy);
+				} else if (*cmd) {
+					out = cmdstr (core, cmd, true, policy);
+				}
+				free (cmd);
 				if (out) {
 					char *res = r_str_uri_encode (out);
 					char *newheaders = r_str_newf ("Content-Type: text/plain\n%s", headers);
@@ -572,7 +611,7 @@ static HttpRunResult r_core_rtr_http_run(RCore *core, int launch, int browse, co
 				} else {
 					r_socket_http_response (rs, 200, "", 0, headers);
 				}
-			} else if (r_config_get_b (core->config, "http.upload")) {
+			} else if (r_str_startswith (rs->path, "/up/") && rs->path[4] && r_config_get_b (core->config, "http.upload")) {
 				ret = r_socket_http_handle_upload (rs->data, rs->data_length, &retlen);
 				if (ret) {
 					ut64 size = r_config_get_i (core->config, "http.maxsize");
@@ -605,10 +644,10 @@ the_end:
 		if (core->config == newcfg) {
 			newoff = core->addr;
 			newblk = core->block;
+			core->addr = origoff;
+			core->block = origblk;
+			core->blocksize = origblksz;
 		}
-		core->addr = origoff;
-		core->block = origblk;
-		core->blocksize = origblksz;
 		int timeout = r_config_get_i (core->config, "http.timeout");
 		const char *host = r_config_get (core->config, "http.bind");
 		const char *port = r_config_get (core->config, "http.port");
@@ -623,12 +662,33 @@ the_end:
 		r_config_set (core->config, "http.allow", allow);
 		r_config_set (core->config, "http.ui", httpui);
 	}
-	r_cons_break_pop (core->cons);
+	r_cons_break_pop (cons);
 	core->http_up = false;
 	priv->listenport = NULL;
 	r_list_free (so.authtokens);
 	free (pfile);
 	r_socket_free (s);
+	// Config callbacks may borrow strings owned by the HTTP session.
+#define HTTP_REBIND_CONFIG(field, key) do { \
+	RConfigNode *node = r_config_node_get (newcfg, key); \
+	if (node && (field) == node->value) { \
+		node = r_config_node_get (origcfg, key); \
+		(field) = node? node->value: NULL; \
+	} \
+} while (0)
+	HTTP_REBIND_CONFIG (core->anal->opt.defprefix, "anal.prefix.default");
+	HTTP_REBIND_CONFIG (core->anal->opt.prefix_marker, "anal.prefix.marker");
+	HTTP_REBIND_CONFIG (core->cmdtimes, "cmd.times");
+	HTTP_REBIND_CONFIG (core->print->cfmt, "cmd.hexcursor");
+	HTTP_REBIND_CONFIG (core->cons->teefile, "file.output");
+	HTTP_REBIND_CONFIG (core->cons->teefile, "scr.tee");
+	HTTP_REBIND_CONFIG (core->dbg->options.malloc, "dbg.malloc");
+#undef HTTP_REBIND_CONFIG
+	// bin.prefix keeps its own copy, so recompute it from the operator config
+	RConfigNode *prefix_node = r_config_node_get (origcfg, "bin.prefix");
+	if (prefix_node && prefix_node->setter) {
+		prefix_node->setter (core, prefix_node);
+	}
 	r_config_free (newcfg);
 	if (newblk != origblk) {
 		free (newblk);
@@ -649,15 +709,13 @@ static RThreadFunctionRet r_core_rtr_http_thread(RThread *th) {
 	if (!ht || !ht->core) {
 		return false;
 	}
-	if (r_config_get_b (ht->core->config, "http.sandbox")) {
-		R_LOG_WARN ("Background webserver requires http.sandbox=false to run properly");
-	}
-	HttpRunResult ret = r_core_rtr_http_run (ht->core, ht->launch, ht->browse, ht->path);
-	if (ret == HTTP_RUN_SUCCESS) {
+	HttpRunResult ret = r_core_rtr_http_run (ht->core, ht->launch, ht->browse, ht->path, &ht->policy);
+	if (ret != HTTP_RUN_RESTART) {
 		R_FREE (ht->path);
+		policy_fini (&ht->policy);
 		free (ht);
 	}
-	return (ret == HTTP_RUN_ERROR || ret == HTTP_RUN_RESTART) ? R_TH_REPEAT : R_TH_STOP;
+	return ret == HTTP_RUN_RESTART? R_TH_REPEAT: R_TH_STOP;
 }
 #endif
 
@@ -669,6 +727,10 @@ R_API int r_core_rtr_http(RCore *core, int launch, int browse, const char *path)
 		return 1;
 	}
 	if (launch == '-') {
+		if (r_sandbox_enable (false)) {
+			R_LOG_ERROR ("Stopping HTTP threads is disabled in sandbox mode");
+			return 1;
+		}
 		if (priv->httpthread) {
 			r_core_rtr_http_stop (core);
 			r_th_wait (priv->httpthread);
@@ -683,6 +745,35 @@ R_API int r_core_rtr_http(RCore *core, int launch, int browse, const char *path)
 		R_LOG_ERROR ("http server is already running");
 		return 1;
 	}
+	HttpSandboxPolicy policy = {
+		.configured = r_config_get_b (core->config, "http.sandbox"),
+		.grain = R_SANDBOX_GRAIN_ALL
+	};
+	const char *expression = r_config_get (core->config, "http.sandbox.grain");
+	const bool local_sandbox = r_sandbox_enable (false);
+	policy.enabled = policy.configured || local_sandbox;
+	if (policy.enabled) {
+		if (policy.configured && !r_sandbox_grain_parse (expression, &policy.grain)) {
+			R_LOG_ERROR ("Invalid HTTP sandbox permissions");
+			return 1;
+		}
+		ut32 permission;
+		for (permission = 1; permission; permission <<= 1) {
+			if ((policy.grain & permission) && !r_sandbox_check (permission)) {
+				policy.grain &= ~permission;
+			}
+		}
+	}
+	policy.expression = strdup (expression);
+	if (!policy.expression) {
+		return 1;
+	}
+	if (policy.enabled && !local_sandbox) {
+		const char *projectdir = r_config_get (core->config, "dir.projects");
+		if (R_STR_ISNOTEMPTY (projectdir) && r_sys_mkdirp (projectdir)) {
+			policy.projectdir = r_file_abspath (projectdir);
+		}
+	}
 	if (launch == '&') {
 #if USE_HTTP_THREADS
 		if (priv->httpthread) {
@@ -690,6 +781,7 @@ R_API int r_core_rtr_http(RCore *core, int launch, int browse, const char *path)
 			R_LOG_INFO ("This is experimental and probably buggy. Use at your own risk");
 			R_LOG_TODO ("Use different eval environ for scr. for the web");
 			R_LOG_TODO ("Visual mode should be enabled on local");
+			policy_fini (&policy);
 		} else {
 			const char *tpath = r_str_trim_head_ro (path + 1);
 			HttpThread *ht = R_NEW0 (HttpThread);
@@ -697,15 +789,24 @@ R_API int r_core_rtr_http(RCore *core, int launch, int browse, const char *path)
 			ht->launch = launch;
 			ht->browse = browse;
 			ht->path = strdup (tpath);
-			priv->httpthread = r_th_new (r_core_rtr_http_thread, ht, false);
-			if (priv->httpthread) {
-				r_th_setname (priv->httpthread, "httpthread");
+			ht->policy = policy;
+			if (ht->path) {
+				priv->httpthread = r_th_new (r_core_rtr_http_thread, ht, false);
 			}
-			bool res = r_th_start (priv->httpthread);
-			R_LOG_INFO ("Background http server started (success=%s)", r_str_bool (res));
+			if (!priv->httpthread || !r_th_start (priv->httpthread)) {
+				r_th_free (priv->httpthread);
+				priv->httpthread = NULL;
+				free (ht->path);
+				policy_fini (&ht->policy);
+				free (ht);
+				return 1;
+			}
+			r_th_setname (priv->httpthread, "httpthread");
+			R_LOG_INFO ("Background http server started");
 		}
 		return 0;
 #else
+		policy_fini (&policy);
 		while (*path == '&') {
 			path++;
 		}
@@ -713,7 +814,8 @@ R_API int r_core_rtr_http(RCore *core, int launch, int browse, const char *path)
 #endif
 	}
 	do {
-		ret = r_core_rtr_http_run (core, launch, browse, path);
+		ret = r_core_rtr_http_run (core, launch, browse, path, &policy);
 	} while (ret == HTTP_RUN_RESTART);
+	policy_fini (&policy);
 	return (ret == HTTP_RUN_ERROR) ? 1 : 0;
 }

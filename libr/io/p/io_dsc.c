@@ -88,6 +88,7 @@ typedef struct {
 	char * file_name;
 	ut64 start;
 	ut64 end;
+	ut64 slide_info_left;
 	RIODscRebaseInfos rebase_infos;
 } RIODscSlice;
 
@@ -120,22 +121,12 @@ typedef struct {
 	ut64 last_seek;
 } RIODscObject;
 
-typedef enum {
-	SUBCACHE_FORMAT_UNDEFINED,
-	SUBCACHE_FORMAT_V1,
-	SUBCACHE_FORMAT_V2
-} RDscSubcacheFormat;
-
-typedef struct {
-	ut8 uuid[16];
-	ut64 cacheVMOffset;
-} RDscSubcacheEntryV1;
-
+// dyld_subcache_entry; caches predating cacheSubType (iOS 15) stop before suffix
 typedef struct {
 	ut8 uuid[16];
 	ut64 cacheVMOffset;
 	char suffix[32];
-} RDscSubcacheEntryV2;
+} RDscSubcacheEntry;
 
 #define R_IS_PTR_AUTHENTICATED(x) B_IS_SET(x, 63)
 #define URL_SCHEME "dsc://"
@@ -203,7 +194,6 @@ static int dsc_object_read(RIO *io, RIODesc *fd, ut8 *buf, int count);
 static ut64 dsc_object_seek(RIO *io, RIODscObject *dsc, ut64 offset, int whence);
 
 static bool dsc_dig_slices(RIODscObject * dsc);
-static bool dsc_detect_subcache_format(int fd, ut32 sc_offset, ut32 sc_count, ut32 array_end, ut64 size, ut64 * out_entry_size, RDscSubcacheFormat * out_format);
 static bool dsc_dig_subcache(RIODscObject * dsc, const char * filename, ut64 start, ut8 * check_uuid, ut64 * out_size);
 static bool dsc_dig_one_slice(RIODscObject * dsc, int fd, const char * file_name, ut64 start, ut64 end, ut8 * check_uuid, RDSCHeader * header, bool walk_monocache);
 static RIODscSlice * dsc_get_slice(RIODscObject * dsc, ut64 off_global);
@@ -256,6 +246,91 @@ static ut64 __lseek_dsc(RIO *io, RIODesc *fd, ut64 offset, int whence) {
 	return dsc_object_seek (io, (RIODscObject *)fd->data, offset, whence);
 }
 
+static void dsc_append_pointer_infos(RIODscTrimmedSlice *trimmed, RList *infos, PJ *pj, RStrBuf *sb) {
+	static const char *const keys_v3[] = { "ia", "ib", "da", "db" };
+	static const char *const keys_v5[] = { "ia", "da" };
+	RIODscSlice *slice = trimmed->slice;
+	RListIter *iter_info;
+	RIODscTrimmedRebaseInfo *trimmed_info;
+
+	r_list_foreach (infos, iter_info, trimmed_info) {
+		int version = trimmed_info->info->info->version;
+		ut64 remaining_size = trimmed_info->count;
+		ut64 cursor = 0;
+		while (remaining_size >= 8) {
+			ut8 raw_value_buf[8];
+			bool got_raw_value;
+			ut64 off_local = trimmed_info->off_local + cursor;
+			RIO_FREAD_AT_INTO_DIRECT (slice->fd, off_local, &raw_value_buf, 8, got_raw_value);
+			remaining_size -= 8;
+			cursor += 8;
+			if (!got_raw_value) {
+				R_LOG_ERROR ("reading raw pointer");
+				break;
+			}
+
+			ut64 raw_value = r_read_le64 (raw_value_buf);
+
+			if (pj) {
+				pj_o (pj);
+				char *tmp = r_str_newf ("0x%"PFMT64x, slice->start + off_local);
+				pj_ks (pj, "paddr", tmp);
+				free (tmp);
+
+				tmp = r_str_newf ("0x%"PFMT64x, raw_value);
+				pj_ks (pj, "raw", tmp);
+				free (tmp);
+
+				tmp = r_str_newf ("v%d", version);
+				pj_ks (pj, "format", tmp);
+				free (tmp);
+			} else {
+				r_strbuf_appendf (sb, "paddr: 0x%"PFMT64x"\nraw: 0x%"PFMT64x"\nformat: v%d\n",
+					slice->start + off_local, raw_value, version);
+			}
+
+			switch (version) {
+			case 1:
+			case 2:
+			case 4:
+				break;
+			case 3:
+			case 5:
+				if (R_IS_PTR_AUTHENTICATED (raw_value)) {
+					bool is_v5 = version == 5;
+					bool has_diversity = (raw_value & (1ULL << (is_v5 ? 50 : 48))) != 0;
+					if (pj) {
+						pj_kb (pj, "has_diversity", has_diversity);
+					}
+					if (has_diversity) {
+						ut64 diversity = (raw_value >> (is_v5 ? 34 : 32)) & 0xFFFF;
+						if (pj) {
+							pj_kn (pj, "diversity", diversity);
+						} else {
+							r_strbuf_appendf (sb, "diversity: 0x%"PFMT64x"\n", diversity);
+						}
+					}
+					ut64 key = (raw_value >> (is_v5 ? 51 : 49)) & (is_v5 ? 1 : 3);
+					const char *name = is_v5 ? keys_v5[key] : keys_v3[key];
+					if (pj) {
+						pj_ks (pj, "key", name);
+					} else {
+						r_strbuf_appendf (sb, "key: %s\n", name);
+					}
+				}
+				break;
+			default:
+				R_LOG_ERROR ("Unsupported rebase info version %d", version);
+			}
+			if (pj) {
+				pj_end (pj);
+			} else if (sb) {
+				r_strbuf_append (sb, "\n");
+			}
+		}
+	}
+}
+
 static char *__infoPointer(RIODscObject * dsc, ut64 size, int mode) {
 	PJ *pj = NULL;
 	RStrBuf *sb = NULL;
@@ -290,120 +365,12 @@ static char *__infoPointer(RIODscObject * dsc, ut64 size, int mode) {
 		RList * infos = dsc_slice_get_rebase_infos_by_range (trimmed->slice, trimmed->seek, trimmed->count);
 		if (!infos) {
 			pj_free (pj);
-			r_list_free (slices);
 			r_strbuf_free (sb);
+			r_list_free (slices);
 			return NULL;
 		}
 
-		RListIter * iter;
-		RIODscTrimmedRebaseInfo * trimmed_info;
-
-		r_list_foreach (infos, iter, trimmed_info) {
-			ut64 remaining_size = trimmed_info->count;
-			ut64 cursor = 0;
-			while (remaining_size >= 8) {
-				ut8 raw_value_buf[8];
-				bool got_raw_value;
-				ut64 off_local = trimmed_info->off_local + cursor;
-				RIO_FREAD_AT_INTO_DIRECT (trimmed->slice->fd, off_local, &raw_value_buf, 8, got_raw_value);
-				remaining_size -= 8;
-				cursor += 8;
-				if (!got_raw_value) {
-					R_LOG_ERROR ("reading raw pointer");
-					break;
-				}
-
-				ut64 raw_value = r_read_le64 (raw_value_buf);
-
-				if (pj) {
-					pj_o (pj);
-				}
-
-				char * tmp = r_str_newf ("0x%"PFMT64x, trimmed->slice->start + off_local);
-				if (pj) {
-					pj_ks (pj, "paddr", tmp);
-				} else if (sb) {
-					r_strbuf_appendf (sb, "paddr: %s\n", tmp);
-				}
-				free (tmp);
-
-				tmp = r_str_newf ("0x%"PFMT64x, raw_value);
-				if (pj) {
-					pj_ks (pj, "raw", tmp);
-				} else if (sb) {
-					r_strbuf_appendf (sb, "raw: %s\n", tmp);
-				}
-				free (tmp);
-
-				tmp = r_str_newf ("v%d", trimmed_info->info->info->version);
-				if (pj) {
-					pj_ks (pj, "format", tmp);
-				} else if (sb) {
-					r_strbuf_appendf (sb, "format: %s\n", tmp);
-				}
-				free (tmp);
-
-				switch (trimmed_info->info->info->version) {
-				case 1:
-				case 2:
-				case 4:
-					break;
-				case 3:
-					if (R_IS_PTR_AUTHENTICATED (raw_value)) {
-						bool has_diversity = (raw_value & (1ULL << 48)) != 0;
-						if (pj) {
-							pj_kb (pj, "has_diversity", has_diversity);
-						}
-						if (has_diversity) {
-							ut64 diversity = (raw_value >> 32) & 0xFFFF;
-							if (pj) {
-								pj_kn (pj, "diversity", diversity);
-							} else if (sb) {
-								r_strbuf_appendf (sb, "diversity: 0x%"PFMT64x"\n", diversity);
-							}
-						}
-						ut64 key = (raw_value >> 49) & 3;
-						const char * names[4] = { "ia", "ib", "da", "db" };
-						if (pj) {
-							pj_ks (pj, "key", names[key]);
-						} else if (sb) {
-							r_strbuf_appendf (sb, "key: %s\n", names[key]);
-						}
-					}
-					break;
-				case 5:
-					if (R_IS_PTR_AUTHENTICATED (raw_value)) {
-						bool has_diversity = (raw_value & (1ULL << 50)) != 0;
-						if (pj) {
-							pj_kb (pj, "has_diversity", has_diversity);
-						}
-						if (has_diversity) {
-							ut64 diversity = (raw_value >> 34) & 0xFFFF;
-							if (pj) {
-								pj_kn (pj, "diversity", diversity);
-							} else if (sb) {
-								r_strbuf_appendf (sb, "diversity: 0x%"PFMT64x"\n", diversity);
-							}
-						}
-						ut64 key = (raw_value >> 51) & 1;
-						const char * names[2] = { "ia", "da" };
-						if (pj) {
-							pj_ks (pj, "key", names[key]);
-						} else if (sb) {
-							r_strbuf_appendf (sb, "key: %s\n", names[key]);
-						}
-					}
-					break;
-				default:
-					R_LOG_ERROR ("Unsupported rebase info version %d", trimmed_info->info->info->version);
-				}
-				if (pj) {
-					pj_end (pj);
-				} else if (sb) {
-					r_strbuf_append (sb, "\n");
-				}
-			}
-		}
+		dsc_append_pointer_infos (trimmed, infos, pj, sb);
 		r_list_free (infos);
 	}
 
@@ -506,11 +473,10 @@ static char *__system(RIO *io, RIODesc *fd, const char *command) {
 		ut64 size = 8;
 		switch (command[2]) {
 		case '?':
-			io->cb_printf ("Usage: :iP[j?] [size]\n");
-			io->cb_printf (" :iP?   get this help message\n");
-			io->cb_printf (" :iP    show pointer metadata\n");
-			io->cb_printf (" :iPj   show pointer metadata in json\n\n");
-			return NULL;
+			return strdup ("Usage: :iP[j?] [size]\n"
+				" :iP?   get this help message\n"
+				" :iP    show pointer metadata\n"
+				" :iPj   show pointer metadata in json\n\n");
 		case 'j':
 			if (command[3] == ' ') {
 				size = r_num_math (NULL, command + 4);
@@ -525,11 +491,10 @@ static char *__system(RIO *io, RIODesc *fd, const char *command) {
 		ut64 size = 8;
 		switch (command[2]) {
 		case '?':
-			io->cb_printf ("Usage: :iF[j?] [size]\n");
-			io->cb_printf (" :iF?   get this help message\n");
-			io->cb_printf (" :iF    show info about (sub)cache file\n");
-			io->cb_printf (" :iF    show info about (sub)cache file in JSON\n\n");
-			return NULL;
+			return strdup ("Usage: :iF[j?] [size]\n"
+				" :iF?   get this help message\n"
+				" :iF    show info about (sub)cache file\n"
+				" :iFj   show info about (sub)cache file in JSON\n\n");
 		case 'j':
 			if (command[3] == ' ') {
 				size = r_num_math (NULL, command + 4);
@@ -537,15 +502,15 @@ static char *__system(RIO *io, RIODesc *fd, const char *command) {
 			return __infoSubCache (dsc, size, R_MODE_JSON);
 		case ' ':
 			size = r_num_math (NULL, command + 3);
+			// fallthrough
 		case '\0':
 			return __infoSubCache (dsc, size, R_MODE_PRINT);
 		}
-	} else if (command && command[0] == '?') {
-		io->cb_printf ("DSC commands are prefixed with `:` (alias for `=!`).\n");
-		io->cb_printf (":iP[j?] [size]        show pointer metadata at current seek\n");
-		io->cb_printf (":iF[j?] [size]        show info about (sub)cache file at current seek\n\n");
+	} else if (command[0] == '?') {
+		return strdup ("DSC commands are prefixed with `:` (alias for `=!`).\n"
+			":iP[j?] [size]        show pointer metadata at current seek\n"
+			":iF[j?] [size]        show info about (sub)cache file at current seek\n\n");
 	}
-
 	return NULL;
 }
 
@@ -634,24 +599,14 @@ static bool dsc_dig_slices(RIODscObject * dsc) {
 			}
 		}
 
-		ut64 sc_entry_size;
-		RDscSubcacheFormat sc_format = SUBCACHE_FORMAT_UNDEFINED;
-
-		if (subCacheArrayCount) {
-			ut32 array_end = 0;
-
-			dsc_header_get_u32 (header, "maybePointsToLinkeditMapAtTheEndOfSubCachesArray", &array_end);
-
-			if (!dsc_detect_subcache_format(fd, subCacheArrayOffset, subCacheArrayCount, array_end, next_or_end, &sc_entry_size, &sc_format)) {
-				R_LOG_ERROR ("Could not detect subcache entry format");
-				goto error;
-			}
-			if (sc_format == SUBCACHE_FORMAT_UNDEFINED) {
-				R_LOG_ERROR ("Ambiguous or unsupported subcache entry format");
-				goto error;
-			}
-		} else {
-			sc_entry_size = 0;
+		// same rule as dyld (SharedCacheRuntime.cpp): entries carry a file
+		// suffix iff the header is large enough to contain cacheSubType
+		ut32 cache_sub_type;
+		const bool has_suffixes = dsc_header_get_u32 (header, "cacheSubType", &cache_sub_type);
+		const ut64 sc_entry_size = has_suffixes? sizeof (RDscSubcacheEntry): offsetof (RDscSubcacheEntry, suffix);
+		if (subCacheArrayCount && subCacheArrayOffset + sc_entry_size * subCacheArrayCount > next_or_end) {
+			R_LOG_ERROR ("Malformed subcache entries");
+			goto error;
 		}
 
 		ut64 cursor = 0;
@@ -663,51 +618,19 @@ static bool dsc_dig_slices(RIODscObject * dsc) {
 		ut64 sc_entry_cursor = subCacheArrayOffset;
 
 		for (i = 0; i != subCacheArrayCount; i++) {
-			char * suffix = NULL;
-			ut8 check_uuid[16];
+			RDscSubcacheEntry entry = {0};
 
-			if (lseek (fd, sc_entry_cursor, SEEK_SET) < 0) {
+			if (lseek (fd, sc_entry_cursor, SEEK_SET) < 0 || read (fd, &entry, sc_entry_size) != sc_entry_size) {
 				goto error;
 			}
-
-			switch (sc_format) {
-			case SUBCACHE_FORMAT_V1:
-			{
-				RDscSubcacheEntryV1 entry;
-
-				if (read (fd, &entry, sc_entry_size) != sc_entry_size) {
-					goto error;
-				}
-
-				suffix = r_str_newf (".%d", i + 1);
-				memcpy (check_uuid, entry.uuid, 16);
-				break;
-			}
-			case SUBCACHE_FORMAT_V2:
-			{
-				RDscSubcacheEntryV2 entry;
-				if (read (fd, &entry, sc_entry_size) != sc_entry_size) {
-					return false;
-				}
-				suffix = r_str_ndup (entry.suffix, 32);
-				memcpy (check_uuid, entry.uuid, 16);
-				break;
-			}
-#if 1
-			// its unreachable by coverity but reachable by gcc, so it cant be commented :D
-			case SUBCACHE_FORMAT_UNDEFINED:
-				suffix = NULL;
-				break;
-#endif
-			}
-
+			char * suffix = has_suffixes? r_str_ndup (entry.suffix, 32): r_str_newf (".%d", i + 1);
 			char * subcache_filename = r_str_newf ("%s%s", dsc->filename, suffix);
 			free (suffix);
 			if (!subcache_filename) {
 				goto error;
 			}
 			ut64 size;
-			bool success = dsc_dig_subcache (dsc, subcache_filename, cursor, check_uuid, &size);
+			bool success = dsc_dig_subcache (dsc, subcache_filename, cursor, entry.uuid, &size);
 			free (subcache_filename);
 			if (!success) {
 				goto error;
@@ -742,56 +665,14 @@ error:
 	return false;
 }
 
-static bool dsc_detect_subcache_format(int fd, ut32 sc_offset, ut32 sc_count, ut32 array_end, ut64 size, ut64 * out_entry_size, RDscSubcacheFormat * out_format) {
-	RDscSubcacheFormat sc_format = SUBCACHE_FORMAT_UNDEFINED;
-	ut64 sc_entry_size = 0;
-	ut64 array_size_v2 = sizeof (RDscSubcacheEntryV2) * sc_count;
-
-	if (array_end) {
-		if (array_end == sc_offset + array_size_v2) {
-			sc_format = SUBCACHE_FORMAT_V2;
-			sc_entry_size = sizeof (RDscSubcacheEntryV2);
-			goto beach;
-		}
-	}
-
-	if (sc_count != 0) {
-		ut64 array_size_v1 = sizeof (RDscSubcacheEntryV1) * sc_count;
-		char test_v1, test_v2;
-
-		if (array_size_v1 + 1 >= size || array_size_v2 + 1 >= size) {
-			R_LOG_ERROR ("Malformed subcache entries");
-			return false;
-		}
-		if (lseek (fd, sc_offset + array_size_v1, SEEK_SET) < 0) {
-			return false;
-		}
-		if (read (fd, &test_v1, 1) != 1) {
-			return false;
-		}
-		if (lseek (fd, sc_offset + array_size_v2, SEEK_SET) < 0) {
-			return false;
-		}
-		if (read (fd, &test_v2, 1) != 1) {
-			return false;
-		}
-
-		if (test_v1 == '/' && test_v2 != '/') {
-			sc_format = SUBCACHE_FORMAT_V1;
-			sc_entry_size = sizeof (RDscSubcacheEntryV1);
-		} else if (test_v1 != '/' && test_v2 == '/') {
-			sc_format = SUBCACHE_FORMAT_V2;
-			sc_entry_size = sizeof (RDscSubcacheEntryV2);
-		}
-	}
-beach:
-	*out_entry_size = sc_entry_size;
-	*out_format = sc_format;
-
-	return true;
-}
-
 static bool dsc_dig_subcache(RIODscObject * dsc, const char * filename, ut64 start, ut8 * check_uuid, ut64 * out_size) {
+	RIODscSlice *slice;
+	R_VEC_FOREACH (&dsc->slices, slice) {
+		if (slice->file_name && !strcmp (slice->file_name, filename)) {
+			R_LOG_ERROR ("Subcache %s is already loaded", filename);
+			return false;
+		}
+	}
 	int sc_fd = r_io_posix_open (filename, O_RDONLY, dsc->mode, dsc->nocache);
 	if (sc_fd == -1) {
 		R_LOG_ERROR ("Could not open subcache %s", filename);
@@ -837,10 +718,15 @@ static bool dsc_dig_one_slice(RIODscObject * dsc, int fd, const char * file_name
 	}
 
 	RIODscSlice * slice = RIODscSlices_emplace_back (&dsc->slices);
+	if (!slice) {
+		return false;
+	}
 	memset (slice, 0, sizeof (RIODscSlice));
 
 	slice->fd = fd;
 	slice->start = start;
+	const st64 file_size = lseek (fd, 0, SEEK_END);
+	slice->slide_info_left = R_MAX (file_size, 0);
 	if (file_name) {
 		slice->file_name = strdup (file_name);
 	}
@@ -1108,7 +994,7 @@ static void dsc_slice_rebase_bytes(RIODscSlice * slice, ut64 off_local, ut8 * bu
 
 static RList * dsc_slice_get_rebase_infos_by_range(RIODscSlice * slice, ut64 off_local, int size) {
 	ut64 slice_size = slice->end - slice->start;
-	if (off_local + size > slice_size  || size == 0) {
+	if (size < 1 || off_local + size > slice_size) {
 		return NULL;
 	}
 
@@ -1135,8 +1021,9 @@ static RList * dsc_slice_get_rebase_infos_by_range(RIODscSlice * slice, ut64 off
 
 			trimmed_info->info = info;
 
-			ut64 trimmed_end = (ffo >= end) ? slice->end : ffo;
-			ut64 trimmed_start = (off_local < start) ? slice->start : off_local;
+			// intersect the read with this slide info range so buf_off + count stays inside the read
+			ut64 trimmed_end = (ffo >= end) ? end : ffo;
+			ut64 trimmed_start = (off_local < start) ? start : off_local;
 
 			trimmed_info->off_local = trimmed_start;
 			trimmed_info->count = trimmed_end - trimmed_start;
@@ -1151,7 +1038,7 @@ static RList * dsc_slice_get_rebase_infos_by_range(RIODscSlice * slice, ut64 off
 
 static void rebase_bytes_v1(RIODscSlice * slice, RDyldRebaseInfo1 *rebase_info, ut8 *buf, ut64 offset, int count, ut64 buf_off) {
 	ut64 in_buf = buf_off;
-	while (in_buf < count) {
+	while (in_buf < count + buf_off) {
 		ut64 offset_in_data = offset - rebase_info->start_of_data;
 		ut64 page_index = offset_in_data / rebase_info->page_size;
 		ut64 page_offset = offset_in_data % rebase_info->page_size;
@@ -1173,7 +1060,7 @@ static void rebase_bytes_v1(RIODscSlice * slice, RDyldRebaseInfo1 *rebase_info, 
 		ut8 b = entry[entry_index];
 
 		if (b & (1 << offset_in_entry)) {
-			if (in_buf <= count - 8) {
+			if (in_buf + 8 <= count + buf_off) {
 				ut64 value = r_read_le64 (buf + in_buf);
 				value += rebase_info->slide;
 				r_write_le64 (buf + in_buf, value);
@@ -1207,7 +1094,8 @@ static bool bt_seek(RIODscSlice *slice, const BtCtx *ctx, ut64 page_offset, ut64
 		return true;
 	}
 	ut64 back_size = page_offset - *first_rebase_off;
-	ut64 padding = (8 - (back_size % 8)) % 8;
+	// the last pointer of the walk may begin right before the read and end inside it
+	ut64 padding = 7;
 	ut64 back_len = back_size + padding;
 	ut8 *back_bytes = NULL;
 	ut8 *tofree = NULL;
@@ -1227,12 +1115,17 @@ static bool bt_seek(RIODscSlice *slice, const BtCtx *ctx, ut64 page_offset, ut64
 		back_bytes = tofree;
 	}
 	ut64 cursor = 0;
-	while (cursor <= back_len - 8) {
+	// walk until the chain reaches the read, so the next pointer never begins before it
+	while (cursor < back_size) {
 		if (step->stop0 && !*delta) {
 			break;
 		}
 		ut64 raw_value = r_read_le64 (back_bytes + cursor);
 		*delta = ((raw_value & step->mask) >> step->shift) * step->scale;
+		if (cursor + *delta < cursor) {
+			// a distance that wraps around would walk forever
+			*delta = 0;
+		}
 		cursor += *delta;
 		if (!*delta) {
 			break;
@@ -1271,7 +1164,8 @@ static void rebase_bytes_v2(RIODscSlice * slice, RDyldRebaseInfo2 *rebase_info, 
 				}
 				while (delta) {
 					ut64 position = in_buf + first_rebase_off - page_offset;
-					if (position + 8 > count) {
+					// position wraps when the chain goes before the read
+					if (position >= count + buf_off || count + buf_off - position < 8) {
 						break;
 					}
 					ut64 raw_value = r_read_le64 (buf + position);
@@ -1327,7 +1221,7 @@ static void rebase_bytes_v5(RIODscSlice * slice, RDyldRebaseInfo5 *rebase_info, 
 			}
 			do {
 				ut64 position = in_buf + first_rebase_off - page_offset;
-				if (position + 8 > count) {
+				if (position >= count + buf_off || count + buf_off - position < 8) {
 					break;
 				}
 				ut64 raw_value = r_read_le64 (buf + position);
@@ -1379,7 +1273,7 @@ static void rebase_bytes_v3(RIODscSlice * slice, RDyldRebaseInfo3 *rebase_info, 
 			}
 			do {
 				ut64 position = in_buf + first_rebase_off - page_offset;
-				if (position + 8 > count) {
+				if (position >= count + buf_off || count + buf_off - position < 8) {
 					break;
 				}
 				ut64 raw_value = r_read_le64 (buf + position);
@@ -1411,7 +1305,7 @@ static RDSCHeader * dsc_read_header(int fd, ut64 offset) {
 	ut8 tmp[16];
 
 	if (lseek (fd, offset, SEEK_SET) < 0) {
-		R_LOG_ERROR ("Cannot seek at header offset 0x%llx", offset);
+		R_LOG_ERROR ("Cannot seek at header offset 0x%"PFMT64x, offset);
 		return NULL;
 	}
 	if (read (fd, tmp, 16) != 16) {
@@ -1421,24 +1315,24 @@ static RDSCHeader * dsc_read_header(int fd, ut64 offset) {
 		return NULL;
 	}
 	if (read (fd, tmp, 4) != 4) {
-		R_LOG_ERROR ("Cannot read header size at offset 0x%llx", offset + 4);
+		R_LOG_ERROR ("Cannot read header size at offset 0x%"PFMT64x, offset + 4);
 		return NULL;
 	}
 	if (lseek (fd, offset, SEEK_SET) < 0) {
-		R_LOG_ERROR ("Cannot seek at header offset 0x%llx", offset);
+		R_LOG_ERROR ("Cannot seek at header offset 0x%"PFMT64x, offset);
 		return NULL;
 	}
 
 	ut32 header_size = r_read_le32 (tmp);
 	if (header_size > 4096 || header_size == 0) {
-		R_LOG_ERROR ("Invalid header size at offset 0x%llx", offset + 4);
+		R_LOG_ERROR ("Invalid header size at offset 0x%"PFMT64x, offset + 4);
 		return NULL;
 	}
 
 	ut8 * header_data = malloc (header_size);
 
 	if (read (fd, header_data, header_size) != header_size) {
-		R_LOG_ERROR ("Cannot read header data at offset 0x%llx", offset);
+		R_LOG_ERROR ("Cannot read header data at offset 0x%"PFMT64x, offset);
 		free (header_data);
 		return NULL;
 	}
@@ -1467,6 +1361,19 @@ static bool is_null_uuid(ut8 uuid[16]) {
 		sum |= *(ut64*)&uuid[i];
 	}
 	return sum == 0;
+}
+
+// slide infos are distinct parts of the cache file, so together they never exceed it
+static bool slide_info_fits(RIODscSlice *slice, ut64 size) {
+	if (size > slice->slide_info_left) {
+		if (slice->slide_info_left) {
+			R_LOG_ERROR ("Slide infos are larger than the cache file");
+			slice->slide_info_left = 0;
+		}
+		return false;
+	}
+	slice->slide_info_left -= size;
+	return true;
 }
 
 static bool get_rebase_infos(RIODscSlice * slice, int fd, ut64 start, RDSCHeader * header, bool monocache) {
@@ -1501,6 +1408,9 @@ static bool get_rebase_infos(RIODscSlice * slice, int fd, ut64 start, RDSCHeader
 			}
 
 			if (entry.slideInfoOffset && entry.slideInfoSize) {
+				if (!slide_info_fits (slice, entry.slideInfoSize)) {
+					return false;
+				}
 				RDyldRebaseInfosEntry * info = RIODscRebaseInfos_emplace_back (&slice->rebase_infos);
 				memset (info, 0, sizeof (RDyldRebaseInfosEntry));
 				info->start = entry.fileOffset;
@@ -1529,7 +1439,7 @@ static bool get_rebase_infos(RIODscSlice * slice, int fd, ut64 start, RDSCHeader
 			bool got_map = false;
 			mappingOffset += sizeof (w_map);
 			RIO_FREAD_AT (fd, mappingOffset, w_map, "3l2i", got_map);
-			if (!got_map) {
+			if (!got_map || !slide_info_fits (slice, slideInfoSize)) {
 				return false;
 			}
 
@@ -1575,10 +1485,15 @@ static RDyldRebaseInfo *get_rebase_info(int fd, ut64 slideInfoOffset, ut64 slide
 		}
 
 		ut64 page_starts_offset = offset + size;
-		ut64 page_starts_size = slide_info.page_starts_count * 2;
+		ut64 page_starts_size = (ut64)slide_info.page_starts_count * 2;
 
 		if (page_starts_size + size > slideInfoSize) {
 			R_LOG_ERROR ("Size mismatch in slide info v5");
+			return NULL;
+		}
+
+		if (!slide_info.page_size) {
+			R_LOG_ERROR ("Invalid page size in slide info v5");
 			return NULL;
 		}
 
@@ -1624,10 +1539,15 @@ static RDyldRebaseInfo *get_rebase_info(int fd, ut64 slideInfoOffset, ut64 slide
 		}
 
 		ut64 page_starts_offset = offset + size;
-		ut64 page_starts_size = slide_info.page_starts_count * 2;
+		ut64 page_starts_size = (ut64)slide_info.page_starts_count * 2;
 
 		if (page_starts_size + size > slideInfoSize) {
 			R_LOG_ERROR ("Size mismatch in slide info v3");
+			return NULL;
+		}
+
+		if (!slide_info.page_size) {
+			R_LOG_ERROR ("Invalid page size in slide info v3");
 			return NULL;
 		}
 
@@ -1670,28 +1590,34 @@ static RDyldRebaseInfo *get_rebase_info(int fd, ut64 slideInfoOffset, ut64 slide
 			return NULL;
 		}
 
+		const ut64 starts_size = (ut64)slide_info.page_starts_count * 2;
+		const ut64 extras_size = (ut64)slide_info.page_extras_count * 2;
 		if (slide_info.page_starts_offset == 0 ||
 				slide_info.page_starts_offset > slideInfoSize ||
-				slide_info.page_starts_offset + slide_info.page_starts_count * 2 > slideInfoSize) {
+				slide_info.page_starts_offset + starts_size > slideInfoSize) {
 			R_LOG_ERROR ("Size mismatch in slide info v%d page starts", slide_info_version);
 			return NULL;
 		}
 
 		if (slide_info.page_extras_offset > slideInfoSize ||
-				slide_info.page_extras_offset + slide_info.page_extras_count * 2 > slideInfoSize) {
+				slide_info.page_extras_offset + extras_size > slideInfoSize) {
 			R_LOG_ERROR ("Size mismatch in slide info v%d page extras", slide_info_version);
 			return NULL;
 		}
 
+		if (!slide_info.page_size) {
+			R_LOG_ERROR ("Invalid page size in slide info v%d", slide_info_version);
+			return NULL;
+		}
+
 		if (slide_info.page_starts_count > 0) {
-			ut64 size = slide_info.page_starts_count * 2;
 			ut64 at = slideInfoOffset + slide_info.page_starts_offset;
-			tmp_buf_1 = malloc (size);
+			tmp_buf_1 = malloc (starts_size);
 			if (!tmp_buf_1) {
 				goto beach;
 			}
 			bool got_starts = false;
-			RIO_FREAD_AT_INTO (fd, at, tmp_buf_1, "s", size, slide_info.page_starts_count, got_starts);
+			RIO_FREAD_AT_INTO (fd, at, tmp_buf_1, "s", starts_size, slide_info.page_starts_count, got_starts);
 			if (!got_starts) {
 				R_LOG_ERROR ("Could not read slide info v%d page starts", slide_info_version);
 				goto beach;
@@ -1699,14 +1625,13 @@ static RDyldRebaseInfo *get_rebase_info(int fd, ut64 slideInfoOffset, ut64 slide
 		}
 
 		if (slide_info.page_extras_count > 0) {
-			ut64 size = slide_info.page_extras_count * 2;
 			ut64 at = slideInfoOffset + slide_info.page_extras_offset;
-			tmp_buf_2 = malloc (size);
+			tmp_buf_2 = malloc (extras_size);
 			if (!tmp_buf_2) {
 				goto beach;
 			}
 			bool got_extras = false;
-			RIO_FREAD_AT_INTO (fd, at, tmp_buf_2, "s", size, slide_info.page_extras_count, got_extras);
+			RIO_FREAD_AT_INTO (fd, at, tmp_buf_2, "s", extras_size, slide_info.page_extras_count, got_extras);
 			if (!got_extras) {
 				R_LOG_ERROR ("Could not read slide info v%d page extras", slide_info_version);
 				goto beach;
@@ -1742,44 +1667,51 @@ static RDyldRebaseInfo *get_rebase_info(int fd, ut64 slideInfoOffset, ut64 slide
 			return NULL;
 		}
 
+		const ut64 toc_size = (ut64)slide_info.toc_count * 2;
+		const ut64 entries_bytes = (ut64)slide_info.entries_count * slide_info.entries_size;
 		if (slide_info.toc_offset == 0 ||
 			slide_info.toc_offset > slideInfoSize ||
-			slide_info.toc_offset + slide_info.toc_count * 2 > slideInfoSize) {
+			slide_info.toc_offset + toc_size > slideInfoSize) {
 			R_LOG_ERROR ("Size mismatch in slide info v1 toc offset");
 			return NULL;
 		}
 
 		if (slide_info.entries_offset == 0 ||
 			slide_info.entries_offset > slideInfoSize ||
-			slide_info.entries_offset + slide_info.entries_count * slide_info.entries_size > slideInfoSize) {
+			slide_info.entries_offset + entries_bytes > slideInfoSize) {
 			R_LOG_ERROR ("Size mismatch in slide info v1 entries offset");
 			return NULL;
 		}
 
 		if (slide_info.toc_count > 0) {
-			ut64 size = slide_info.toc_count * 2;
 			ut64 at = slideInfoOffset + slide_info.toc_offset;
-			tmp_buf_1 = malloc (size);
+			tmp_buf_1 = malloc (toc_size);
 			if (!tmp_buf_1) {
 				goto beach;
 			}
 			bool got_toc = false;
-			RIO_FREAD_AT_INTO (fd, at, tmp_buf_1, "s", size, slide_info.toc_count, got_toc);
+			RIO_FREAD_AT_INTO (fd, at, tmp_buf_1, "s", toc_size, slide_info.toc_count, got_toc);
 			if (!got_toc) {
 				R_LOG_ERROR ("Could not read slide info v1 toc");
 				goto beach;
 			}
+			ut32 i;
+			for (i = 0; i < slide_info.toc_count; i++) {
+				if (((ut16 *)tmp_buf_1)[i] >= slide_info.entries_count) {
+					R_LOG_ERROR ("Invalid entry index in slide info v1 toc");
+					goto beach;
+				}
+			}
 		}
 
 		if (slide_info.entries_count > 0) {
-			ut64 size = (ut64) slide_info.entries_count * (ut64) slide_info.entries_size;
 			ut64 at = slideInfoOffset + slide_info.entries_offset;
-			tmp_buf_2 = malloc (size);
+			tmp_buf_2 = malloc (entries_bytes);
 			if (!tmp_buf_2) {
 				goto beach;
 			}
 			bool got_entries = false;
-			RIO_FREAD_AT_INTO_DIRECT (fd, at, tmp_buf_2, size, got_entries);
+			RIO_FREAD_AT_INTO_DIRECT (fd, at, tmp_buf_2, entries_bytes, got_entries);
 			if (!got_entries) {
 				R_LOG_ERROR ("Could not read slide info v1 entries");
 				goto beach;

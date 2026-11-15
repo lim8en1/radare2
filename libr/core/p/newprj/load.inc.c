@@ -13,6 +13,98 @@ static bool rprj_entry_has(RBuffer *b, ut64 next_entry, ut64 len) {
 	return rprj_entry_remaining (b, next_entry) >= len;
 }
 
+static bool rprj_global_clear_cb(void *user, const char *key, const char *value) {
+	if (r_str_startswith (key, "global.")) {
+		sdb_unset (user, key, 0);
+	}
+	return true;
+}
+
+static void rprj_type_load(RPrjCursor *cur, int mode, ut64 next_entry) {
+	RBuffer *b = cur->b;
+	while (rprj_entry_has (b, next_entry, 8)) {
+		ut32 key_index, value_index;
+		if (!rprj_read_le32 (b, &key_index) || !rprj_read_le32 (b, &value_index)) {
+			break;
+		}
+		const char *key = rprj_st_get (cur->st, key_index);
+		const char *value = rprj_st_get (cur->st, value_index);
+		if (!key || !value) {
+			R_LOG_WARN ("Invalid type string index");
+			continue;
+		}
+		if (mode & R_CORE_NEWPRJ_MODE_LOG) {
+			r_strbuf_appendf (cur->out, "      %s = %s\n", key, value);
+		}
+		if (mode & R_CORE_NEWPRJ_MODE_LOAD) {
+			sdb_set (cur->core->anal->sdb_types, key, value, 0);
+		}
+	}
+	if (rprj_entry_remaining (b, next_entry)) {
+		R_LOG_WARN ("Truncated type record");
+	}
+	if (mode & R_CORE_NEWPRJ_MODE_LOAD) {
+		r_anal_types_bump_dirty_epoch (cur->core->anal);
+	}
+}
+
+static void rprj_sdb_addr_load(RPrjCursor *cur, int mode, ut64 next_entry, bool global) {
+	RBuffer *b = cur->b;
+	while (rprj_entry_has (b, next_entry, RPRJ_SDB_ADDR_SIZE)) {
+		ut8 record[RPRJ_SDB_ADDR_SIZE];
+		if (!rprj_read_exact (b, record, sizeof (record))) {
+			break;
+		}
+		const ut32 key_index = r_read_le32 (record);
+		const ut32 value_index = r_read_le32 (record + 4);
+		R2ProjectAddr addr = { .mod = r_read_le32 (record + 8), .delta = r_read_le64 (record + 12) };
+		ut64 va;
+		const char *key = rprj_st_get (cur->st, key_index);
+		const char *value = rprj_st_get (cur->st, value_index);
+		if (!key || !value || r_str_startswith (key, "global.") != global
+			|| !rprj_mod_va (cur, &addr, &va)) {
+			R_LOG_WARN ("Invalid type address record");
+			continue;
+		}
+		ut64 original;
+		const char *suffix;
+		const char *number = rprj_sdb_addr (key, &original, &suffix);
+		if (!number || (!global && *suffix)) {
+			R_LOG_WARN ("Invalid type address key %s", key);
+			continue;
+		}
+		char *rebased = r_str_newf (global? "%.*s%" PFMT64x "%s": "%.*s%08" PFMT64x "%s",
+			(int)(number - key), key, va, suffix);
+		if (!rebased) {
+			continue;
+		}
+		if (mode & R_CORE_NEWPRJ_MODE_LOG) {
+			r_strbuf_appendf (cur->out, "      %s = %s\n", rebased, value);
+		}
+		if (mode & R_CORE_NEWPRJ_MODE_LOAD) {
+			RAnal *anal = cur->core->anal;
+			if (!global && r_str_startswith (rebased, "link.")) {
+				r_anal_types_set_link (anal, value, va);
+			} else {
+				sdb_set (global? anal->sdb: anal->sdb_types, rebased, value, 0);
+			}
+		}
+		free (rebased);
+	}
+	if (rprj_entry_remaining (b, next_entry)) {
+		R_LOG_WARN ("Truncated type address record");
+	}
+}
+
+// evals that make r2 run commands later, unless they keep the current value
+static bool rprj_eval_runs(RCore *core, const char *name, const char *value) {
+	if (!*value || !(r_str_startswith (name, "cmd.") || r_str_startswith (name, "key.") || !strcmp (name, "scr.pager") || !strcmp (name, "cfg.editor"))) {
+		return false;
+	}
+	RConfigNode *node = r_config_node_get (core->config, name);
+	return !node || (!r_config_node_is_bool (node) && strcmp (node->value, value));
+}
+
 static void rprj_eval_load(RPrjCursor *cur, int mode, ut64 next_entry) {
 	RBuffer *b = cur->b;
 	RCore *core = cur->core;
@@ -52,7 +144,7 @@ static void rprj_eval_load(RPrjCursor *cur, int mode, ut64 next_entry) {
 				r_strbuf_appendf (cur->out, "'e %s=%s\n", name, curval);
 			}
 		}
-		if (mode & R_CORE_NEWPRJ_MODE_LOAD) {
+		if ((mode & R_CORE_NEWPRJ_MODE_LOAD) && (cur->run_cmds || !rprj_eval_runs (core, name, value))) {
 			r_config_set (core->config, name, value);
 		}
 	}
@@ -212,6 +304,11 @@ static void rprj_flag_load(RPrjCursor *cur, int mode, ut64 next_entry) {
 			if (fe.type) {
 				r_flag_item_set_type (core->flags, fi, fe.type);
 			}
+			if (fe.space && !strcmp (fe.space, "globals")) {
+				sdb_unsetf (core->anal->sdb, 0, "global.inferred.0x%" PFMT64x, va);
+				sdb_unsetf (core->anal->sdb, 0, "global.semantic.0x%" PFMT64x, va);
+				sdb_unsetf (core->anal->sdb, 0, "global.layout.0x%" PFMT64x, va);
+			}
 			if (fe.color) {
 				r_flag_item_set_color (core->flags, fi, fe.color);
 			}
@@ -329,18 +426,24 @@ static void rprj_function_attr_load(RPrjCursor *cur, RAnalFunction *fcn, R2Proje
 		if (attr->flags & RPRJ_FUNC_ATTR_NORETURN) {
 			r_strbuf_appendf (cur->out, "'tn 0x%08"PFMT64x"\n", va);
 		}
+		if (attr->flags & RPRJ_FUNC_ATTR_INLINE) {
+			r_strbuf_appendf (cur->out, "'0x%08"PFMT64x"'afia+ inline\n", va);
+		}
 	}
 	if ((mode & R_CORE_NEWPRJ_MODE_LOAD) && fcn) {
 		fcn->type = attr->type;
 		fcn->bits = attr->bits;
 		fcn->maxstack = (int)(st64)attr->stack;
 		if (R_STR_ISNOTEMPTY (cc)) {
-			fcn->callconv = r_str_constpool_get (&cur->core->anal->constpool, cc);
+			// the project saves the name but not a custom definition, so the
+			// saved value is restored rather than validated away
+			r_anal_function_store_callconv (cur->core->anal, fcn, cc);
 		}
 		fcn->is_noreturn = attr->flags & RPRJ_FUNC_ATTR_NORETURN;
 		if (fcn->is_noreturn) {
 			r_anal_noreturn_add (cur->core->anal, name, va);
 		}
+		fcn->is_inline = attr->flags & RPRJ_FUNC_ATTR_INLINE;
 	}
 }
 
@@ -447,7 +550,7 @@ static void rprj_diff_seen_addr(RList *seen, ut64 addr) {
 static void rprj_print_meta_script(RPrjCursor *cur, RAnalMetaType type, ut64 addr, const char *text) {
 	const bool vartype = type == R_META_TYPE_VARTYPE;
 	if (R_STR_ISEMPTY (text)) {
-		r_strbuf_appendf (cur->out, "'%s- @ 0x%08"PFMT64x"\n", vartype? "Ct": "CC", addr);
+		r_strbuf_appendf (cur->out, "'0x%08"PFMT64x"'%s-\n", addr, vartype? "Ct": "CC");
 		return;
 	}
 	char *b64 = sdb_encode ((const ut8 *)text, strlen (text));
@@ -527,6 +630,11 @@ static void rprj_print_xref_script(RPrjCursor *cur, RAnalRef *ref) {
 		(char)R_ANAL_REF_TYPE_MASK (ref->type), ref->addr, ref->at);
 }
 
+static void rprj_print_hint_script(RPrjCursor *cur, ut64 addr, RAnalAddrHintType ht, int value) {
+	const char *cmd = (ht == R_ANAL_ADDR_HINT_TYPE_IMMBASE)? "ahi": "ahb";
+	r_strbuf_appendf (cur->out, "'0x%08"PFMT64x"'%s %d\n", addr, cmd, value);
+}
+
 static bool rprj_diff_flag_foreach_cb(RFlagItem *fi, void *user) {
 	R2ProjectDiffCtx *ctx = (R2ProjectDiffCtx *)user;
 	if (fi && !rprj_diff_has_addr (ctx->seen, fi->id)) {
@@ -545,10 +653,10 @@ static bool rprj_diff_hints_cb(ut64 addr, const RVecAnalAddrHintRecord *records,
 		}
 		switch (record->type) {
 		case R_ANAL_ADDR_HINT_TYPE_IMMBASE:
-			r_strbuf_appendf (ctx->cur->out, "'ahi %d @ 0x%08"PFMT64x"\n", record->immbase, addr);
+			rprj_print_hint_script (ctx->cur, addr, record->type, record->immbase);
 			break;
 		case R_ANAL_ADDR_HINT_TYPE_NEW_BITS:
-			r_strbuf_appendf (ctx->cur->out, "'ahb %d @ 0x%08"PFMT64x"\n", record->newbits, addr);
+			rprj_print_hint_script (ctx->cur, addr, record->type, record->newbits);
 			break;
 		default:
 			break;
@@ -610,6 +718,9 @@ static void rprj_print_function_attrs(RPrjCursor *cur, RAnalFunction *fcn) {
 	if (fcn->is_noreturn) {
 		r_strbuf_appendf (cur->out, "'tn 0x%08"PFMT64x"\n", fcn->addr);
 	}
+	if (fcn->is_inline) {
+		r_strbuf_appendf (cur->out, "'0x%08"PFMT64x"'afia+ inline\n", fcn->addr);
+	}
 }
 
 static void rprj_print_function_script(RPrjCursor *cur, RAnalFunction *fcn) {
@@ -617,9 +728,10 @@ static void rprj_print_function_script(RPrjCursor *cur, RAnalFunction *fcn) {
 		return;
 	}
 	r_strbuf_appendf (cur->out, "'af+ 0x%08"PFMT64x" %s\n", fcn->addr, fcn->name);
-	RListIter *iter;
+	RAnalBlock **iter;
 	RAnalBlock *bb;
-	r_list_foreach (fcn->bbs, iter, bb) {
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		bb = *iter;
 		r_strbuf_appendf (cur->out, "'afb+ 0x%08"PFMT64x" 0x%08"PFMT64x" %"PFMT64u" 0x%08"PFMT64x" 0x%08"PFMT64x"\n",
 			fcn->addr, bb->addr, bb->size, bb->jump, bb->fail);
 		if (rprj_color_is_set (&bb->color)) {
@@ -637,8 +749,10 @@ static void rprj_print_function_script(RPrjCursor *cur, RAnalFunction *fcn) {
 
 static void rprj_diff_function_blocks(RPrjCursor *cur, RAnalFunction *fcn, RList *pbbs) {
 	RListIter *iter;
+	RAnalBlock **bb_iter;
 	RAnalBlock *bb;
-	r_list_foreach (fcn->bbs, iter, bb) {
+	R_VEC_FOREACH (&fcn->bbs, bb_iter) {
+		bb = *bb_iter;
 		R2ProjectDiffBlock *pbb = rprj_diff_block_find (pbbs, bb->addr);
 		if (pbb) {
 			pbb->seen = true;
@@ -683,6 +797,12 @@ static void rprj_diff_function_attrs(RPrjCursor *cur, RAnalFunction *fcn, R2Proj
 			? "'tn 0x%08"PFMT64x"\n"
 			: "'tn- 0x%08"PFMT64x"\n", fcn->addr);
 	}
+	const bool inl = attr && (attr->flags & RPRJ_FUNC_ATTR_INLINE);
+	if (inl != fcn->is_inline) {
+		r_strbuf_appendf (cur->out, fcn->is_inline
+			? "'0x%08"PFMT64x"'afia+ inline\n"
+			: "'0x%08"PFMT64x"'afia- inline\n", fcn->addr);
+	}
 }
 
 static void rprj_diff_function_vars(RPrjCursor *cur, RAnalFunction *fcn, RList *pvars) {
@@ -703,7 +823,7 @@ static void rprj_diff_function_vars(RPrjCursor *cur, RAnalFunction *fcn, RList *
 	R2ProjectDiffVar *pvar;
 	r_list_foreach (pvars, iter, pvar) {
 		if (!pvar->seen && R_STR_ISNOTEMPTY (pvar->name)) {
-			r_strbuf_appendf (cur->out, "'afv- %s @ 0x%08"PFMT64x"\n", pvar->name, fcn->addr);
+			r_strbuf_appendf (cur->out, "'0x%08"PFMT64x"'afv- %s\n", fcn->addr, pvar->name);
 		}
 	}
 }
@@ -1035,6 +1155,33 @@ static void rprj_vart_load(RPrjCursor *cur, int mode, ut64 next_entry) {
 	rprj_meta_load (cur, mode, next_entry, R_META_TYPE_VARTYPE);
 }
 
+static void rprj_fmt_load(RPrjCursor *cur, int mode, ut64 next_entry) {
+	RBuffer *b = cur->b;
+	while (rprj_entry_has (b, next_entry, RPRJ_CMNT_SIZE)) {
+		R2ProjectComment format;
+		if (!rprj_cmnt_read (b, &format)) {
+			break;
+		}
+		const char *text = rprj_st_get (cur->st, format.text);
+		R2ProjectAddr addr = { .mod = format.mod, .delta = format.delta };
+		ut64 va, end;
+		if (!text || !format.size || !rprj_mod_va (cur, &addr, &va)
+			|| r_add_overflow (va, format.size - 1, &end)) {
+			R_LOG_WARN ("Invalid format record");
+			continue;
+		}
+		if (mode & R_CORE_NEWPRJ_MODE_LOG) {
+			r_strbuf_appendf (cur->out, "      0x%08" PFMT64x " %" PFMT64u " %s\n", va, format.size, text);
+		}
+		if (mode & R_CORE_NEWPRJ_MODE_LOAD) {
+			r_meta_set (cur->core->anal, R_META_TYPE_FORMAT, va, format.size, text);
+		}
+	}
+	if (rprj_entry_remaining (b, next_entry)) {
+		R_LOG_WARN ("Truncated format record");
+	}
+}
+
 static void rprj_xref_load(RPrjCursor *cur, int mode, ut64 next_entry) {
 	RCore *core = cur->core;
 	RBuffer *b = cur->b;
@@ -1111,24 +1258,25 @@ static void rprj_xref_load(RPrjCursor *cur, int mode, ut64 next_entry) {
 
 static void rprj_hint_apply(RPrjCursor *cur, int mode, ut64 va, ut32 hint_kind, int value, RList *seen) {
 	RCore *core = cur->core;
-	const char *fmt = (hint_kind == 1)? "'ahi %d @ 0x%08"PFMT64x"\n": "'ahb %d @ 0x%08"PFMT64x"\n";
-	const RAnalAddrHintType ht = (hint_kind == 1)? R_ANAL_ADDR_HINT_TYPE_IMMBASE: R_ANAL_ADDR_HINT_TYPE_NEW_BITS;
+	const bool immbase = hint_kind == 1;
+	const RAnalAddrHintType ht = immbase? R_ANAL_ADDR_HINT_TYPE_IMMBASE: R_ANAL_ADDR_HINT_TYPE_NEW_BITS;
 	if (mode & R_CORE_NEWPRJ_MODE_SCRIPT) {
-		r_strbuf_appendf (cur->out, fmt, value, va);
+		rprj_print_hint_script (cur, va, ht, value);
 	}
 	if (mode & R_CORE_NEWPRJ_MODE_DIFF) {
 		rprj_diff_seen_addr (seen, (va << 8) | (ut64)ht);
 		int curval = 0;
 		if (!rprj_current_hint_value (core->anal, va, ht, &curval) || curval != value) {
 			if (curval) {
-				r_strbuf_appendf (cur->out, fmt, curval, va);
+				rprj_print_hint_script (cur, va, ht, curval);
 			} else {
-				r_strbuf_appendf (cur->out, "'ah- @ 0x%08"PFMT64x"\n", va);
+				// bare ah- clears every hint, so the address must be an argument
+				r_strbuf_appendf (cur->out, "'ah- 0x%08"PFMT64x"\n", va);
 			}
 		}
 	}
 	if (mode & R_CORE_NEWPRJ_MODE_LOAD) {
-		if (hint_kind == 1) {
+		if (immbase) {
 			r_anal_hint_set_immbase (core->anal, va, value);
 		} else {
 			r_anal_hint_set_newbits (core->anal, va, value);
@@ -1160,6 +1308,251 @@ static void rprj_hint_load(RPrjCursor *cur, int mode, ut64 next_entry) {
 	if (diff) {
 		R2ProjectDiffCtx ctx = { cur, seen };
 		r_anal_addr_hints_foreach (cur->core->anal, rprj_diff_hints_cb, &ctx);
+	}
+	r_list_free (seen);
+}
+
+static const char *rprj_breakpoint_module_name(RPrjCursor *cur, R2ProjectAddr *addr) {
+	R2ProjectMod *mod = rprj_mod_get (cur, addr->mod);
+	if (!mod) {
+		return NULL;
+	}
+	const char *file = rprj_st_get (cur->st, mod->file);
+	return R_STR_ISNOTEMPTY (file)? file: rprj_st_get (cur->st, mod->name);
+}
+
+static void rprj_print_breakpoint(RPrjCursor *cur, const RBreakpointItem *bp) {
+	r_strbuf_append (cur->out, "'dbb 0\n");
+	if (bp->perm & (R_BP_PROT_READ | R_BP_PROT_WRITE | R_BP_PROT_ACCESS)) {
+		const int rw = R_BP_PROT_READ | R_BP_PROT_WRITE;
+		const char *perm = (bp->perm & R_BP_PROT_ACCESS) || (bp->perm & rw) == rw? "rw"
+			: bp->perm & R_BP_PROT_WRITE? "w": "r";
+		r_strbuf_appendf (cur->out, "'dbw 0x%08"PFMT64x" %s\n", bp->addr, perm);
+	} else if (bp->hw == R_BP_TYPE_HW) {
+		r_strbuf_appendf (cur->out, "'dbH 0x%08"PFMT64x"\n", bp->addr);
+	} else {
+		r_strbuf_appendf (cur->out, "db 0x%08"PFMT64x" @e:dbg.hwbp=false\n", bp->addr);
+	}
+	if (bp->trace) {
+		r_strbuf_appendf (cur->out, "'dbte 0x%08"PFMT64x"\n", bp->addr);
+	}
+	if (!bp->enabled || bp->togglehits) {
+		r_strbuf_appendf (cur->out, "'db%c 0x%08"PFMT64x" %d\n",
+			bp->enabled? 'e': 'd', bp->addr, bp->togglehits);
+	}
+	if (R_STR_ISNOTEMPTY (bp->data)) {
+		r_strbuf_appendf (cur->out, "'dbc 0x%08"PFMT64x" %s\n", bp->addr, bp->data);
+	}
+	if (R_STR_ISNOTEMPTY (bp->cond)) {
+		r_strbuf_appendf (cur->out, "'dbC 0x%08"PFMT64x" %s\n", bp->addr, bp->cond);
+	}
+	if (R_STR_ISNOTEMPTY (bp->name)) {
+		r_strbuf_appendf (cur->out, "'@0x%08"PFMT64x"'dbn %s\n", bp->addr, bp->name);
+	}
+	if (R_STR_ISNOTEMPTY (bp->expr)) {
+		r_strbuf_appendf (cur->out, "'@0x%08"PFMT64x"'dbx %s\n", bp->addr, bp->expr);
+	}
+	if (cur->core->dbg && cur->core->dbg->bp->delta) {
+		r_strbuf_appendf (cur->out, "'dbb %"PFMT64d"\n", cur->core->dbg->bp->delta);
+	}
+}
+
+static bool rprj_breakpoint_differs(const RBreakpointItem *saved, const RBreakpointItem *bp) {
+	return bp->size != saved->size || bp->perm != saved->perm || bp->hw != saved->hw
+		|| bp->togglehits != saved->togglehits || bp->hits != saved->hits
+		|| rprj_breakpoint_flags (bp) != rprj_breakpoint_flags (saved)
+		|| strcmp (r_str_get (saved->name), r_str_get (bp->name))
+		|| strcmp (r_str_get (saved->data), r_str_get (bp->data))
+		|| strcmp (r_str_get (saved->cond), r_str_get (bp->cond))
+		|| strcmp (r_str_get (saved->expr), r_str_get (bp->expr));
+}
+
+static void rprj_breakpoint_set_string(char **dst, const char *src) {
+	free (*dst);
+	*dst = R_STR_ISNOTEMPTY (src)? strdup (src): NULL;
+}
+
+static void rprj_breakpoint_add(RBreakpoint *bp, const RBreakpointItem *saved) {
+	RBreakpointItem *bpi = r_bp_get_at (bp, saved->addr);
+	if (bpi && (bpi->internal || bpi->swstep)) {
+		return;
+	}
+	if (bpi && (bpi->size != saved->size || bpi->perm != saved->perm || bpi->hw != saved->hw)) {
+		r_bp_del (bp, saved->addr);
+		bpi = NULL;
+	}
+	if (!bpi) {
+		// The project address is already rebased; do not apply dbb again.
+		const st64 delta = bp->delta;
+		bp->delta = 0;
+		if (saved->hw == R_BP_TYPE_FAULT) {
+			r_bp_add_fault (bp, saved->addr, saved->size, saved->perm);
+			bpi = r_bp_get_at (bp, saved->addr);
+		} else if (saved->perm & (R_BP_PROT_READ | R_BP_PROT_WRITE | R_BP_PROT_ACCESS)) {
+			bpi = r_bp_watch_add (bp, saved->addr, saved->size, saved->hw, saved->perm);
+		} else if (saved->hw == R_BP_TYPE_HW) {
+			bpi = r_bp_add_hw (bp, saved->addr, saved->size, saved->perm);
+		} else {
+			bpi = r_bp_add_sw (bp, saved->addr, saved->size, saved->perm);
+		}
+		bp->delta = delta;
+	}
+	if (!bpi) {
+		R_LOG_WARN ("Cannot restore breakpoint at 0x%08"PFMT64x, saved->addr);
+		return;
+	}
+	rprj_breakpoint_set_string (&bpi->name, saved->name);
+	rprj_breakpoint_set_string (&bpi->data, saved->data);
+	rprj_breakpoint_set_string (&bpi->cond, saved->cond);
+	rprj_breakpoint_set_string (&bpi->expr, saved->expr);
+	rprj_breakpoint_set_string (&bpi->module_name, saved->module_name);
+	bpi->module_delta = saved->module_delta;
+	bpi->delta = bpi->addr - bp->baddr;
+	bpi->enabled = saved->enabled;
+	bpi->trace = saved->trace;
+	bpi->togglehits = saved->togglehits;
+	bpi->hits = saved->hits;
+}
+
+static void rprj_breakpoint_load(RPrjCursor *cur, int mode, ut64 next_entry) {
+	RBuffer *b = cur->b;
+	const bool diff = (mode & R_CORE_NEWPRJ_MODE_DIFF) != 0;
+	RList *seen = diff? r_list_newf (free): NULL;
+	while (rprj_entry_remaining (b, next_entry)) {
+		const ut64 at = r_buf_at (b);
+		R2ProjectBreakpoint bp;
+		if (!rprj_entry_has (b, next_entry, RPRJ_BREAKPOINT_SIZE) || !rprj_breakpoint_read (b, &bp)) {
+			R_LOG_WARN ("Truncated breakpoint record at 0x%08"PFMT64x, at);
+			break;
+		}
+		ut64 va = UT64_MAX;
+		if (!rprj_mod_va (cur, &bp.addr, &va) || va == UT64_MAX) {
+			R_LOG_WARN ("Cannot resolve breakpoint record at 0x%08"PFMT64x, at);
+			continue;
+		}
+		if (!bp.size || bp.size > ST32_MAX - 16 || bp.togglehits > ST32_MAX || bp.hits > ST32_MAX
+				|| !bp.perm || (bp.perm & ~(R_PERM_RWX | R_BP_PROT_ACCESS))
+				|| (bp.hw != R_BP_TYPE_SW && bp.hw != R_BP_TYPE_HW && bp.hw != R_BP_TYPE_FAULT)
+				|| (bp.flags & ~(RPRJ_BREAKPOINT_TRACE | RPRJ_BREAKPOINT_ENABLED))) {
+			R_LOG_WARN ("Invalid breakpoint record at 0x%08"PFMT64x, at);
+			continue;
+		}
+		RBreakpointItem saved = {
+			.addr = va,
+			.size = bp.size,
+			.perm = bp.perm,
+			.hw = bp.hw,
+			.enabled = !!(bp.flags & RPRJ_BREAKPOINT_ENABLED),
+			.trace = !!(bp.flags & RPRJ_BREAKPOINT_TRACE),
+			.togglehits = bp.togglehits,
+			.hits = bp.hits,
+			.name = (char *)rprj_st_get (cur->st, bp.name),
+			.data = (char *)rprj_st_get (cur->st, bp.data),
+			.cond = (char *)rprj_st_get (cur->st, bp.cond),
+			.expr = (char *)rprj_st_get (cur->st, bp.expr),
+			.module_name = (char *)rprj_breakpoint_module_name (cur, &bp.addr),
+			.module_delta = bp.addr.mod != UT32_MAX? bp.addr.delta: 0,
+		};
+		if ((bp.name != UT32_MAX && !saved.name) || (bp.data != UT32_MAX && !saved.data)
+				|| (bp.cond != UT32_MAX && !saved.cond) || (bp.expr != UT32_MAX && !saved.expr)) {
+			R_LOG_WARN ("Invalid breakpoint strings at 0x%08"PFMT64x, at);
+			continue;
+		}
+		if (mode & R_CORE_NEWPRJ_MODE_LOG) {
+			r_strbuf_appendf (cur->out, "      0x%08"PFMT64x" size=%u perm=%u hw=%u flags=0x%x name=%s\n",
+				va, bp.size, bp.perm, bp.hw, bp.flags, r_str_get (saved.name));
+		}
+		if (mode & R_CORE_NEWPRJ_MODE_SCRIPT) {
+			rprj_print_breakpoint (cur, &saved);
+		}
+		if (diff) {
+			rprj_diff_seen_addr (seen, va);
+			RBreakpointItem *curbp = cur->core->dbg && cur->core->dbg->bp
+				? r_bp_get_at (cur->core->dbg->bp, va): NULL;
+			if (curbp && (curbp->internal || curbp->swstep)) {
+				continue;
+			}
+			if (!curbp) {
+				r_strbuf_appendf (cur->out, "'db- 0x%08"PFMT64x"\n", va);
+			} else if (rprj_breakpoint_differs (&saved, curbp)) {
+				r_strbuf_appendf (cur->out, "'db- 0x%08"PFMT64x"\n", va);
+				rprj_print_breakpoint (cur, curbp);
+			}
+		}
+		if ((mode & R_CORE_NEWPRJ_MODE_LOAD) && cur->core->dbg && cur->core->dbg->bp) {
+			rprj_breakpoint_add (cur->core->dbg->bp, &saved);
+		}
+	}
+	if (diff && cur->core->dbg && cur->core->dbg->bp) {
+		RBreakpointItem *bp;
+		RListIter *iter;
+		r_list_foreach (cur->core->dbg->bp->bps, iter, bp) {
+			if (!bp->internal && !bp->swstep && !rprj_diff_has_addr (seen, bp->addr)) {
+				rprj_print_breakpoint (cur, bp);
+			}
+		}
+	}
+	r_list_free (seen);
+}
+
+static void rprj_print_signal_option(RPrjCursor *cur, ut32 signum, ut32 option) {
+	if (!option) {
+		r_strbuf_appendf (cur->out, "'dko %u\n", signum);
+	} else if (option & R_DBG_SIGNAL_CONT) {
+		r_strbuf_appendf (cur->out, "'dko %u cont\n", signum);
+	} else if (option & R_DBG_SIGNAL_SKIP) {
+		r_strbuf_appendf (cur->out, "'dko %u skip\n", signum);
+	}
+}
+
+static bool rprj_signal_diff_cb(void *user, const char *k, const char *v) {
+	R2ProjectDiffCtx *ctx = (R2ProjectDiffCtx *)user;
+	if (!r_str_startswith (k, "cfg.")) {
+		return true;
+	}
+	const int signum = atoi (k + 4);
+	const int option = atoi (v);
+	if (signum > 0 && option && !rprj_diff_has_addr (ctx->seen, (ut64)signum)) {
+		rprj_print_signal_option (ctx->cur, (ut32)signum, (ut32)option);
+	}
+	return true;
+}
+
+static void rprj_signal_load(RPrjCursor *cur, int mode, ut64 next_entry) {
+	RBuffer *b = cur->b;
+	const bool diff = (mode & R_CORE_NEWPRJ_MODE_DIFF) != 0;
+	RList *seen = diff? r_list_newf (free): NULL;
+	while (rprj_entry_remaining (b, next_entry)) {
+		const ut64 at = r_buf_at (b);
+		R2ProjectSignal sig;
+		if (!rprj_entry_has (b, next_entry, RPRJ_SIGNAL_SIZE) || !rprj_signal_read (b, &sig)) {
+			R_LOG_WARN ("Truncated signal record at 0x%08"PFMT64x, at);
+			break;
+		}
+		if (!sig.signum || sig.signum > ST32_MAX || (sig.option & ~(R_DBG_SIGNAL_CONT | R_DBG_SIGNAL_SKIP))) {
+			R_LOG_WARN ("Invalid signal record at 0x%08"PFMT64x, at);
+			continue;
+		}
+		if (mode & R_CORE_NEWPRJ_MODE_LOG) {
+			r_strbuf_appendf (cur->out, "      signal=%u option=%u\n", sig.signum, sig.option);
+		}
+		if (mode & R_CORE_NEWPRJ_MODE_SCRIPT) {
+			rprj_print_signal_option (cur, sig.signum, sig.option);
+		}
+		if (diff) {
+			rprj_diff_seen_addr (seen, (ut64)sig.signum);
+			const int option = cur->core->dbg? r_debug_signal_what (cur->core->dbg, (int)sig.signum): 0;
+			if (option != (int)sig.option) {
+				rprj_print_signal_option (cur, sig.signum, (ut32)option);
+			}
+		}
+		if ((mode & R_CORE_NEWPRJ_MODE_LOAD) && cur->core->dbg) {
+			r_debug_signal_setup (cur->core->dbg, (int)sig.signum, (int)sig.option);
+		}
+	}
+	if (diff && cur->core->dbg && cur->core->dbg->sgnls) {
+		R2ProjectDiffCtx ctx = { cur, seen };
+		sdb_foreach (cur->core->dbg->sgnls, rprj_signal_diff_cb, &ctx);
 	}
 	r_list_free (seen);
 }
@@ -1201,7 +1594,7 @@ static void rprj_cmds_load(RPrjCursor *cur, int mode, ut64 next_entry) {
 		if (mode & R_CORE_NEWPRJ_MODE_LOG) {
 			r_strbuf_appendf (cur->out, "      '%s'\n", script);
 		}
-		if (mode & R_CORE_NEWPRJ_MODE_CMD) {
+		if ((mode & R_CORE_NEWPRJ_MODE_CMD) && cur->run_cmds) {
 			r_core_cmd0 (core, script);
 		}
 		free (script);
@@ -1209,6 +1602,65 @@ static void rprj_cmds_load(RPrjCursor *cur, int mode, ut64 next_entry) {
 	if (mode & R_CORE_NEWPRJ_MODE_LOG) {
 		r_strbuf_append (cur->out, "    ]\n");
 	}
+}
+
+// list the Cmds strings and command hook evals of the project, escaped so they show what will run
+static int rprj_cmds_list(RPrjCursor *cur, RStrBuf *sb) {
+	RBuffer *b = cur->b;
+	const ut64 last = r_buf_size (b);
+	ut64 at = RPRJ_HEADER_SIZE;
+	R2ProjectEntry entry;
+	int count = 0;
+	while (at < last && r_buf_seek (b, at, SEEK_SET) >= 0 && rprj_entry_read (b, &entry)) {
+		if (entry.size < RPRJ_ENTRY_SIZE || entry.size > last - at) {
+			break;
+		}
+		const ut64 next_entry = at + entry.size;
+		ut32 n, k, v;
+		char *script;
+		if (entry.type == RPRJ_CMDS) {
+			while (r_buf_at (b) < next_entry && rprj_string_read (b, next_entry, &script)) {
+				char *escaped = r_str_escape_utf8 (script, false, true);
+				r_strbuf_appendf (sb, "  %s\n", escaped);
+				free (escaped);
+				free (script);
+				count++;
+			}
+		} else if (entry.type == RPRJ_EVAL && rprj_entry_has (b, next_entry, 4) && rprj_read_le32 (b, &n)) {
+			while (n-- > 0 && rprj_entry_has (b, next_entry, 8) && rprj_read_le32 (b, &k) && rprj_read_le32 (b, &v)) {
+				const char *name = rprj_st_get (cur->st, k);
+				const char *value = rprj_st_get (cur->st, v);
+				if (name && value && rprj_eval_runs (cur->core, name, value)) {
+					char *escaped = r_str_escape_utf8 (value, false, true);
+					r_strbuf_appendf (sb, "  e %s=%s\n", name, escaped);
+					free (escaped);
+					count++;
+				}
+			}
+		}
+		at = next_entry;
+	}
+	return count;
+}
+
+// embedded commands only run after the user reviews and accepts them
+static bool rprj_cmds_approve(RPrjCursor *cur) {
+	RCore *core = cur->core;
+	RStrBuf *sb = r_strbuf_new ("");
+	const int count = rprj_cmds_list (cur, sb);
+	bool run = !count;
+	if (count && r_cons_is_interactive (core->cons)) {
+		r_cons_printf (core->cons, "This project runs %d embedded command(s):\n%s", count, r_strbuf_get (sb));
+		r_cons_flush (core->cons);
+		run = r_cons_yesno (core->cons, 'n', "Run them? (y/N)");
+		if (!run) {
+			R_LOG_INFO ("Skipping %d commands embedded in the project", count);
+		}
+	} else if (count) {
+		R_LOG_WARN ("Skipping %d commands embedded in the project, load it with scr.interactive=true to review them", count);
+	}
+	r_strbuf_free (sb);
+	return run;
 }
 
 static void rprj_restore_io_maps(RPrjCursor *cur) {
@@ -1251,21 +1703,14 @@ static void rprj_load_mods(RPrjCursor *cur, ut8 **out_buf) {
 	r_unref (mods);
 }
 
-static char *r_core_newprj_load(RCore *core, const char *file, int mode) {
-	RBuffer *b = r_buf_new_from_file (file);
-	if (!b) {
-		R_LOG_ERROR ("Cannot open file");
-		return NULL;
-	}
+static char *rprj_load(RCore *core, RBuffer *b, int mode) {
 	R2ProjectHeader hdr;
 	if (!rprj_header_read (b, &hdr)) {
 		R_LOG_ERROR ("Invalid file type");
-		r_unref (b);
 		return NULL;
 	}
-	if (hdr.version != RPRJ_VERSION) {
+	if (hdr.version < 5 || hdr.version > RPRJ_VERSION) {
 		R_LOG_ERROR ("Unsupported project version %d (this build understands version %d)", hdr.version, RPRJ_VERSION);
-		r_unref (b);
 		return NULL;
 	}
 	R2ProjectStringTable st = {0};
@@ -1285,6 +1730,7 @@ static char *r_core_newprj_load(RCore *core, const char *file, int mode) {
 	}
 	RVecPrjMod_init (&cur.mods);
 	ut8 *modsbuf = NULL;
+	bool valid = false;
 	st.data = rprj_find (b, RPRJ_STRS, &st.size);
 	if (!st.data) {
 		R_LOG_ERROR ("Missing string table (RPRJ_STRS) in project file");
@@ -1294,7 +1740,16 @@ static char *r_core_newprj_load(RCore *core, const char *file, int mode) {
 		R_LOG_ERROR ("Invalid string table (RPRJ_STRS) in project file");
 		goto done;
 	}
+	cur.run_cmds = (mode & (R_CORE_NEWPRJ_MODE_LOAD | R_CORE_NEWPRJ_MODE_CMD)) && rprj_cmds_approve (&cur);
 	if (mode & R_CORE_NEWPRJ_MODE_RIO) {
+		if (core->dbg) {
+			r_bp_del_all (core->dbg->bp);
+			r_debug_signal_fini (core->dbg);
+			r_debug_signal_init (core->dbg);
+		}
+		r_core_cmd0 (core, "o--");
+		sdb_foreach (core->anal->sdb, rprj_global_clear_cb, core->anal->sdb);
+		r_config_set (core->config, "prj.name", "");
 		rprj_restore_io_maps (&cur);
 	}
 	rprj_load_mods (&cur, &modsbuf);
@@ -1307,11 +1762,11 @@ static char *r_core_newprj_load(RCore *core, const char *file, int mode) {
 		const ut64 entry_at = r_buf_at (b);
 		if (!rprj_entry_read (b, &entry)) {
 			R_LOG_ERROR ("Cannot read entry");
-			break;
+			goto done;
 		}
 		if (entry.size < RPRJ_ENTRY_SIZE || entry.size > bsz - entry_at) {
 			R_LOG_ERROR ("Invalid entry size %u", entry.size);
-			break;
+			goto done;
 		}
 		if (mode & R_CORE_NEWPRJ_MODE_LOG) {
 			r_strbuf_appendf (out, "  Entry<%s> {\n", rprj_entry_type_tostring (entry.type));
@@ -1343,6 +1798,18 @@ static char *r_core_newprj_load(RCore *core, const char *file, int mode) {
 		case RPRJ_VART:
 			rprj_vart_load (&cur, mode, next_entry);
 			break;
+		case RPRJ_FMT:
+			rprj_fmt_load (&cur, mode, next_entry);
+			break;
+		case RPRJ_TYPE:
+			rprj_type_load (&cur, mode, next_entry);
+			break;
+		case RPRJ_TLNK:
+			rprj_sdb_addr_load (&cur, mode, next_entry, false);
+			break;
+		case RPRJ_GLOB:
+			rprj_sdb_addr_load (&cur, mode, next_entry, true);
+			break;
 		case RPRJ_FLAG:
 			rprj_flag_load (&cur, mode, next_entry);
 			break;
@@ -1358,6 +1825,12 @@ static char *r_core_newprj_load(RCore *core, const char *file, int mode) {
 		case RPRJ_HINT:
 			rprj_hint_load (&cur, mode, next_entry);
 			break;
+		case RPRJ_BRKP:
+			rprj_breakpoint_load (&cur, mode, next_entry);
+			break;
+		case RPRJ_SIGS:
+			rprj_signal_load (&cur, mode, next_entry);
+			break;
 		}
 		if (mode & R_CORE_NEWPRJ_MODE_LOG) {
 			r_strbuf_append (out, "  }\n");
@@ -1369,10 +1842,40 @@ static char *r_core_newprj_load(RCore *core, const char *file, int mode) {
 	if (mode & R_CORE_NEWPRJ_MODE_LOG) {
 		r_strbuf_append (out, "}\n");
 	}
+	valid = true;
 done:
 	free (modsbuf);
 	RVecPrjMod_fini (&cur.mods);
 	free (st.data);
-	r_unref (b);
+	if (!valid) {
+		r_strbuf_free (out);
+		return NULL;
+	}
 	return r_strbuf_drain (out);
+}
+
+typedef struct {
+	RCore *core;
+	RBuffer *b;
+	int mode;
+} RPrjLoad;
+
+static void *rprj_load_cb(void *user) {
+	RPrjLoad *load = user;
+	return rprj_load (load->core, load->b, load->mode);
+}
+
+// prj.sandbox confines binary projects like the rc.r2 scripts in project.c
+static char *r_core_newprj_load(RCore *core, const char *file, int mode) {
+	RBuffer *b = r_buf_new_from_file (file);
+	if (!b) {
+		R_LOG_ERROR ("Cannot open file");
+		return NULL;
+	}
+	RPrjLoad load = { core, b, mode };
+	char *out = r_config_get_b (core->config, "prj.sandbox")
+		? r_sandbox_run (R_SANDBOX_GRAIN_DISK | R_SANDBOX_GRAIN_FILES, rprj_load_cb, &load)
+		: rprj_load (core, b, mode);
+	r_unref (b);
+	return out;
 }

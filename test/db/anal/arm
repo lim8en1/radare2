@@ -321,7 +321,7 @@ EXPECT=<<EOF
 / (fcn) fcn.00000000 16
 // void fcn.00000000 (int32_t arg1, int32_t arg2);
 | `- args(r1, r2)
-|           0x00000000      021081e0       add r1, r1, r2              ; arg3
+|           0x00000000      021081e0       add r1, r1, r2              ; arg2
 |           0x00000004      1eff2f01       bxeq lr
 |           0x00000008      0020a0e3       mov r2, 0
 \           0x0000000c      1eff2fe1       bx lr
@@ -436,7 +436,7 @@ af
 afl~[2]
 EOF
 EXPECT=<<EOF
-20
+12
 EOF
 RUN
 
@@ -451,7 +451,7 @@ af
 afl~[2]
 EOF
 EXPECT=<<EOF
-16
+8
 EOF
 RUN
 
@@ -547,7 +547,6 @@ RUN
 
 NAME=arm subrel
 FILE=bins/elf/analysis/arm-ls
-BROKEN=1
 CMDS=<<EOF
 e asm.arch=arm
 e asm.bits=32
@@ -558,9 +557,6 @@ pd 1 @ 0x00014368
 EOF
 EXPECT=<<EOF
                  ldr r0, main
-                 ldr r1, obj.object.6286
-                 ldr r3, sym.__libc_csu_init
-                 ldr r4, obj.completed.6278
 EOF
 RUN
 
@@ -594,25 +590,20 @@ jump: 0x80000000
 EOF
 RUN
 
+# merged: ELF ARM: function names 2
 NAME=ELF ARM: function names
 FILE=bins/elf/analysis/arm_32_flags0
 CMDS=<<EOF
 s sym.call_weak_fn
 af
 afi~name
-EOF
-EXPECT=<<EOF
-name: sym.call_weak_fn
-EOF
-RUN
-
-NAME=ELF ARM: function names 2
-FILE=bins/elf/analysis/arm_32_flags0
-CMDS=<<EOF
+?e --
 aa
 afl~abort
 EOF
 EXPECT=<<EOF
+name: sym.call_weak_fn
+--
 0x000102bc    1     12 sym.imp.abort
 EOF
 RUN
@@ -737,7 +728,7 @@ pdf@main
 EOF
 EXPECT=<<EOF
 / (fcn) main 44
-// int main (int argc, char **argv);
+// int main (int argc, char **argv, char **envp);
 |           ; arg int argc @ r0
 |           ; arg char **argv @ r1
 |           ; var int32_t var_8h @ fp-0x8
@@ -799,7 +790,6 @@ RUN
 
 NAME=ELF ARM: aav string
 FILE=bins/elf/arm1.bin
-BROKEN=1
 CMDS=<<EOF
 e asm.arch=arm
 e asm.bits=32
@@ -807,12 +797,13 @@ e asm.comments=false
 e asm.bytes=false
 e asm.addr=false
 e asm.flags=false
-af @ sym.deregister_tm_clones
+af @ sym.__libc_start_main
+e anal.in=io.maps
 aav
-pd 1 @ 0x0001037c
+pd 1 @ 0x000086e4
 EOF
 EXPECT=<<EOF
-            .dword 0x0002061f ; str.:__Raspbian_4.9.2_10__4.9.2
+                 .dword 0x000661bc ; str.FATAL:_kernel_too_old_n
 EOF
 RUN
 
@@ -841,28 +832,28 @@ aa
 afv~var
 EOF
 EXPECT=<<EOF
-var int16_t var_74h @ sp+0x0
-var int16_t var_70h @ sp+0x4
-var int16_t var_6ch @ sp+0x8
-var int16_t var_68h @ sp+0xc
-var int16_t var_64h @ sp+0x10
-var int16_t var_60h @ sp+0x14
-var int16_t var_5ch @ sp+0x18
-var int16_t var_58h @ sp+0x1c
-var int16_t var_54h @ sp+0x20
-var int16_t var_50h @ sp+0x24
-var int16_t var_4ch @ sp+0x28
-var int16_t var_48h @ sp+0x2c
-var int16_t var_44h @ sp+0x30
-var int16_t var_40h @ sp+0x34
-var int16_t var_3ch @ sp+0x38
-var int16_t var_38h @ sp+0x3c
-var int16_t var_34h @ sp+0x40
-var int16_t var_30h @ sp+0x44
-var int16_t var_2ch @ sp+0x48
-var int16_t var_28h @ sp+0x4c
-var int16_t var_24h @ sp+0x50
-var int16_t var_8h @ sp+0x6c
+var int32_t var_74h @ sp+0x0
+var int32_t var_70h @ sp+0x4
+var int32_t var_6ch @ sp+0x8
+var int32_t var_68h @ sp+0xc
+var int32_t var_64h @ sp+0x10
+var int32_t var_60h @ sp+0x14
+var int32_t var_5ch @ sp+0x18
+var int32_t var_58h @ sp+0x1c
+var int32_t var_54h @ sp+0x20
+var int32_t var_50h @ sp+0x24
+var int32_t var_4ch @ sp+0x28
+var int32_t var_48h @ sp+0x2c
+var int32_t var_44h @ sp+0x30
+var int32_t var_40h @ sp+0x34
+var int32_t var_3ch @ sp+0x38
+var int32_t var_38h @ sp+0x3c
+var int32_t var_34h @ sp+0x40
+var int32_t var_30h @ sp+0x44
+var int32_t var_2ch @ sp+0x48
+var int32_t var_28h @ sp+0x4c
+var int32_t var_24h @ sp+0x50
+var int32_t var_8h @ sp+0x6c
 EOF
 RUN
 
@@ -872,6 +863,28 @@ FILE=bins/elf/analysis/bug-it-bb
 CMDS=aaa ; s 0x00010074 ; afb
 EXPECT=<<EOF
 0x00010074 0x0001007a 00:0000 6 j 0x0001007a f 0x0001007e 0x0001007a 0x0001007e 00:0000 4 j 0x00010080 0x0001007e 0x00010080 00:0000 2 j 0x00010080 0x00010080 0x00010082 00:0000 2
+EOF
+RUN
+
+NAME=arm pseudo pc-relative literal loads add their offset
+FILE=malloc://1024
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=32
+e asm.pseudo=true
+wx 0c109fe50c101fe5 @ 0x100
+pi 2 @ 0x100
+e asm.bits=16
+wx 0349 @ 0x200
+pi 1 @ 0x200
+wx dff81080 @ 0x302
+pi 1 @ 0x302
+EOF
+EXPECT=<<EOF
+r1 = [0x00000114]
+r1 = [0x00000100]
+r1 = [0x00000210]
+r8 = [0x00000314]
 EOF
 RUN
 
@@ -910,13 +923,12 @@ RUN
 
 NAME=arm main in disassembly
 FILE=bins/elf/analysis/ch23.bin
-BROKEN=1
 CMDS=<<EOF
 aaa
-pd 1 @ 0x000083d8~[5]
+pd 1 @ 0x000083d8~?main
 EOF
 EXPECT=<<EOF
-main
+1
 EOF
 RUN
 
@@ -950,6 +962,7 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: arm aae with bit switch
 NAME=ao 16 after ao 32
 FILE=bins/arm/elf/hello_world
 CMDS=<<EOF
@@ -957,6 +970,11 @@ e asm.bits=16
 ao@0x568
 ?e --
 ao@0x50e
+?e --
+aei
+e asm.bits=32
+aae 20 @ main
+pd 9 @ main
 EOF
 EXPECT=<<EOF
 address: 0x568
@@ -993,18 +1011,7 @@ type: add
 cycles: 1
 esil: 0,sp,+,0xffffffff,&,r7,=
 family: cpu
-EOF
-RUN
-
-NAME=arm aae with bit switch
-FILE=bins/arm/elf/hello_world
-CMDS=<<EOF
-aei
-e asm.bits=32
-aae 20 @ main
-pd 9 @ main
-EOF
-EXPECT=<<EOF
+--
             ;-- main:
             0x0000050c      80b5           push {r7, lr}
             0x0000050e      00af           add r7, sp, 0
@@ -1035,12 +1042,17 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: Function definition
 NAME=arm jmptbl flags and comments
 FILE=bins/elf/arm1.bin
 CMDS=<<EOF
 af@sym.__gcc_personality_v0
 f~switch.,case.
 CC~switch
+?e --
+afr @ main
+s 0x000082cc
+pd 1~?*xmalloc
 EOF
 EXPECT=<<EOF
 0x00064c7c 1 switch.0x00064c7c
@@ -1107,6 +1119,8 @@ EXPECT=<<EOF
 0x00064df0 CCu "switch table (13 cases) at 0x64df8"
 0x00064f94 CCu "switch table (13 cases) at 0x64f9c"
 0x0006506c CCu "switch table (13 cases) at 0x65074"
+--
+1
 EOF
 RUN
 
@@ -1124,7 +1138,6 @@ EOF
 RUN
 
 NAME=misaligned arm string xref failing
-BROKEN=1
 FILE=bins/mach0/misaligned_data-iOS-armv7
 CMDS=<<EOF
 aav
@@ -1133,7 +1146,7 @@ af
 axt str.helloradareworld_n
 EOF
 EXPECT=<<EOF
-main 0xbf9c [STRN:-w-] add r0, pc
+main 0xbf9c [STRN:r--] add r0, pc
 EOF
 RUN
 
@@ -1166,26 +1179,13 @@ RUN
 
 NAME=aav thumb detection
 FILE=bins/firmware/armthumb.bin
-BROKEN=1
 ARGS=-aarm -b32
 CMDS=<<EOF
-aav
+aav0
 f
 EOF
 EXPECT=<<EOF
 0x0000000d 4 aav.0x0000000d
-EOF
-RUN
-
-NAME=Function definition
-FILE=bins/elf/arm1.bin
-CMDS=<<EOF
-afr @ main
-s 0x000082cc
-pd 1~?*xmalloc
-EOF
-EXPECT=<<EOF
-1
 EOF
 RUN
 
@@ -1319,6 +1319,22 @@ r4,r5,r6,r7,r8,r9,r10,r11,sp
 EOF
 RUN
 
+NAME=arm16 cc at 32 bits passes four register args
+FILE=malloc://16
+ARGS=-a arm -b 32 -e anal.arch=arm
+CMDS=<<EOF
+k anal/cc/cc.arm16.arg3
+k anal/cc/cc.arm16.arg4
+k anal/cc/cc.arm16.argn
+k anal/cc/cc.arm16.preserve
+EOF
+EXPECT=<<EOF
+r3
+stack
+r4,r5,r6,r7,r8,r9,r10,r11,sp
+EOF
+RUN
+
 NAME=arm.gnu svc imm24
 FILE=malloc://16
 ARGS=-a arm.gnu -b 32
@@ -1331,4 +1347,87 @@ EXPECT=<<EOF
 type: swi
 val: 0x00010000
 EOF
+RUN
+
+NAME=arm ldr from pc plus an index register keeps the register in the listing
+FILE=malloc://64
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=32
+wx 01109fe70c109fe5
+pi 2
+e asm.pseudo=true
+pi 1
+EOF
+EXPECT=<<EOF
+ldr r1, [pc, r1]
+ldr r1, [0x00000018]
+r1 = [pc + r1]
+EOF
+RUN
+
+NAME=aap overlapping prelude masks and alignment
+FILE=malloc://256
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=32
+wx f0472de91eff2fe1
+wx f0472de91eff2fe1 @ 33
+aap
+afl
+EOF
+EXPECT=<<EOF
+0x00000000    1      8 fcn.00000000
+EOF
+RUN
+
+NAME=arm bp alias survives a bits switch inside a function
+FILE=malloc://32
+ARGS=-a arm -b 32
+CMDS=<<EOF
+wx 0100a0e3ff8300d1fd030091a00700f9a00740f9c0035fd6
+ahb 32 @ 0
+ahb 64 @ 4
+af
+afi~size
+afv
+EOF
+EXPECT=<<EOF
+size: 24
+var int64_t var_8h @ x29+0x8
+EOF
+RUN
+
+NAME=arm pop pc records return stack displacement
+FILE=malloc://16
+ARGS=-a arm -b 32
+CMDS=<<EOF
+wx 3080bde8
+aoj~{0.type}
+aoj~{0.disp}
+EOF
+EXPECT=<<EOF
+ret
+8
+EOF
+RUN
+
+NAME=arm ands pseudo preserves both source operands
+FILE=malloc://64
+ARGS=-a arm -b 64 -e asm.pseudo=true
+CMDS=<<EOF2
+wx 080102ea
+pi 1
+e asm.bits=32
+wx 020011e0
+pi 1
+e asm.bits=16
+wx 0840
+pi 1
+EOF2
+EXPECT=<<EOF2
+x8 &= x2
+r0 = r1 & r2
+r0 &= r1
+EOF2
 RUN

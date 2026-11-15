@@ -737,22 +737,20 @@ R_API char *r_egg_mkvar(REgg *egg, char *out, const char *_str, int delta) {
 	return ret;
 }
 
-static void rcc_fun(REgg *egg, const char *str) {
+static void rcc_fun(REgg *egg, char *str) {
 	char *ptr, *ptr2;
 	REggEmit *e = egg->remit;
-	str = r_str_trim_head_ro (str);
 	if (CTX) {
 		ptr = strchr (str, '=');
 		if (ptr) {
 			*ptr++ = '\0';
 			free (egg->lang.dstvar);
 			egg->lang.dstvar = r_str_trim_dup (str);
-			ptr2 = (char *)r_str_trim_head_ro (ptr);
-			if (*ptr2) {
-				rcc_set_callname (egg, ptr2);
+			const char *callname = r_str_trim_head_ro (ptr);
+			if (*callname) {
+				rcc_set_callname (egg, callname);
 			}
 		} else {
-			str = r_str_trim_head_ro (str);
 			rcc_set_callname (egg, str);
 			egg->remit->comment (egg, "rcc_fun %d (%s)", CTX, egg->lang.callname);
 		}
@@ -873,6 +871,16 @@ static void set_nested(REgg *egg, const char *s) {
 	}
 }
 
+// nestedi[ctx] counts every block opened at that level, ifelse_table[ctx] only has room for the first 32
+static char **ifelse_slot(REgg *egg, int ctx) {
+	int col = egg->lang.nestedi[ctx] - 1;
+	if (col < 0 || col >= R_ARRAY_SIZE (egg->lang.ifelse_table[ctx])) {
+		R_LOG_ERROR ("%s:%d too many blocks in this scope for an if", egg->lang.file, egg->lang.line);
+		return NULL;
+	}
+	return &egg->lang.ifelse_table[ctx][col];
+}
+
 static void rcc_context(REgg *egg, int delta) {
 	REggEmit *emit = egg->remit;
 
@@ -901,6 +909,7 @@ static void rcc_context(REgg *egg, int delta) {
 		}
 		if (egg->lang.mode == LANG_MODE_NORMAL) { /* XXX : commenting this makes hello.r unhappy! TODO: find a cleaner alternative */
 			egg->lang.stackframe = 0;
+			egg->lang.stackfixed = 0; // reset both so the fixed area doesn't leak into the next function's frame_end
 		}
 		egg->lang.mode = LANG_MODE_NORMAL;
 	} else {
@@ -996,9 +1005,14 @@ static int parsedatachar(REgg *egg, char c) {
 	} else if (egg->lang.inlinectr == 0) {
 		/* capture value between parenthesis foo@data (NNN) { ... } */
 		if (c == ')') {
+			egg->lang.dstval[egg->lang.ndstval] = '\0';
 			egg->lang.stackframe = atoi (egg->lang.dstval);
 			egg->lang.ndstval = 0;
 		} else {
+			if (egg->lang.ndstval + 1 >= 4096) {
+				R_LOG_ERROR ("data size too large");
+				return -1;
+			}
 			egg->lang.dstval[egg->lang.ndstval++] = c;
 		}
 		return 0;
@@ -1072,6 +1086,12 @@ static int parseinlinechar(REgg *egg, char c) {
 				return 1;
 			} else /* register */
 				if (egg->lang.dstval && egg->lang.dstvar) {
+					if (egg->lang.ninlines >= R_ARRAY_SIZE (egg->lang.inlines)) {
+						R_LOG_ERROR ("Too many inline functions");
+						R_FREE (egg->lang.dstvar);
+						R_FREE (egg->lang.dstval);
+						return -1;
+					}
 					egg->lang.dstval[egg->lang.ndstval] = '\0';
 					// printf (" /* END OF LANG_MODE_INLINE (%s)(%s) */\n", egg->lang.dstvar, egg->lang.dstval);
 					egg->lang.inlines[egg->lang.ninlines].name = r_str_trim_dup (egg->lang.dstvar);
@@ -1095,25 +1115,34 @@ static int parseinlinechar(REgg *egg, char c) {
 	return 0;
 }
 
+static int rcc_parse(REgg *egg, const char *s) {
+	for (; *s; s++) {
+		if (r_egg_lang_parsechar (egg, *s) < 0) {
+			return -1;
+		}
+	}
+	return 0;
+}
+
 /* TODO: split this function into several ones..quite long fun */
-static void rcc_next(REgg *egg) {
+static int rcc_next(REgg *egg) {
 	const char *ocn;
 	REggEmit *e = egg->remit;
 	char *str = NULL, *p, *ptr;
-	int i;
+	int i, ret = 0;
 
 	if (egg->lang.setenviron) {
 		egg->lang.elem[egg->lang.elem_n - 1] = 0;
 		r_sys_setenv (egg->lang.setenviron, egg->lang.elem);
 		R_FREE (egg->lang.setenviron);
-		return;
+		return 0;
 	}
 	if (egg->lang.includefile) {
 		char *p, *q, *path;
 		path = find_include (egg->lang.includedir, egg->lang.includefile);
 		if (!path) {
 			R_LOG_ERROR ("Cannot find include file '%s'", egg->lang.elem);
-			return;
+			return 0;
 		}
 		R_FREE (egg->lang.includefile);
 		R_FREE (egg->lang.includedir);
@@ -1124,32 +1153,30 @@ static void rcc_next(REgg *egg) {
 			egg->lang.elem[0] = 0; // TODO: this must be a separate function
 			egg->lang.elem_n = 0;
 			egg->lang.line = 0;
-			for (; *p; p++) {
-				r_egg_lang_parsechar (egg, *p);
-			}
+			ret = rcc_parse (egg, p);
 			free (q);
 			egg->lang.line = oline;
 		} else {
 			R_LOG_ERROR ("Cannot find '%s'", path);
 		}
 		free (path);
-		return;
+		return ret;
 	}
 	egg->lang.docall = 1;
 	if (egg->lang.callname) {
 		if (!strcmp (egg->lang.callname, "goto")) {
 			if (egg->lang.nargs != 1) {
 				R_LOG_ERROR ("Invalid number of arguments for goto()");
-				return;
+				return 0;
 			}
 			e->jmp (egg, egg->lang.ctxpush[CTX], 0);
 			rcc_reset_callname (egg);
-			return;
+			return 0;
 		}
 		if (!strcmp (egg->lang.callname, "break")) {
 			e->trap (egg);
 			rcc_reset_callname (egg);
-			return;
+			return 0;
 		}
 		ptr = strchr (egg->lang.callname, '=');
 		if (ptr) {
@@ -1158,21 +1185,22 @@ static void rcc_next(REgg *egg) {
 		}
 		ocn = r_str_trim_head_ro (egg->lang.callname);
 		if (!ocn) {
-			return;
+			return 0;
 		}
 		str = r_egg_mkvar (egg, NULL, ocn, 0);
 		if (!str) {
 			R_LOG_ERROR ("Cannot mkvar");
-			return;
+			return 0;
 		}
 		if (*ocn == '.') {
 			e->call (egg, str, 1);
+			egg->lang.docall = 0;
 		}
 		if (!strcmp (str, "while")) {
 			if (egg->lang.lastctxdelta >= 0) {
 				R_LOG_ERROR ("Unsupported while syntax");
 				free (str);
-				return;
+				return 0;
 			}
 			char *var = r_str_newf ("__begin_%d_%d_%d\n", egg->lang.nfunctions, CTX, egg->lang.nestedi[CTX - 1]);
 			e->while_end (egg, var); // get_frame_label (1));
@@ -1207,19 +1235,18 @@ static void rcc_next(REgg *egg) {
 					e->comment (egg, "syscall");
 					r_egg_lang_parsechar (egg, '\n'); /* FIX parsing issue */
 					if (p) {
-						for (; *p; p++) {
-							r_egg_lang_parsechar (egg, *p);
-						}
+						ret = rcc_parse (egg, p);
 					} else {
-						char *q, *s = e->syscall (egg, egg->lang.nargs);
+						char *s = e->syscall (egg, egg->lang.nargs);
 						if (s) {
-							for (q = s; *q; q++) {
-								r_egg_lang_parsechar (egg, *q);
-							}
+							ret = rcc_parse (egg, s);
 							free (s);
 						} else {
 							R_LOG_ERROR ("Cannot get @syscall payload");
 						}
+					}
+					if (ret < 0) {
+						goto beach;
 					}
 					egg->lang.docall = 0;
 					break;
@@ -1228,12 +1255,21 @@ static void rcc_next(REgg *egg) {
 			if (egg->lang.docall) {
 				for (i = 0; i < egg->lang.ninlines; i++) {
 					if (!strcmp (str, egg->lang.inlines[i].name)) {
-						p = egg->lang.inlines[i].body;
+						char *body = egg->lang.inlines[i].body;
 						egg->lang.docall = 0;
+						if (!body) {
+							R_LOG_ERROR ("Recursive expansion of inline '%s'", str);
+							break;
+						}
+						// take the body out while expanding it, so an inline cannot call itself forever
+						egg->lang.inlines[i].body = NULL;
+						rcc_reset_callname (egg);
 						e->comment (egg, "inline");
 						r_egg_lang_parsechar (egg, '\n'); /* FIX parsing issue */
-						for (; *p; p++) {
-							r_egg_lang_parsechar (egg, *p);
+						ret = rcc_parse (egg, body);
+						egg->lang.inlines[i].body = body;
+						if (ret < 0) {
+							goto beach;
 						}
 						egg->lang.docall = 0;
 						break;
@@ -1323,10 +1359,22 @@ static void rcc_next(REgg *egg) {
 			}
 		}
 	}
+beach:
 	free (str);
 	/* reset the element buffer so the next statement starts clean */
 	egg->lang.elem[0] = '\0';
 	egg->lang.elem_n = 0;
+	return ret;
+}
+
+static bool rcc_element_append(REgg *egg, char c) {
+	if ((unsigned int)egg->lang.elem_n >= sizeof (egg->lang.elem) - 1) {
+		R_LOG_ERROR ("too large element");
+		return false;
+	}
+	egg->lang.elem[egg->lang.elem_n++] = c;
+	egg->lang.elem[egg->lang.elem_n] = 0;
+	return true;
 }
 
 R_API int r_egg_lang_parsechar(REgg *egg, char c) {
@@ -1380,7 +1428,9 @@ R_API int r_egg_lang_parsechar(REgg *egg, char c) {
 					free (tmp_ptr);
 					egg->lang.quotelinevar = 0;
 				} else {
-					egg->lang.elem[egg->lang.elem_n++] = c;
+					if (!rcc_element_append (egg, c)) {
+						return -1;
+					}
 				}
 			} else {
 				if (c == '`') {
@@ -1417,19 +1467,23 @@ R_API int r_egg_lang_parsechar(REgg *egg, char c) {
 			egg->lang.elem[egg->lang.elem_n] = '\0';
 			if (egg->lang.elem_n > 0) {
 				rcc_element (egg, egg->lang.elem);
-			} else if (!(egg->lang.mode == LANG_MODE_FASTCALL && CTX == 0)) {
+			} else if (CTX == 0 && egg->lang.mode != LANG_MODE_FASTCALL) {
 				e->frame (egg, 0);
 			}
 			egg->lang.elem_n = 0;
 			egg->lang.slurp = 0;
 		} else {
-			egg->lang.elem[egg->lang.elem_n++] = c;
+			if (!rcc_element_append (egg, c)) {
+				return -1;
+			}
 		}
 		egg->lang.elem[egg->lang.elem_n] = '\0';
 	} else {
 		switch (c) {
 		case ';':
-			rcc_next (egg);
+			if (rcc_next (egg) < 0) {
+				return -1;
+			}
 			break;
 		case '"':
 			egg->lang.slurp = '"';
@@ -1450,10 +1504,12 @@ R_API int r_egg_lang_parsechar(REgg *egg, char c) {
 					strstr (egg->lang.elem, "else")) {
 					*egg->lang.elem = '\x00';
 					egg->lang.elem_n = 0;
-					R_FREE (egg->lang.ifelse_table[CTX][egg->lang.nestedi[CTX] - 1])
-					egg->lang.ifelse_table[CTX][egg->lang.nestedi[CTX] - 1] =
-						r_str_newf ("  __end_%d_%d_%d",
+					char **slot = ifelse_slot (egg, CTX);
+					if (slot) {
+						free (*slot);
+						*slot = r_str_newf ("  __end_%d_%d_%d",
 							egg->lang.nfunctions, CTX, egg->lang.nestedi[CTX]);
+					}
 				}
 					tmp_ptr = r_str_newf ("__begin_%d_%d_%d",
 						egg->lang.nfunctions, CTX, egg->lang.nestedi[CTX]);
@@ -1475,9 +1531,11 @@ R_API int r_egg_lang_parsechar(REgg *egg, char c) {
 					tmp_ptr = r_str_newf ("__ifelse_%d_%d", CTX - 1, egg->lang.nestedi[CTX - 1] - 1);
 					e->jmp (egg, tmp_ptr, 0);
 					R_FREE (tmp_ptr);
-					egg->lang.ifelse_table[CTX - 1][egg->lang.nestedi[CTX - 1] - 1] =
-						r_str_newf ("__end_%d_%d_%d",
+					char **slot = ifelse_slot (egg, CTX - 1);
+					if (slot) {
+						*slot = r_str_newf ("__end_%d_%d_%d",
 							egg->lang.nfunctions, CTX - 1, egg->lang.nestedi[CTX - 1] - 1);
+					}
 				}
 				tmp_ptr = r_str_newf ("__end_%d_%d_%d",
 					egg->lang.nfunctions, CTX - 1, egg->lang.nestedi[CTX - 1] - 1);
@@ -1512,7 +1570,9 @@ R_API int r_egg_lang_parsechar(REgg *egg, char c) {
 			if (egg->lang.oc == '\n' || egg->lang.oc == '}') {
 				egg->lang.quoteline = '\n';
 			} else {
-				egg->lang.elem[egg->lang.elem_n++] = c;
+				if (!rcc_element_append (egg, c)) {
+					return -1;
+				}
 			}
 			break;
 		case '#':
@@ -1524,11 +1584,15 @@ R_API int r_egg_lang_parsechar(REgg *egg, char c) {
 			if (egg->lang.oc == '/') {
 				egg->lang.skipline = 1;
 			} else {
-				egg->lang.elem[egg->lang.elem_n++] = c;
+				if (!rcc_element_append (egg, c)) {
+					return -1;
+				}
 			}
 			break;
 		default:
-			egg->lang.elem[egg->lang.elem_n++] = c;
+			if (!rcc_element_append (egg, c)) {
+				return -1;
+			}
 		}
 		if (egg->lang.slurp) {
 			if (egg->lang.elem_n) {

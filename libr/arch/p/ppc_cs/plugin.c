@@ -310,12 +310,28 @@ static void opex(RStrBuf *buf, csh handle, cs_insn *insn) {
 #define ARG(n) getarg2(pd, &gop, n, "")
 #define ARG2(n,m) getarg2(pd, &gop, n, m)
 
+static char *ppc_vector_profile(const char *profile) {
+	RStrBuf *sb = r_strbuf_new (profile);
+	if (!sb) {
+		return NULL;
+	}
+	unsigned int reg, lane;
+	for (reg = 0; reg < 32; reg++) {
+		r_strbuf_appendf (sb, "vec128\tv%u\t.128\t%u\t0\n", reg, 4096 + reg * 16);
+		for (lane = 0; lane < 4; lane++) {
+			r_strbuf_appendf (sb, "fpu@vec128\tv%uw%u\t.32\t%u\t0\n", reg, lane, 4096 + reg * 16 + lane * 4);
+		}
+	}
+	return r_strbuf_drain (sb);
+}
+
 static char *regs(RArchSession *as) {
 	if (as->config->bits == 32) {
 		const char p[] =
 			"=PC	pc\n"
 			"=SP	r1\n"
 			"=BP	r31\n"
+			"=LR	lr\n"
 			"=SR	srr1\n" // status register ??
 			"=SN	r3\n" // also for ret
 			"=R0	r3\n" // ret
@@ -445,14 +461,17 @@ static char *regs(RArchSession *as) {
 			"fpu	f29 .64 524 0\n"
 			"fpu	f30 .64 532 0\n"
 			"fpu	f31 .64 540 0\n"
-			"gpr	ca .1 292 0\n";
-		return strdup (p);
+			"gpr	ca .1 163.5 0\n"
+			"gpr	ov .1 163.6 0\n"
+			"gpr	so .1 163.7 0\n";
+		return ppc_vector_profile (p);
 	}
 
 	const char p[] =
 		"=PC	pc\n"
 		"=SP	r1\n"
 		"=BP	r31\n"
+		"=LR	lr\n"
 		"=SR	srr1\n" // status register ??
 		"=SN	r0\n" // also for ret
 		"=R0	r3\n" // ret
@@ -582,8 +601,10 @@ static char *regs(RArchSession *as) {
 		"fpu	f29 .64 728 0\n"
 		"fpu	f30 .64 736 0\n"
 		"fpu	f31 .64 744 0\n"
-		"gpr	ca .1 496 0\n";
-	return strdup (p);
+		"gpr	ca .1 315.5 0\n"
+		"gpr	ov .1 315.6 0\n"
+		"gpr	so .1 315.7 0\n";
+	return ppc_vector_profile (p);
 }
 
 static int analop_vle(RArchSession *as, RAnalOp *op, ut64 addr, const ut8 *buf, int len) {
@@ -694,6 +715,9 @@ static void create_src_dst(RAnalOp *op) {
 }
 
 static void set_src_dst(RAnalValue *val, csh *handle, cs_insn *insn, int x) {
+	if (x >= insn->detail->ppc.op_count) {
+		return;
+	}
 	cs_ppc_op ppcop = INSOP (x);
 	val->reg = parse_reg_name (*handle, insn, x);
 	switch (ppcop.type) {
@@ -763,18 +787,16 @@ static char *shrink(char *op) {
 
 #undef PPC
 #define CSINC PPC
-#if 0
-#define CSINC_MODE \
-	((as->config->bits == 64) ? CS_MODE_64 : (as->config->bits == 32) ? CS_MODE_32 : 0) \
-	| (R_ARCH_CONFIG_IS_BIG_ENDIAN (as->config)? CS_MODE_BIG_ENDIAN: CS_MODE_LITTLE_ENDIAN)
+#if CS_API_MAJOR >= 6
+#define CSINC_MODE (((as->config->bits == 64)? CS_MODE_64: CS_MODE_32) | CS_MODE_BOOKE)
 #else
-#define CSINC_MODE \
-	((as->config->bits == 64) ? CS_MODE_64 : (as->config->bits == 32) ? CS_MODE_32 : 0)
+#define CSINC_MODE ((as->config->bits == 64)? CS_MODE_64: CS_MODE_32)
 #endif
 #include "../capstone.inc.c"
 
 typedef struct plugin_data_t {
 	CapstonePluginData cpd;
+	int bits;
 	char cspr[16];
 	char words[8][64];
 	// PPC64 ELFv1 TOC base per GPR: addis rX,r2,HA stores gp+(HA<<16); a later ld/addi/st rY,LO(rX) resolves op->ptr/val (0 = no pending value)
@@ -883,14 +905,14 @@ static void toc_invalidate(PluginData *pd, RAnalOp *op, cs_insn *insn) {
 	}
 }
 
-// algebraic shift right: ca = sign(rs) & (low bits shifted out != 0); set ca before rd to stay alias-safe
+// ca = sign(rs) & (bits shifted out != 0); ca before rd for alias safety
 static void set_sra(RAnalOp *op, const char *rd, const char *rs, const char *cnt, bool w64, const char *mask) {
 	const char *sgn = w64? "0x8000000000000000": "0x80000000";
 	const char *lo = w64? "0xffffffffffffffff": "0xffffffff";
 	char sx[48];
 	const char *v = rs;
 	if (!w64) {
-		// the word forms shift the sign-extended low word, not the raw 64-bit register
+		// word forms shift the sign-extended low word
 		snprintf (sx, sizeof (sx), "32,%s,~", rs);
 		v = sx;
 	}
@@ -1126,19 +1148,40 @@ static void ppc_esil_stx(RAnalOp *op, PluginData *pd, struct Getarg *gop, int wi
 	}
 }
 
-// 32-bit rotate by hand (ESIL ROL is 64-bit); wrapping mask (MB>ME) also fills bits 32:63
+// 32-bit rotate by hand, because ESIL ROL is 64-bit
+static void ppc_rotl32(char *buf, size_t sz, const char *sh, const char *rs) {
+	snprintf (buf, sz, "%s,0x1f,&,%s,<<,%s,0x1f,&,32,-,%s,0xffffffff,&,>>,|,0xffffffff,&",
+		sh, rs, sh, rs);
+}
+
 static void ppc_esil_rlwnm(RAnalOp *op, PluginData *pd, struct Getarg *gop, const char *mask, bool wrap) {
 	const char *sh = getarg2 (pd, gop, 2, "");
 	const char *rs = getarg2 (pd, gop, 1, "");
 	const char *rd = getarg2 (pd, gop, 0, "");
 	char rot[128];
-	snprintf (rot, sizeof (rot), "%s,0x1f,&,%s,<<,%s,0x1f,&,32,-,%s,0xffffffff,&,>>,|,0xffffffff,&",
-		sh, rs, sh, rs);
+	ppc_rotl32 (rot, sizeof (rot), sh, rs);
 	if (wrap) {
 		esilprintf (op, "%s,%s,&,32,%s,<<,|,%s,=", rot, mask, rot, rd);
 	} else {
 		esilprintf (op, "%s,%s,&,%s,=", rot, mask, rd);
 	}
+}
+
+// rlwimi/rldimi insert: the bits the mask misses keep rA's old value
+static void ppc_esil_insert(RAnalOp *op, const char *val, ut64 mask, const char *rd) {
+	esilprintf (op, "%s,0x%"PFMT64x",&,%s,0x%"PFMT64x",&,|,%s,=", val, mask, rd, ~mask, rd);
+}
+
+static void ppc_esil_rlwimi(RAnalOp *op, PluginData *pd, struct Getarg *gop, ut64 mask) {
+	char rot[128], val[272];
+	ppc_rotl32 (rot, sizeof (rot), getarg2 (pd, gop, 2, ""), getarg2 (pd, gop, 1, ""));
+	// only a wrapping mask reaches bits 32:63; else the copy is dead
+	if (mask >> 32) {
+		snprintf (val, sizeof (val), "%s,32,%s,<<,|", rot, rot);
+	} else {
+		r_str_ncpy (val, rot, sizeof (val));
+	}
+	ppc_esil_insert (op, val, mask, getarg2 (pd, gop, 0, ""));
 }
 
 static void ppc_fpop(RAnalOp *op, PluginData *pd, struct Getarg *gop, bool single, int nsrc, const char *fop) {
@@ -1191,6 +1234,38 @@ static void ppc_cond_branch(RAnalOp *op, int bc, const char *cr, const char *pre
 	}
 }
 
+// LK onto the next insn is the get-PC idiom; typing it CALL invents a fcn
+static void ppc_always_type(RAnalOp *op, ut64 dst, ut64 next, bool lk) {
+	op->jump = dst;
+	if (lk && dst != next) {
+		op->type = R_ANAL_OP_TYPE_CALL;
+		op->fail = next;
+	} else {
+		op->type = R_ANAL_OP_TYPE_JMP;
+	}
+}
+
+// cs5 prints BO=1z1zz (branch always, bcl 20,31,$+4 = get-PC) as bdnz aliases
+static bool ppc_branch_always(RAnalOp *op, cs_insn *insn, const ut8 *buf, bool be, ut64 addr, RArchDecodeMask mask) {
+	const ut32 w = r_read_ble32 (buf, be);
+	const ut32 bo = (w >> 21) & 0x1f;
+	if ((w >> 26) != 16 || (bo & 0x14) != 0x14) {
+		return false;
+	}
+	const bool lk = w & 1;
+	const ut64 dst = IMM (0);
+	ppc_always_type (op, dst, addr + 4, lk);
+	esilprintf (op, "%s0x%" PFMT64x ",pc,=", lk? "pc,lr,=,": "", dst);
+	if (mask & R_ARCH_OP_MASK_DISASM) {
+		const ut32 bi = (w >> 16) & 0x1f;
+		const bool aa = w & 2;
+		free (op->mnemonic);
+		op->mnemonic = r_str_newf ("bc%s%s %d, %d, 0x%" PFMT64x,
+			lk? "l": "", aa? "a": "", bo, bi, dst);
+	}
+	return true;
+}
+
 #if CS_API_MAJOR >= 6
 // cs6 folds the conditional-branch aliases onto the generic bc/bcctr/bclr ids and describes the
 // condition in detail->ppc.bc. Derive it from the raw BO/BI fields rather than from bc.pred_*:
@@ -1212,7 +1287,7 @@ static int ppc6_cr_pred(cs_insn *insn) {
 	default:
 		break;
 	}
-	// the summary-overflow bit is not modelled, as in the v5 path
+	// bso/bns need CR0.SO, but the eq predicate tests the whole cr0 byte
 	return PPC_PRED_INVALID;
 }
 
@@ -1267,12 +1342,134 @@ static bool ppc6_branch(RAnalOp *op, csh handle, cs_insn *insn, const char *targ
 	return true;
 }
 
+// cs6 ids every overflow form separately, so addo misses the add case
+static unsigned int ppc6_oe_base_id(unsigned int id) {
+	switch (id) {
+	case PPC_INS_ADDO: return PPC_INS_ADD;
+	case PPC_INS_ADDCO: return PPC_INS_ADDC;
+	case PPC_INS_ADDEO: return PPC_INS_ADDE;
+	case PPC_INS_ADDMEO: return PPC_INS_ADDME;
+	case PPC_INS_ADDZEO: return PPC_INS_ADDZE;
+	case PPC_INS_SUBFO: return PPC_INS_SUBF;
+	case PPC_INS_SUBFCO: return PPC_INS_SUBFC;
+	case PPC_INS_SUBFEO: return PPC_INS_SUBFE;
+	case PPC_INS_SUBFMEO: return PPC_INS_SUBFME;
+	case PPC_INS_SUBFZEO: return PPC_INS_SUBFZE;
+	case PPC_INS_NEGO: return PPC_INS_NEG;
+	case PPC_INS_MULLWO: return PPC_INS_MULLW;
+	case PPC_INS_MULLDO: return PPC_INS_MULLD;
+	case PPC_INS_DIVWO: return PPC_INS_DIVW;
+	case PPC_INS_DIVWUO: return PPC_INS_DIVWU;
+	case PPC_INS_DIVDO: return PPC_INS_DIVD;
+	case PPC_INS_DIVDUO: return PPC_INS_DIVDU;
+	case PPC_INS_DIVWEO: return PPC_INS_DIVWE;
+	case PPC_INS_DIVWEUO: return PPC_INS_DIVWEU;
+	case PPC_INS_DIVDEO: return PPC_INS_DIVDE;
+	case PPC_INS_DIVDEUO: return PPC_INS_DIVDEU;
+	}
+	return id;
+}
+
+// x+y+c overflows when the addends agree in sign and the sum does not
+static void ppc6_ov_addsub(char *buf, size_t sz, const char *sgn,
+		const char *x, const char *y, const char *c) {
+	snprintf (buf, sz, "%s,%s,%s,^,&,!,%s,%s,%s,%s,+,%s,+,^,&,!,!,&",
+		sgn, y, x, sgn, x, y, x, c);
+}
+
+// XER.OV/SO for an OE form; false for a non-OE id or an unmodelled family
+static bool ppc6_ov_expr(char *buf, size_t sz, PluginData *pd, struct Getarg *gop) {
+	cs_insn *insn = gop->insn;
+	const unsigned int base = ppc6_oe_base_id (insn->id);
+	if (base == insn->id) {
+		return false;
+	}
+	const bool w64 = gop->bits != 32;
+	const char *sgn = w64? "0x8000000000000000": "0x80000000";
+	const char *ones = w64? "0xffffffffffffffff": "0xffffffff";
+	const char *ra = getarg2 (pd, gop, 1, "");
+	// neg/addme/addze/subfme/subfze report two operands, so there is no rB
+	const char *rb = INSOPS > 2? getarg2 (pd, gop, 2, ""): "";
+	char inv[48], body[288];
+	// subtract forms are rB + ~rA + carry, so they share the add test
+	snprintf (inv, sizeof (inv), "%s,%s,^", ones, ra);
+	switch (base) {
+	case PPC_INS_ADD:
+	case PPC_INS_ADDC:
+		ppc6_ov_addsub (body, sizeof (body), sgn, ra, rb, "0");
+		break;
+	case PPC_INS_ADDE:
+		ppc6_ov_addsub (body, sizeof (body), sgn, ra, rb, "ca");
+		break;
+	case PPC_INS_ADDME:
+		ppc6_ov_addsub (body, sizeof (body), sgn, ra, ones, "ca");
+		break;
+	case PPC_INS_ADDZE:
+		ppc6_ov_addsub (body, sizeof (body), sgn, ra, "0", "ca");
+		break;
+	case PPC_INS_SUBF:
+	case PPC_INS_SUBFC:
+		ppc6_ov_addsub (body, sizeof (body), sgn, inv, rb, "1");
+		break;
+	case PPC_INS_SUBFE:
+		ppc6_ov_addsub (body, sizeof (body), sgn, inv, rb, "ca");
+		break;
+	case PPC_INS_SUBFME:
+		ppc6_ov_addsub (body, sizeof (body), sgn, inv, ones, "ca");
+		break;
+	case PPC_INS_SUBFZE:
+	case PPC_INS_NEG:
+		ppc6_ov_addsub (body, sizeof (body), sgn, inv, "0", base == PPC_INS_NEG? "1": "ca");
+		break;
+	case PPC_INS_MULLW:
+		// overflows when the product no longer fits a signed word
+		snprintf (body, sizeof (body), "32,32,%s,~,32,%s,~,*,~,32,%s,~,32,%s,~,*,^,!,!",
+			rb, ra, rb, ra);
+		break;
+	case PPC_INS_MULLD:
+		if (!w64) {
+			// the test is 64-bit; at 32 bits ASR and >> clamp to garbage
+			return false;
+		}
+		// overflows unless the 128-bit product fits 64 signed bits
+		snprintf (body, sizeof (body),
+			"%s,%s,L*,POP,63,%s,>>,%s,*,0,-,+,63,%s,>>,%s,*,0,-,+,63,%s,%s,*,ASR,^,!,!",
+			rb, ra, ra, rb, rb, ra, rb, ra);
+		break;
+	case PPC_INS_DIVW:
+	case PPC_INS_DIVD: {
+		// division by zero, and the one quotient with no representation
+		const bool d = base == PPC_INS_DIVD;
+		// divw is a word divide even in 64-bit mode
+		char a32[48], b32[48];
+		snprintf (a32, sizeof (a32), d? "%s": "0xffffffff,%s,&", ra);
+		snprintf (b32, sizeof (b32), d? "%s": "0xffffffff,%s,&", rb);
+		snprintf (body, sizeof (body), "%s,!,%s,%s,^,!,%s,%s,^,!,&,|",
+			b32, d? "0xffffffffffffffff": "0xffffffff", b32,
+			d? "0x8000000000000000": "0x80000000", a32);
+		break;
+	}
+	case PPC_INS_DIVWU:
+		snprintf (body, sizeof (body), "0xffffffff,%s,&,!", rb);
+		break;
+	case PPC_INS_DIVDU:
+		snprintf (body, sizeof (body), "%s,!", rb);
+		break;
+	default:
+		return false;
+	}
+	snprintf (buf, sz, "%s,ov,=,ov,so,|,so,=,", body);
+	return true;
+}
+
 // cs6 reports alias-shaped operands under the parent id (li -> addi), so reroute onto the alias-id case; branch aliases stay generic
 static unsigned int ppc6_case_id(cs_insn *insn) {
 	if (!CS6_ALIAS (insn)) {
-		return insn->id;
+		return ppc6_oe_base_id (insn->id);
 	}
 	switch (insn->alias_id) {
+	case PPC_INS_ALIAS_MR_:
+		return PPC_INS_MR;
 	case PPC_INS_ALIAS_LI:
 	case PPC_INS_ALIAS_LIS:
 	case PPC_INS_ALIAS_MR:
@@ -1304,7 +1501,7 @@ static unsigned int ppc6_case_id(cs_insn *insn) {
 	case PPC_INS_ALIAS_SLDI:
 		return PPC_INS_SLDI;
 	}
-	return insn->id;
+	return ppc6_oe_base_id (insn->id);
 }
 #endif
 
@@ -1335,7 +1532,7 @@ static int decompile_ps(RArchSession *as, RAnalOp *op, ut64 addr, const ut8 *buf
 		return -1;
 	}
 	op->size = 4;
-	const ut32 data = (buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3];
+	const ut32 data = r_read_be32 (buf);
 	if (libps_decode (data, &instr) < 1) {
 		return -1;
 	}
@@ -1366,6 +1563,18 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	ut8 *buf = op->bytes;
 	const int len = op->size;
 	char cmaskbuf[cmaskbuf_SIZEOF] = {0};
+	PluginData *pd = as->data;
+	if (pd->bits != as->config->bits) {
+#if CS_API_MAJOR >= 6
+		// capstone v6 ORs CS_OPT_MODE into the current mode; reopen
+		cs_close (&pd->cpd.cs_handle);
+		r_arch_cs_init (as, &pd->cpd.cs_handle);
+		pd->bits = pd->cpd.cs_handle? as->config->bits: 0;
+#else
+		cs_option (pd->cpd.cs_handle, CS_OPT_MODE, CSINC_MODE);
+		pd->bits = as->config->bits;
+#endif
+	}
 	csh handle = cs_handle_for_session (as);
 	if (handle == 0 || len < 4) {
 		return false;
@@ -1376,7 +1585,6 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	char ea[64];
 	char vbuf[96];
 
-	PluginData *pd = as->data;
 	const bool stateful = mask & R_ARCH_OP_MASK_STATEFUL;
 	const char *cpu = as->config->cpu;
 	const char *cm = (as->config->bits == 32)? "0xffffffff": "0xffffffffffffffff";
@@ -2009,15 +2217,37 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 			op->type = R_ANAL_OP_TYPE_CAST;
 			ppc_fpop (op, pd, &gop, insn->id == PPC_INS_FCFIDUS, 1, "U2D");
 			break;
-		case PPC_INS_FCTID:
-		case PPC_INS_FCTIDUZ:
-		case PPC_INS_FCTIDZ:
-		case PPC_INS_FCTIW:
-		case PPC_INS_FCTIWUZ:
+		case PPC_INS_VLOGEFP:
+		case PPC_INS_VEXPTEFP: {
+			op->type = R_ANAL_OP_TYPE_MOV;
+			op->family = R_ANAL_OP_FAMILY_VEC;
+			const char *fop = insn->id == PPC_INS_VLOGEFP? "LOG2": "EXP2";
+			const char *src = ARG (1);
+			const char *dst = ARG (0);
+			unsigned int lane;
+			for (lane = 0; lane < 4; lane++) {
+				r_strbuf_appendf (&op->esil, "%s32,32,%sw%u,F2D,%s,D2F,%sw%u,=",
+					lane? ",": "", src, lane, fop, dst, lane);
+			}
+			break;
+		}
 #if CS_API_MAJOR > 4
 		case PPC_INS_FCTIDU:
+#endif
+		case PPC_INS_FCTIDUZ:
+			op->type = R_ANAL_OP_TYPE_CAST;
+			ppc_fpop (op, pd, &gop, false, 1, "64,D2US");
+			break;
+#if CS_API_MAJOR > 4
 		case PPC_INS_FCTIWU:
 #endif
+		case PPC_INS_FCTIWUZ:
+			op->type = R_ANAL_OP_TYPE_CAST;
+			ppc_fpop (op, pd, &gop, false, 1, "32,D2US");
+			break;
+		case PPC_INS_FCTID:
+		case PPC_INS_FCTIDZ:
+		case PPC_INS_FCTIW:
 		case PPC_INS_FCTIWZ:
 			op->type = R_ANAL_OP_TYPE_CAST;
 			ppc_fpop (op, pd, &gop, false, 1, "D2I");
@@ -2118,12 +2348,19 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		case PPC_INS_SRAW:
 		case PPC_INS_SRAD:
 			{
-				char m[32];
 				const bool w64 = insn->id == PPC_INS_SRAD;
+				const char *cbits = w64? "0x3f": "0x1f";
+				const char *obit = w64? "0x40": "0x20";
+				const char *rb = ARG (2);
+				char cnt[64], mask[64];
 				op->sign = true;
 				op->type = R_ANAL_OP_TYPE_SAR;
-				snprintf (m, sizeof (m), "1,%s,0x3f,&,1,<<,-", ARG (2));
-				set_sra (op, ARG (0), ARG (1), ARG (2), w64, m);
+				// a count >= the width shifts every bit out
+				snprintf (cnt, sizeof (cnt), "%s,%s,&,%s,%s,&,!,!,%s,*,|",
+					rb, cbits, rb, obit, cbits);
+				snprintf (mask, sizeof (mask), "1,%s,%s,&,1,<<,-,%s,%s,&,!,!,0,-,|",
+					rb, cbits, rb, obit);
+				set_sra (op, ARG (0), ARG (1), cnt, w64, mask);
 			}
 			break;
 		case PPC_INS_SRAWI:
@@ -2140,22 +2377,63 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		case PPC_INS_CNTLZW:
 		case PPC_INS_CNTLZD:
 			op->type = R_ANAL_OP_TYPE_MOV;
-			// type only: ESIL has no count-leading-zeros operator
+			esilprintf (op, "%d,%s,CLZ,%s,=",
+				(insn->id == PPC_INS_CNTLZD)? 64: 32, ARG (1), ARG (0));
 			break;
+		case PPC_INS_POPCNTD:
+			op->type = R_ANAL_OP_TYPE_MOV;
+			esilprintf (op, "%s,POPCNT,%s,=", ARG (1), ARG (0));
+			break;
+		case PPC_INS_POPCNTW:
+			op->type = R_ANAL_OP_TYPE_MOV;
+			esilprintf (op, "32,32,%s,>>,POPCNT,<<,0xffffffff,%s,&,POPCNT,|,%s,=",
+				ARG (1), ARG (1), ARG (0));
+			break;
+#if CS_API_MAJOR > 4
+		case PPC_INS_POPCNTB:
+			{
+				op->type = R_ANAL_OP_TYPE_MOV;
+				esilprintf (op, "0xff,%s,&,POPCNT", ARG (1));
+				int i;
+				for (i = 1; i < 8; i++) {
+					r_strbuf_appendf (&op->esil, ",%d,0xff,%d,%s,>>,&,POPCNT,<<,|",
+						i * 8, i * 8, ARG (1));
+				}
+				r_strbuf_appendf (&op->esil, ",%s,=", ARG (0));
+			}
+			break;
+#endif
 		case PPC_INS_MULLI:
 			op->sign = true;
-		case PPC_INS_MULLW:
 		case PPC_INS_MULLD:
 			op->type = R_ANAL_OP_TYPE_MUL;
 			esilprintf (op, "%s,%s,*,%s,=", ARG (2), ARG (1), ARG (0));
 			break;
+		case PPC_INS_MULLW:
+			op->type = R_ANAL_OP_TYPE_MUL;
+			// the word forms multiply the sign-extended low words
+			esilprintf (op, "32,%s,~,32,%s,~,*,%s,=", ARG (2), ARG (1), ARG (0));
+			break;
 		case PPC_INS_MULHW:
+			op->sign = true;
+			op->type = R_ANAL_OP_TYPE_MUL;
+			esilprintf (op, "32,32,%s,~,32,%s,~,*,>>,%s,=", ARG (2), ARG (1), ARG (0));
+			break;
+		case PPC_INS_MULHWU:
+			op->type = R_ANAL_OP_TYPE_MUL;
+			esilprintf (op, "32,0xffffffff,%s,&,0xffffffff,%s,&,*,>>,%s,=",
+				ARG (2), ARG (1), ARG (0));
+			break;
 		case PPC_INS_MULHD:
 			op->sign = true;
-		case PPC_INS_MULHWU:
+			op->type = R_ANAL_OP_TYPE_MUL;
+			// signed high = unsigned high - rA<0?rB:0 - rB<0?rA:0
+			esilprintf (op, "%s,%s,L*,POP,63,%s,>>,%s,*,0,-,+,63,%s,>>,%s,*,0,-,+,%s,=",
+				ARG (2), ARG (1), ARG (1), ARG (2), ARG (2), ARG (1), ARG (0));
+			break;
 		case PPC_INS_MULHDU:
 			op->type = R_ANAL_OP_TYPE_MUL;
-			// type only: ESIL has no high-half multiply operator
+			esilprintf (op, "%s,%s,L*,POP,%s,=", ARG (2), ARG (1), ARG (0));
 			break;
 		case PPC_INS_SUB:
 		case PPC_INS_SUBC:
@@ -2228,7 +2506,7 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 							&& gpr_idx (INSOP(1).reg) == 2
 							&& INSOP(2).type == PPC_OP_IMM) {
 						pd->toc_map[ridx] = as->config->gp
-							+ (ut64)((st64)INSOP(2).imm << 16);
+							+ ((ut64)INSOP(2).imm << 16);
 					} else {
 						pd->toc_map[ridx] = 0; /* dest clobbered, invalidate */
 					}
@@ -2406,15 +2684,9 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 				if (ppc6_branch (op, handle, insn, dstbuf, link)) {
 					op->type = link? R_ANAL_OP_TYPE_CCALL: R_ANAL_OP_TYPE_CJMP;
 					op->fail = addr + op->size;
-				} else if (link) {
-					// a branch-always with LK onto the next instruction is the ppc32 pic idiom
-					// bcl 20,31,$+4: it exists for the LR write, and typing it as a call
-					// makes the analysis invent a function at the fallthrough
-					op->type = (dst == addr + op->size)? R_ANAL_OP_TYPE_JMP: R_ANAL_OP_TYPE_CALL;
-					esilprintf (op, "pc,lr,=,%s,pc,=", dstbuf);
 				} else {
-					op->type = R_ANAL_OP_TYPE_JMP;
-					esilprintf (op, "%s,pc,=", dstbuf);
+					ppc_always_type (op, dst, addr + op->size, link);
+					esilprintf (op, "%s%s,pc,=", link? "pc,lr,=,": "", dstbuf);
 				}
 				break;
 			}
@@ -2471,14 +2743,7 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 			}
 			break;
 		case PPC_INS_BDNZ:
-		case PPC_INS_BDZ: {
-			const bool zero = insn->id == PPC_INS_BDZ;
-			op->type = R_ANAL_OP_TYPE_CJMP;
-			op->jump = IMM (0);
-			op->fail = addr + op->size;
-			esilprintf (op, "1,ctr,-=,$z,%s?{,%s,pc,=,}", zero? "": "!,", ARG (0));
-			break;
-		}
+		case PPC_INS_BDZ:
 #if CS_API_MAJOR < 6
 		case PPC_INS_BDNZA:
 		case PPC_INS_BDZA:
@@ -2487,9 +2752,16 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		case PPC_INS_BDNZLA:
 		case PPC_INS_BDZL:
 		case PPC_INS_BDZLA:
+			if (ppc_branch_always (op, insn, buf, be, addr, mask)) {
+				break;
+			}
 			op->type = R_ANAL_OP_TYPE_CJMP;
 			op->jump = IMM (0);
 			op->fail = addr + op->size;
+			const bool zero = insn->id == PPC_INS_BDZ;
+			if (zero || insn->id == PPC_INS_BDNZ) {
+				esilprintf (op, "1,ctr,-=,$z,%s?{,%s,pc,=,}", zero? "": "!,", ARG (0));
+			}
 			break;
 		case PPC_INS_BDNZLR:
 		case PPC_INS_BDNZLRL:
@@ -2724,6 +2996,14 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 			break;
 		case PPC_INS_RLWIMI:
 			op->type = R_ANAL_OP_TYPE_ROL;
+			if (INSOP (2).type == PPC_OP_IMM && INSOP (3).type == PPC_OP_IMM
+					&& INSOP (4).type == PPC_OP_IMM) {
+				const ut32 mb = getarg (&gop, 3) & 0x1f;
+				const ut32 me = getarg (&gop, 4) & 0x1f;
+				// a wrapping mask covers the whole high word
+				const ut64 hi = (mb > me)? 0xffffffff00000000ULL: 0;
+				ppc_esil_rlwimi (op, pd, &gop, mask32 (mb, me) | hi);
+			}
 			break;
 		case PPC_INS_RLDCL:
 		case PPC_INS_RLDICL:
@@ -2738,8 +3018,18 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		case PPC_INS_RLDIC:
 		case PPC_INS_RLDIMI:
 			op->type = R_ANAL_OP_TYPE_ROL;
-			// type only: rldic masks mb..63-sh and rldimi inserts into the
-			// destination; neither is expressible via cmask64(mb,me)
+			if (INSOP (2).type == PPC_OP_IMM && INSOP (3).type == PPC_OP_IMM) {
+				// both mask mb..63-sh, rldimi also keeps rA
+				const ut64 sh = getarg (&gop, 2) & 0x3f;
+				const ut64 m = mask64 (getarg (&gop, 3) & 0x3f, 63 - sh);
+				char rot[64];
+				snprintf (rot, sizeof (rot), "%s,%s,ROL", ARG (2), ARG (1));
+				if (insn->id == PPC_INS_RLDIMI) {
+					ppc_esil_insert (op, rot, m, ARG (0));
+				} else {
+					esilprintf (op, "%s,0x%"PFMT64x",&,%s,=", rot, m, ARG (0));
+				}
+			}
 			break;
 		}
 		if (stateful) {
@@ -2765,12 +3055,25 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 				esilprintf (op, "xer,%s,=", ARG (0));
 			} else if (!strcmp (insn->mnemonic, "mtxer")) {
 				op->type = R_ANAL_OP_TYPE_MOV;
-				esilprintf (op, "%s,xer,=", ARG (0));
+				if (as->config->bits == 64) {
+					esilprintf (op, "0xffffffff,%s,&,xer,=", ARG (0));
+				} else {
+					esilprintf (op, "%s,xer,=", ARG (0));
+				}
 			} else if (CS6_ALIAS (insn) && (insn->mnemonic[1] == 'f' || insn->mnemonic[1] == 't')) {
 				// cs6 names the spr in the mnemonic instead of an operand, so only the move type is left
 				op->type = R_ANAL_OP_TYPE_MOV;
 			}
 		}
+#if CS_API_MAJOR >= 6
+		// prepended: rD is written last and may alias a source
+		if (!r_strbuf_is_empty (&op->esil)) {
+			char ov[320];
+			if (ppc6_ov_expr (ov, sizeof (ov), pd, &gop)) {
+				r_strbuf_prepend (&op->esil, ov);
+			}
+		}
+#endif
 		if (insn->detail->ppc.update_cr0 && !r_strbuf_is_empty (&op->esil)
 				&& (op->type & R_ANAL_OP_TYPE_MASK) != R_ANAL_OP_TYPE_STORE
 				&& INSOP (0).type == PPC_OP_REG

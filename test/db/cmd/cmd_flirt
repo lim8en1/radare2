@@ -1,29 +1,23 @@
+# merged: zfd libc-v7.sig; af ; af ; zfs libc-v7.sig oneliner
 NAME=aa ; zfs libc-v7.sig
 FILE=bins/elf/analysis/pid_stripped
-CMDS=aa ; zfs bins/other/sigs/libc-v7.sig
-EXPECT=<<EOF
-Found flirt.__libc_start_main
+CMDS=<<EOF
+aa ; zfs bins/other/sigs/libc-v7.sig
+?e --
+zfd bins/other/sigs/libc-v7.sig
+?e --
+s 0x4e2420 ; af ; s 0x4e25c7 ; af ; zfs bins/other/sigs/libc-v7.sig ; afl~4e2420
 EOF
-RUN
-
-NAME=zfd libc-v7.sig
-FILE=bins/elf/analysis/pid_stripped
-CMDS=zfd bins/other/sigs/libc-v7.sig
 EXPECT=<<EOF
+--
 41564155B8........4154554D89C4534889CD4D89CD4881EC900000004885C0:
  0. 16 D2A2 0298 0000:__libc_start_main
-EOF
-RUN
-
-NAME=af ; af ; zfs libc-v7.sig oneliner
-FILE=bins/elf/analysis/pid_stripped
-CMDS=s 0x4e2420 ; af ; s 0x4e25c7 ; af ; zfs bins/other/sigs/libc-v7.sig ; afl~4e2420
-EXPECT=<<EOF
-Found flirt.__libc_start_main
+--
 0x004e2420   40    664 flirt.__libc_start_main
 EOF
 RUN
 
+# merged: aa ; zfs libc-v10.sig; zfd libc-v10.sig; af ; af ; zfs libc-v10.sig - oneliner
 NAME=af ; af ; zfs libc-v7.sig
 FILE=bins/elf/analysis/pid_stripped
 CMDS=<<EOF
@@ -33,35 +27,20 @@ s 0x4e25c7
 af
 zfs bins/other/sigs/libc-v7.sig
 afl~4e2420
+?e --
+aa ; zfs bins/other/sigs/libc-v10.sig
+?e --
+zfd bins/other/sigs/libc-v10.sig
+?e --
+s 0x4e2420 ; af ; s 0x4e25c7 ; af ; zfs bins/other/sigs/libc-v10.sig ; afl~4e2420
 EOF
 EXPECT=<<EOF
-Found flirt.__libc_start_main
 0x004e2420   40    664 flirt.__libc_start_main
-EOF
-RUN
-
-NAME=aa ; zfs libc-v10.sig
-FILE=bins/elf/analysis/pid_stripped
-CMDS=aa ; zfs bins/other/sigs/libc-v10.sig
-EXPECT=<<EOF
-Found flirt.__libc_start_main
-EOF
-RUN
-
-NAME=zfd libc-v10.sig
-FILE=bins/elf/analysis/pid_stripped
-CMDS=zfd bins/other/sigs/libc-v10.sig
-EXPECT=<<EOF
+--
+--
 41564155B8........4154554D89C4534889CD4D89CD4881EC900000004885C0:
  0. 16 D2A2 0298 0000:__libc_start_main
-EOF
-RUN
-
-NAME=af ; af ; zfs libc-v10.sig - oneliner
-FILE=bins/elf/analysis/pid_stripped
-CMDS=s 0x4e2420 ; af ; s 0x4e25c7 ; af ; zfs bins/other/sigs/libc-v10.sig ; afl~4e2420
-EXPECT=<<EOF
-Found flirt.__libc_start_main
+--
 0x004e2420   40    664 flirt.__libc_start_main
 EOF
 RUN
@@ -77,21 +56,29 @@ zfs bins/other/sigs/libc-v10.sig
 afl~4e2420
 EOF
 EXPECT=<<EOF
-Found flirt.__libc_start_main
 0x004e2420   40    664 flirt.__libc_start_main
 EOF
 RUN
 
+# merged: zb bad count
 NAME=zfs on static glibc
 FILE=bins/elf/static-glibc-2.27
 CMDS=<<EOF
 aac
 zfs bins/other/sigs/libc6_2.27-3ubuntu1_amd64.sig~silence
 f@F:flirt
+?e --
+s 0x00410210
+e zign.maxsz = 32
+af
+za sym.exact g cc=17 nbbs=29 edges=44 ebbs=1 bbsum=407
+za sym.exact b 415541544989fc55534883ec08e89e02ffff488b2d77952a004889c38b450048:ffffffffffffffffffffffffffff00000000ff000000000000ffffffffffffff
+zb NOTANUMBER
 EOF
 EXPECT=<<EOF
 0x004004d1 86 flirt.__malloc_assert.constprop.13
 0x00400527 35 flirt.__gconv_release_step.part.1
+0x0040054a 79 flirt.length_mismatch
 0x00400b70 613 flirt.get_common_indeces.constprop.1
 0x00400de0 1657 flirt.__libc_start_main
 0x00401460 385 flirt.__libc_check_standard_fds
@@ -120,10 +107,11 @@ EXPECT=<<EOF
 0x0040ea50 288 flirt.__new_exitfn
 0x0040ec70 250 flirt.__cxa_atexit
 0x0040f430 542 flirt.__correctly_grouped_prefixmb
+0x0040f650 192 flirt.___asprintf
 0x0040f710 368 flirt.locked_vfxprintf
 0x0040f880 784 flirt.__fxprintf
 0x0040fe20 33103 flirt._IO_fflush
-0x00410210 429 flirt._IO_puts
+0x00410210 512 flirt._IO_puts
 0x00410410 1898 flirt.adjust_wide_data
 0x004115d0 1182 flirt._IO_wdo_write
 0x00411f00 400 flirt._IO_vasprintf
@@ -153,6 +141,7 @@ EXPECT=<<EOF
 0x0042b6b0 1022 flirt.__memcmp_sse2
 0x00447cf0 1568 flirt.handle_amd
 0x00448310 37 flirt.__cache_sysconf
+0x00448380 9 flirt.__wmemcpy
 0x004491d0 80 flirt.__get_child_max
 0x004492c0 288 flirt.__libc_open64
 0x004493e0 160 flirt.__open64_nocancel
@@ -217,14 +206,14 @@ EXPECT=<<EOF
 0x0045f800 13172 flirt._IO_vfprintf_internal
 0x00462b80 976 flirt.hack_digit
 0x00465a50 11033 flirt.___printf_fp
-0x00468470 192 flirt.___asprintf
+0x00468470 192 flirt.___asprintf_468470
 0x00468530 11072 flirt._i18n_number_rewrite
 0x0046b070 13435 flirt._IO_vfwprintf
 0x0046e540 1929 flirt.__parse_one_specmb
 0x0046ecd0 2211 flirt.__parse_one_specwc
-0x0046f6d0 314 flirt._IO_fputs
-0x0046f8e0 413 flirt._IO_fwrite
-0x0046fae0 727 flirt._IO_getdelim
+0x0046f6d0 515 flirt._IO_fputs
+0x0046f8e0 512 flirt._IO_fwrite
+0x0046fae0 816 flirt._IO_getdelim
 0x0046fe10 349 flirt._IO_getline
 0x004700f0 320 flirt._IO_padn
 0x00470230 320 flirt._IO_wpadn
@@ -242,7 +231,8 @@ EXPECT=<<EOF
 0x00472480 102 flirt.__strtok_r
 0x00472cc0 218 flirt.__argz_create_sep
 0x00472da0 183 flirt.__argz_add_sep
-0x00473890 9 flirt.__wmemcpy
+0x00473890 9 flirt.__wmemcpy_473890
+0x004738a0 9 flirt.__wmemcpy_4738a0
 0x00473ab0 480 flirt.__wcrtomb
 0x00473c90 806 flirt.__wcsrtombs
 0x00473fc0 32 flirt.__wcschrnul
@@ -282,7 +272,7 @@ EXPECT=<<EOF
 0x0047f5c0 240 flirt._dl_add_to_slotinfo
 0x0047f6b0 416 flirt._dl_get_origin
 0x0047f850 197 flirt._dl_scope_free
-0x00480690 48 flirt.length_mismatch
+0x00480690 48 flirt.length_mismatch_480690
 0x004806c0 210 flirt._dl_exception_create
 0x004807a0 729 flirt._dl_exception_create_format
 0x00480a80 38 flirt._dl_exception_free
@@ -305,7 +295,8 @@ EXPECT=<<EOF
 0x004832a0 1378 flirt.__mpn_impn_mul_n
 0x00483810 431 flirt.__mpn_impn_sqr_n_basecase
 0x004839c0 1262 flirt.__mpn_impn_sqr_n
-0x00483f50 173 flirt.__mpn_sub_n
+0x00483f50 173 flirt.__mpn_sub_n_483f50
+0x00484000 235 flirt.__mpn_addmul_1
 0x004840f0 144 flirt.__mpn_extract_double
 0x00484180 185 flirt.__mpn_extract_long_double
 0x00484240 286 flirt.__mpn_extract_float128
@@ -327,26 +318,62 @@ EXPECT=<<EOF
 0x00487960 101 flirt._dl_tlsdesc_resolve_hold_fixup
 0x004879d0 25 flirt._dl_unmap
 0x00487cf0 83 flirt._dl_addr_inside_object
-0x00487e00 235 flirt.__mpn_addmul_1
+0x00487d50 173 flirt.__mpn_sub_n
+0x00487e00 235 flirt.__mpn_addmul_1_487e00
 0x004895d0 877 flirt._dl_init
 0x00489940 1806 flirt._dl_check_map_versions
 0x0048fa10 478 flirt.__dl_iterate_phdr
 0x0048fbf0 73 flirt._nl_finddomain_subfreeres
 0x0048fc40 247 flirt._nl_unload_domain
 0x00490bb0 218 flirt.free_slotinfo
+--
 EOF
 RUN
 
-NAME=zb bad count
-FILE=bins/elf/static-glibc-2.27
+NAME=zfd on FLIRT files truncated after a MORE flag
+FILE=--
 CMDS=<<EOF
-s 0x00410210
-e zign.maxsz = 32
-af
-za sym.exact g cc=17 nbbs=29 edges=44 ebbs=1 bbsum=407
-za sym.exact b 415541544989fc55534883ec08e89e02ffff488b2d77952a004889c38b450048:ffffffffffffffffffffffffffff00000000ff000000000000ffffffffffffff
-zb NOTANUMBER
+zfd bins/other/sigs/truncated-more-modules.sig
+zfd bins/other/sigs/truncated-more-public-names.sig
+?e alive
 EOF
 EXPECT=<<EOF
+alive
 EOF
+EXPECT_ERR=<<EOF
+ERROR: flirt parse tree error
+ERROR: We encountered a problem while parsing the file
+ERROR: flirt parse tree error
+ERROR: We encountered a problem while parsing the file
+EOF
+RUN
+
+NAME=zfs merge does not delete the function being matched
+FILE=bins/elf/flirt-top-of-memory
+CMDS=<<EOF
+aa
+zfs bins/other/sigs/flirt-wrap-size.sig
+aflc
+EOF
+EXPECT=<<EOF
+2
+EOF
+RUN
+
+NAME=zfd rejects signature trees deeper than the pattern
+FILE=--
+CMDS=<<EOF2
+zfd bins/other/sigs/deep-tree-64.sig~?:
+zfd bins/other/sigs/deep-tree.sig
+?e done
+EOF2
+EXPECT=<<EOF2
+65
+done
+EOF2
+EXPECT_ERR=<<EOF2
+ERROR: flirt pattern longer than 64 bytes
+ERROR: flirt parse tree error
+ERROR: We encountered a problem while parsing the file
+EOF2
 RUN

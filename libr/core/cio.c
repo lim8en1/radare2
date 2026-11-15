@@ -217,20 +217,10 @@ R_API ut8* r_core_transform_op(RCore *core, const char *arg, char op) {
 			for (i = n = 0; i < bsz; i++, n += step) {
 				buf[i] = (ut8)(n % dif) + from;
 			}
-		} else if (wordsize == 2) {
-			ut16 num16 = from;
-			for (i = 0; i < bsz; i += wordsize, num16 += step) {
-				r_write_le16 (buf + i, num16);
-			}
-		} else if (wordsize == 4) {
-			ut32 num32 = from;
-			for (i = 0; i < bsz; i += wordsize, num32 += step) {
-				r_write_le32 (buf + i, num32);
-			}
-		} else if (wordsize == 8) {
-			ut64 num64 = from;
-			for (i = 0; i < bsz; i += wordsize, num64 += step) {
-				r_write_le64 (buf + i, num64);
+		} else if (wordsize == 2 || wordsize == 4 || wordsize == 8) {
+			ut64 num = from;
+			for (i = 0; i + wordsize <= bsz; i += wordsize, num += step) {
+				r_write_ble (buf + i, num, false, wordsize * 8);
 			}
 		} else {
 			R_LOG_ERROR ("Invalid word size. Use 1, 2, 4 or 8");
@@ -282,21 +272,21 @@ R_API ut8* r_core_transform_op(RCore *core, const char *arg, char op) {
 				switch (numsize) {
 				case 1:
 					if (n > UT8_MAX) {
-						R_LOG_ERROR ("%d doesnt fit in ut8.max", n);
+						R_LOG_ERROR ("%" PFMT64u " doesnt fit in ut8.max", n);
 						goto beach;
 					}
 					str[0] = n;
 					break;
 				case 2:
 					if (n > UT16_MAX) {
-						R_LOG_ERROR ("%d doesnt fit in ut16.max", n);
+						R_LOG_ERROR ("%" PFMT64u " doesnt fit in ut16.max", n);
 						goto beach;
 					}
 					r_write_ble16 (str, n, be);
 					break;
 				case 4:
 					if (n > UT32_MAX) {
-						R_LOG_ERROR ("%d doesnt fit in ut32.max", n);
+						R_LOG_ERROR ("%" PFMT64u " doesnt fit in ut32.max", n);
 						goto beach;
 					}
 					r_write_ble32 (str, n, be);
@@ -304,6 +294,10 @@ R_API ut8* r_core_transform_op(RCore *core, const char *arg, char op) {
 				case 8:
 					r_write_ble64 (str, n, be);
 					break;
+				default:
+					// the key lives in an 8 byte buffer and must be fully initialized
+					R_LOG_ERROR ("Invalid key size %d. Use 1, 2, 4 or 8", numsize);
+					goto beach;
 				}
 				len = numsize;
 			}

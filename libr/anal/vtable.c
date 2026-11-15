@@ -6,11 +6,12 @@
 #include <r_vec.h>
 
 #define VTABLE_BUFF_SIZE 10
+#define VTABLE_METHODS_MAX 0x4000
 
 #define VTABLE_READ_ADDR_FUNC(fname, read_fname, sz) \
 	static bool fname(RAnal *anal, ut64 addr, ut64 *buf) {\
 		ut8 tmp[sz];\
-		if (!anal->iob.read_at (anal->iob.io, addr, tmp, sz)) {\
+		if (anal->iob.read_at (anal->iob.io, addr, tmp, sz) != sz) {\
 			return false;\
 		}\
 		*buf = read_fname (tmp);\
@@ -99,6 +100,13 @@ static bool vtable_section_can_contain_vtables(RBinSection *section) {
 		r_str_endswith (section->name, "__const");
 }
 
+// memory the loader fills with zeros instead of taking it from the file
+static bool vtable_addr_is_zerofill(RAnal *anal, ut64 addr) {
+	RIOMap *map = anal->iob.map_get_at (anal->iob.io, addr);
+	const char *name = map? anal->iob.fd_get_name (anal->iob.io, map->fd): NULL;
+	return name && r_str_startswith (name, "null://");
+}
+
 static bool section_can_contain_rtti(RBinSection *section) {
 	if (!section) {
 		return false;
@@ -155,9 +163,12 @@ static bool vtable_is_addr_vtable_start_msvc(RVTableContext *context, ut64 curAd
 	R_VEC_FOREACH (xrefs, xref) {
 		// section in which current xref lies
 		if (vtable_addr_in_text_section (context, xref->addr)) {
-			context->anal->iob.read_at (context->anal->iob.io, xref->addr, buf, sizeof (buf));
+			const int nread = context->anal->iob.read_at (context->anal->iob.io, xref->addr, buf, sizeof (buf));
+			if (nread < 1) {
+				continue;
+			}
 			RAnalOp analop = {0};
-			r_anal_op (context->anal, &analop, xref->addr, buf, sizeof (buf), R_ARCH_OP_MASK_BASIC);
+			r_anal_op (context->anal, &analop, xref->addr, buf, nread, R_ARCH_OP_MASK_BASIC);
 			if (analop.type == R_ANAL_OP_TYPE_MOV || analop.type == R_ANAL_OP_TYPE_LEA) {
 				RVecAnalRef_free (xrefs);
 				r_anal_op_fini (&analop);
@@ -199,11 +210,21 @@ R_API RVTableInfo *r_anal_vtable_parse_at(RVTableContext *context, ut64 addr) {
 
 	RVTableMethodInfo meth;
 	while (vtable_is_value_in_text_section (context, addr, &meth.addr)) {
+		// zero-filled memory holds no vtable slots, only a file does
+		if (vtable_addr_is_zerofill (context->anal, addr)) {
+			break;
+		}
 		meth.vtable_offset = addr - vtable->saddr;
 		RVTableMethodInfo *slot = RVecRVTableMethodInfo_emplace_back (&vtable->methods);
+		if (!slot) {
+			break;
+		}
 		*slot = meth;
 
 		addr += context->word_size;
+		if (RVecRVTableMethodInfo_length (&vtable->methods) >= VTABLE_METHODS_MAX) {
+			break;
+		}
 
 		// a ref means the vtable has ended
 		const ut64 number_of_refs = r_anal_xrefs_count_at (context->anal, addr);
@@ -261,6 +282,10 @@ R_API RList *r_anal_vtable_search(RVTableContext *context) {
 				break;
 			}
 			if (!anal->iob.is_valid_offset (anal->iob.io, startAddress, 0)) {
+				break;
+			}
+			// vtables are constant data, the rest of the section has no contents
+			if (vtable_addr_is_zerofill (anal, startAddress)) {
 				break;
 			}
 
@@ -331,11 +356,12 @@ R_API char *r_anal_vtables_list(RAnal *anal, int rad) {
 			R_VEC_FOREACH (&table->methods, curMethod) {
 				r_strbuf_appendf (sb, "Cd %d @ 0x%08"PFMT64x"\n", context.word_size, table->saddr + curMethod->vtable_offset);
 				RAnalFunction *fcn = r_anal_get_fcn_in (anal, curMethod->addr, 0);
-				const char *const name = fcn ? fcn->name : NULL;
+				char *name = fcn? r_name_filter_dup (fcn->name): NULL;
 				if (name) {
-					r_strbuf_appendf (sb, "f %s=0x%08"PFMT64x"\n", name, curMethod->addr);
+					r_strbuf_appendf (sb, "'f %s=0x%08"PFMT64x"\n", name, curMethod->addr);
+					free (name);
 				} else {
-					r_strbuf_appendf (sb, "f method.virtual.0x%08"PFMT64x"=0x%08"PFMT64x"\n", curMethod->addr, curMethod->addr);
+					r_strbuf_appendf (sb, "'f method.virtual.0x%08"PFMT64x"=0x%08"PFMT64x"\n", curMethod->addr, curMethod->addr);
 				}
 			}
 		}

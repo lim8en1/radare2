@@ -89,6 +89,7 @@ EOF
 RUN
 
 NAME=long ESIL ppc-32
+REQUIRE=cs5
 FILE=-
 CMDS=<<EOF
 e asm.arch=ppc
@@ -100,6 +101,22 @@ EOF
 EXPECT=<<EOF
 bdnz 0xfffffffffffffff0
 0x00000000 1,ctr,-=,$z,!,?{,0xfffffffffffffff0,pc,=,}
+EOF
+RUN
+
+NAME=long ESIL ppc-32 (cs6)
+REQUIRE=cs6
+FILE=-
+CMDS=<<EOF
+e asm.arch=ppc
+e asm.bits=32
+e cfg.bigendian=true
+(pi bytes;wx $0;pi 1;pie 1)
+.(pi 4200fff0)
+EOF
+EXPECT=<<EOF
+bc 0x10, lt, 0xfffffff0
+0x00000000 1,ctr,-=,$z,!,?{,0xfffffff0,pc,=,}
 EOF
 RUN
 
@@ -341,6 +358,7 @@ EOF
 RUN
 
 NAME=subtract from carrying ppc-32
+REQUIRE=cs5
 FILE=-
 CMDS=<<EOF
 e asm.arch=ppc
@@ -351,6 +369,22 @@ e cfg.bigendian=true
 EOF
 EXPECT=<<EOF
 subfc r3, r4, r5
+0x00000000 0x8000000000000000,r4,0xffffffff,^,^,0x8000000000000000,r4,r5,-,0xffffffff,&,^,<,1,r4,0xffffffff,^,r4,r5,-,0xffffffff,&,-,!,&,|,r4,r5,-,r3,=,ca,=
+EOF
+RUN
+
+NAME=subtract from carrying ppc-32 (cs6)
+REQUIRE=cs6
+FILE=-
+CMDS=<<EOF
+e asm.arch=ppc
+e asm.bits=32
+e cfg.bigendian=true
+(pi bytes;wx $0;pi 1;pie 1)
+.(pi 7c642810)
+EOF
+EXPECT=<<EOF
+subc r3, r5, r4
 0x00000000 0x8000000000000000,r4,0xffffffff,^,^,0x8000000000000000,r4,r5,-,0xffffffff,&,^,<,1,r4,0xffffffff,^,r4,r5,-,0xffffffff,&,-,!,&,|,r4,r5,-,r3,=,ca,=
 EOF
 RUN
@@ -401,6 +435,7 @@ EOF
 RUN
 
 NAME=nor bitwise complement ppc-32
+REQUIRE=cs5
 FILE=-
 CMDS=<<EOF
 e asm.arch=ppc
@@ -411,6 +446,22 @@ e cfg.bigendian=true
 EOF
 EXPECT=<<EOF
 nor r3, r4, r4
+0x00000000 r4,r4,|,0xffffffffffffffff,^,r3,=
+EOF
+RUN
+
+NAME=nor bitwise complement ppc-32 (cs6)
+REQUIRE=cs6
+FILE=-
+CMDS=<<EOF
+e asm.arch=ppc
+e asm.bits=32
+e cfg.bigendian=true
+(pi bytes;wx $0;pi 1;pie 1)
+.(pi 7c8320f8)
+EOF
+EXPECT=<<EOF
+not r3, r4
 0x00000000 r4,r4,|,0xffffffffffffffff,^,r3,=
 EOF
 RUN
@@ -777,5 +828,391 @@ EOF
 EXPECT=<<EOF
 0x00000040
 0xfffffff8
+EOF
+RUN
+
+NAME=sraw takes the low count bits ppc-32
+FILE=malloc://0x100
+ARGS=-a ppc -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 7c832e30
+aei
+aeim
+ar r4=0x80000005
+ar r5=64
+aepc 0
+aes
+ar r3
+ar ca
+ar r4=0x80000005
+ar r5=32
+aepc 0
+aes
+ar r3
+ar ca
+EOF
+EXPECT=<<EOF
+0x80000005
+0x00000000
+0xffffffff
+0x00000001
+EOF
+RUN
+
+NAME=cntlzw and popcntb
+FILE=malloc://32
+ARGS=-a ppc -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+aei
+wx 7c830034
+aer r4=0x00001000
+aer pc=0
+s 0
+aes
+aer r3
+wx 7c8300f4
+aer r4=0xf0f0ff01
+aer pc=0
+s 0
+aes
+aer r3
+EOF
+EXPECT=<<EOF
+0x00000013
+0x04040801
+EOF
+RUN
+
+NAME=ppc32 big endian XER flags share register state
+FILE=malloc://16
+ARGS=-a ppc -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 7c6102a67c6103a6
+aei
+ar xer=0xe0000042
+aes
+ar r3
+ar ca
+ar ov
+ar so
+ar r3=0x20000055
+aes
+ar xer
+ar ca
+ar ov
+ar so
+ar r3=0x4000002a
+ar pc=4
+aes
+ar xer
+ar ca
+ar ov
+ar so
+ar r3=0x8000000f
+ar pc=4
+aes
+ar xer
+ar ca
+ar ov
+ar so
+ara+
+ar xer=0x42
+ar ca
+ar ov
+ar so
+ara-
+ar xer
+ar so
+ar ca=1
+ar ov=1
+ar so=0
+ar xer
+ar pc=0
+aes
+ar r3
+EOF
+EXPECT=<<EOF
+0xe0000042
+0x00000001
+0x00000001
+0x00000001
+0x20000055
+0x00000001
+0x00000000
+0x00000000
+0x4000002a
+0x00000000
+0x00000001
+0x00000000
+0x8000000f
+0x00000000
+0x00000000
+0x00000001
+0x00000000
+0x00000000
+0x00000000
+0x8000000f
+0x00000001
+0x6000000f
+0x6000000f
+EOF
+RUN
+
+NAME=ppc32 little endian XER flags share register state
+FILE=malloc://16
+ARGS=-a ppc -b 32 -e cfg.bigendian=false
+CMDS=<<EOF
+wx a602617ca603617c
+aei
+ar xer=0xe0000042
+aes
+ar r3
+ar ca
+ar ov
+ar so
+ar r3=0x20000055
+aes
+ar xer
+ar ca
+ar ov
+ar so
+ar r3=0x4000002a
+ar pc=4
+aes
+ar xer
+ar ca
+ar ov
+ar so
+ar r3=0x8000000f
+ar pc=4
+aes
+ar xer
+ar ca
+ar ov
+ar so
+ara+
+ar xer=0x42
+ar ca
+ar ov
+ar so
+ara-
+ar xer
+ar so
+ar ca=1
+ar ov=1
+ar so=0
+ar xer
+ar pc=0
+aes
+ar r3
+EOF
+EXPECT=<<EOF
+0xe0000042
+0x00000001
+0x00000001
+0x00000001
+0x20000055
+0x00000001
+0x00000000
+0x00000000
+0x4000002a
+0x00000000
+0x00000001
+0x00000000
+0x8000000f
+0x00000000
+0x00000000
+0x00000001
+0x00000000
+0x00000000
+0x00000000
+0x8000000f
+0x00000001
+0x6000000f
+0x6000000f
+EOF
+RUN
+
+NAME=ppc32 XER aliases follow cfg.bigendian changes
+FILE=malloc://16
+ARGS=-a ppc -b 32 -e cfg.bigendian=false
+CMDS=<<EOF
+aei
+ar r4=0x11223344
+ara+
+ar r4=0x10203040
+e anal.roregs=r4
+e cfg.bigendian=true
+ar r4
+e cfg.bigendian=true
+ar r4
+wx 388000017c6102a6
+ar pc=0
+ar xer=0
+ar ca=1
+aes 2
+ar r3
+ar r4
+ar xer=0xe0000042
+ar ca
+ar ov
+ar so
+ar ca=0
+ar ov=0
+ar so=0
+ar xer
+e cfg.bigendian=false
+ar r4
+e cfg.bigendian=false
+ar r4
+wx 01008038a602617c
+ar pc=0
+ar xer=0
+ar ca=1
+aes 2
+ar r3
+ar r4
+ar xer=0xe0000042
+ar ca
+ar ov
+ar so
+ar ca=0
+ar ov=0
+ar so=0
+ar xer
+e anal.roregs=
+ara-
+ar r4
+ara-
+ar r4=0x11223344
+e cfg.bigendian=true
+ar r4
+e cfg.bigendian=false
+ar r4
+EOF
+EXPECT=<<EOF
+0x40302010
+0x40302010
+0x20000000
+0x40302010
+0x00000001
+0x00000001
+0x00000001
+0x00000042
+0x10203040
+0x10203040
+0x20000000
+0x10203040
+0x00000001
+0x00000001
+0x00000001
+0x00000042
+0x11223344
+0x44332211
+0x11223344
+EOF
+RUN
+
+NAME=ppc32 XER aliases follow arch.endian changes
+FILE=malloc://16
+ARGS=-a ppc -b 32 -e cfg.bigendian=false
+CMDS=<<EOF
+aei
+ar r4=0x11223344
+ara+
+ar r4=0x10203040
+e anal.roregs=r4
+e arch.endian=big
+ar r4
+e arch.endian=big
+ar r4
+wx 388000017c6102a6
+ar pc=0
+ar xer=0
+ar ca=1
+aes 2
+ar r3
+ar r4
+ar xer=0xe0000042
+ar ca
+ar ov
+ar so
+ar ca=0
+ar ov=0
+ar so=0
+ar xer
+e arch.endian=little
+ar r4
+e arch.endian=little
+ar r4
+wx 01008038a602617c
+ar pc=0
+ar xer=0
+ar ca=1
+aes 2
+ar r3
+ar r4
+ar xer=0xe0000042
+ar ca
+ar ov
+ar so
+ar ca=0
+ar ov=0
+ar so=0
+ar xer
+e anal.roregs=
+ara-
+ar r4
+ara-
+ar r4=0x11223344
+e arch.endian=big
+ar r4
+e arch.endian=little
+ar r4
+EOF
+EXPECT=<<EOF
+0x40302010
+0x40302010
+0x20000000
+0x40302010
+0x00000001
+0x00000001
+0x00000001
+0x00000042
+0x10203040
+0x10203040
+0x20000000
+0x10203040
+0x00000001
+0x00000001
+0x00000001
+0x00000042
+0x11223344
+0x44332211
+0x11223344
+EOF
+RUN
+
+NAME=AltiVec exponent preserves in-place lanes ppc-32 little endian
+FILE=malloc://16
+ARGS=-a ppc -b 32 -e cfg.bigendian=false
+CMDS=<<EOF
+wx 8af9e013
+aei
+ar v31w0=0
+ar v31w1=0x3f800000
+ar v31w2=0xbf800000
+ar v31w3=0x40400000
+aes
+ar v31w0
+ar v31w1
+ar v31w2
+ar v31w3
+EOF
+EXPECT=<<EOF
+0x3f800000
+0x40000000
+0x3f000000
+0x41000000
 EOF
 RUN

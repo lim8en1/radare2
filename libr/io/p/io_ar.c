@@ -25,7 +25,10 @@ static bool r_io_ar_close(RIODesc *fd) {
 	if (!fd || !fd->data) {
 		return false;
 	}
-	return ar_close ((RArFp *)fd->data);
+	// ar_close returns 0 like close(2), but RIO expects true when the desc is closed
+	ar_close ((RArFp *)fd->data);
+	fd->data = NULL;
+	return true;
 }
 
 static RIODesc *r_io_ar_open(RIO *io, const char *file, int rw, int mode) {
@@ -49,7 +52,8 @@ static RIODesc *r_io_ar_open(RIO *io, const char *file, int rw, int mode) {
 		if (arf) {
 			res = r_io_desc_new (io, &r_io_plugin_ar, file, rw, mode, arf);
 			if (res) {
-				res->name = strdup (filename);
+				// The binary loader may reopen descriptor names as URIs.
+				res->name = strdup (file);
 			}
 		}
 	}
@@ -77,7 +81,7 @@ static int __io_ar_list(RArFp *arf, void *user) {
 		return -1; // stop error
 	}
 
-	des->name = strdup (arf->name);
+	des->name = strdup (des->uri);
 	if (!r_list_append (data->list, des)) {
 		r_io_ar_close (des);
 		return -1; // stop error

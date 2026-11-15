@@ -62,14 +62,16 @@ static void parseValue(RBinDexObj *dex) {
 	int size = arg + 1;
 
 	bprintf ("  value size = %d\n", size);
-	const char *typeName = className (dex, type);
+	char *typeName = className (dex, type);
 	if (typeName) {
 		bprintf ("      value value = %d (%s)\n", type, typeName);
 	} else {
 		bprintf ("      value value = %d\n", type);
 	}
-	const char *argName = className (dex, arg);
+	free (typeName);
+	char *argName = className (dex, arg);
 	bprintf ("      value type = %d (%s)\n", arg, r_str_get (argName));
+	free (argName);
 	bprintf ("      value ");
 	switch (type) {
 	case R_DEX_ENCVAL_BYTE:
@@ -168,11 +170,12 @@ static void readAnnotation(RBinDexObj *dex, bool readVisibility) {
 		for (i = 0; i < typeSize; i++) {
 			r_buf_uleb128 (buf, &stringIndex);
 			ut64 at = r_buf_seek (dex->b, 0, R_BUF_CUR);
-			const char *name = className (dex, stringIndex);
+			char *name = className (dex, stringIndex);
 			if (!name) {
 				break;
 			}
 			bprintf ("      Item %d %s\n", (int)stringIndex, name);
+			free (name);
 			r_buf_seek (dex->b, at, R_BUF_SET);
 			parseValue (dex);
 		}
@@ -237,23 +240,41 @@ R_IPI void r_bin_dex_free(RBinDexObj *dex) {
 	RVecRBinSymbol_fini (&dex->symbols_vec);
 	RVecRBinImport_fini (&dex->imports_vec);
 	RVecRBinClass_fini (&dex->classes_vec);
+	RVecRBinTrycatch_fini (&dex->trycatch);
 	free (dex->types);
 	free (dex->fields);
 	free (dex->protos);
 	free (dex->version);
 	r_list_free (dex->lines_list);
-	r_list_free (dex->trycatch_list);
 	r_strbuf_free (dex->sb);
-	sdb_free (dex->mdb);
+	ht_uu_free (dex->method_addrs);
 	sdb_free (dex->kv);
 	r_unref (dex->b);
 	free (dex);
+}
+
+// not r_buf_new_with_buf, which also leaves a full copy in buf->whole_buf
+static RBuffer *memory_buf(RBuffer *buf) {
+	const ut64 size = r_buf_size (buf);
+	if (buf->type == R_BUFFER_BYTES || size > UT32_MAX) {
+		return r_ref (buf);
+	}
+	ut8 *bytes = malloc (size);
+	RBuffer *copy = bytes && r_buf_read_at (buf, 0, bytes, size) == (st64)size
+		? r_buf_new_with_pointers (bytes, size, true): NULL;
+	if (!copy) {
+		free (bytes);
+		return r_ref (buf);
+	}
+	return copy;
 }
 
 R_IPI RBinDexObj *r_bin_dex_new_buf(RBuffer *buf, bool verbose) {
 	R_RETURN_VAL_IF_FAIL (buf, NULL);
 	ut32 i;
 	RBinDexObj *dex = R_NEW0 (RBinDexObj);
+	RVecRBinTrycatch_init (&dex->trycatch);
+	dex->method_addrs = ht_uu_new0 ();
 	dex->size = r_buf_size (buf);
 	dex->b = r_ref (buf);
 	dex->verbose = verbose;
@@ -298,16 +319,22 @@ R_IPI RBinDexObj *r_bin_dex_new_buf(RBuffer *buf, bool verbose) {
 		}
 		goto fail;
 	}
+	RBuffer *mem = memory_buf (buf);
+	r_unref (dex->b);
+	dex->b = mem;
 
 	/* strings */
-	if (dexhdr->strings_offset + ((ut64)dexhdr->strings_size * sizeof (ut32)) > dex->size) {
+	const ut64 strings_bytes = (ut64)dexhdr->strings_size * sizeof (ut32);
+	if (dexhdr->strings_offset + strings_bytes > dex->size) {
 		goto fail;
 	}
-	dex->strings = (ut32 *) calloc (dexhdr->strings_size + 1, sizeof (ut32));
+	dex->strings = (ut32 *) calloc (R_MAX (dexhdr->strings_size, 1), sizeof (ut32));
 	if (!dex->strings) {
 		goto fail;
 	}
-	r_buf_read_at (dex->b, dexhdr->strings_offset, (ut8*)dex->strings, dexhdr->strings_size * sizeof (ut32));
+	if (r_buf_read_at (dex->b, dexhdr->strings_offset, (ut8*)dex->strings, strings_bytes) != (st64)strings_bytes) {
+		goto fail;
+	}
 	for (i = 0; i < dexhdr->strings_size; i++) {
 		// swap on big endian hosts, no-op on little endian ones
 		dex->strings[i] = r_read_le32 (&dex->strings[i]);
@@ -438,7 +465,6 @@ R_IPI RBinDexObj *r_bin_dex_new_buf(RBuffer *buf, bool verbose) {
 			continue;
 		}
 		int j;
-		char *cn = className (dex, c->class_id);
 		r_buf_seek (dex->b, at, R_BUF_SET);
 		ut32 classAnnotationsOffset = r_buf_read_le32 (dex->b);
 		ut32 fieldsCount = r_buf_read_le32 (dex->b);
@@ -449,6 +475,7 @@ R_IPI RBinDexObj *r_bin_dex_new_buf(RBuffer *buf, bool verbose) {
 			continue;
 		}
 
+		char *cn = className (dex, c->class_id);
 		bprintf ("0x%08"PFMT64x"  annotationOffset\n", (ut64)at);
 		bprintf ("0x%08"PFMT64x"  classAnnotationOffset\n", (ut64)classAnnotationsOffset);
 		bprintf ("            className %s\n", cn);

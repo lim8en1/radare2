@@ -149,64 +149,63 @@ R_API RAnalClassErr r_anal_class_rename(RAnal *anal, const char *old_name, const
 		return R_ANAL_CLASS_ERR_CLASH;
 	}
 
-	char *old_name_sanitized = r_str_sanitize_sdb_key (old_name);
-	if (!old_name_sanitized) {
+	char *oname = r_str_sanitize_sdb_key (old_name);
+	if (!oname) {
 		return R_ANAL_CLASS_ERR_OTHER;
 	}
-	char *new_name_sanitized = r_str_sanitize_sdb_key (new_name);
-	if (!new_name_sanitized) {
-		free (old_name_sanitized);
+	char *nname = r_str_sanitize_sdb_key (new_name);
+	if (!nname) {
+		free (oname);
 		return R_ANAL_CLASS_ERR_OTHER;
 	}
 
 	RAnalClassErr err = R_ANAL_CLASS_ERR_SUCCESS;
 
-	r_anal_class_base_rename_class (anal, old_name, new_name);
-	r_anal_class_method_rename_class (anal, old_name, new_name);
-	r_anal_class_vtable_rename_class (anal, old_name, new_name);
+	r_anal_class_base_rename_class (anal, oname, nname);
+	r_anal_class_method_rename_class (anal, oname, nname);
+	r_anal_class_vtable_rename_class (anal, oname, nname);
 
-	if (!sdb_rename (anal->sdb_classes, key_class (old_name_sanitized), key_class (new_name_sanitized), 0)) {
+	if (!sdb_rename (anal->sdb_classes, key_class (oname), key_class (nname), 0)) {
 		err = R_ANAL_CLASS_ERR_NONEXISTENT_CLASS;
 		goto beach;
 	}
 
-	const char *value = sdb_const_getf (anal->sdb_classes_attrs, 0, "attrtypes.%s", old_name_sanitized);
+	const char *value = sdb_const_getf (anal->sdb_classes_attrs, 0, "attrtypes.%s", oname);
 	char *attr_types = value? strdup (value): NULL;
 
 	char *attr_type_cur;
 	sdb_aforeach (attr_type_cur, attr_types) {
-		value = sdb_const_getf (anal->sdb_classes_attrs, 0, "attr.%s.%s", old_name, attr_type_cur);
+		value = sdb_const_getf (anal->sdb_classes_attrs, 0, "attr.%s.%s", oname, attr_type_cur);
 		char *attr_ids = value? strdup (value): NULL;
 
 		char *attr_id_cur;
 		sdb_aforeach (attr_id_cur, attr_ids) {
 			rename_key_owned (anal->sdb_classes_attrs,
-					key_attr_content (old_name, attr_type_cur, attr_id_cur),
-					key_attr_content (new_name, attr_type_cur, attr_id_cur));
+					key_attr_content (oname, attr_type_cur, attr_id_cur),
+					key_attr_content (nname, attr_type_cur, attr_id_cur));
 			sdb_aforeach_next (attr_id_cur);
 		}
 
 		free (attr_ids);
 		rename_key_owned (anal->sdb_classes_attrs,
-				key_attr_type_attrs (old_name, attr_type_cur),
-				key_attr_type_attrs (new_name, attr_type_cur));
+				key_attr_type_attrs (oname, attr_type_cur),
+				key_attr_type_attrs (nname, attr_type_cur));
 
 		sdb_aforeach_next (attr_type_cur);
 	}
 	free (attr_types);
 
-	rename_key_owned (anal->sdb_classes_attrs, key_attr_types (old_name_sanitized),
-			key_attr_types (new_name_sanitized));
+	rename_key_owned (anal->sdb_classes_attrs, key_attr_types (oname), key_attr_types (nname));
 
 	REventClassRename event = {
-		.name_old = old_name_sanitized,
-		.name_new = new_name_sanitized
+		.name_old = oname,
+		.name_new = nname
 	};
 	r_event_send (anal->ev, R_EVENT_CLASS_RENAME, &event);
 
 beach:
-	free (old_name_sanitized);
-	free (new_name_sanitized);
+	free (oname);
+	free (nname);
 	return err;
 }
 
@@ -481,7 +480,7 @@ static RAnalClassErr r_anal_class_add_attr_unique(RAnal *anal, const char *class
 
 
 // ---- METHODS ----
-// Format: addr,vtable_offset
+// Format: addr,vtable_offset,vtable_addr
 
 static char *flagname_method(const char *class_name, const char *meth_name) {
 	return flagname_attr ("method", class_name, meth_name);
@@ -511,9 +510,13 @@ R_API RAnalClassErr r_anal_class_method_get(RAnal *anal, const char *class_name,
 		free (content);
 		return R_ANAL_CLASS_ERR_OTHER;
 	}
-	sdb_anext (cur, NULL);
+	char *vtable_addr = NULL;
+	sdb_anext (cur, &vtable_addr);
 
 	meth->vtable_offset = atoll (cur);
+		meth->vtable_addr = (vtable_addr && *vtable_addr)
+			? r_num_math (NULL, vtable_addr)
+			: UT64_MAX;
 
 	free (content);
 
@@ -564,7 +567,11 @@ R_API RVecAnalMethod *r_anal_class_method_get_all(RAnal *anal, const char *class
 
 R_API RAnalClassErr r_anal_class_method_set(RAnal *anal, const char *class_name, RAnalMethod *meth) {
 	R_RETURN_VAL_IF_FAIL (anal && class_name && meth, R_ANAL_CLASS_ERR_OTHER);
-	char *content = r_str_newf ("%"PFMT64u"%c%"PFMT64d, meth->addr, SDB_RS, meth->vtable_offset);
+		char *content = R_ANAL_CLASS_METHOD_HAS_VTABLE_ADDR (meth)
+			? r_str_newf ("%"PFMT64u"%c%"PFMT64d"%c%"PFMT64u,
+				meth->addr, SDB_RS, meth->vtable_offset, SDB_RS, meth->vtable_addr)
+			: r_str_newf ("%"PFMT64u"%c%"PFMT64d,
+				meth->addr, SDB_RS, meth->vtable_offset);
 	RAnalClassErr err = r_anal_class_set_attr (anal, class_name, R_ANAL_CLASS_ATTR_TYPE_METHOD, meth->name, content);
 	free (content);
 	if (err != R_ANAL_CLASS_ERR_SUCCESS) {
@@ -770,7 +777,7 @@ R_API RAnalClassErr r_anal_class_base_set(RAnal *anal, const char *class_name, R
 	if (bases) {
 		RAnalBaseClass *existing_base;
 		R_VEC_FOREACH (bases, existing_base) {
-			if (!strcmp (existing_base->class_name, base->class_name)) {
+			if (!strcmp (existing_base->class_name, base_class_name_sanitized)) {
 				free (base_class_name_sanitized);
 				RVecAnalBaseClass_free (bases);
 				return R_ANAL_CLASS_ERR_OTHER;
@@ -1106,7 +1113,11 @@ static void print_class(RAnal *anal, RStrBuf *sb, const char *class_name) {
 	if (methods) {
 		RAnalMethod *meth;
 		R_VEC_FOREACH (methods, meth) {
-			r_strbuf_appendf (sb, "'acm %s %s 0x%"PFMT64x" %"PFMT64d"\n", class_name, meth->name, meth->addr, meth->vtable_offset);
+			r_strbuf_appendf (sb, "'acm %s %s 0x%"PFMT64x" %"PFMT64d, class_name, meth->name, meth->addr, meth->vtable_offset);
+			if (R_ANAL_CLASS_METHOD_HAS_VTABLE_ADDR (meth)) {
+				r_strbuf_appendf (sb, " 0x%"PFMT64x, meth->vtable_addr);
+			}
+			r_strbuf_append (sb, "\n");
 		}
 		RVecAnalMethod_free (methods);
 	}
@@ -1159,6 +1170,9 @@ R_API void r_anal_class_json(RAnal *anal, PJ *j, const char *class_name) {
 			pj_kn (j, "addr", meth->addr);
 			if (meth->vtable_offset >= 0) {
 				pj_kn (j, "vtable_offset", (ut64)meth->vtable_offset);
+			}
+			if (R_ANAL_CLASS_METHOD_HAS_VTABLE_ADDR (meth)) {
+				pj_kn (j, "vtable_addr", meth->vtable_addr);
 			}
 			pj_end (j);
 		}

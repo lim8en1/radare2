@@ -93,12 +93,14 @@ typedef struct TokenSym {
 
 typedef int nwchar_t;
 
+// Token streams store string headers at four-byte boundaries.
+R_PACKED(
 typedef struct CString {
 	int size; /* size in bytes */
 	char *data; /* either 'char *' or 'nwchar_t *' */
 	int size_allocated;
 	char *data_allocated; /* if non NULL, data has been malloced */
-} CString;
+}) CString;
 
 R_VEC_FORWARD_DECLARE (RVecCharPtr);
 
@@ -696,12 +698,12 @@ static inline int tcc_nerr(TCCState *s1) {
 
 /* public functions currently used by the tcc main function */
 R_API char *strcat2(char *buf, int buf_size, const char *s);
-R_API char *tcc_basename(const char *name);
-R_API char *tcc_fileextension(const char *name);
+R_API const char *tcc_basename(const char *name);
+R_API const char *tcc_fileextension(const char *name);
 R_API void tcc_error_noabort(const char *fmt, ...);
 R_API void tcc_error(TCCState *s1, const char *fmt, ...);
 R_API void tcc_warning(TCCState *s1, const char *fmt, ...);
-R_API void strcat_printf(char *buf, int buf_size, const char *fmt, ...);
+R_API void strcat_printf(char *buf, int buf_size, const char *fmt, ...) R_PRINTF_CHECK(3, 4);
 
 /* other utilities */
 ST_FUNC void dynarray_add(void ***ptab, int *nb_ptr, void *data);
@@ -793,8 +795,8 @@ ST_FUNC long long expr_const(TCCState *s1);
 #define ST_DATA
 #endif
 /********************************************************/
-R_API void tcc_appendf(TCCState *s, const char *fmt, ...);
-R_API void tcc_typedef_appendf(TCCState *s, const char *fmt, ...);
+R_API void tcc_appendf(TCCState *s, const char *fmt, ...) R_PRINTF_CHECK(2, 3);
+R_API void tcc_typedef_appendf(TCCState *s, const char *fmt, ...) R_PRINTF_CHECK(2, 3);
 R_API void tcc_typedef_alias_fields(TCCState *s, const char *alias);
 
 extern void (*tcc_cb)(const char *, char **);

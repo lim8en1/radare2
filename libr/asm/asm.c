@@ -12,7 +12,7 @@ R_LIB_VERSION(r_asm);
 static RAsmPlugin *asm_static_plugins[] = { R_ASM_STATIC_PLUGINS };
 
 static const char *directives[] = {
-	".include", ".error", ".warning", ".echo", ".if", ".ifeq", ".endif", ".else", ".set", ".get", ".extern", NULL
+	".include", ".error", ".warning", ".echo", ".if", ".ifeq", ".endif", ".else", ".set", ".get", NULL
 };
 
 R_API bool r_asm_plugin_add(RAsm *a, RAsmPlugin *foo) {
@@ -45,99 +45,282 @@ R_API bool r_asm_plugin_remove(RAsm *a, RAsmPlugin *plugin) {
 }
 
 /* pseudo.c - private api */
-static int r_asm_pseudo_align(RAsmCode *acode, RAnalOp *op, const char *input) {
-	const char *err = NULL;
-	ut64 align_val = r_num_math_err (NULL, input, &err);
 
+// data directives can emit more than the 64 bytes r_anal_op_set_bytes() keeps
+static int asm_op_set_data(RAnalOp *op, const ut8 *data, int size) {
+	if (size < 1) {
+		return 0;
+	}
+	if (op->weakbytes) {
+		op->weakbytes = false;
+	} else if (op->bytes != op->bytes_buf) {
+		free (op->bytes);
+	}
+	op->bytes = data? r_mem_dup (data, size): malloc (size);
+	op->size = op->bytes? size: 0;
+	return op->bytes? size: -1;
+}
+
+static int asm_op_set_padding(RAnalOp *op, ut64 size, ut8 fill, bool last_stage) {
+	if (size > INT_MAX) {
+		R_LOG_ERROR ("Too large padding");
+		return -1;
+	}
+	if (!size || !last_stage) {
+		return (int)size;
+	}
+	int len = asm_op_set_data (op, NULL, (int)size);
+	if (!len) {
+		return -1;
+	}
+	memset (op->bytes, fill, len);
+	return len;
+}
+
+static bool asm_parse_fill_byte(const char *input, const char *directive, ut8 *fill) {
+	const char *err = NULL;
+	const char *arg = r_str_trim_head_ro (input);
+	ut64 value = r_num_math_err (NULL, arg, &err);
+	if (!*arg) {
+		err = "missing value";
+	}
+	if (err) {
+		R_LOG_ERROR ("Invalid fill for %s: %s", directive, err);
+		return false;
+	}
+	if (value > UT8_MAX) {
+		R_LOG_ERROR ("%s fill must be a byte (0-255)", directive);
+		return false;
+	}
+	*fill = (ut8)value;
+	return true;
+}
+
+static int r_asm_pseudo_align(RAsm *a, RAsmCode *acode, RAnalOp *op, char *input, ut8 fill, bool last_stage) {
+	char *comma = strchr (input, ',');
+	if (comma) {
+		*comma = 0;
+		if (strchr (comma + 1, ',')) {
+			R_LOG_ERROR ("Invalid usage of .align boundary[,fill]");
+			return -1;
+		}
+		if (!asm_parse_fill_byte (comma + 1, ".align", &fill)) {
+			return -1;
+		}
+	}
+	const char *err = NULL;
+	const char *arg = r_str_trim_head_ro (input);
+	ut64 boundary = r_num_math_err (NULL, arg, &err);
+	if (!*arg) {
+		err = "missing boundary";
+	}
 	if (err) {
 		R_LOG_ERROR ("Invalid alignment: %s", err);
 		return -1;
 	}
+	acode->code_align = (int)boundary;
+	if (boundary < 2) {
+		return 0;
+	}
+	const ut64 mod = a->pc % boundary;
+	return asm_op_set_padding (op, mod? boundary - mod: 0, fill, last_stage);
+}
 
-	acode->code_align = align_val;
+typedef struct {
+	RMuta *muta;
+	RMutaSession *encoder;
+} AsmCharset;
+
+static bool asm_directive(const char *input, const char *name) {
+	size_t len = strlen (name);
+	return !strncmp (input, name, len) && (!input[len] || isspace ((ut8)input[len]));
+}
+
+static int asm_parse_string(char *input, char **text) {
+	input = (char *)r_str_trim_head_ro (input);
+	if (*input != '"') {
+		R_LOG_ERROR ("Expected a quoted string");
+		return -1;
+	}
+	char *end = input + 1;
+	for (; *end && *end != '"'; end++) {
+		if (*end == '\\') {
+			if (end[1] == 'x' && (!isxdigit ((ut8)end[2]) || !isxdigit ((ut8)end[3]))) {
+				R_LOG_ERROR ("Invalid hex escape in string");
+				return -1;
+			}
+			if (end[1]) {
+				end++;
+			}
+		}
+	}
+	if (*end != '"' || *r_str_trim_head_ro (end + 1) || end - input > INT_MAX) {
+		R_LOG_ERROR ("Invalid quoted string");
+		return -1;
+	}
+	*end = 0;
+	*text = input + 1;
+	return r_str_unescape (*text);
+}
+
+static int asm_set_charset(AsmCharset *state, char *input) {
+	char *name;
+	int len = asm_parse_string (input, &name);
+	if (len < 0) {
+		return -1;
+	}
+	if (!len || strlen (name) != len) {
+		R_LOG_ERROR ("Invalid charset name");
+		return -1;
+	}
+	r_muta_session_free (state->encoder);
+	state->encoder = NULL;
+	if (!strcmp (name, "raw")) {
+		return 0;
+	}
+	if (!state->muta) {
+		state->muta = r_muta_new ();
+	}
+	state->encoder = r_muta_use (state->muta, name);
+	if (!state->encoder || !state->encoder->h->encode) {
+		R_LOG_ERROR ("Unknown or unsupported assembly charset '%s'", name);
+		return -1;
+	}
 	return 0;
 }
 
-static int r_asm_pseudo_string(RAnalOp *op, char *input, bool zero) {
-	int len = strlen (input) - 1;
-	if (len < 1) {
-		return 0;
-	}
-	// TODO: if not starting with '"'.. give up
-	if (input[len] == '"') {
-		input[len] = 0;
-	}
-	if (*input == '"') {
-		input++;
-	}
-	len = r_str_unescape (input) + (zero? 1: 0);
-	r_anal_op_set_mnemonic (op, op->addr, input);
-	r_anal_op_set_bytes (op, op->addr, (const ut8 *)input, len + 1);
-	return len;
-}
-
-static int r_asm_pseudo_intN(RAsm *a, RAnalOp *op, char *input, int n, bool is_unsigned) {
-	const char *err = NULL;
-	ut64 s64 = r_num_math_err (NULL, input, &err);
-	if (err) {
-		R_LOG_ERROR ("Invalid number in .intN: %s", err);
+static int r_asm_pseudo_string(RAnalOp *op, AsmCharset *state, char *input, bool zero) {
+	char *text;
+	int len = asm_parse_string (input, &text);
+	if (len < 0) {
 		return -1;
 	}
-	if (is_unsigned) {
-		if (n != 8 && s64 >> (n * 8)) {
-			R_LOG_ERROR ("uint%d out of range", n * 8);
+	ut8 *encoded = NULL;
+	const ut8 *data = (const ut8 *)text;
+	if (state->encoder) {
+		int consumed = 0;
+		int size = state->encoder->h->encode (state->encoder, data, len, &encoded, &consumed);
+		if (size < 0 || consumed != len || (size && !encoded)) {
+			R_LOG_ERROR ("Cannot encode string with '%s' at byte %d", state->encoder->h->meta.name, consumed);
+			free (encoded);
 			return -1;
 		}
-	} else {
-		st64 val = (st64)s64;
-		st64 max, min;
-		if (n == 8) {
-			max = LLONG_MAX;
-			min = LLONG_MIN;
-		} else {
-			max = (1LL << (n * 8 - 1)) - 1;
-			min = - (1LL << (n * 8 - 1));
-		}
-		if (val < min || val > max) {
-			R_LOG_ERROR ("int%d value %" PFMT64d " out of range (%" PFMT64d " to %" PFMT64d ")", n * 8, val, min, max);
-			return -1;
+		data = encoded;
+		len = size;
+	}
+	int size = -1;
+	if (!zero || len < INT_MAX) {
+		size = asm_op_set_data (op, NULL, len + (zero? 1: 0));
+		if (size > 0) {
+			if (len) {
+				memcpy (op->bytes, data, len);
+			}
+			if (zero) {
+				op->bytes[len] = 0;
+			}
 		}
 	}
-	ut8 *buf = malloc (8);
-	if (!buf) {
-		return 0;
+	free (encoded);
+	r_anal_op_set_mnemonic (op, op->addr, text);
+	return size;
+}
+
+static bool asm_eval_operand(const char *arg, size_t len, char *expression, const char *directive, ut64 *value) {
+	while (len && isspace ((ut8)*arg)) {
+		arg++;
+		len--;
+	}
+	while (len && isspace ((ut8)arg[len - 1])) {
+		len--;
+	}
+	if (!len) {
+		R_LOG_ERROR ("Missing expression in %s", directive);
+		return false;
+	}
+	expression[0] = '(';
+	memcpy (expression + 1, arg, len);
+	expression[len + 1] = ')';
+	expression[len + 2] = 0;
+	const char *err = NULL;
+	*value = r_num_math_err (NULL, expression, &err);
+	if (err) {
+		R_LOG_ERROR ("Invalid number in %s: %s", directive, err);
+		return false;
+	}
+	return true;
+}
+
+static bool asm_int_in_range(ut64 value, int n, bool is_unsigned) {
+	if (is_unsigned) {
+		if (n != 8 && value >> (n * 8)) {
+			R_LOG_ERROR ("uint%d out of range", n * 8);
+			return false;
+		}
+		return true;
+	}
+	if (n == 8) {
+		return true;
+	}
+	const st64 val = (st64)value;
+	const st64 max = (1LL << (n * 8 - 1)) - 1;
+	const st64 min = -(1LL << (n * 8 - 1));
+	if (val < min || val > max) {
+		R_LOG_ERROR ("int%d value %" PFMT64d " out of range (%" PFMT64d " to %" PFMT64d ")", n * 8, val, min, max);
+		return false;
+	}
+	return true;
+}
+
+static int r_asm_pseudo_intN(RAsm *a, RAnalOp *op, const char *input, int n, bool is_unsigned, bool last_stage, bool is_byte) {
+	int count = 1;
+	const char *p = input;
+	for (; *p; p++) {
+		count += *p == ',';
+	}
+	ut64 size;
+	if (r_mul_overflow ((ut64)count, (ut64)n, &size) || size > INT_MAX) {
+		return -1;
+	}
+	if (!last_stage) {
+		return (int)size;
+	}
+	if (asm_op_set_data (op, NULL, (int)size) < 0) {
+		return -1;
+	}
+	const size_t inputlen = p - input;
+	char stack[128];
+	char *expression = inputlen <= sizeof (stack) - 3? stack: malloc (inputlen + 3);
+	if (!expression) {
+		return -1;
 	}
 	const bool be = R_ARCH_CONFIG_IS_BIG_ENDIAN (a->config);
-	if (is_unsigned) {
-		if (n == 1) {
-			buf[0] = (ut8)s64;
-		} else if (n == 2) {
-			r_write_ble16 (buf, (ut16)s64, be);
-		} else if (n == 4) {
-			r_write_ble32 (buf, (ut32)s64, be);
-		} else if (n == 8) {
-			r_write_ble64 (buf, s64, be);
-		} else {
-			free (buf);
-			return 0;
+	const char *arg = input;
+	int i;
+	for (i = 0; i < count; i++) {
+		const char *end = strchr (arg, ',');
+		if (!end) {
+			end = input + inputlen;
 		}
-	} else {
-		if (n == 1) {
-			buf[0] = (ut8) (st64)s64;
-		} else if (n == 2) {
-			r_write_ble16 (buf, (ut16)(st64)s64, be);
-		} else if (n == 4) {
-			r_write_ble32 (buf, (ut32)(st64)s64, be);
-		} else if (n == 8) {
-			r_write_ble64 (buf, (ut64)(st64)s64, be);
-		} else {
-			free (buf);
-			return 0;
+		ut64 value;
+		if (!asm_eval_operand (arg, end - arg, expression, is_byte? ".byte": ".intN", &value)) {
+			break;
 		}
+		if (is_byte) {
+			const st64 num = (st64)value;
+			if (num < 0 || num > 255) {
+				R_LOG_ERROR ("byte value %" PFMT64d " out of range (0-255)", num);
+				break;
+			}
+		} else if (!asm_int_in_range (value, n, is_unsigned)) {
+			break;
+		}
+		r_write_ble (op->bytes + i * n, value, be, n * 8);
+		arg = end + 1;
 	}
-	r_anal_op_set_bytes (op, op->addr, buf, n);
-	free (buf);
-	return n;
+	if (expression != stack) {
+		free (expression);
+	}
+	return i == count? (int)size: -1;
 }
 
 static int r_asm_pseudo_float(RAsm *a, RAnalOp *op, char *input, const RCFloatProfile *profile) {
@@ -162,133 +345,155 @@ static int r_asm_pseudo_float(RAsm *a, RAnalOp *op, char *input, const RCFloatPr
 	return -1;
 }
 
-static int r_asm_pseudo_byte(RAnalOp *op, char *input) {
-	int i, len = 0;
-	r_str_replace_char (input, ',', ' ');
-	len = r_str_word_count (input);
-	r_str_word_set0 (input);
-	ut8 *buf = malloc (len);
-	if (!buf) {
+static int r_asm_pseudo_fill(RAsm *a, RAnalOp *op, const char *input, ut8 fill, bool last_stage) {
+	// .fill repeat[,size[,value]] like gas
+	st64 repeat = 1, size = 1;
+	ut32 value = 0;
+	char *args = strdup (input);
+	if (!args) {
+		return -1;
+	}
+	const int nargs = r_str_split (args, ',');
+	if (nargs > 3) {
+		R_LOG_ERROR ("Invalid usage of .fill repeat,size,value");
+		free (args);
+		return -1;
+	}
+	const char *err = NULL;
+	const char *arg = args;
+	repeat = (st64)r_num_math_err (NULL, r_str_trim_head_ro (arg), &err);
+	if (!err && nargs > 1) {
+		arg += strlen (arg) + 1;
+		size = (st64)r_num_math_err (NULL, r_str_trim_head_ro (arg), &err);
+	}
+	if (!err && nargs > 2) {
+		arg += strlen (arg) + 1;
+		value = (ut32)r_num_math_err (NULL, r_str_trim_head_ro (arg), &err);
+	}
+	free (args);
+	if (err) {
+		R_LOG_ERROR ("Invalid number in .fill: %s", err);
+		return -1;
+	}
+	if (repeat < 0 || size < 0) {
+		if (last_stage) {
+			R_LOG_WARN (".fill with a negative %s is ignored", repeat < 0? "repeat": "size");
+		}
 		return 0;
 	}
-	for (i = 0; i < len; i++) {
-		const char *word = r_str_word_get0 (input, i);
-		const char *err = NULL;
-		int num = (int)r_num_math_err (NULL, word, &err);
-		if (err) {
-			R_LOG_ERROR ("Invalid number in .byte: %s", err);
-			free (buf);
-			return -1;
-		}
-		if (num < 0 || num > 255) {
-			R_LOG_ERROR ("byte value %d out of range (0-255)", num);
-			free (buf);
-			return -1;
-		}
-		buf[i] = num;
+	ut64 total;
+	if (r_mul_overflow ((ut64)repeat, (ut64)size, &total) || total > INT_MAX) {
+		R_LOG_ERROR ("Too large .fill");
+		return -1;
 	}
-	r_anal_op_set_bytes (op, 0, buf, len);
+	if (!total) {
+		return 0;
+	}
+	if (!last_stage) {
+		return (int)total;
+	}
+	if (nargs < 3) {
+		return asm_op_set_padding (op, total, fill, true);
+	}
+	ut8 *buf = calloc (1, total);
+	if (!buf) {
+		return -1;
+	}
+	ut8 pattern[sizeof (value)] = { 0 };
+	r_write_ble32 (pattern, value, R_ARCH_CONFIG_IS_BIG_ENDIAN (a->config));
+	if ((size_t)size > sizeof (pattern)) {
+		memcpy (buf, pattern, sizeof (pattern));
+		r_mem_copyloop (buf, buf, (int)total, (int)size);
+	} else {
+		r_mem_copyloop (buf, pattern, (int)total, (int)size);
+	}
+	int len = asm_op_set_data (op, buf, (int)total);
 	free (buf);
 	return len;
 }
 
-static int r_asm_pseudo_fill(RAsm *a, RAnalOp *op, const char *input) {
-	int repeat = 1, size = 0;
-	ut32 value = 0;
-	size_t total = 0;
-	if (strchr (input, ',')) {
-		char *p = strdup (input);
-		if (!p) {
-			return -1;
-		}
-		if (r_str_split (p, ',') != 3) {
-			R_LOG_ERROR ("Invalid usage of .fill repeat,size,value");
-			free (p);
-			return -1;
-		}
-		char *q = p + strlen (p) + 1;
-		char *r = q + strlen (q) + 1;
-
-		const char *err = NULL;
-		repeat = (int)r_num_math_err (NULL, r_str_trim_head_ro (p), &err);
-		if (!err) {
-			size = (int)r_num_math_err (NULL, r_str_trim_head_ro (q), &err);
-			if (!err) {
-				value = (ut32)r_num_math_err (NULL, r_str_trim_head_ro (r), &err);
-			}
-		}
-
-		if (err) {
-			R_LOG_ERROR ("Invalid number in .fill: %s", err);
-			free (p);
-			return -1;
-		}
-		free (p);
-	} else {
-		const char *err = NULL;
-		size = (int)r_num_math_err (NULL, input, &err);
-		if (err) {
-			R_LOG_ERROR ("Invalid number in .fill: %s", err);
-			return -1;
-		}
+static int r_asm_pseudo_org(RAsm *a, RAnalOp *op, char *input, ut64 *off, bool last_stage) {
+	char *comma = strchr (input, ',');
+	if (comma && (strchr (comma + 1, ',') || !*r_str_trim_head_ro (comma + 1))) {
+		R_LOG_ERROR ("Invalid usage of .org address[,fill]");
+		return -1;
 	}
-	if (repeat < 1 || size < 1 || r_mul_overflow ((size_t)repeat, (size_t)size, &total) || total > INT_MAX) {
+	if (comma) {
+		*comma = 0;
+	}
+	const char *err = NULL;
+	const char *address = r_str_trim_head_ro (input);
+	ut64 target = r_num_math_err (NULL, address, &err);
+	if (!*address) {
+		err = "missing address";
+	}
+	if (comma) {
+		*comma = ',';
+	}
+	if (err) {
+		R_LOG_ERROR ("Invalid number for .org: %s", err);
+		return -1;
+	}
+	if (!comma) {
+		r_asm_set_pc (a, target);
+		*off = a->pc;
 		return 0;
 	}
-	ut8 *buf = calloc (1, total);
-	if (!buf) {
-		return 0;
+	ut8 fill;
+	if (!asm_parse_fill_byte (comma + 1, ".org", &fill)) {
+		return -1;
 	}
-	ut8 pattern[sizeof (value)] = { 0 };
-	r_write_ble32 (pattern, value, R_ARCH_CONFIG_IS_BIG_ENDIAN (a->config));
-	if (size > sizeof (pattern)) {
-		memcpy (buf, pattern, sizeof (pattern));
-		r_mem_copyloop (buf, buf, (int)total, size);
-	} else {
-		r_mem_copyloop (buf, pattern, (int)total, size);
+	if (target < a->pc) {
+		R_LOG_ERROR (".org with fill cannot move backwards");
+		return -1;
 	}
-	r_anal_op_set_bytes (op, 0, buf, (int)total);
-	free (buf);
-	return (int)total;
+	return asm_op_set_padding (op, target - a->pc, fill, last_stage);
 }
 
-static int r_asm_pseudo_incbin(RAnalOp *op, char *input) {
+static int r_asm_pseudo_incbin(RAnalOp *op, const char *input) {
 	size_t bytes_read = 0;
-	r_str_replace_char (input, ',', ' ');
-	// int len = r_str_word_count (input);
-	r_str_word_set0 (input);
-	// const char *filename = r_str_word_get0 (input, 0);
+	// work on a copy, the directive is parsed once per stage
+	char *args = strdup (input);
+	if (!args) {
+		return -1;
+	}
+	r_str_replace_char (args, ',', ' ');
+	const int nargs = r_str_word_set0 (args);
+	const char *filename = r_str_word_get0 (args, 0);
 	const char *err = NULL;
-	size_t skip = (size_t)r_num_math_err (NULL, r_str_word_get0 (input, 1), &err);
-	size_t count = 0;
-	if (!err) {
-		count = (size_t)r_num_math_err (NULL, r_str_word_get0 (input, 2), &err);
+	size_t skip = 0, count = 0;
+	if (nargs > 1) {
+		skip = (size_t)r_num_math_err (NULL, r_str_word_get0 (args, 1), &err);
+	}
+	if (!err && nargs > 2) {
+		count = (size_t)r_num_math_err (NULL, r_str_word_get0 (args, 2), &err);
 	}
 	if (err) {
 		R_LOG_ERROR ("Invalid number in .incbin: %s", err);
+		free (args);
 		return -1;
 	}
-	char *content = r_file_slurp (input, &bytes_read);
+	char *content = r_file_slurp (filename, &bytes_read);
 	if (!content) {
-		R_LOG_ERROR ("Could not open '%s'", input);
+		R_LOG_ERROR ("Could not open '%s'", filename);
+		free (args);
 		return -1;
 	}
-	if (skip > 0) {
-		skip = skip > bytes_read? bytes_read: skip;
+	free (args);
+	if (skip > bytes_read) {
+		skip = bytes_read;
 	}
-	if (count > 0) {
-		count = count > bytes_read? 0: count;
-	} else {
-		count = bytes_read;
+	if (count < 1 || count > bytes_read - skip) {
+		count = bytes_read - skip;
 	}
-#if 0
-	// Need to handle arbitrary amount of data
-	r_unref (op->buf_inc);
-	op->buf_inc = r_buf_new_with_string (content + skip);
-#endif
-	// Terminate the original buffer
+	if (count > INT_MAX) {
+		R_LOG_ERROR ("File too large for .incbin");
+		free (content);
+		return -1;
+	}
+	int len = asm_op_set_data (op, (const ut8 *)content + skip, (int)count);
 	free (content);
-	return count;
+	return len;
 }
 
 R_API RAsm *r_asm_new(void) {
@@ -368,7 +573,7 @@ R_API bool r_asm_use_parser(RAsm *a, const char *name) {
 	}
 	// TODO: remove the alias workarounds because of missing pseudo plugins
 	if (r_str_startswith (name, "s390.")) {
-		name = "x86";
+		name = "s390";
 	} else if (r_str_startswith (name, "loongarch")) {
 		name = "mips";
 	} else if (r_str_startswith (name, "blackfin")) {
@@ -443,11 +648,11 @@ static void load_asm_descriptions(RAsm *a) {
 	if (!arch || !strcmp (arch, "any")) {
 		arch = a->config->cpu;
 	}
-	if (!strcmp (arch, "sbpf")) {
-		arch = "bpf";
-	}
 	if (!arch) {
 		return;
+	}
+	if (!strcmp (arch, "sbpf")) {
+		arch = "bpf";
 	}
 #if HAVE_GPERF
 	SdbGperf *gp = r_asm_get_gperf (arch);
@@ -575,6 +780,9 @@ static bool is_invalid(RAnalOp *op) {
 static int r_asm_disassemble_do(RAsm *a, RAnalOp *op, const ut8 *buf, int len) {
 	r_anal_op_init (op);
 	if (len < 1 || !a->dcur) {
+		// callers expect a mnemonic even when no arch plugin is loaded
+		r_anal_op_set_mnemonic (op, a->pc, "invalid");
+		op->size = 1;
 		return 0;
 	}
 	int ret = 0;
@@ -630,7 +838,8 @@ static int r_asm_disassemble_do(RAsm *a, RAnalOp *op, const ut8 *buf, int len) {
 			free (newtext);
 		}
 	}
-	int opsz = (op->size > 0)? R_MAX (0, R_MIN (len, op->size)): 1;
+	op->size = R_MAX (1, op->size);
+	int opsz = R_MIN (len, op->size);
 	r_anal_op_set_bytes (op, op->addr, buf, opsz);
 	return ret;
 }
@@ -643,63 +852,190 @@ R_API int r_asm_disassemble(RAsm *a, RAnalOp *op, const ut8 *buf, int len) {
 
 typedef int(*Ase)(RAsm *a, RAnalOp *op, const char *buf);
 
-static char *replace_directives_for(char *str, const char *token) {
-	RStrBuf *sb = r_strbuf_new ("");
-	char *p = NULL;
-	char *q = str;
-	bool changes = false;
-	for (;;) {
-		if (q) {
-			p = strstr (q, token);
+static bool is_hash_comment(const char *line, const char *hash) {
+	if (R_BETWEEN ('0', hash[1], '9') || hash[1] == '-') {
+		return false;
+	}
+	const char *comma = memchr (line, ',', hash - line);
+	if (!comma) {
+		return true;
+	}
+	for (comma++; comma < hash && isspace ((ut8)*comma); comma++) {
+	}
+	return comma != hash;
+}
+
+static char *asm_find_unquoted(char *str, const char *chars) {
+	bool quoted = false;
+	for (; *str; str++) {
+		if (quoted && *str == '\\' && str[1]) {
+			str++;
+		} else if (*str == '"') {
+			quoted = !quoted;
+		} else if (!quoted && strchr (chars, *str)) {
+			return str;
 		}
-		if (p) {
-			char *nl = strchr (p, '\n');
-			if (nl) {
-				*nl++ = 0;
+	}
+	return NULL;
+}
+
+static char *asm_prepare_source(RAsm *a, char *source) {
+	char *p = source;
+	while ((p = asm_find_unquoted (p, ","))) {
+		if (p[1] == ',') {
+			*p++ = '\n';
+			*p = ' ';
+		}
+		p++;
+	}
+	char *nl = strchr (source, '\n');
+	const bool semicolon_comments = nl && strchr (nl + 1, '\n');
+	char *line = source;
+	p = source;
+	while ((p = asm_find_unquoted (p, ";#\n/"))) {
+		char *end = NULL;
+		if (*p == '/' && p[1] == '*') {
+			end = strstr (p + 2, "*/");
+			end = end? end + 2: p + strlen (p);
+		} else if ((*p == ';' && semicolon_comments) || (*p == '#' && is_hash_comment (line, p))) {
+			end = p + strcspn (p, "\r\n");
+		}
+		if (end) {
+			while (p < end) {
+				if (*p == '\n' || *p == '\r') {
+					line = p + 1;
+				} else {
+					*p = ' ';
+				}
+				p++;
 			}
-			char _ = *p;
-			*p = 0;
-			r_strbuf_append (sb, q);
-			*p = _;
-			r_strbuf_appendf (sb, "<{%s}>\n", p + 1);
-			q = nl;
-			changes = true;
 		} else {
-			if (q) {
-				r_strbuf_append (sb, q);
+			if (*p == '\n' || *p == ';') {
+				line = p + 1;
 			}
-			break;
+			p++;
 		}
 	}
-	if (changes) {
-		free (str);
-		return r_strbuf_drain (sb);
+	RStrBuf sb = {0};
+	char *start = source;
+	p = source;
+	while ((p = asm_find_unquoted (p, "$"))) {
+		char *end = p + 1;
+		char value[32];
+		if (p[1] == '$') {
+			end = p + 2;
+			snprintf (value, sizeof (value), "0x%" PFMT64x, a->pc);
+		} else if (a->syscall && r_str_startswith (p, "$sys.")) {
+			end = p + strcspn (p, " \t\n\r#;");
+			char saved = *end;
+			*end = 0;
+			int num = r_syscall_get_num (a->syscall, p + 5);
+			*end = saved;
+			snprintf (value, sizeof (value), "%d", num);
+		} else {
+			p++;
+			continue;
+		}
+		if (!r_strbuf_append_n (&sb, start, p - start) || !r_strbuf_append (&sb, value)) {
+			r_strbuf_fini (&sb);
+			return NULL;
+		}
+		start = p = end;
 	}
-	r_strbuf_free (sb);
-	return str;
+	if (!r_strbuf_append (&sb, start)) {
+		r_strbuf_fini (&sb);
+		return NULL;
+	}
+	return r_strbuf_drain_nofree (&sb);
 }
 
-static char *replace_directives(char *str) {
-	int i = 0;
-	const char *dir = directives[i++];
-	char *o = replace_directives_for (str, dir);
-	while (dir) {
-		o = replace_directives_for (o, dir);
-		dir = directives[i++];
+static char *replace_directives(const char *str) {
+	RStrBuf sb = {0};
+	const char *p = str;
+	bool block_comment = false;
+	while (*p) {
+		const char *line = p;
+		const char *end = strchr (p, '\n');
+		if (!end) {
+			end = p + strlen (p);
+		}
+		const char *directive = NULL;
+		const char *comment = end;
+		bool quoted = false;
+		bool leading = true;
+		for (; p < end; p++) {
+			if (block_comment) {
+				if (*p == '*' && p + 1 < end && p[1] == '/') {
+					block_comment = false;
+					p++;
+				}
+				continue;
+			}
+			if (quoted) {
+				if (*p == '\\' && p + 1 < end) {
+					p++;
+				} else if (*p == '"') {
+					quoted = false;
+				}
+				continue;
+			}
+			if (*p == ';' || (*p == '#' && is_hash_comment (line, p))) {
+				comment = p;
+				break;
+			}
+			if (*p == '/' && p + 1 < end && p[1] == '*') {
+				block_comment = true;
+				p++;
+				continue;
+			}
+			if (*p == '"') {
+				quoted = true;
+			}
+			if (*p == '.' && !directive && (p == line
+					|| (!isalnum ((ut8)p[-1]) && p[-1] != '_' && p[-1] != '.'))) {
+				int i;
+				for (i = 0; directives[i]; i++) {
+					size_t len = strlen (directives[i]);
+					if ((leading || !strcmp (directives[i], ".get"))
+							&& (size_t)(end - p) >= len && !strncmp (p, directives[i], len)
+							&& (p + len == end || isspace ((ut8)p[len]))) {
+						directive = p;
+						break;
+					}
+				}
+			}
+			if (!isspace ((ut8)*p)) {
+				leading = false;
+			}
+		}
+		bool ok;
+		if (directive) {
+			ok = r_strbuf_append_n (&sb, line, directive - line)
+				&& r_strbuf_append (&sb, "<{")
+				&& r_strbuf_append_n (&sb, directive + 1, comment - directive - 1)
+				&& r_strbuf_append (&sb, "}>");
+		} else {
+			ok = r_strbuf_append_n (&sb, line, end - line);
+		}
+		if (!ok || (*end && !r_strbuf_append (&sb, "\n"))) {
+			r_strbuf_fini (&sb);
+			return NULL;
+		}
+		p = *end? end + 1: end;
 	}
-	return o;
+	return r_strbuf_drain_nofree (&sb);
 }
 
-R_API void r_asm_list_directives(void) {
-	int i = 0;
-	const char *dir = directives[i++];
-	while (dir) {
-		printf ("%s\n", dir);
-		dir = directives[i++];
+R_API char *r_asm_list_directives(void) {
+	RStrBuf *sb = r_strbuf_new (NULL);
+	int i;
+	for (i = 0; directives[i]; i++) {
+		r_strbuf_appendf (sb, "%s\n", directives[i]);
 	}
+	return r_strbuf_drain (sb);
 }
 
-static int r_asm_assemble_single(RAsm *a, RAnalOp *op, const char *buf) {
+static int r_asm_assemble_single(RAsm *a, RAnalOp *op, const char *buf, bool sizing) {
 	R_RETURN_VAL_IF_FAIL (a && op && buf, 0);
 	r_asm_update_session (a);
 	if (!a->ecur) {
@@ -712,7 +1048,7 @@ static int r_asm_assemble_single(RAsm *a, RAnalOp *op, const char *buf) {
 	r_str_case (b, false);
 	op->addr = a->pc;
 	r_anal_op_set_mnemonic (op, op->addr, b);
-	int ret = r_arch_session_encode (a->ecur, op, 0)? op->size: 0;
+	int ret = r_arch_session_encode (a->ecur, op, sizing? R_ARCH_ENCODE_MASK_SIZING: 0)? op->size: 0;
 	free (b);
 	return ret;
 }
@@ -788,7 +1124,7 @@ static void *htpp_strdup(const void *v) {
 	return (void *)strdup ((char *)v);
 }
 
-static int parse_asm_directive(RAsm *a, RAnalOp *op, RAsmCode *acode, char *ptr_start, R_INOUT ut64 *off) {
+static int parse_asm_directive(RAsm *a, RAnalOp *op, RAsmCode *acode, ut8 *fill_value, AsmCharset *charset, char *ptr_start, R_INOUT ut64 *off, bool last_stage) {
 	const char *asmcpu = R_UNWRAP3 (a, config, cpu);
 	int ret = -1;
 	char *ptr = ptr_start;
@@ -796,23 +1132,34 @@ static int parse_asm_directive(RAsm *a, RAnalOp *op, RAsmCode *acode, char *ptr_
 	r_str_trim (ptr);
 	if (r_str_startswith (ptr, ".intel_syntax")) {
 		a->config->syntax = R_ARCH_SYNTAX_INTEL;
+		ret = 0;
 	} else if (r_str_startswith (ptr, ".att_syntax")) {
 		a->config->syntax = R_ARCH_SYNTAX_ATT;
+		ret = 0;
 	} else if (r_str_startswith (ptr, ".endian")) {
 		r_asm_set_big_endian (a, atoi (ptr + 7));
+		ret = 0;
 	} else if (r_str_startswith (ptr, ".big_endian")) {
 		r_asm_set_big_endian (a, true);
+		ret = 0;
 	} else if (r_str_startswith (ptr, ".lil_endian") || r_str_startswith (ptr, "little_endian")) {
 		r_asm_set_big_endian (a, false);
-	} else if (r_str_startswith (ptr, ".asciz")) {
-		char *str = r_str_trim_dup (ptr + 6);
-		ret = r_asm_pseudo_string (op, ptr + 6, 1);
-		free (str);
+		ret = 0;
+	} else if (asm_directive (ptr, ".charset")) {
+		ret = asm_set_charset (charset, ptr + 8);
+	} else if (asm_directive (ptr, ".ascii") || asm_directive (ptr, ".asciz")
+			|| asm_directive (ptr, ".asciiz") || asm_directive (ptr, ".string")) {
+		char *arg = ptr;
+		while (*arg && !isspace ((ut8)*arg)) {
+			arg++;
+		}
+		ret = r_asm_pseudo_string (op, charset, arg, !asm_directive (ptr, ".ascii"));
 	} else if (r_str_startswith (ptr, ".extern")) {
 		char *str = r_str_trim_dup (ptr + strlen (".extern"));
 		if (!r_asm_code_equ_get (acode, str)) {
+			// fails without the exec grain, as in the sandboxed http server
 			void *p = r_lib_dl_open ("libr_core." R_LIB_EXT, false);
-			void *a = r_lib_dl_sym (p, str);
+			void *a = p? r_lib_dl_sym (p, str): NULL;
 			if (a) {
 				char *val = r_str_newf ("%p", a);
 				// Will be good to have a separate api for R2_590 to let the caller resolve those pointers
@@ -822,34 +1169,19 @@ static int parse_asm_directive(RAsm *a, RAnalOp *op, RAsmCode *acode, char *ptr_
 			} else {
 				R_LOG_WARN ("Cannot resolve '%s'", str);
 			}
-			free (str);
 			r_lib_dl_close (p);
 		}
+		free (str);
 		ret = 0;
-	} else if (r_str_startswith (ptr, ".string ")) {
-		char *str = r_str_trim_dup (ptr + 8);
-		ret = r_asm_pseudo_string (op, str, 1);
-		free (str);
-	} else if (r_str_startswith (ptr, ".asciiz")) {
-		if (isspace (ptr[7])) {
-			char *str = r_str_trim_dup (ptr + 8);
-			ret = r_asm_pseudo_string (op, ptr + 8, true);
-			free (str);
-		} else {
-			R_LOG_ERROR ("Unknown directive %s. use .ascii or .asciiz", ptr);
-		}
-	} else if (r_str_startswith (ptr, ".ascii")) {
-		if (isspace (ptr[6])) {
-			char *str = r_str_trim_dup (ptr + 7);
-			ret = r_asm_pseudo_string (op, ptr + 7, false);
-			free (str);
-		} else {
-			R_LOG_ERROR ("Unknown directive %s. use .ascii or .asciiz", ptr);
-		}
-	} else if (r_str_startswith (ptr, ".align")) {
+	} else if (r_str_startswith (ptr, ".align") && isspace ((ut8)ptr[6])) {
 		char *str = r_str_trim_dup (ptr + 6);
-		ret = r_asm_pseudo_align (acode, op, str);
+		ret = str? r_asm_pseudo_align (a, acode, op, str, *fill_value, last_stage): -1;
 		free (str);
+		if (ret < 0) {
+			return ret;
+		}
+	} else if (r_str_startswith (ptr, ".fillvalue") && isspace ((ut8)ptr[10])) {
+		ret = asm_parse_fill_byte (ptr + 10, ".fillvalue", fill_value)? 0: -1;
 	} else if (r_str_startswith (ptr, ".arm64")) {
 		r_asm_use (a, "arm");
 		r_asm_set_bits (a, 64);
@@ -881,101 +1213,100 @@ static int parse_asm_directive(RAsm *a, RAnalOp *op, RAsmCode *acode, char *ptr_
 			ret = 0;
 		}
 	} else if (r_str_startswith (ptr, ".fill ")) {
-		ret = r_asm_pseudo_fill (a, op, ptr + 6);
+		ret = r_asm_pseudo_fill (a, op, ptr + 6, *fill_value, last_stage);
 		if (ret < 0) {
 			return ret;
 		}
 	} else if (r_str_startswith (ptr, ".kernel ")) {
 		r_syscall_setup (a->syscall, a->config->arch, a->config->bits, asmcpu, ptr + 8);
+		ret = 0;
 	} else if (r_str_startswith (ptr, ".cpu ")) {
 		r_arch_config_set_cpu (a->config, ptr + 5);
+		ret = 0;
 	} else if (r_str_startswith (ptr, ".os ")) {
 		r_syscall_setup (a->syscall, a->config->arch, a->config->bits, asmcpu, ptr + 4);
+		ret = 0;
 	} else if (r_str_startswith (ptr, ".hex ")) {
 		ut8 *bytes = malloc ((1 + strlen (ptr + 5)) / 2);
 		if (bytes) {
 			int size = r_hex_str2bin (ptr + 5, bytes);
 			if (size > 0) {
-				ret = r_anal_op_set_bytes (op, 0, bytes, size)? size: 0;
+				ret = asm_op_set_data (op, bytes, size);
 			}
 			free (bytes);
 		}
 	} else if (r_str_startswith (ptr, ".byte ") || r_str_startswith (ptr, ".int8 ")) {
-		ret = r_asm_pseudo_byte (op, ptr + 6);
+		ret = r_asm_pseudo_intN (a, op, ptr + 6, 1, true, last_stage, true);
 		if (ret < 0) {
 			return ret;
 		}
 	} else if ((r_str_startswith (ptr, ".int16 ")) || r_str_startswith (ptr, ".short ")) {
-		ret = r_asm_pseudo_intN (a, op, ptr + 7, 2, false);
+		ret = r_asm_pseudo_intN (a, op, ptr + 7, 2, false, last_stage, false);
 		if (ret < 0) {
 			return ret;
 		}
 	} else if (r_str_startswith (ptr, ".int32 ")) {
-		ret = r_asm_pseudo_intN (a, op, ptr + 7, 4, false);
+		ret = r_asm_pseudo_intN (a, op, ptr + 7, 4, false, last_stage, false);
 		if (ret < 0) {
 			return ret;
 		}
 	} else if (r_str_startswith (ptr, ".int64 ")) {
-		char *str = r_asm_code_equ_replace (acode, ptr + 7);
-		ret = r_asm_pseudo_intN (a, op, ptr + 7, 8, false);
-		free (str);
+		ret = r_asm_pseudo_intN (a, op, ptr + 7, 8, false, last_stage, false);
 		if (ret < 0) {
 			return ret;
 		}
 	} else if (r_str_startswith (ptr, ".db ")) {
-		ret = r_asm_pseudo_byte (op, ptr + 4);
+		ret = r_asm_pseudo_intN (a, op, ptr + 4, 1, true, last_stage, true);
 		if (ret < 0) {
 			return ret;
 		}
 	} else if (r_str_startswith (ptr, ".word ")) {
-		ret = r_asm_pseudo_intN (a, op, ptr + 6, 2, false);
+		ret = r_asm_pseudo_intN (a, op, ptr + 6, 2, false, last_stage, false);
 		if (ret < 0) {
 			return ret;
 		}
 	} else if (r_str_startswith (ptr, ".dw ")) {
-		ret = r_asm_pseudo_intN (a, op, ptr + 4, 2, false);
+		ret = r_asm_pseudo_intN (a, op, ptr + 4, 2, false, last_stage, false);
 		if (ret < 0) {
 			return ret;
 		}
 	} else if (r_str_startswith (ptr, ".dword ")) {
-		ret = r_asm_pseudo_intN (a, op, ptr + 7, 4, false);
+		ret = r_asm_pseudo_intN (a, op, ptr + 7, 4, false, last_stage, false);
 		if (ret < 0) {
 			return ret;
 		}
 	} else if (r_str_startswith (ptr, ".dd ")) {
-		ret = r_asm_pseudo_intN (a, op, ptr + 4, 4, false);
+		ret = r_asm_pseudo_intN (a, op, ptr + 4, 4, false, last_stage, false);
 		if (ret < 0) {
 			return ret;
 		}
 	} else if (r_str_startswith (ptr, ".qword ")) {
-		ret = r_asm_pseudo_intN (a, op, ptr + 7, 8, false);
+		ret = r_asm_pseudo_intN (a, op, ptr + 7, 8, false, last_stage, false);
 		if (ret < 0) {
 			return ret;
 		}
 	} else if (r_str_startswith (ptr, ".dq ")) {
-		char *str = r_asm_code_equ_replace (acode, ptr + 4);
-		ret = r_asm_pseudo_intN (a, op, ptr + 4, 8, false);
-		free (str);
+		ret = r_asm_pseudo_intN (a, op, ptr + 4, 8, false, last_stage, false);
 		if (ret < 0) {
 			return ret;
 		}
 	} else if (r_str_startswith (ptr, ".uint8 ")) {
-		ret = r_asm_pseudo_intN (a, op, ptr + 7, 1, true);
+		ret = r_asm_pseudo_intN (a, op, ptr + 7, 1, true, last_stage, false);
 		if (ret < 0) {
 			return ret;
 		}
 	} else if (r_str_startswith (ptr, ".uint16 ")) {
-		ret = r_asm_pseudo_intN (a, op, ptr + 8, 2, true);
+		ret = r_asm_pseudo_intN (a, op, ptr + 8, 2, true, last_stage, false);
 		if (ret < 0) {
 			return ret;
 		}
 	} else if (r_str_startswith (ptr, ".uint32 ")) {
-		ret = r_asm_pseudo_intN (a, op, ptr + 8, 4, true);
+		ret = r_asm_pseudo_intN (a, op, ptr + 8, 4, true, last_stage, false);
 		if (ret < 0) {
 			return ret;
 		}
 	} else if (r_str_startswith (ptr, ".uint64 ")) {
-		ret = r_asm_pseudo_intN (a, op, ptr + 8, 8, true);
+		ret = r_asm_pseudo_intN (a, op, ptr + 8, 8, true, last_stage, false);
 		if (ret < 0) {
 			return ret;
 		}
@@ -1005,16 +1336,7 @@ static int parse_asm_directive(RAsm *a, RAnalOp *op, RAsmCode *acode, char *ptr_
 			R_LOG_ERROR ("Invalid syntax for '.equ': Use '.equ <word>=<word>'");
 		}
 	} else if (r_str_startswith (ptr, ".org ")) {
-		const char *err = NULL;
-		ut64 pc_val = r_num_math_err (NULL, ptr + 5, &err);
-		if (err) {
-			R_LOG_ERROR ("Invalid number for .org: %s", err);
-			ret = -1;
-		} else {
-			r_asm_set_pc (a, pc_val);
-			ret = 0;
-			*off = a->pc;
-		}
+		ret = r_asm_pseudo_org (a, op, ptr + 5, off, last_stage);
 	} else if (r_str_startswith (ptr, ".offset ")) {
 		R_LOG_ERROR ("Invalid use of the .offset directory. This directive is only supported in r2 -c 'waf'");
 	} else if (r_str_startswith (ptr, ".text")) {
@@ -1027,7 +1349,7 @@ static int parse_asm_directive(RAsm *a, RAnalOp *op, RAsmCode *acode, char *ptr_
 		char *args = r_str_trim_dup (ptr + strlen (".cfloat "));
 		ret = -1;
 		if (args) {
-			if (r_str_word_count (args) == 6) {
+			if (r_str_word_set0 (args) == 6) {
 				ret = 0;
 			} else {
 				R_LOG_ERROR ("The .cfloat directive expects 6 arguments: (sign_bits, exp_bits, mant_bits, bias, big_endian, explicit_leading_bit)");
@@ -1038,7 +1360,6 @@ static int parse_asm_directive(RAsm *a, RAnalOp *op, RAsmCode *acode, char *ptr_
 			}
 		}
 		if (ret == 0) {
-			r_str_word_set0 (args);
 			RCFloatProfile fp = {
 				.sign_bits = atoi (r_str_word_get0 (args, 0)),
 				.exp_bits = atoi (r_str_word_get0 (args, 1)),
@@ -1047,7 +1368,7 @@ static int parse_asm_directive(RAsm *a, RAnalOp *op, RAsmCode *acode, char *ptr_
 				.big_endian = atoi (r_str_word_get0 (args, 4)),
 				.explicit_leading_bit = atoi (r_str_word_get0 (args, 5))
 			};
-			if (fp.sign_bits < 0 || fp.exp_bits < 0 || fp.mant_bits < 0) {
+			if (!r_cfloat_profile_valid (&fp)) {
 				R_LOG_ERROR ("Invalid .cfloat field sizes");
 				ret = -1;
 			} else {
@@ -1092,23 +1413,14 @@ static int parse_asm_directive(RAsm *a, RAnalOp *op, RAsmCode *acode, char *ptr_
 	return ret;
 }
 
-static inline char *next_token(char *tok) {
-	const char *const delimiters = ";\n\r";
-	const char *d = delimiters;
-	for (; *d; d++) {
-		char *ptr = strchr (tok, *d);
-		if (ptr) {
-			return ptr;
-		}
-	}
-	return NULL;
-}
 
 R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
-	int num, stage, ret, idx, ctr, i, linenum = 0;
+	int stage, ret, idx, ctr, i, linenum = 0;
 	char *ptr = NULL, *ptr_start = NULL;
 	RAnalOp op = { 0 };
 	ut64 off, pc;
+	ut8 fill_value = 0;
+	AsmCharset charset = {0};
 
 	char *buf_token = NULL;
 	size_t tokens_size = 32;
@@ -1131,66 +1443,35 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 		return NULL;
 	}
 	acode->assembly = strdup (assembly);
-	acode->bytes = calloc (1, 64);
+	size_t bytes_size = 64;
+	acode->bytes = calloc (1, bytes_size);
 
 	char *lbuf = strdup (assembly);
+	if (!lbuf || !acode->assembly || !acode->bytes) {
+		goto fail;
+	}
 	if (a->use_spp) {
-		Output out = {
-			.fout = NULL,
-			.cout = r_strbuf_new ("")
-		};
-		r_strbuf_init (out.cout);
-		struct Proc proc;
-		spp_proc_set (&proc, "spp", 1);
-
-		lbuf = replace_directives (lbuf);
-		spp_eval (lbuf, &out);
+		SppProc preprocessor = *spp_default_proc ();
+		preprocessor.filter = replace_directives;
+		char *expanded = spp_eval_str (&preprocessor, lbuf);
 		free (lbuf);
-		lbuf = strdup (r_strbuf_get (out.cout));
-		r_strbuf_free (out.cout);
-	}
-	acode->code_align = 0;
-
-	/* consider ,, an alias for a newline */
-	lbuf = r_str_replace (lbuf, ",,", "\n", true);
-	/* accept ';' as comments when input is multiline */
-	{
-		char *nl = strchr (lbuf, '\n');
-		if (nl) {
-			if (strchr (nl + 1, '\n')) {
-				r_str_replace_char (lbuf, ';', '#');
-			}
+		lbuf = expanded;
+		if (!lbuf) {
+			free (tokens);
+			r_asm_code_free (acode);
+			return NULL;
 		}
 	}
-	// XXX: ops like mov eax, $pc+33 fail coz '+' is not a valid number!!!
-	// XXX: must be handled here to be global.. and not arch-specific
-	{
-		char val[32];
-		snprintf (val, sizeof (val), "0x%" PFMT64x, a->pc);
-		lbuf = r_str_replace (lbuf, "$$", val, 1);
+	char *prepared = asm_prepare_source (a, lbuf);
+	free (lbuf);
+	lbuf = prepared;
+	if (!lbuf) {
+		goto fail;
 	}
-	if (a->syscall) {
-		char val[32];
-		char *aa, *p = strstr (lbuf, "$sys.");
-		while (p) {
-			char *sp = (char *)r_str_closer_chr (p, " \n\r#");
-			if (sp) {
-				char osp = *sp;
-				*sp = 0;
-				aa = strdup (p);
-				*sp = osp;
-				num = r_syscall_get_num (a->syscall, aa + 5);
-				snprintf (val, sizeof (val), "%d", num);
-				lbuf = r_str_replace (lbuf, aa, val, 1);
-				free (aa);
-			}
-			p = strstr (p + 5, "$sys.");
-		}
-	}
-	bool labels = !!strchr (lbuf, ':');
+	bool labels = !!asm_find_unquoted (lbuf, ":");
 
 	/* Tokenize */
-	for (tokens[0] = lbuf, ctr = 0; (ptr = next_token (tokens[ctr]));) {
+	for (tokens[0] = lbuf, ctr = 0; (ptr = asm_find_unquoted (tokens[ctr], ";\n\r"));) {
 		if (ctr + 1 >= tokens_size) {
 			const size_t new_tokens_size = tokens_size * 2;
 			if (sizeof (char *) * new_tokens_size <= sizeof (char *) * tokens_size) {
@@ -1220,23 +1501,18 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 // XXX: stages must be dynamic. until all equs have been resolved
 #define STAGES 5
 	pc = a->pc;
-	bool inComment = false;
 	for (stage = 0; stage < STAGES; stage++) {
 		if (stage < 2 && !labels) {
 			continue;
 		}
-		inComment = false;
+		fill_value = 0;
+		r_muta_session_free (charset.encoder);
+		charset.encoder = NULL;
 		r_asm_set_pc (a, pc);
 		linenum = 0;
-		for (idx = ret = i = 0, off = a->pc; i <= ctr; i++, idx += ret) {
+		for (idx = ret = i = 0, off = a->pc; i <= ctr; i++) {
 			buf_token = tokens[i];
 			if (!buf_token) {
-				continue;
-			}
-			if (inComment) {
-				if (r_str_startswith (ptr_start, "*/")) {
-					inComment = false;
-				}
 				continue;
 			}
 			// XXX TODO remove arch-specific hacks
@@ -1248,44 +1524,16 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 				for (ptr_start = buf_token; *ptr_start && IS_SEPARATOR (*ptr_start); ptr_start++)
 					;
 			}
-			if (r_str_startswith (ptr_start, "/*")) {
-				if (!strstr (ptr_start + 2, "*/")) {
-					inComment = true;
-				}
-				continue;
-			}
-			/* Comments */
-			{
-				bool likely_comment = true;
-				char *cptr = strchr (ptr_start, ',');
-				ptr = strchr (ptr_start, '#');
-				// a comma is probably not followed by a comment
-				// 8051 often uses #symbol notation as 2nd arg
-				if (cptr && ptr && cptr < ptr) {
-					likely_comment = false;
-					for (cptr += 1; cptr < ptr; cptr += 1) {
-						if (!isspace ((int)*cptr)) {
-							likely_comment = true;
-							break;
-						}
-					}
-				}
-				// # followed by number literal also
-				// isn't likely to be a comment
-				likely_comment = likely_comment && ptr && !R_BETWEEN ('0', ptr[1], '9') && ptr[1] != '-';
-				if (likely_comment) {
-					*ptr = '\0';
-				}
-			}
 			r_asm_set_pc (a, a->pc + ret);
 			off = a->pc;
+			idx += ret;
 			ret = 0;
 			if (!*ptr_start) {
 				continue;
 			}
 			linenum++;
 			/* labels */
-			if (labels && (ptr = strchr (ptr_start, ':'))) {
+			if (labels && (ptr = asm_find_unquoted (ptr_start, ":"))) {
 				bool is_a_label = true;
 				char *q = ptr_start;
 				while (*q) {
@@ -1301,9 +1549,6 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 						*ptr = 0;
 						char *p = strdup (ptr_start);
 						*ptr = ':';
-						if (acode->code_align) {
-							off += (acode->code_align - (off % acode->code_align));
-						}
 						char *food = r_str_newf ("0x%" PFMT64x, off);
 						if (food) {
 							ht_pp_insert (a->flags, ptr_start, food);
@@ -1321,10 +1566,24 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 				continue;
 			}
 			if (*ptr_start == '.') { /* pseudo */
-				ret = parse_asm_directive (a, &op, acode, ptr_start, &off);
-				if (ret < 0) {
+				bool literal = r_str_startswith (ptr_start, ".equ ")
+					|| r_str_startswith (ptr_start, ".ascii")
+					|| r_str_startswith (ptr_start, ".asciz")
+					|| asm_directive (ptr_start, ".string")
+					|| asm_directive (ptr_start, ".charset")
+					|| r_str_startswith (ptr_start, ".incbin ");
+				char *str = literal? strdup (ptr_start): r_asm_code_equ_replace (acode, ptr_start);
+				if (!str) {
 					goto fail;
-				} else if (ret == 0) {
+				}
+				ret = parse_asm_directive (a, &op, acode, &fill_value, &charset, str, &off, stage == STAGES - 1);
+				if (ret < 0) {
+					R_LOG_ERROR ("Cannot assemble '%s' at line %d", literal? ptr_start: str, linenum);
+					free (str);
+					goto fail;
+				}
+				free (str);
+				if (ret == 0) {
 					continue;
 				}
 			} else { /* Instruction */
@@ -1334,43 +1593,55 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 					continue;
 				}
 				str = r_asm_code_equ_replace (acode, ptr_start);
-				ret = r_asm_assemble_single (a, &op, str);
+				if (!str) {
+					goto fail;
+				}
+				ret = r_asm_assemble_single (a, &op, str, stage != STAGES - 1);
 				free (str);
+			}
+			if (ret > 0 && (ut64)ret > UT64_MAX - a->pc) {
+				R_LOG_ERROR ("Assembled PC overflow at line %d", linenum);
+				goto fail;
+			}
+			// RAsmCode.len is an int
+			size_t len = 0;
+			if (ret > 0 && (r_add_overflow ((size_t)idx, (size_t)ret, &len) || len > INT_MAX)) {
+				R_LOG_ERROR ("Assembled code is too large at line %d", linenum);
+				goto fail;
 			}
 			if (stage == STAGES - 1) {
 				if (ret < 1) {
 					R_LOG_ERROR ("Cannot assemble '%s' at line %d", ptr_start, linenum);
 					goto fail;
 				}
-				acode->len = idx + ret;
-				char *newbuf = realloc (acode->bytes, (idx + ret) * 2);
-				if (!newbuf) {
+				if (!op.bytes || op.size < ret) {
+					R_LOG_ERROR ("Assembled size mismatch (%d of %d bytes) at line %d", op.size, ret, linenum);
 					goto fail;
 				}
-				acode->bytes = (ut8 *)newbuf;
-				if (op.size > 0) {
-					memcpy (acode->bytes + idx, op.bytes, op.size);
-				}
-				memset (acode->bytes + idx + ret, 0, idx + ret);
-#if 0
-				if (op.buf_inc && r_buf_size (op.buf_inc) > 1) {
-					char *inc = r_buf_tostring (op.buf_inc);
-					r_unref (op.buf_inc);
-					op.buf_inc = NULL;
-					if (inc) {
-						ret += r_hex_str2bin (inc, acode->bytes + idx + ret);
-						free (inc);
+				if (len > bytes_size) {
+					size_t new_size;
+					ut8 *newbuf = r_mul_overflow (len, (size_t)2, &new_size)? NULL: realloc (acode->bytes, new_size);
+					if (!newbuf) {
+						goto fail;
 					}
+					memset (newbuf + bytes_size, 0, new_size - bytes_size);
+					acode->bytes = newbuf;
+					bytes_size = new_size;
 				}
-#endif
+				memcpy (acode->bytes + idx, op.bytes, ret);
+				acode->len = (int)len;
 			}
 		}
 	}
+	r_muta_session_free (charset.encoder);
+	r_muta_free (charset.muta);
 	free (lbuf);
 	free (tokens);
 	r_anal_op_fini (&op);
 	return acode;
 fail:
+	r_muta_session_free (charset.encoder);
+	r_muta_free (charset.muta);
 	free (lbuf);
 	free (tokens);
 	r_anal_op_fini (&op);

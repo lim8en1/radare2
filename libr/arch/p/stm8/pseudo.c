@@ -1,11 +1,10 @@
-/* radare - LGPL - Copyright 2024 - pancake */
+/* radare - LGPL - Copyright 2024-2026 - pancake */
 
 #include <r_asm.h>
 
-static int replace(int argc, const char *argv[], char *newstr) {
+static char *replace(int argc, const char *argv[]) {
 #define MAXPSEUDOOPS 10
-	int i, j, k, d;
-	char ch;
+	int i, j, d;
 	struct {
 		int narg;
 		const char *op;
@@ -22,16 +21,15 @@ static int replace(int argc, const char *argv[], char *newstr) {
 		{ 1, "clr", "# = 0", { 1 } },
 		{ 0, "dec", "# --", { 1 } },
 		{ 0, "ret", "return a;", {}},
-		{ 0, "iret", "return;", {}},
 		{ 2, "mov", "# = #", { 1, 2 } }, // MOVS are stores
-		{ 2, "mul", "# *= #", { 1, 2 } },
+		{ 2, "mul", "# = (# & 0xff) * #", { 1, 1, 2 } },
 		{ 1, "neg", "# = !#", { 1, 1 } }, // TODO carry = (res != 0)
 		{ 2, "divw", "# /= #", { 1, 2 } },
 		{ 2, "div", "# /= #", { 1, 2 } },
 		{ 2, "or", "# |= #", { 1, 2 } },
 		{ 2, "bcp", "res = # & (1 << #)", { 1, 2 } },
 		{ 1, "cpl", "complement (#)", { 1, 1 } },
-		{ 2, "and", "# |= #", { 1, 2 } },
+		{ 2, "and", "# &= #", { 1, 2 } },
 		{ 1, "popw", "# = [sp] , sp += 2", { 1 } },
 		{ 1, "pop", "# = [sp] , sp += 1", { 1 } },
 		{ 1, "pushw", "sp -= 2, [sp] = #", { 1 } },
@@ -83,10 +81,7 @@ static int replace(int argc, const char *argv[], char *newstr) {
 		{ 2, "sbc", "# -= #", { 1, 2 } }, // carry
 		{ 0, NULL }
 	};
-	if (!newstr) {
-		return false;
-	}
-
+	RStrBuf *sb = r_strbuf_new ("");
 	for (i = 0; ops[i].op; i++) {
 		if (ops[i].narg) {
 			if (argc - 1 != ops[i].narg) {
@@ -94,130 +89,71 @@ static int replace(int argc, const char *argv[], char *newstr) {
 			}
 		}
 		if (!strcmp (ops[i].op, argv[0])) {
-			if (newstr) {
-				d = 0;
-				j = 0;
-				ch = ops[i].str[j];
-				for (j = 0, k = 0; ch != '\0'; j++, k++) {
-					ch = ops[i].str[j];
-					if (ch == '#') {
-						if (d >= MAXPSEUDOOPS) {
-							// XXX Shouldn't ever happen...
-							continue;
-						}
-						int idx = ops[i].args[d];
-						d++;
-						if (idx <= 0) {
-							// XXX Shouldn't ever happen...
-							continue;
-						}
-						const char *w = argv[idx];
-						if (w) {
-							strcpy (newstr + k, w);
-							k += strlen (w) - 1;
-						}
-					} else {
-						newstr[k] = ch;
+			const char *str = ops[i].str;
+			d = 0;
+			for (j = 0; str[j]; j++) {
+				if (str[j] == '#') {
+					if (d >= MAXPSEUDOOPS) {
+						// XXX Shouldn't ever happen...
+						continue;
 					}
+					int idx = ops[i].args[d];
+					d++;
+					if (idx <= 0) {
+						// XXX Shouldn't ever happen...
+						continue;
+					}
+					const char *w = argv[idx];
+					if (w) {
+						r_strbuf_append (sb, w);
+					}
+				} else {
+					r_strbuf_append_n (sb, str + j, 1);
 				}
-				newstr[k] = '\0';
 			}
-			// r_str_replace_char (newstr, '{', '(');
-			// r_str_replace_char (newstr, '}', ')');
-			return true;
+			return r_strbuf_drain (sb);
 		}
 	}
-
-	/* TODO: this is slow */
-	newstr[0] = '\0';
 	for (i = 0; i < argc; i++) {
-		strcat (newstr, argv[i]);
-		strcat (newstr, (!i || i == argc - 1)? " " : ",");
+		r_strbuf_append (sb, argv[i]);
+		r_strbuf_append (sb, (!i || i == argc - 1)? " ": ",");
 	}
-	return false;
+	return r_strbuf_drain (sb);
 }
 
 static char *parse(RAsmPluginSession *aps, const char *data) {
-	char w0[256], w1[256], w2[256], w3[256], w4[256];
-	int i, len = strlen (data);
-	char *buf, *ptr, *optr;
-
-	if (len >= sizeof (w0)) {
-		return false;
+	if (!strcmp (data, "iret")) {
+		return strdup ("ireturn");
 	}
-	// malloc can be slow here :?
-	if (!(buf = malloc (len + 1))) {
-		return false;
-	}
-	memcpy (buf, data, len + 1);
-#if 0
-	buf = r_str_replace (buf, "(0", "0", true);
-	buf = r_str_replace (buf, "p)", "p", true);
-	buf = r_str_replace (buf, "x)", "x", true);
-#endif
-#if 0
-	r_str_replace_char (buf, '(', '{');
-	r_str_replace_char (buf, ')', '}');
-#endif
-	const char *op0 = buf;
-	if (!strcmp (op0, "ret") || !strcmp (op0, "iret")) {
+	if (!strcmp (data, "ret")) {
 		return strdup ("return a");
 	}
-	char *str = malloc (strlen (data) + 128);
-	strcpy (str, data);
-	if (*buf) {
-		*w0 = *w1 = *w2 = *w3 = *w4 = '\0';
-		ptr = strchr (buf, ' ');
-		if (ptr) {
-			*ptr = '\0';
-			ptr = (char *)r_str_trim_head_ro (ptr + 1);
-			strncpy (w0, buf, sizeof (w0) - 1);
-			strncpy (w1, ptr, sizeof (w1) - 1);
-			optr = ptr;
-			if (ptr && *ptr == '[') {
-				ptr = strchr (ptr + 1, ']');
-			}
+	if (!*data) {
+		return strdup (data);
+	}
+	char *buf = strdup (data);
+	const char *wa[5] = { buf };
+	int nw = 1;
+	char *ptr = strchr (buf, ' ');
+	if (ptr) {
+		*ptr = '\0';
+		ptr = (char *)r_str_trim_head_ro (ptr + 1);
+		wa[nw++] = ptr;
+		if (*ptr == '[') {
+			ptr = strchr (ptr + 1, ']');
 			if (!ptr) {
 				R_LOG_ERROR ("Unbalanced bracket");
-				free (str);
 				free (buf);
-				return false;
-			}
-			ptr = strchr (ptr, ',');
-			if (ptr) {
-				*ptr = '\0';
-				ptr = (char *)r_str_trim_head_ro (ptr + 1);
-				strncpy (w1, optr, sizeof (w1) - 1);
-				strncpy (w2, ptr, sizeof (w2) - 1);
-				optr = ptr;
-				ptr = strchr (ptr, ',');
-				if (ptr) {
-					*ptr = '\0';
-					ptr = (char *)r_str_trim_head_ro (ptr + 1);
-					strncpy (w2, optr, sizeof (w2) - 1);
-					strncpy (w3, ptr, sizeof (w3) - 1);
-					optr = ptr;
-					ptr = strchr (ptr, ',');
-					if (ptr) {
-						*ptr = '\0';
-						ptr = (char *)r_str_trim_head_ro (ptr + 1);
-						strncpy (w3, optr, sizeof (w3) - 1);
-						strncpy (w4, ptr, sizeof (w4) - 1);
-					}
-				}
+				return NULL;
 			}
 		}
-		{
-			const char *wa[] = { w0, w1, w2, w3, w4 };
-			int nw = 0;
-			for (i = 0; i < 5; i++) {
-				if (wa[i][0]) {
-					nw++;
-				}
-			}
-			replace (nw, wa, str);
+		while (nw < 5 && (ptr = strchr (ptr, ','))) {
+			*ptr = '\0';
+			ptr = (char *)r_str_trim_head_ro (ptr + 1);
+			wa[nw++] = ptr;
 		}
 	}
+	char *str = replace (nw, wa);
 	free (buf);
 	return r_str_fixspaces (str);
 }

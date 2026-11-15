@@ -116,13 +116,15 @@ bool winkd_set_target(WindCtx *ctx, uint32_t pid) {
 		RList *l = winkd_list_process (ctx);
 		r_list_foreach (l, it, p) {
 			if (p->uniqueid == pid) {
-				ctx->target = p;
+				// own a copy, the process list cache is dropped on every continue
+				free (ctx->target);
+				ctx->target = r_mem_dup (p, sizeof (WindProc));
 				return true;
 			}
 		}
 		return false;
 	}
-	ctx->target = NULL;
+	R_FREE (ctx->target);
 	return true;
 }
 
@@ -163,6 +165,7 @@ void winkd_ctx_free(WindCtx **ctx) {
 	}
 	r_list_free ((*ctx)->plist_cache);
 	r_list_free ((*ctx)->tlist_cache);
+	free ((*ctx)->target);
 	io_desc_t *desc = (*ctx)->desc;
 	desc->iob->close (desc->fp);
 	R_FREE (desc);
@@ -172,6 +175,21 @@ void winkd_ctx_free(WindCtx **ctx) {
 
 #define PKT_REQ(p) ((kd_req_t *) (((kd_packet_t *)p)->data))
 #define PKT_STC(p) ((kd_stc_64 *) (((kd_packet_t *)p)->data))
+
+// smallest payload the consumers of PKT_REQ / PKT_STC expect for a data packet
+static size_t kd_min_payload(const kd_packet_t *pkt) {
+	if (pkt->leader != KD_PACKET_DATA) {
+		return 0;
+	}
+	switch (pkt->type) {
+	case KD_PACKET_TYPE_STATE_MANIPULATE:
+		return sizeof (kd_req_t);
+	case KD_PACKET_TYPE_STATE_CHANGE64:
+		return sizeof (kd_stc_64);
+	default:
+		return 0;
+	}
+}
 
 static int winkd_copy_read_mem_response(uint8_t *buf, int count, kd_packet_t *pkt) {
 	kd_req_t *rr = PKT_REQ (pkt);
@@ -256,6 +274,11 @@ int winkd_wait_packet(WindCtx *ctx, const uint32_t type, kd_packet_t **p) {
 		if (pkt->type == KD_PACKET_TYPE_UNUSED) {
 			retries++;
 			continue;
+		}
+		if (pkt->length < kd_min_payload (pkt)) {
+			WIND_DBG eprintf ("Truncated payload (%u bytes) for packet type %08x\n", pkt->length, pkt->type);
+			ret = KD_E_MALFORMED;
+			break;
 		}
 
 		// eprintf ("Received %08x\n", pkt->type);
@@ -518,6 +541,9 @@ RList *winkd_list_modules(WindCtx *ctx) {
 	const ut64 sizeoff = ctx->is_x64? 0x40: 0x20;
 	const ut64 nameoff = ctx->is_x64? 0x48: 0x24;
 
+	// A process maps a few hundred modules at most; bound the walk so a
+	// cyclic list from the target cannot make us loop and allocate forever.
+	int guard = 0;
 	do {
 
 		ut64 next = 0;
@@ -574,6 +600,10 @@ RList *winkd_list_modules(WindCtx *ctx) {
 
 		r_list_append (ret, mod);
 
+		if (++guard > 4096) {
+			R_LOG_WARN ("module list walk exceeded guard, aborting");
+			break;
+		}
 	} while (ptr != base);
 
 	return ret;
@@ -916,7 +946,7 @@ int winkd_sync(WindCtx *ctx) {
 	kd_stc_64 *stc64 = (kd_stc_64 *)s->data;
 	ctx->cpu = stc64->cpu;
 	ctx->cpu_count = stc64->cpu_count;
-	ctx->target = NULL;
+	R_FREE (ctx->target);
 	r_list_free (ctx->plist_cache);
 	ctx->plist_cache = NULL;
 	r_list_free (ctx->tlist_cache);

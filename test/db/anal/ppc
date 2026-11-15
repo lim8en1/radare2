@@ -10,12 +10,22 @@ done
 EOF
 RUN
 
+# merged: ppc-elf; ppc-elf entry0 name issue
 NAME=ppc-aflm
 FILE=bins/elf/analysis/elf-ppc-execstack
 CMDS=<<EOF
 aac
 aflsa
 aflm
+?e --
+e asm.flags=false
+pid 4
+?e --
+?e
+e asm.flags=true
+pid 1
+af
+afi~name[1]
 EOF
 EXPECT=<<EOF
 sym._init:
@@ -588,33 +598,12 @@ fcn.1001d690:
     fcn.100033b0
     sym.imp.__assert_fail
 
-EOF
-RUN
-
-NAME=ppc-elf
-FILE=bins/elf/analysis/elf-ppc-execstack
-CMDS=<<EOF
-e asm.flags=false
-pid 4
-EOF
-EXPECT=<<EOF
+--
 0x100014e0             7c290b78  mr r9, r1
 0x100014e4             54210036  rlwinm r1, r1, 0, 0, 0x1b
 0x100014e8             38000000  li r0, 0
 0x100014ec             9421fff0  stwu r1, -0x10(r1)
-EOF
-RUN
-
-NAME=ppc-elf entry0 name issue
-FILE=bins/elf/analysis/elf-ppc-execstack
-CMDS=<<EOF
-?e
-e asm.flags=true
-pid 1
-af
-afi~name[1]
-EOF
-EXPECT=<<EOF
+--
 
 0x100014e0   section..text:
 0x100014e0             7c290b78  mr r9, r1
@@ -710,6 +699,7 @@ EOF
 RUN
 
 NAME=aoj f0ff2194
+REQUIRE=cs5
 FILE=-
 CMDS=<<EOF
 e asm.arch=ppc
@@ -729,6 +719,56 @@ EXPECT=<<EOF
     "esil": "r1,-16,r1,+,=[4],-16,r1,+=",
     "sign": false,
     "id": 1072,
+    "opex": {
+      "operands": [
+        {
+          "type": "reg",
+          "value": "r1"
+        },
+        {
+          "type": "mem",
+          "base": "r1",
+          "disp": -16
+        }
+      ]
+    },
+    "addr": 0,
+    "bytes": "f0ff2194",
+    "size": 4,
+    "type": "store",
+    "esilcost": 12,
+    "cycles": 0,
+    "failcycles": 0,
+    "delay": 0,
+    "stack": "inc",
+    "stackptr": 16,
+    "family": "cpu"
+  }
+]
+EOF
+RUN
+
+NAME=aoj f0ff2194 (cs6)
+REQUIRE=cs6
+FILE=-
+CMDS=<<EOF
+e asm.arch=ppc
+e asm.bits=64
+wx f0ff2194
+aoj~{}
+EOF
+EXPECT=<<EOF
+[
+  {
+    "opcode": "stwu r1, -0x10(r1)",
+    "disasm": "stwu r1, -0x10(r1)",
+    "pseudo": "word[r1 - 0x10] = r1",
+    "description": "Store Word with Update",
+    "mnemonic": "stwu",
+    "mask": "ffffffff",
+    "esil": "r1,-16,r1,+,=[4],-16,r1,+=",
+    "sign": false,
+    "id": 1005,
     "opex": {
       "operands": [
         {
@@ -780,6 +820,7 @@ EOF
 RUN
 
 NAME=ppc isel classified as cmov
+REQUIRE=cs5
 FILE=-
 CMDS=<<EOF
 e asm.arch=ppc
@@ -796,6 +837,28 @@ EXPECT=<<EOF
             0x00000000      7c642c9e       isel r3, r4, r5, cr4eq
 type: cmov
             0x00000000      7c604f9e       isel r3, 0, r9, cr7eq
+type: cmov
+EOF
+RUN
+
+NAME=ppc isel classified as cmov (cs6)
+REQUIRE=cs6
+FILE=-
+CMDS=<<EOF
+e asm.arch=ppc
+e asm.bits=64
+e cfg.bigendian=true
+wx 7c642c9e
+pd 1
+ao~type
+wx 7c604f9e
+pd 1
+ao~type
+EOF
+EXPECT=<<EOF
+            0x00000000      7c642c9e       isel r3, r4, r5, 4*cr4+eq
+type: cmov
+            0x00000000      7c604f9e       isel r3, 0, r9, 4*cr7+eq
 type: cmov
 EOF
 RUN
@@ -856,10 +919,13 @@ CMDS=<<EOF
 e asm.arch=ppc
 e asm.bits=64
 e cfg.bigendian=true
+e asm.bits=32
 wx 4c000064
 ao~type:
+e asm.bits=64
 wx 4c000024
 ao~type:
+e asm.bits=32
 wx 4c000066
 ao~type:
 EOF
@@ -1037,9 +1103,11 @@ esil: 0x8000000000000000,r4,&,!,!,0x7,r4,&,0xffffffffffffffff,&,!,!,&,ca,=,0x3,r
 --
 mnemonic: cntlzw
 type: mov
+esil: 32,r3,CLZ,r3,=
 --
 mnemonic: cntlzd
 type: mov
+esil: 64,r3,CLZ,r3,=
 --
 mnemonic: stbx
 type: store
@@ -1065,12 +1133,15 @@ type: mov
 --
 mnemonic: mulhwu
 type: mul
+esil: 32,0xffffffff,r9,&,0xffffffff,r3,&,*,>>,r30,=
 --
 mnemonic: rldic
 type: rol
+esil: 0x2,r26,ROL,0xfffffffc,&,r26,=
 --
 mnemonic: rldimi
 type: rol
+esil: 0x7,r10,ROL,0xffffff80,&,r9,0xffffffff0000007f,&,|,r9,=
 EOF
 RUN
 
@@ -1178,39 +1249,44 @@ arg int64_t arg_90h @ r1+0x90
 EOF
 RUN
 
+# merged: esil keeps real strings in data sections
 NAME=esil does not turn analysed code into a string
 FILE=bins/elf/ppc64_sudoku_dwarf
-CMDS=<<EOF2
+CMDS=<<EOF
 e bin.relocs.apply=true
 aaa
 Cs. @ 0x10001d68
 pi 1 @ 0x10001d68
-EOF2
-EXPECT=<<EOF2
-addi r1, r1, 0x20
-EOF2
-RUN
-
-NAME=esil keeps real strings in data sections
-FILE=bins/elf/ppc64_sudoku_dwarf
-CMDS=<<EOF2
+?e --
 e bin.relocs.apply=true
 aaa
 Cs. @ 0x10001d78
-EOF2
-EXPECT=<<EOF2
+EOF
+EXPECT=<<EOF
+addi r1, r1, 0x20
+--
 "sh -c clear"
-EOF2
+EOF
 RUN
 
 NAME=ppc plt-call stub toc save is not recovered as an argument
 FILE=bins/elf/ppc64_sudoku_dwarf
 CMDS=<<EOF2
 aa
+afv @ loc.00000018.plt_call.__libc_start_main
+EOF2
+EXPECT=<<EOF2
+EOF2
+RUN
+
+NAME=a decorated stub name still finds its prototype in the types db
+FILE=bins/elf/ppc64_sudoku_dwarf
+CMDS=<<EOF2
+aa
 afs @ loc.00000018.plt_call.__libc_start_main
 EOF2
 EXPECT=<<EOF2
-void loc.00000018.plt_call.__libc_start_main ();
+int loc.00000018.plt_call.__libc_start_main (func main, int argc, char **ubp_av, func init, func fini, func rtld_fini, void *stack_end);
 EOF2
 RUN
 
@@ -1302,7 +1378,6 @@ afvR @ 0
 EOF
 EXPECT=<<EOF
       arg1  0x0
-      arg2  0x0
 EOF
 RUN
 
@@ -1482,6 +1557,30 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=ppc toc base with addis immediate -1
+FILE=malloc://16
+ARGS=-a ppc -b 64 -e anal.arch=ppc -e cfg.bigendian=true -e anal.gp=0x10000000
+CMDS=<<EOF
+wx 3d42ffffe92a0008
+ao 2~ptr:
+EOF
+EXPECT=<<EOF
+ptr: 0x0fff0008
+EOF
+RUN
+
+NAME=ppc toc base with addis immediate -0x8000
+FILE=malloc://16
+ARGS=-a ppc -b 64 -e anal.arch=ppc -e cfg.bigendian=true -e anal.gp=0x10000000
+CMDS=<<EOF
+wx 3d428000e92a0008
+ao 2~ptr:
+EOF
+EXPECT=<<EOF
+ptr: 0xffffffff90000008
+EOF
+RUN
+
 NAME=ppc generic mfspr mtspr and xer moves decode as mov with esil
 FILE=malloc://32
 ARGS=-a ppc -b 32 -e cfg.bigendian=true
@@ -1547,6 +1646,21 @@ maxopsz 4
 invopsz 2
 dtalign 2
 codealign 2
+EOF
+RUN
+
+NAME=ppc vle decodes a word with the high bit set
+FILE=malloc://16
+ARGS=-a ppc -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+e asm.cpu=vle
+wx 80640008
+pi 1
+aoj 1~{0.type}
+EOF
+EXPECT=<<EOF
+se_lbz r6 0x0(r4)
+load
 EOF
 RUN
 
@@ -1727,5 +1841,275 @@ a:callargs-q 0x28
 EOF
 EXPECT=<<EOF
 int nine("AA", "BB", "CC", "DD", "EE", "FF", "GG", "HH", "II")
+EOF
+RUN
+
+NAME=ppc.gnu decodes the full 6-bit primary opcode
+FILE=malloc://128
+ARGS=-a ppc.gnu -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 980100004400000248000010480000112c030000280300014082001060000000
+wx 4e8000204e8004204e800421 @ 32
+wx 4e8000214d8200204c820420 @ 44
+wx 429f0005408200114280001142800010 @ 56
+ao 1 @ 0~type
+ao 1 @ 4~type
+pi 1 @ 8
+ao 1 @ 8~type,jump
+ao 1 @ 12~type,jump,fail
+ao 1 @ 16~type
+ao 1 @ 20~type
+ao 1 @ 24~type,jump,fail
+ao 1 @ 32~type
+ao 1 @ 36~type
+ao 1 @ 40~type,fail
+ao 1 @ 44~type,fail
+ao 1 @ 48~type,fail
+ao 1 @ 52~type,fail
+ao 1 @ 56~type,jump,fail
+ao 1 @ 60~type,jump,fail
+ao 1 @ 64~type,jump,fail
+ao 1 @ 68~type,jump,fail
+wx 44000000 @ 72
+ao 1 @ 72~type
+wx 4c000064 @ 76
+ao 1 @ 76~type
+wx 4e0000204e40002042a00004 @ 80
+ao 1 @ 80~type,fail
+ao 1 @ 84~type,fail
+ao 1 @ 88~type
+EOF
+EXPECT=<<EOF
+type: null
+type: swi
+b 0x00000018
+type: jmp
+jump: 0x00000018
+type: call
+jump: 0x0000001c
+fail: 0x00000010
+type: cmp
+type: cmp
+type: cjmp
+jump: 0x00000028
+fail: 0x0000001c
+type: ret
+type: ujmp
+type: ucall
+fail: 0x0000002c
+type: ucall
+fail: 0x00000030
+type: cret
+fail: 0x00000034
+type: ucjmp
+fail: 0x00000038
+type: jmp
+jump: 0x0000003c
+type: ccall
+jump: 0x0000004c
+fail: 0x00000040
+type: call
+jump: 0x00000050
+fail: 0x00000044
+type: jmp
+jump: 0x00000054
+type: ill
+type: ret
+type: cjmp
+fail: 0x00000054
+type: cjmp
+fail: 0x00000058
+type: ill
+EOF
+RUN
+
+NAME=ppc.gnu function detection does not stop at byte stores
+FILE=malloc://16
+ARGS=-a ppc.gnu -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 380000009801000060000000 4e800020
+af
+afi~size
+EOF
+EXPECT=<<EOF
+size: 16
+EOF
+RUN
+
+NAME=ppc.gnu little-endian disassembly
+FILE=malloc://16
+ARGS=-a ppc.gnu -b 32 -e cfg.bigendian=false
+CMDS=<<EOF
+wx 10000048
+pi 1
+ao 1~type,jump
+EOF
+EXPECT=<<EOF
+b 0x00000010
+type: jmp
+jump: 0x00000010
+EOF
+RUN
+
+NAME=ppc register move does not make its destination an argument
+FILE=malloc://16
+ARGS=-a ppc -b 64 -e anal.arch=ppc -e cfg.bigendian=true -e anal.cc=ppc-64
+CMDS=<<EOF
+wx 7c681b787d2942144e800020
+af
+afv
+EOF
+EXPECT=<<EOF
+arg int64_t arg1 @ r3
+arg int64_t arg2 @ r9
+EOF
+RUN
+
+NAME=ppc bcl 20,31 branch-always forms are jumps that set lr, not bdnz aliases
+REQUIRE=cs5
+FILE=malloc://64
+ARGS=-a ppc -b 64 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 429f0005 429f0004 429f0105 429f0007 42000005 42bf0009
+pi 6
+ao 1 @ 0~type,jump,fail,esil:
+ao 1 @ 4~type,jump,fail,esil:
+ao 1 @ 8~type,jump,fail,esil:
+ao 1 @ 12~type,jump,fail,esil:
+ao 1 @ 16~type,jump,fail
+EOF
+EXPECT=<<EOF
+bcl 20, 31, 0x4
+bc 20, 31, 0x8
+bcl 20, 31, 0x10c
+bcla 20, 31, 0x4
+bdnzl 0x14
+bcl 21, 31, 0x1c
+type: jmp
+esil: pc,lr,=,0x4,pc,=
+jump: 0x00000004
+type: jmp
+esil: 0x8,pc,=
+jump: 0x00000008
+type: call
+esil: pc,lr,=,0x10c,pc,=
+jump: 0x0000010c
+fail: 0x0000000c
+type: call
+esil: pc,lr,=,0x4,pc,=
+jump: 0x00000004
+fail: 0x00000010
+type: cjmp
+jump: 0x00000014
+fail: 0x00000014
+EOF
+RUN
+
+NAME=ppc bcl 20,31 branch-always forms are jumps that set lr, not bdnz aliases (cs6)
+REQUIRE=cs6
+FILE=malloc://64
+ARGS=-a ppc -b 64 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 429f0005 429f0004 429f0105 429f0007 42000005 42bf0009
+pi 6
+ao 1 @ 0~type,jump,fail,esil:
+ao 1 @ 4~type,jump,fail,esil:
+ao 1 @ 8~type,jump,fail,esil:
+ao 1 @ 12~type,jump,fail,esil:
+ao 1 @ 16~type,jump,fail
+EOF
+EXPECT=<<EOF
+bcl 0x14, 4*cr7+un, 4
+bc 0x14, 4*cr7+un, 8
+bcl 0x14, 4*cr7+un, 0x10c
+bcla 0x14, 4*cr7+un, 4
+bcl 0x10, lt, 0x14
+bcl 0x15, 4*cr7+un, 0x1c
+type: jmp
+esil: pc,lr,=,0x4,pc,=
+jump: 0x00000004
+type: jmp
+esil: 0x8,pc,=
+jump: 0x00000008
+type: call
+esil: pc,lr,=,0x10c,pc,=
+jump: 0x0000010c
+fail: 0x0000000c
+type: call
+esil: pc,lr,=,0x4,pc,=
+jump: 0x00000004
+fail: 0x00000010
+type: ccall
+jump: 0x00000014
+fail: 0x00000014
+EOF
+RUN
+
+NAME=ppc asm.bits toggle reopens capstone mode (cs6)
+REQUIRE=cs6
+FILE=malloc://16
+ARGS=-a ppc -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 42108400
+pi 1
+e asm.bits=64
+pi 1
+e asm.bits=32
+pi 1
+EOF
+EXPECT=<<EOF
+bc 0x10, 4*cr4+lt, 0xffff8400
+bc 0x10, 4*cr4+lt, 0xffffffffffff8400
+bc 0x10, 4*cr4+lt, 0xffff8400
+EOF
+RUN
+
+NAME=ppc endian changes preserve custom register profiles
+FILE=malloc://16
+ARGS=-a ppc -b 32 -e cfg.bigendian=false
+CMDS=<<EOF
+arp unit/legacy_unit/reg/test.regs
+ar eax=0x11223344
+ar eax
+e cfg.bigendian=true
+ar eax
+e cfg.bigendian=false
+ar eax
+e arch.endian=big
+ar eax
+e arch.endian=little
+ar eax
+EOF
+EXPECT=<<EOF
+0x11223344
+0x44332211
+0x11223344
+0x44332211
+0x11223344
+EOF
+RUN
+
+NAME=ppc xer flags follow endian flips after an arch reselect
+FILE=bins/elf/hello.ppc
+CMDS=<<EOF
+e cfg.bigendian=false
+e asm.arch=ppc
+e cfg.bigendian=true
+ar xer=0x20000000
+ar ca
+e arch.endian=little
+ar xer=0
+ar so=1
+ar xer
+e arch.endian=big
+ar xer=0x20000000
+ar ca
+pi 1 @ entry0
+EOF
+EXPECT=<<EOF
+0x00000001
+0x80000000
+0x00000001
+mr r9, r1
 EOF
 RUN

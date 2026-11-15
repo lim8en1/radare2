@@ -2,8 +2,15 @@
 
 #include <r_io.h>
 #include <r_lib.h>
-#include <r_cons.h>
+#include <errno.h>
 #include <zip.h>
+
+// limits to avoid memory exhaustion with crafted archives (zipbombs)
+#define R_IO_ZIP_MAX_ENTRY_SIZE (1ULL << 30) /* 1 GiB per entry */
+#define R_IO_ZIP_MAX_TOTAL_SIZE (2ULL << 30) /* 2 GiB for all the entries in *all:// */
+#define R_IO_ZIP_MAX_ENTRIES 4096
+#define R_IO_ZIP_MAX_RATIO 1000
+#define R_IO_ZIP_RATIO_SLACK (1024 * 1024)
 
 typedef enum {
 	R_IO_PARENT_ZIP = 0x0001,
@@ -108,8 +115,9 @@ static struct zip *r_io_zip_open_archive(const char *archivename, ut32 perm, int
 		R_LOG_ERROR ("Opening zip archives in write mode is not supported");
 		return NULL;
 	}
-	if (!r_sandbox_check (R_SANDBOX_GRAIN_FILES | R_SANDBOX_GRAIN_DISK)) {
-		R_LOG_ERROR ("Sandbox prevents accessing zip archives");
+	// zip_open reads the file itself, so apply the same rules as r_sandbox_open
+	if (!r_sandbox_check (R_SANDBOX_GRAIN_DISK) || (r_sandbox_enable (false) && !r_sandbox_check_path (archivename))) {
+		R_LOG_ERROR ("Sandbox prevents accessing zip archive '%s'", archivename);
 		return NULL;
 	}
 	(void)mode; // unused
@@ -121,43 +129,66 @@ static struct zip *r_io_zip_open_archive(const char *archivename, ut32 perm, int
 	return za;
 }
 
-static bool r_io_zip_slurp_file(RIOZipFileObj *zfo) {
-	R_RETURN_VAL_IF_FAIL (zfo, false);
-	bool res = false;
-	struct zip *za = r_io_zip_open_archive (zfo->archivename, zfo->perm, zfo->mode, zfo->rw);
-	if (!za) {
+static RBuffer *r_io_zip_read_entry(struct zip_file *zf, ut64 size) {
+	if (!size) {
+		return r_buf_new ();
+	}
+	if (size > SIZE_MAX) {
+		return NULL;
+	}
+	ut8 *buf = malloc (size);
+	if (!buf) {
+		return NULL;
+	}
+	RBuffer *b = NULL;
+	if (zip_fread (zf, buf, size) == (zip_int64_t)size) {
+		b = r_buf_new_with_pointers (buf, size, true);
+	}
+	if (!b) {
+		free (buf);
+	}
+	return b;
+}
+
+static bool r_io_zip_entry_size_ok(struct zip_stat *sb) {
+	const ut64 need = ZIP_STAT_SIZE | ZIP_STAT_COMP_SIZE;
+	if ((sb->valid & need) != need) {
 		return false;
 	}
-	if (zfo->entry != -1) {
-		struct zip_file *zFile = zip_fopen_index (za, zfo->entry, 0);
-		if (!zFile) {
-			zip_close (za);
-			return false;
-		}
-		if (!zfo->b) {
-			zfo->b = r_buf_new ();
-		}
-		struct zip_stat sb;
-		zip_stat_init (&sb);
-		if (zfo->b && !zip_stat_index (za, zfo->entry, 0, &sb)) {
-			if (sb.size > 0) {
-				ut8 *buf = calloc (1, sb.size);
-				if (buf) {
-					zip_fread (zFile, buf, sb.size);
-					r_buf_set_bytes (zfo->b, buf, sb.size);
-					res = true;
-					zfo->opened = true;
-					free (buf);
-				}
-			} else {
-				res = true;
-				zfo->opened = true;
-			}
-		}
-		zip_fclose (zFile);
+	const char *name = r_str_get (sb->name);
+	if (sb->size > R_IO_ZIP_MAX_ENTRY_SIZE) {
+		R_LOG_ERROR ("Entry '%s' is too large (%" PFMT64u " bytes)", name, (ut64)sb->size);
+		return false;
 	}
-	zip_close (za);
-	return res;
+	if (sb->size > R_IO_ZIP_RATIO_SLACK && sb->comp_size < (sb->size - R_IO_ZIP_RATIO_SLACK) / R_IO_ZIP_MAX_RATIO) {
+		R_LOG_ERROR ("Entry '%s' has a suspicious compression ratio, possible zipbomb", name);
+		return false;
+	}
+	return true;
+}
+
+static bool r_io_zip_slurp_entry(struct zip *za, RIOZipFileObj *zfo) {
+	if (zfo->entry == -1) {
+		return false;
+	}
+	struct zip_stat sb;
+	zip_stat_init (&sb);
+	if (zip_stat_index (za, zfo->entry, 0, &sb) || !r_io_zip_entry_size_ok (&sb)) {
+		return false;
+	}
+	struct zip_file *zFile = zip_fopen_index (za, zfo->entry, 0);
+	if (!zFile) {
+		return false;
+	}
+	RBuffer *b = r_io_zip_read_entry (zFile, sb.size);
+	zip_fclose (zFile);
+	if (!b) {
+		return false;
+	}
+	r_unref (zfo->b);
+	zfo->b = b;
+	zfo->opened = true;
+	return true;
 }
 
 static RList *r_io_zip_get_files(char *archivename, ut32 perm, int mode, int rw) {
@@ -256,7 +287,7 @@ static RIOZipFileObj *alloc_zipfileobj(const char *archivename, const char *file
 			if (!strcmp (sb.name, filename)) {
 				zfo = r_io_zip_create_new_file (
 					archivename, filename, &sb, perm, mode, rw);
-				r_io_zip_slurp_file (zfo);
+				r_io_zip_slurp_entry (za, zfo);
 				break;
 			}
 		}
@@ -312,9 +343,12 @@ static RList *r_io_zip_open_many(RIO *io, const char *file, int rw, int mode) {
 		return NULL;
 	}
 	ut64 i, num_entries = zip_get_num_files (za);
+	ut64 total = 0;
 	for (i = 0; i < num_entries; i++) {
 		zip_stat_init (&sb);
-		zip_stat_index (za, i, 0, &sb);
+		if (zip_stat_index (za, i, 0, &sb) || !sb.name) {
+			continue;
+		}
 		bool append = false;
 		if (r_str_startswith (file, "apkall://") || r_str_startswith (file, "apk://")) {
 			if (!strcmp (sb.name, "AndroidManifest.xml")) {
@@ -326,14 +360,30 @@ static RList *r_io_zip_open_many(RIO *io, const char *file, int rw, int mode) {
 			append = true;
 		}
 		if (append) {
+			if (r_list_length (list_fds) >= R_IO_ZIP_MAX_ENTRIES) {
+				R_LOG_WARN ("Too many entries, only the first %d are opened", R_IO_ZIP_MAX_ENTRIES);
+				break;
+			}
+			if (sb.size > R_IO_ZIP_MAX_TOTAL_SIZE - total) {
+				R_LOG_WARN ("Archive contents exceed the %" PFMT64u " bytes budget, stopping at '%s'", (ut64)R_IO_ZIP_MAX_TOTAL_SIZE, sb.name);
+				break;
+			}
 			RIOZipFileObj *zfo = r_io_zip_create_new_file (zip_filename, sb.name, &sb, perm, mode, rw);
-			r_io_zip_slurp_file (zfo);
+			if (!r_io_zip_slurp_entry (za, zfo)) {
+				r_io_zip_free_zipfileobj (zfo);
+				continue;
+			}
+			total += r_buf_size (zfo->b);
 			zfo->io_backref = io;
 			char *name = r_str_newf ("zip://%s//%s", zip_filename, sb.name);
 			RIODesc *res = r_io_desc_new (io, &r_io_plugin_zip, name, rw, mode, zfo);
 			free (name);
+			if (!res) {
+				r_io_zip_free_zipfileobj (zfo);
+				continue;
+			}
 			r_list_append (list_fds, res);
-			if (r_str_startswith (zip_uri, "zip0://")) {
+			if (r_str_startswith (file, "zip0://")) {
 				break;
 			}
 		}
@@ -345,29 +395,22 @@ static RList *r_io_zip_open_many(RIO *io, const char *file, int rw, int mode) {
 }
 
 static char *r_io_zip_get_by_file_idx(const char *archivename, const char *idx, ut32 perm, int mode, int rw) {
-	if (!idx) {
+	if (!idx || !isdigit ((ut8)*idx)) {
+		return NULL;
+	}
+	char *end;
+	errno = 0;
+	ut64 file_idx = strtoull (idx, &end, 10);
+	if (errno == ERANGE || *end) {
 		return NULL;
 	}
 	struct zip *za = r_io_zip_open_archive (archivename, perm, mode, rw);
 	if (!za) {
 		return NULL;
 	}
-	ut64 i, num_entries = zip_get_num_files (za);
-	ut32 file_idx = atoi (idx);
-	if ((file_idx == 0 && idx[0] != '0') || (file_idx >= num_entries)) {
-		zip_close (za);
-		return NULL;
-	}
-	char *filename = NULL;
-	for (i = 0; i < num_entries; i++) {
-		struct zip_stat sb;
-		zip_stat_init (&sb);
-		zip_stat_index (za, i, 0, &sb);
-		if (file_idx == i) {
-			filename = strdup (sb.name);
-			break;
-		}
-	}
+	struct zip_stat sb;
+	zip_stat_init (&sb);
+	char *filename = !zip_stat_index (za, file_idx, 0, &sb) && sb.name? strdup (sb.name): NULL;
 	zip_close (za);
 	return filename;
 }
@@ -448,6 +491,10 @@ static RIODesc *r_io_zip_open(RIO *io, const char *file, int rw, int mode) {
 			*sep++ = 0;
 			ut32 idx_perm = (rw & R_PERM_W)? ZIP_CREATE: ZIP_RDONLY;
 			filename_in_zipfile = r_io_zip_get_by_file_idx (zip_filename, sep, idx_perm, mode, rw);
+			if (!filename_in_zipfile) {
+				R_LOG_ERROR ("Cannot open ZIP member at index '%s'", sep);
+				goto beach;
+			}
 		} else {
 			filename_in_zipfile = strdup (zip_filename);
 			free (zip_filename_alloc);
@@ -459,22 +506,10 @@ static RIODesc *r_io_zip_open(RIO *io, const char *file, int rw, int mode) {
 		}
 	}
 
-	if (!zip_filename) {
-		R_LOG_INFO ("Use: zip:///path/to/archive//filepath or zip:///path/to/archive::[number]");
-	}
-
 	if (!filename_in_zipfile) {
-		RList *files = r_io_zip_get_files (zip_filename, 0, mode, rw);
-		if (files) {
-			ut32 i = 0;
-			char *name;
-			RListIter *iter;
-			r_list_foreach (files, iter, name) {
-				io->cb_printf ("%d %s\n", i, name);
-				i++;
-			}
-			r_list_free (files);
-		}
+		R_LOG_ERROR ("ZIP member required: use zip://archive.zip//path or zip://archive.zip::index");
+		R_LOG_INFO ("List files with: rafs2 -t zip -l / archive.zip");
+		R_LOG_INFO ("Use zipall://archive.zip to open all files or zip0://archive.zip to open the first");
 	} else {
 		ut32 perm = (rw & R_PERM_W)? ZIP_CREATE: ZIP_RDONLY;
 		RIOZipFileObj *zfo = alloc_zipfileobj (zip_filename, filename_in_zipfile, perm, mode, rw);
@@ -490,13 +525,17 @@ static RIODesc *r_io_zip_open(RIO *io, const char *file, int rw, int mode) {
 			}
 			if (zfo) {
 				zfo->io_backref = io;
-				res = r_io_desc_new (io, &r_io_plugin_zip, zfo->name, rw, mode, zfo);
+				// the entry name is untrusted, never register it as a uri on its own
+				char *uri = r_str_newf ("zip://%s//%s", zip_filename, zfo->name);
+				res = r_io_desc_new (io, &r_io_plugin_zip, uri, rw, mode, zfo);
+				free (uri);
 			}
 		}
 		if (!res) {
 			R_LOG_ERROR ("Failed to open the archive %s and file %s", zip_filename, filename_in_zipfile);
 		}
 	}
+beach:
 	free (filename_in_zipfile);
 	free (zip_uri);
 	free (zip_filename_alloc);

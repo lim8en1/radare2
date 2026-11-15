@@ -256,7 +256,12 @@ static void sym_fini_vec(Sym *s) {
 }
 
 R_VEC_TYPE_WITH_FINI(SymVec, Sym, sym_fini_vec)
-R_VEC_TYPE(StrVec, char *)
+
+static void str_fini_vec(char **name) {
+	free (*name);
+}
+
+R_VEC_TYPE_WITH_FINI(StrVec, char *, str_fini_vec)
 
 static st64 sym_read(RBinFile *bf, Sym *sym, const ut64 offset) {
 	st64 size = 0;
@@ -298,56 +303,36 @@ static st64 sym_read(RBinFile *bf, Sym *sym, const ut64 offset) {
 	return size;
 }
 
-
-
-static int apply_history(RBinFile *bf, ut64 pc, ut64 line, Sym *base, Sym **ret) {
-	// start of current level
-	Sym *start = base;
-	// current entry
-	Sym *h = base;
-	// sum of size of files this level
-	st64 delta = h->value;
-
-	// see fline in libmach
-	while (h && h->name && line > h->value) {
-		if (strlen (h->name)) {
-			if (start == base) {
-				start = h++;
-			} else {
-				int k = apply_history (bf, pc, line, start, &h);
-				if (k <= 0) {
-					return k;
-				}
-			}
-		} else {
-			if (start == base) {
-				// end of recursion level
-				if (ret) {
-					*ret = h;
-				}
-				return 1;
-			}
-
-			// end of included file
-			delta += h->value - start->value;
-			h++;
-			start = base;
+// see fline in libmach: empty names close the innermost open file
+static void apply_history(RBinFile *bf, ut64 pc, ut64 line, Sym *first, Sym *end) {
+	size_t depth = 0;
+	Sym *h;
+	for (h = first; h < end && h->name && line > h->value; h++) {
+		if (*h->name) {
+			depth++;
+		} else if (!depth || !--depth) {
+			return;
 		}
 	}
-
-	if (!h) {
-		return -1;
+	// walk back to the open file, summing the lines of its closed includes
+	ut64 nested = 0;
+	ut64 closed_at = 0;
+	depth = 0;
+	Sym *file = h;
+	while (file > first) {
+		file--;
+		if (!*file->name) {
+			if (!depth++) {
+				closed_at = file->value;
+			}
+		} else if (!depth) {
+			break;
+		} else if (!--depth) {
+			nested += closed_at - file->value;
+		}
 	}
-
-	char *name = h->name? start->name: "<unknown>";
-	if (start != base) {
-		line = line - start->value + 1;
-	} else {
-		line = line - delta + 1;
-	}
-
-	bf->addrline.al_add (&bf->addrline, pc, name, NULL, line, 0);
-	return 0;
+	const char *name = (h < end && h->name)? file->name: "<unknown>";
+	bf->addrline.al_add (&bf->addrline, pc, name, NULL, line - file->value - nested + 1, 0);
 }
 
 static bool symbols_vec(RBinFile *bf) {
@@ -381,6 +366,7 @@ static bool symbols_vec(RBinFile *bf) {
 
 	ut64 offset = 0;
 	while (offset < o->header.syms) {
+		sym_fini_vec (&sym);
 		const st64 size = sym_read (bf, &sym, offset);
 		if (size == -1) {
 			goto error;
@@ -406,7 +392,9 @@ static bool symbols_vec(RBinFile *bf) {
 
 			char **name_ptr = StrVec_at (names, sym.value - 1);
 			if (name_ptr) {
+				free (*name_ptr);
 				*name_ptr = sym.name;
+				sym.name = NULL;
 			}
 			continue;
 		}
@@ -499,7 +487,8 @@ static bool symbols_vec(RBinFile *bf) {
 		}
 
 		RBinSymbol *bin_sym = RVecRBinSymbol_emplace_back (ret);
-		bin_sym->name = r_bin_name_new (sym.name);
+		bin_sym->name = r_bin_name_new_from (sym.name);
+		sym.name = NULL;
 		bin_sym->paddr = sym.value - baddr (bf);
 		// for kernels the header is not mapped
 		if (o->is_kernel) {
@@ -559,10 +548,11 @@ static bool symbols_vec(RBinFile *bf) {
 		pc += o->pcq;
 
 		if (history && prev != line && SymVec_length (history) > 1) {
-			apply_history (bf, pc, line, SymVec_at (history, 0), NULL);
+			apply_history (bf, pc, line, R_VEC_START_ITER (history), R_VEC_END_ITER (history));
 		}
 	}
 
+	sym_fini_vec (&sym);
 	ht_up_free (histories);
 	StrVec_free (names);
 	r_list_free (all_histories);

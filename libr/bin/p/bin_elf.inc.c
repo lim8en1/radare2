@@ -30,7 +30,9 @@ static char* regstate(RBinFile *bf) {
 			return hexregs;
 		}
 	}
-	R_LOG_ERROR ("Cannot retrieve regstate on unsupported arch %s", Elf_(get_machine_name)(eo));
+	char *machine = Elf_(get_machine_name) (eo);
+	R_LOG_ERROR ("Cannot retrieve regstate on unsupported arch %s", machine);
+	free (machine);
 	return NULL;
 }
 
@@ -40,8 +42,9 @@ static Sdb* get_sdb(RBinFile *bf) {
 }
 
 static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
-	ELFOBJ *res = Elf_(new_buf) (buf, bf->user_baddr, bf->rbin->options.verbose);
+	ELFOBJ *res = Elf_(new_buf) (buf, bf->user_baddr, bf->rbin->options.verbose, bf->inmem);
 	if (res) {
+		bf->inmem = res->inmem; // so a reload keeps the layout it settled on
 	//	sdb_ns_set (sdb, "info", res->kv);
 		res->limit = bf->rbin->options.limit;
 		res->load_unnamed = bf->rbin->options.load_unnamed;
@@ -115,6 +118,149 @@ static bool sections_vec(RBinFile *bf) {
 	return true;
 }
 
+static inline bool reloc_is_import(ELFOBJ *eo, const RBinElfReloc *rel) {
+	return rel->sym && rel->sym < eo->imports_by_ord_size && eo->imports_by_ord[rel->sym];
+}
+
+// a common symbol has no address until link time, so it gets a slot too
+static inline const RBinElfSpecialSym *special_sym(ELFOBJ *eo, ut64 ord) {
+	return eo->special_by_ord? ht_up_find (eo->special_by_ord, ord, NULL): NULL;
+}
+
+static inline bool reloc_has_slot(ELFOBJ *eo, const RBinElfReloc *rel) {
+	const RBinElfSpecialSym *ss = special_sym (eo, rel->sym);
+	return reloc_is_import (eo, rel) || (ss && ss->common);
+}
+
+// a tls symbol's value is an offset in the thread block, not an address
+static inline bool reloc_sym_is_tls(ELFOBJ *eo, const RBinElfReloc *rel) {
+	const RBinSymbol *sym = (rel->sym < eo->symbols_by_ord_size)? eo->symbols_by_ord[rel->sym]: NULL;
+	const char *type = sym? sym->type: reloc_is_import (eo, rel)? eo->imports_by_ord[rel->sym]->type: NULL;
+	return type && !strcmp (type, R_BIN_TYPE_TLS_STR);
+}
+
+// arches whose _patch_reloc points a code site at its slot
+static inline bool patch_redirects_code(ut16 e_machine) {
+	switch (e_machine) {
+	case EM_ARM:
+	case EM_AARCH64:
+	case EM_PPC64:
+	case EM_386:
+	case EM_X86_64:
+	case EM_BPF:
+	case EM_SBPF:
+		return true;
+	}
+	return false;
+}
+
+#ifndef R_BIN_CGC
+#include "../format/swift/swift.h"
+
+// glue for the shared swift5 metadata walker in format/swift/swift.c
+
+typedef struct {
+	RBinFile *bf;
+	ELFOBJ *eo;
+	HtUP *relocs_ht; // rva -> RBinElfReloc*
+} SwiftElfCtx;
+
+static int swift_elf_read_at(void *user, ut64 va, ut8 *buf, int len) {
+	SwiftElfCtx *ctx = user;
+	const ut64 pa = Elf_(v2p) (ctx->eo, va);
+	if (pa == UT64_MAX) {
+		return 0;
+	}
+	return r_buf_read_at (ctx->bf->buf, pa, buf, len);
+}
+
+static char *swift_elf_slot(void *user, ut64 va, ut64 *target) {
+	SwiftElfCtx *ctx = user;
+	ELFOBJ *eo = ctx->eo;
+	RBinElfReloc *rel = ctx->relocs_ht? ht_up_find (ctx->relocs_ht, va, NULL): NULL;
+	if (rel) {
+		if (rel->sym > 0) {
+			if (reloc_is_import (eo, rel)) {
+				return strdup (r_bin_name_tostring2 (eo->imports_by_ord[rel->sym]->name, 'o'));
+			}
+			if (rel->sym < eo->symbols_by_ord_size && eo->symbols_by_ord[rel->sym]) {
+				return strdup (r_bin_name_tostring2 (eo->symbols_by_ord[rel->sym]->name, 'o'));
+			}
+		}
+		if (rel->laddr) {
+			*target = rel->laddr + rel->addend;
+		} else if (rel->addend > 0) {
+			*target = rel->addend;
+		}
+		return NULL;
+	}
+	ut8 b[sizeof (Elf_(Addr))] = {0};
+	if (swift_elf_read_at (user, va, b, sizeof (b)) == (int)sizeof (b)) {
+		const ut64 v = r_read_ble (b, eo->endian, 8 * sizeof (Elf_(Addr)));
+		if (v) {
+			*target = v;
+		}
+	}
+	return NULL;
+}
+
+static RList *swift_classes(RBinFile *bf) {
+	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
+	ELFOBJ *eo = bf->bo->bin_obj;
+	const RVecRBinSection *sections = Elf_(load_sections) (bf, eo);
+	if (!sections) {
+		return NULL;
+	}
+	ut64 types_va = 0, protos_va = 0;
+	ut64 types_size = 0, protos_size = 0;
+	RBinSection *s;
+	R_VEC_FOREACH (sections, s) {
+		if (!s->name) {
+			continue;
+		}
+		// sh_size is the walker's loop bound, only trust what the file backs
+		if (!eo->inmem && (s->paddr > eo->size || s->size > eo->size - s->paddr)) {
+			continue;
+		}
+		if (strstr (s->name, "swift5_type_metadata")) {
+			types_va = s->vaddr;
+			types_size = s->size;
+		} else if (strstr (s->name, "swift5_protocols")) {
+			protos_va = s->vaddr;
+			protos_size = s->size;
+		}
+	}
+	if (!types_va || !types_size) {
+		return NULL;
+	}
+	SwiftElfCtx ctx = { .bf = bf, .eo = eo, .relocs_ht = ht_up_new0 () };
+	Elf_(load_imports_vec) (eo); // fill imports_by_ord for reloc symbol names
+	const RVecRBinElfReloc *relocs = Elf_(load_relocs) (eo);
+	if (relocs) {
+		RBinElfReloc *r;
+		R_VEC_FOREACH (relocs, r) {
+			ht_up_insert (ctx.relocs_ht, r->rva, r);
+		}
+	}
+	RList *ret = r_list_newf ((RListFree)r_bin_class_free);
+	RBinSwiftLoader ld = {
+		.bf = bf,
+		.user = &ctx,
+		.read_at = swift_elf_read_at,
+		.slot = swift_elf_slot,
+		.symbols = Elf_(load_symbols_vec) (bf, eo),
+	};
+	const int limit = bf->rbin? bf->rbin->options.limit: 0;
+	r_bin_swift_load_classes (&ld, ret, types_va, types_size, protos_va, protos_size, limit);
+	ht_up_free (ctx.relocs_ht);
+	if (r_list_empty (ret)) {
+		r_list_free (ret);
+		return NULL;
+	}
+	return ret;
+}
+#endif
+
 #ifndef R_BIN_CGC
 static bool load_resources(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, false);
@@ -145,10 +291,10 @@ static RBinAddr* newEntry(RBinFile *bf, ut64 hpaddr, ut64 hvaddr, ut64 vaddr, in
 }
 
 static void process_constructors(RBinFile *bf, RList *ret, int bits) {
-	if (!sections_vec (bf)) {
+	const RVecRBinSection *secs = Elf_(load_sections) (bf, bf->bo->bin_obj);
+	if (!secs) {
 		return;
 	}
-	RVecRBinSection *secs = &(bf->bo->sections_vec);
 	RBinSection *sec;
 	R_VEC_FOREACH (secs, sec) {
 		if (sec->size > ALLOC_SIZE_LIMIT) {
@@ -174,37 +320,22 @@ static void process_constructors(RBinFile *bf, RList *ret, int bits) {
 			continue;
 		}
 
-		st64 size = r_buf_read_at(bf->buf, sec->paddr, buf, sec->size);
-		if (size != sec->size) {
-			if (size < sec->size) {
-				R_LOG_WARN ("unexpected section size");
-			}
-			buf = realloc (buf, size);
-			if (!buf) {
-				continue;
-			}
-			sec->size = size;
+		st64 size = r_buf_read_at (bf->buf, sec->paddr, buf, sec->size);
+		if (size <= 0) {
+			free (buf);
+			continue;
 		}
-// XXX R2_590 this can be done once with proper compile time ifdef
-		if (bits == 32) {
-			int i;
-			for (i = 0; (i + 3) < sec->size; i += 4) {
-				ut32 addr32 = r_read_le32 (buf + i);
-				if (addr32) {
-					RBinAddr *ba = newEntry (bf, sec->paddr + i, sec->vaddr + i,
-					                         (ut64)addr32, type, bits);
-					r_list_append (ret, ba);
-				}
-			}
-		} else {
-			int i;
-			for (i = 0; (i + 7) < sec->size; i += 8) {
-				ut64 addr64 = r_read_le64 (buf + i);
-				if (addr64) {
-					RBinAddr *ba = newEntry (bf, sec->paddr + i, sec->vaddr + i,
-					                         addr64, type, bits);
-					r_list_append (ret, ba);
-				}
+		if (size < sec->size) {
+			R_LOG_WARN ("unexpected section size");
+		}
+		const ut64 len = R_MIN ((ut64)size, sec->size);
+		const ut64 ptrsize = bits == 32? 4: 8;
+		const ut64 ptrmax = ptrsize == 4? UT32_MAX: UT64_MAX;
+		ut64 i;
+		for (i = 0; i + ptrsize <= len; i += ptrsize) {
+			ut64 addr = ptrsize == 4? r_read_le32 (buf + i): r_read_le64 (buf + i);
+			if (addr && addr != ptrmax) {
+				r_list_append (ret, newEntry (bf, sec->paddr + i, sec->vaddr + i, addr, type, bits));
 			}
 		}
 		free (buf);
@@ -224,6 +355,18 @@ static bool is_library_without_entrypoint(ELFOBJ *eo) {
 	return true;
 }
 
+// a debuginfo file keeps e_entry over a NOBITS .text that its segment loads without file bytes
+static bool is_in_load_memory(ELFOBJ *eo, ut64 vaddr) {
+	size_t i;
+	for (i = 0; eo->phdr && i < eo->phnum; i++) {
+		const Elf_(Phdr) *p = &eo->phdr[i];
+		if (p->p_type == PT_LOAD && vaddr >= p->p_vaddr && vaddr - p->p_vaddr < p->p_memsz) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static RList* entries(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
 
@@ -234,14 +377,17 @@ static RList* entries(RBinFile *bf) {
 
 	ELFOBJ* eo = bf->bo->bin_obj;
 	ut64 paddr = Elf_(get_entry_offset) (eo);
-	if (paddr != UT64_MAX) {
+	const ut64 e_entry = Elf_(get_entry_vaddr) (eo);
+	const bool unbacked = paddr == UT64_MAX && e_entry && Elf_(is_executable) (eo)
+		&& is_in_load_memory (eo, e_entry);
+	if (paddr != UT64_MAX || unbacked) {
 		RBinAddr *ptr = R_NEW0 (RBinAddr);
 		if (!ptr) {
 			return ret;
 		}
 
 		ptr->paddr = paddr;
-		ptr->vaddr = Elf_(p2v) (eo, ptr->paddr);
+		ptr->vaddr = unbacked? e_entry: Elf_(p2v) (eo, ptr->paddr);
 		ptr->hpaddr = 0x18;  // e_entry offset in ELF header
 		ptr->hvaddr = UT64_MAX; // 0x18 + baddr (bf);
 
@@ -260,7 +406,7 @@ static RList* entries(RBinFile *bf) {
 					ptr->vaddr--;
 					ptr->bits = 16;
 				}
-				if (ptr->paddr & 1) {
+				if (ptr->paddr != UT64_MAX && (ptr->paddr & 1)) {
 					ptr->paddr--;
 					ptr->bits = 16;
 				}
@@ -326,7 +472,7 @@ static bool symbols_vec(RBinFile *bf) {
 		return true;
 	}
 	ELFOBJ *eo = bf->bo->bin_obj;
-	RVecRBinSymbol *symbols = Elf_(load_symbols_vec) (eo);
+	RVecRBinSymbol *symbols = Elf_(load_symbols_vec) (bf, eo);
 	if (!symbols) {
 		return false;
 	}
@@ -336,7 +482,7 @@ static bool symbols_vec(RBinFile *bf) {
 	eo->symbols_cached = false;
 
 	// Also add PLT entries from imports
-	RVecRBinSymbol *plt_symbols = Elf_(load_plt_symbols_vec) (eo);
+	RVecRBinSymbol *plt_symbols = Elf_(load_plt_symbols_vec) (bf, eo);
 	if (plt_symbols && !RVecRBinSymbol_empty (plt_symbols)) {
 		RBinSymbol *sym;
 		R_VEC_FOREACH (plt_symbols, sym) {
@@ -384,12 +530,13 @@ static RList* libs(RBinFile *bf) {
 	return ret;
 }
 
-static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr) {
+// appends the converted reloc to `out` and returns it, or NULL if unsupported
+static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr, RVecRBinReloc *out) {
 	R_RETURN_VAL_IF_FAIL (eo && rel, NULL);
 	ut64 B = eo->baddr;
 	ut64 P = rel->rva; // rva has taken baddr into account
 
-	RBinReloc *r = R_NEW0 (RBinReloc);
+	RBinReloc *r = RVecRBinReloc_emplace_back (out);
 	r->ntype = rel->type;
 	r->addend = rel->addend;
 	r->vaddr = rel->rva;
@@ -405,20 +552,21 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr) {
 		} else {
 			r->type = R_BIN_RELOC_64;
 		}
-		r->additive = true;
+		r->additive = !rel->implicit_addend;
 	}
-	if (rel->sym) {
-		if (rel->sym < eo->imports_by_ord_size && eo->imports_by_ord[rel->sym]) {
-			r->import = r_bin_import_clone (eo->imports_by_ord[rel->sym]);
-		} else if (rel->sym < eo->symbols_by_ord_size && eo->symbols_by_ord[rel->sym]) {
-			r->symbol = eo->symbols_by_ord[rel->sym];
-		}
+	if (reloc_is_import (eo, rel)) {
+		r->import = r_bin_import_clone (eo->imports_by_ord[rel->sym]);
+	} else if (rel->sym && rel->sym < eo->symbols_by_ord_size && eo->symbols_by_ord[rel->sym]) {
+		r->symbol = eo->symbols_by_ord[rel->sym];
 	}
 
 	ut64 sym_vaddr = r->symbol ? r->symbol->vaddr : (rel->sym ? rel->rva : 0);
 
 	#define SET(T) r->type = R_BIN_RELOC_ ## T; r->additive = 0; return r
-	#define ADD(T, A) do { r->type = R_BIN_RELOC_ ## T; st32 _tmp; if (!r_add_overflow_st32 (r->addend, A, &_tmp)) { r->addend = _tmp; } r->additive = rel->mode == DT_RELA || rel->mode == DT_CREL; return r; } while (0)
+	#define SETA(T) do { r->type = R_BIN_RELOC_ ## T; r->additive = !rel->implicit_addend; return r; } while (0)
+	#define SETP() do { if (sizeof (Elf_(Addr)) == 4) { SET (32); } SET (64); } while (0)
+	#define SETAP() do { if (sizeof (Elf_(Addr)) == 4) { SETA (32); } SETA (64); } while (0)
+	#define ADD(T, A) do { st32 _tmp; if (!r_add_overflow_st32 (r->addend, A, &_tmp)) { r->addend = _tmp; } SETA (T); } while (0)
 
 	// Early return if it's a CREL relocation - it was already set up in the initialization above
 	if (rel->mode == DT_CREL) {
@@ -439,13 +587,26 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr) {
 	}
 
 	switch (eo->ehdr.e_machine) {
+	case EM_CUDA:
+		/* CUDA's standard ELF relocation is a 64-bit absolute reference. */
+		if (rel->type == 2) {
+			ADD (64, 0);
+		}
+		break;
 	case EM_S390:
+		r->type = (sizeof (Elf_(Addr)) == 4)? R_BIN_RELOC_32: R_BIN_RELOC_64;
 		switch (rel->type) {
 		case R_390_GLOB_DAT: // globals
-			SET (64);
-			break;
+		case R_390_JMP_SLOT:
+			r->additive = 0;
+			return r;
+		case R_390_32: SETA (32);
+		case R_390_64: SETA (64);
 		case R_390_RELATIVE:
-			ADD (64, 0);
+			r->additive = !rel->implicit_addend;
+			return r;
+		default:
+			R_LOG_WARN ("Unsupported reloc type %d for s390", rel->type);
 			break;
 		}
 		break;
@@ -455,7 +616,7 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr) {
 		case R_386_PC32:     ADD(32,-(st64)P); break;
 		case R_386_GLOB_DAT: SET(32); break;
 		case R_386_JMP_SLOT: SET(32); break;
-		case R_386_RELATIVE: ADD(32, B); break;
+		case R_386_RELATIVE: SETA(32); break;
 		case R_386_GOTOFF:   ADD(32, -(st64)got_addr); break;
 		case R_386_GOTPC:    ADD(32, got_addr - P); break;
 		case R_386_16:       ADD(16, 0); break;
@@ -478,9 +639,9 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr) {
 		case R_X86_64_PLT32:     ADD(32,-(st64)P /* +L */); break;
 		case R_X86_64_GOT32:     ADD(32, got_addr); break;
 		case R_X86_64_PC32:      ADD(32,-(st64)P); break;
-		case R_X86_64_GLOB_DAT:  r->vaddr -= rel->sto; SET(64); break;
-		case R_X86_64_JUMP_SLOT: r->vaddr -= rel->sto; SET(64); break;
-		case R_X86_64_RELATIVE:  ADD(64, B); break;
+		case R_X86_64_GLOB_DAT:  r->vaddr -= rel->sto; SETP (); break;
+		case R_X86_64_JUMP_SLOT: r->vaddr -= rel->sto; SETP (); break;
+		case R_X86_64_RELATIVE:  SETAP (); break;
 		case R_X86_64_32:        ADD(32, 0); break;
 		case R_X86_64_32S:       ADD(32, 0); break;
 		case R_X86_64_16:        ADD(16, 0); break;
@@ -489,9 +650,9 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr) {
 		case R_X86_64_PC8:       ADD(8, -(st64)P); break;
 		case R_X86_64_GOTPCREL:  ADD(64, got_addr - P); break;
 		case R_X86_64_COPY:      ADD(64, 0); break; // XXX: copy symbol at runtime
-		case R_X86_64_IRELATIVE: r->is_ifunc = true; SET(64); break;
+		case R_X86_64_IRELATIVE: r->is_ifunc = true; SETP (); break;
 		case R_X86_64_TPOFF64:   ADD(64, 0); break;
-		case R_X86_64_DTPMOD64:  break; // id of module containing symbol (keep it as zero)
+		case R_X86_64_DTPMOD64:  ADD(64, 0); break; // id of module containing symbol (keep it as zero)
 		case R_X86_64_DTPOFF64:  ADD(64, 0); break; // offset inside module's tls
 		// case 1027: // this is aarc64_relative, if this appears here we are mixing x64 and arm64 reloc types
 		default:
@@ -510,7 +671,7 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr) {
 		case R_ARM_GLOB_DAT:         ADD(32, 0); break;
 		case R_ARM_JUMP_SLOT:        ADD(32, 0); break;
 		case R_ARM_COPY:             ADD(32, 0); break; // copy symbol at runtime
-		case R_ARM_RELATIVE:         ADD(32, B); break;
+		case R_ARM_RELATIVE:         SETA(32); break;
 		case R_ARM_GOTOFF:           ADD(32,-(st64)got_addr); break;
 		case R_ARM_GOTPC:            ADD(32, got_addr - P); break;
 		case R_ARM_CALL:             ADD(24, -(st64)P); break;
@@ -541,24 +702,25 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr) {
 	case EM_RISCV:
 		switch (rel->type) {
 		case R_RISCV_NONE: break;
+		case R_RISCV_64: ADD(64, 0); break;
 		case R_RISCV_JUMP_SLOT: ADD(64, 0); break;
-		case R_RISCV_RELATIVE: ADD(64, B); break;
+		case R_RISCV_RELATIVE: SETA(64); break;
 		default: ADD(64, got_addr); break; // reg relocations
 		}
 		break;
 	case EM_AARCH64: switch (rel->type) {
 		case R_AARCH64_NONE: break;
-		case R_AARCH64_GLOB_DAT: SET (64); break;
-		case R_AARCH64_JUMP_SLOT: SET (64); break;
+		case R_AARCH64_GLOB_DAT: SETP (); break;
+		case R_AARCH64_JUMP_SLOT: SETP (); break;
 		case R_AARCH64_COPY: ADD (64, 0); break; // copy symbol at runtime
-		case R_AARCH64_RELATIVE: ADD (64, B); break;
+		case R_AARCH64_RELATIVE: SETAP (); break;
+		case R_AARCH64_IRELATIVE: r->is_ifunc = true; SETP (); break;
 		// data references
-		case R_AARCH64_PREL16: ADD (16, B); break;
-		case R_AARCH64_PREL32: ADD (32, B); break;
+		case R_AARCH64_PREL16: ADD (16, 0); break;
+		case R_AARCH64_PREL32: ADD (32, 0); break;
 		case R_AARCH64_PREL64:
 			r->addend = (st64) sym_vaddr + rel->addend - rel->rva;
-			r->type = R_BIN_RELOC_64;
-			break;
+			SET (64);
 		case R_AARCH64_ABS64: ADD (64, 0); break;
 		case R_AARCH64_ABS32: ADD (32, 0); break;
 		case R_AARCH64_ABS16: ADD (16, 0); break;
@@ -571,30 +733,33 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr) {
 		case R_AARCH64_LDST32_ABS_LO12_NC:
 		case R_AARCH64_LDST64_ABS_LO12_NC:
 		case R_AARCH64_LDST128_ABS_LO12_NC:
-			ADD (32, 0);
-			break;
+		case R_AARCH64_ADR_PREL_LO21:
+		case R_AARCH64_LD_PREL_LO19:
+		case R_AARCH64_GOT_LD_PREL19:
+		case R_AARCH64_ADR_GOT_PAGE:
+		case R_AARCH64_LD64_GOT_LO12_NC:
+		case R_AARCH64_TSTBR14:
+		case R_AARCH64_CONDBR19:
+		// a type patched here but unconverted aliases onto the next import slot
+		case R_AARCH64_JUMP26:
 		case R_AARCH64_CALL26:
 			ADD (32, 0);
 			break;
 		case R_AARCH64_MOVW_UABS_G0:
 		case R_AARCH64_MOVW_UABS_G0_NC:
 			r->addend = sym_vaddr & 0xFFFF;
-			r->type = R_BIN_RELOC_16;
-			break;
+			SET (16);
 		case R_AARCH64_MOVW_UABS_G1:
 		case R_AARCH64_MOVW_UABS_G1_NC:
 			r->addend = (sym_vaddr >> 16) & 0xFFFF;
-			r->type = R_BIN_RELOC_16;
-			break;
+			SET (16);
 		case R_AARCH64_MOVW_UABS_G2:
 		case R_AARCH64_MOVW_UABS_G2_NC:
 			r->addend = (sym_vaddr >> 32) & 0xFFFF;
-			r->type = R_BIN_RELOC_16;
-			break;
+			SET (16);
 		case R_AARCH64_MOVW_UABS_G3:
 			r->addend = (sym_vaddr >> 48) & 0xFFFF;
-			r->type = R_BIN_RELOC_16;
-			break;
+			SET (16);
 #if 0
 		case R_AARCH64_TLS_TPREL64:
 			r->type = R_BIN_RELOC_TLS;
@@ -632,7 +797,7 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr) {
 #define R_AARCH64_MOVW_PREL_G3		293
 #endif
 		default:
-			R_LOG_WARN ("Unsupported reloc type %d for aarch64", rel->type);
+			R_LOG_DEBUG ("Unsupported reloc type %d for aarch64", rel->type);
 			break; // reg relocations
 		}
 		break;
@@ -644,13 +809,16 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr) {
 		case R_PPC_REL24: ADD(24, -(st64)P); break;
 		case R_PPC_REL14: ADD(16, -(st64)P); break;
 		case R_PPC_REL32: ADD(32, -(st64)P); break;
-		case R_PPC_RELATIVE: ADD(32, -(st64)P); break;
+		case R_PPC_RELATIVE: SETA(32); break;
 		case R_PPC_PLT32: ADD(32, -(st64)P); break;
 		case R_PPC_ADDR16: ADD(16, 0); break;
 		case R_PPC_ADDR32: ADD(32, 0); break;
 		case R_PPC_ADDR16_LO: ADD(16, 0); break;  // XXX extract lower 16 bits of (target - vaddr - addend)
 		case R_PPC_ADDR16_HI: ADD(16, 0); break;  // XXX extract upper 16 bits of (target - vaddr - addend)
 		case R_PPC_ADDR16_HA: ADD(16, 0); break;  // XXX extract high adjusted 16 bits of (target - vaddr - addend)
+		case R_PPC_DTPMOD32: ADD(32, 0); break;
+		case R_PPC_DTPREL32: ADD(32, 0); break;
+		case R_PPC_TPREL32: ADD(32, 0); break;
 		default:
 			R_LOG_DEBUG ("unimplemented ELF/PPC reloc type %d", rel->type);
 		}
@@ -660,8 +828,8 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr) {
 		case R_PPC64_JMP_SLOT:  // PLT slot; vaddr = r_offset
 		case R_PPC64_ADDR64:
 			SET (64);
-		case R_PPC64_RELATIVE:  // B + A, filled by dynamic linker
-			ADD (64, B);
+		case R_PPC64_RELATIVE:  // A + load bias
+			SETA (64);
 		case R_PPC64_ADDR32:
 			ADD (32, 0);
 		case R_PPC64_REL32:
@@ -751,7 +919,7 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr) {
 		case R_NDS32_COPY:           ADD(32, 0); break;
 		case R_NDS32_GLOB_DAT:       SET(32); break;
 		case R_NDS32_JMP_SLOT:       SET(32); break;
-		case R_NDS32_RELATIVE:       ADD(32, B); break;
+		case R_NDS32_RELATIVE:       SETA(32); break;
 		case R_NDS32_GOTOFF:         ADD(32, -(st64)got_addr); break;
 		case R_NDS32_GOTPC20:        ADD(32, got_addr - P); break;
 		case R_NDS32_GOT_HI20:       ADD(32, got_addr); break;
@@ -782,8 +950,11 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr) {
 		break;
 	}
 #undef SET
+#undef SETA
+#undef SETP
+#undef SETAP
 #undef ADD
-	r_bin_reloc_free (r);
+	RVecRBinReloc_pop_back (out);
 	return NULL;
 }
 
@@ -836,13 +1007,10 @@ static ut32 murmur3_32(const char* data, ut32 len, ut32 seed) {
 	return hash;
 }
 
-static RList* relocs(RBinFile *bf) {
+static RVecRBinReloc *relocs(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
 	ELFOBJ *eo = bf->bo->bin_obj;
-	if (eo->relocs_list) {
-		return eo->relocs_list;
-	}
-	RList *ret = r_list_newf ((RListFree)r_bin_reloc_free);
+	RVecRBinReloc *ret = RVecRBinReloc_new ();
 	if (!ret) {
 		return NULL;
 	}
@@ -865,6 +1033,7 @@ static RList* relocs(RBinFile *bf) {
 		return ret;
 	}
 
+	RVecRBinReloc_reserve (ret, RVecRBinElfReloc_length (relocs));
 	RBinElfReloc *reloc;
 	R_VEC_FOREACH (relocs, reloc) {
 		bool already_inserted = false;
@@ -872,121 +1041,507 @@ static RList* relocs(RBinFile *bf) {
 		if (already_inserted) {
 			continue;
 		}
-
-		RBinReloc *ptr = reloc_convert (eo, reloc, got_addr);
-		if (ptr && ptr->paddr != UT64_MAX) {
-			r_list_append (ret, ptr);
-			ht_up_insert (reloc_ht, reloc->rva, ptr);
-		} else {
-			if (ptr) {
-				ht_up_insert (reloc_ht, reloc->rva, NULL);
-				r_bin_reloc_free (ptr);
-			} else {
-				if (reloc->rva != reloc->offset) {
-					ht_up_insert (reloc_ht, reloc->rva, ptr);
-					R_LOG_DEBUG ("Suspicious reloc patching at 0x%"PFMT64x" for 0x%08"PFMT64x" via 0x%"PFMT64x,
-						got_addr, reloc->rva, reloc->offset);
-				} else {
-					if (reloc->rva) {
-						R_LOG_WARN ("reloc conversion failed for 0x%"PFMT64x, got_addr);
-					} else {
-						R_LOG_DEBUG ("wrong reloc conversion failed for 0x%"PFMT64x, got_addr);
-					}
-				}
+		RBinReloc *ptr = reloc_convert (eo, reloc, got_addr, ret);
+		if (ptr) {
+			ht_up_insert (reloc_ht, reloc->rva, NULL);
+			if (ptr->paddr == UT64_MAX) {
+				RVecRBinReloc_pop_back (ret);
 			}
+		} else if (reloc->rva != reloc->offset) {
+			ht_up_insert (reloc_ht, reloc->rva, NULL);
+			R_LOG_DEBUG ("Suspicious reloc patching at 0x%"PFMT64x" for 0x%08"PFMT64x" via 0x%"PFMT64x,
+				got_addr, reloc->rva, reloc->offset);
+		} else if (reloc->rva && got_addr != UT64_MAX) {
+			R_LOG_WARN ("reloc conversion failed for 0x%"PFMT64x, got_addr);
+		} else {
+			R_LOG_DEBUG ("wrong reloc conversion failed for 0x%"PFMT64x, got_addr);
 		}
 	}
 	ht_up_free (reloc_ht);
-	eo->relocs_list = ret;
-#if 0
-	ret->free = NULL; // already freed in the hashtable
-	return r_list_clone (eo->relocs_list, NULL);
-#endif
-	RList *result = ret;
-	eo->relocs_list = NULL; // caller takes ownership
-	return result;
+	return ret;
 }
 
-static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc *rel, ut64 S, ut64 B, ut64 L, ut64 toc) {
+// a64 instruction words are little endian on disk even on be targets
+static void aarch64_patch_insn(RIOBind *iob, ut64 at, ut32 mask, ut32 val) {
+	ut8 buf[4] = {0};
+	// without the original opcode bits a patch would fabricate an instruction
+	if (iob->read_at (iob->io, at, buf, sizeof (buf)) != sizeof (buf)) {
+		return;
+	}
+	r_write_le32 (buf, (r_read_le32 (buf) & ~mask) | (val & mask));
+	iob->overlay_write_at (iob->io, at, buf, sizeof (buf));
+}
+
+static bool disp_fits(st64 x, int bits) {
+	return x >= -(1LL << (bits - 1)) && x < (1LL << (bits - 1));
+}
+
+// lld's overflow rule: 32 is unsigned, 8 and 16 take either sign
+static inline bool x86_64_fits(int type, ut64 v, int word) {
+	const int bits = word * 8;
+	switch (type) {
+	case R_X86_64_32:
+		return v < (1ULL << bits);
+	case R_X86_64_8:
+	case R_X86_64_16:
+		return v < (1ULL << bits) || disp_fits ((st64)v, bits);
+	case R_X86_64_32S:
+	case R_X86_64_PC8:
+	case R_X86_64_PC16:
+	case R_X86_64_PC32:
+	case R_X86_64_PLT32:
+		return disp_fits ((st64)v, bits);
+	}
+	return true;
+}
+
+// thumb2 movw/movt scatter their imm16 into imm4:i:imm3:imm8
+static ut32 thumb_mov_imm(ut32 hi, ut32 lo) {
+	return ((hi & 0xf) << 12) | (((hi >> 10) & 1) << 11) | (((lo >> 12) & 7) << 8) | (lo & 0xff);
+}
+
+static void thumb_mov_set_imm(ut32 *hi, ut32 *lo, ut32 v) {
+	*hi = (*hi & 0xfbf0) | ((v >> 12) & 0xf) | (((v >> 11) & 1) << 10);
+	*lo = (*lo & 0x8f00) | (((v >> 8) & 7) << 12) | (v & 0xff);
+}
+
+// adr and adrp scatter their 21 bit immediate into the immlo:immhi fields
+static void aarch64_patch_adr(RIOBind *iob, ut64 at, st64 imm) {
+	aarch64_patch_insn (iob, at, (0x3 << 29) | (0x7ffff << 5),
+		((ut32)(imm & 3) << 29) | ((ut32)(imm >> 2) << 5));
+}
+
+static bool aarch64_got_reloc(int type) {
+	return type == R_AARCH64_ADR_GOT_PAGE || type == R_AARCH64_LD64_GOT_LO12_NC
+		|| type == R_AARCH64_GOT_LD_PREL19;
+}
+
+static void aarch64_patch_branch(RIOBind *iob, RBinElfReloc *rel, ut64 at, st64 disp, int nbits, int shift) {
+	// a truncated branch invents a call target, worse than leaving it
+	if ((disp & 3) || !disp_fits (disp, nbits + 2)) {
+		R_LOG_DEBUG ("unencodable aarch64 reloc %d at 0x%"PFMT64x, rel->type, rel->rva);
+		return;
+	}
+	aarch64_patch_insn (iob, at, ((1U << nbits) - 1) << shift, (ut32)(disp >> 2) << shift);
+}
+
+// where the loader put a bin-space address: its owner either moved by
+// baddr_shift or did not, and the maps of the file's own fd say which
+static ut64 elf_io_addr(RBinFile *bf, ELFOBJ *eo, ut64 v) {
+	RBinObject *o = bf->bo;
+	const st64 shift = o->baddr_shift;
+	if (!shift || !o->info || !o->info->has_va) {
+		return v;
+	}
+	const ut64 moved = v + shift;
+	const ut64 off = Elf_(v2p) (eo, v);
+	if (off == UT64_MAX) {
+		return moved;
+	}
+	RBin *b = bf->rbin;
+	RIO *io = b->iob.io;
+	RIOBank *bank = b->iob.bank_get (io, io->bank);
+	if (!bank) {
+		return moved;
+	}
+	RListIter *iter;
+	RIOMapRef *mapref;
+	ut64 agreed = UT64_MAX;
+	bool any = false, disagree = false, unmoved = false;
+	r_list_foreach (bank->maprefs, iter, mapref) {
+		RIOMap *map = b->iob.map_get (io, mapref->id);
+		if (!map || map->fd != bf->fd || off < map->delta
+				|| off >= map->delta + r_io_map_size (map)) {
+			continue;
+		}
+		const ut64 at = r_io_map_from (map) + (off - map->delta);
+		if (at == moved) {
+			return moved;
+		}
+		if (at == v) {
+			unmoved = true;
+		} else if (!any) {
+			agreed = at;
+			any = true;
+		} else if (at != agreed) {
+			disagree = true;
+		}
+	}
+	if (unmoved) {
+		return v;
+	}
+	return (any && !disagree)? agreed: moved;
+}
+
+// the defined symbol of the given state a reloc targets at io address L
+static const RBinSymbol *arm_reloc_sym(ELFOBJ *eo, const RBinElfReloc *rel, ut64 L, int bits) {
+	if (!L || L == UT64_MAX || !rel->sym || reloc_is_import (eo, rel) || rel->sym >= eo->symbols_by_ord_size) {
+		return NULL;
+	}
+	const RBinSymbol *sym = eo->symbols_by_ord[rel->sym];
+	return (sym && sym->bits == bits && sym->type)? sym: NULL;
+}
+
+// AAELF's T: the reloc targets a defined thumb function
+static inline bool arm_reloc_thumb_bit(ELFOBJ *eo, const RBinElfReloc *rel, ut64 L) {
+	const RBinSymbol *sym = arm_reloc_sym (eo, rel, L, 16);
+	return sym && (!strcmp (sym->type, R_BIN_TYPE_FUNC_STR) || !strcmp (sym->type, R_BIN_TYPE_LOPROC_STR));
+}
+
+// a defined arm-state function: thumb reaches it only by blx or a veneer
+static inline bool arm_reloc_arm_func(ELFOBJ *eo, const RBinElfReloc *rel, ut64 L) {
+	const RBinSymbol *sym = arm_reloc_sym (eo, rel, L, 32);
+	return sym && !strcmp (sym->type, R_BIN_TYPE_FUNC_STR);
+}
+
+// BE8 keeps data big-endian but stores instructions little-endian
+static inline bool arm_insn_endian(ELFOBJ *bo) {
+	return bo->endian && !(bo->ehdr.e_flags & EF_ARM_BE8);
+}
+
+// a rel site keeps its addend in place: the word, or the encoded immediate
+static st64 arm_rel_addend(ELFOBJ *bo, const RBinElfReloc *rel, const ut8 *buf) {
+	if (rel->mode != DT_REL) {
+		return rel->addend;
+	}
+	const bool ie = arm_insn_endian (bo);
+	const ut32 insn = r_read_ble32 (buf, ie);
+	const ut32 hi = r_read_ble16 (buf, ie);
+	const ut32 lo = r_read_ble16 (buf + 2, ie);
+	switch (rel->type) {
+	case R_ARM_CALL:
+	case R_ARM_JUMP24:
+	case R_ARM_PC24: {
+		st32 imm = (st32)((insn & 0x00ffffff) << 2);
+		if (imm & 0x02000000) {
+			imm |= ~0x03ffffff;
+		}
+		return imm;
+	}
+	case R_ARM_THM_PC22:
+	case R_ARM_THM_JUMP24: {
+		const ut32 sb = (hi >> 10) & 1;
+		// i1/i2 are stored inverted against the sign
+		const ut32 i1 = ((lo >> 13) & 1) ^ sb ^ 1;
+		const ut32 i2 = ((lo >> 11) & 1) ^ sb ^ 1;
+		st32 imm = (sb << 24) | (i1 << 23) | (i2 << 22)
+			| ((hi & 0x3ff) << 12) | ((lo & 0x7ff) << 1);
+		if (sb) {
+			imm |= ~0x01ffffff;
+		}
+		return imm;
+	}
+	case R_ARM_THM_JUMP19: {
+		// j1/j2 are not inverted here, unlike b.w T4
+		st32 imm = (((hi >> 10) & 1) << 20) | (((lo >> 11) & 1) << 19)
+			| (((lo >> 13) & 1) << 18) | ((hi & 0x3f) << 12) | ((lo & 0x7ff) << 1);
+		if (imm & 0x100000) {
+			imm |= ~0x1fffff;
+		}
+		return imm;
+	}
+	case R_ARM_THM_PC11:
+		return ((st32)((hi & 0x7ff) << 21)) >> 20;
+	case R_ARM_THM_PC9:
+		return ((st32)((hi & 0xff) << 24)) >> 23;
+	case R_ARM_THM_MOVW_ABS_NC:
+	case R_ARM_THM_MOVT_ABS:
+		return (st16)thumb_mov_imm (hi, lo);
+	case R_ARM_MOVW_ABS_NC:
+	case R_ARM_MOVW_PREL_NC:
+	case R_ARM_MOVT_ABS:
+	case R_ARM_MOVT_PREL:
+		return (st16)(((insn >> 4) & 0xf000) | (insn & 0x0fff));
+	}
+	return (st32)r_read_ble32 (buf, bo->endian);
+}
+
+static bool arm_attr_uleb(const ut8 *buf, ut32 end, ut32 *off, ut64 *v) {
+	if (*off >= end) {
+		return false;
+	}
+	const char *err = NULL;
+	*off = r_uleb128 (buf + *off, end - *off, v, &err) - buf;
+	return !err;
+}
+
+static bool arm_attr_str(const ut8 *buf, ut32 end, ut32 *off) {
+	const ut8 *nul = memchr (buf + *off, 0, end - *off);
+	if (!nul) {
+		return false;
+	}
+	*off = (ut32)(nul - buf) + 1;
+	return true;
+}
+
+// Tag_CPU_arch and Tag_CPU_arch_profile, 0 where the attributes do not tell
+typedef struct {
+	ut64 arch;
+	ut64 profile;
+} ArmCpuAttrs;
+
+// file-scope attributes in [off, end); a later tag overrides an earlier one
+static bool arm_file_cpu_attrs(const ut8 *buf, ut32 off, ut32 end, ArmCpuAttrs *attrs) {
+	while (off < end) {
+		ut64 tag, val;
+		if (!arm_attr_uleb (buf, end, &off, &tag)) {
+			return false;
+		}
+		// as binutils: 4, 5 and odd tags past 32 hold a string
+		const bool str_only = tag == 4 || tag == 5 || (tag > 32 && (tag & 1));
+		if (!str_only) {
+			if (!arm_attr_uleb (buf, end, &off, &val)) {
+				return false;
+			}
+			if (tag == 6) {
+				attrs->arch = val;
+			} else if (tag == 7) {
+				attrs->profile = val;
+			}
+		}
+		if ((str_only || tag == 32) && !arm_attr_str (buf, end, &off)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool arm_aeabi_cpu_attrs(const ut8 *buf, ut32 off, ut32 end, bool be, ArmCpuAttrs *attrs) {
+	while (off < end) {
+		if (end - off < 5) {
+			return false;
+		}
+		const ut8 scope = buf[off];
+		const ut32 size = r_read_ble32 (buf + off + 1, be);
+		if (size < 5 || size > end - off) {
+			return false;
+		}
+		if (scope == 1 && !arm_file_cpu_attrs (buf, off + 5, off + size, attrs)) {
+			return false;
+		}
+		off += size;
+	}
+	return true;
+}
+
+// the last file-scope attributes in buf, all 0 if malformed
+static ArmCpuAttrs arm_attrs_cpu(const ut8 *buf, ut32 end, bool be) {
+	const ArmCpuAttrs none = {0};
+	ArmCpuAttrs attrs = {0};
+	ut32 off = 1;
+	while (off < end) {
+		if (end - off < 4) {
+			return none;
+		}
+		const ut32 len = r_read_ble32 (buf + off, be);
+		if (len < 4 || len > end - off) {
+			return none;
+		}
+		const ut32 sub_end = off + len;
+		const ut32 name = off + 4;
+		ut32 at = name;
+		if (!arm_attr_str (buf, sub_end, &at)) {
+			return none;
+		}
+		if (!strcmp ((const char *)buf + name, "aeabi") && !arm_aeabi_cpu_attrs (buf, at, sub_end, be, &attrs)) {
+			return none;
+		}
+		off = sub_end;
+	}
+	return attrs;
+}
+
+// a Tag_CPU_arch of 0 is pre-v4, the default when the attributes do not tell
+static ArmCpuAttrs arm_cpu_attrs(ELFOBJ *eo) {
+	const ArmCpuAttrs none = {0};
+	const Elf_(Shdr) *sh = NULL;
+	ut32 i;
+	for (i = 0; eo->shdr && i < eo->ehdr.e_shnum; i++) {
+		if (eo->shdr[i].sh_type == SHT_ARM_ATTRIBUTES) {
+			sh = &eo->shdr[i];
+			break;
+		}
+	}
+	const ut64 bsize = r_buf_size (eo->b);
+	if (!sh || sh->sh_offset > bsize || sh->sh_size > bsize - sh->sh_offset || sh->sh_size < 1 || sh->sh_size > ST32_MAX) {
+		return none;
+	}
+	const ut32 end = sh->sh_size;
+	ut8 *buf = malloc (end);
+	const bool ok = buf && r_buf_read_at (eo->b, sh->sh_offset, buf, end) == end && buf[0] == 'A';
+	const ArmCpuAttrs attrs = ok? arm_attrs_cpu (buf, end, eo->endian): none;
+	free (buf);
+	return attrs;
+}
+
+static void _patch_reloc(RBinFile *bf, ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc *rel, ut64 P, ut64 S, ut64 bias, ut64 L, ut64 toc, ut64 arm_arch) {
 	ut64 V = 0;
 	ut64 A = rel->addend;
-	ut64 P = rel->rva;
 	ut8 buf[8] = {0};
 	switch (e_machine) {
-	case EM_S390:
+	case EM_S390: {
+		const int ws = sizeof (Elf_(Addr));
 		switch (rel->type) {
-		case R_390_GLOB_DAT: // globals
-			iob->overlay_write_at (iob->io, rel->rva, buf, 8);
+		case R_390_GLOB_DAT:
+			V = S;
 			break;
 		case R_390_RELATIVE:
-			iob->overlay_write_at (iob->io, rel->rva, buf, 8);
+			V = A + bias;
 			break;
+		default:
+			return;
 		}
+		r_write_ble (buf, V, bo->endian, 8 * ws);
+		iob->overlay_write_at (iob->io, P, buf, ws);
 		break;
+	}
 	case EM_ARM:
 	{
-		ut32 insn = 0;
-		st64 addend = rel->addend;
-		iob->read_at (iob->io, rel->rva, buf, 4);
-		insn = r_read_ble32 (buf, bo->endian);
-		if (rel->mode == DT_REL) {
-			switch (rel->type) {
-			case R_ARM_CALL:
-			case R_ARM_JUMP24:
-			case R_ARM_PC24: {
-				st32 imm = (st32)((insn & 0x00ffffff) << 2);
-				if (imm & 0x02000000) {
-					imm |= ~0x03ffffff;
-				}
-				addend = imm;
-				break;
-			}
-			case R_ARM_MOVW_ABS_NC:
-			case R_ARM_MOVW_PREL_NC:
-				addend = ((insn >> 4) & 0xf000) | (insn & 0x0fff);
-				break;
-			case R_ARM_MOVT_ABS:
-			case R_ARM_MOVT_PREL:
-				addend = (((insn >> 4) & 0xf000) | (insn & 0x0fff)) << 16;
-				break;
-			default:
-				addend = (st32)r_read_ble32 (buf, bo->endian);
-				break;
-			}
+		const int read_size = (rel->type == R_ARM_THM_PC11 || rel->type == R_ARM_THM_PC9)? 2: 4;
+		if (iob->read_at (iob->io, P, buf, read_size) != read_size) {
+			return;
 		}
+		const st64 addend = arm_rel_addend (bo, rel, buf);
+		const bool ie = arm_insn_endian (bo);
+		const ut32 word = r_read_ble32 (buf, bo->endian);
+		ut32 insn = r_read_ble32 (buf, ie);
+		ut32 hi = r_read_ble16 (buf, ie);
+		ut32 lo = r_read_ble16 (buf + 2, ie);
+		const ut32 T = arm_reloc_thumb_bit (bo, rel, L);
 		switch (rel->type) {
 		case R_ARM_RELATIVE:
-			V = B + addend;
+			V = addend + bias;
 			r_write_ble32 (buf, V, bo->endian);
 			break;
 		case R_ARM_ABS32:
-			V = S + addend;
+		case R_ARM_TARGET1:
+		case R_ARM_GLOB_DAT:
+			// symbol-less rel word: S is 0, the word is the value
+			if (!rel->sym && rel->mode == DT_REL) {
+				r_write_ble32 (buf, word, bo->endian);
+				break;
+			}
+			V = (S + addend) | T;
 			r_write_ble32 (buf, V, bo->endian);
 			break;
 		case R_ARM_REL32:
-			V = S + addend - P;
+			V = ((S + addend) | T) - P;
 			r_write_ble32 (buf, V, bo->endian);
+			break;
+		case R_ARM_JUMP_SLOT:
+			// a lazy slot holds the plt0 address, not an addend
+			r_write_ble32 (buf, S | T, bo->endian);
 			break;
 		case R_ARM_CALL:
 		case R_ARM_JUMP24:
 		case R_ARM_PC24: {
-			st64 target = S + addend - P;
+			const bool is_blx = (insn >> 25) == 0x7d;
+			if (T) {
+				// only an unconditional call may become blx, from v5T on
+				if (rel->type != R_ARM_CALL || arm_arch < 3 || (!is_blx && (insn >> 28) != 0xe)) {
+					return;
+				}
+			} else if (is_blx && arm_reloc_arm_func (bo, rel, L)) {
+				insn = 0xeb000000;
+			}
+			st64 target = (S & ~1ULL) + addend - P;
+			if (T) {
+				if (target & 1) {
+					return;
+				}
+				insn = 0xfa000000 | (((target >> 1) & 1) << 24);
+			} else if (target & 3) {
+				return;
+			}
 			ut32 imm24 = (ut32)((st64)target >> 2);
 			insn &= 0xff000000;
 			insn |= imm24 & 0x00ffffff;
-			r_write_ble32 (buf, insn, bo->endian);
+			r_write_ble32 (buf, insn, ie);
+			break;
+		}
+		case R_ARM_THM_PC22:
+		case R_ARM_THM_JUMP24: {
+			// ld turns a blx to a thumb function into a bl
+			if (T) {
+				lo |= 0x1000;
+			} else if (arm_reloc_arm_func (bo, rel, L)) {
+				// Tag_CPU_arch 3 is v5T, the first with blx
+				if (rel->type == R_ARM_THM_JUMP24 || ((lo & 0x1000) && arm_arch < 3)) {
+					return;
+				}
+				lo &= ~0x1000;
+			}
+			st64 target = (S & ~1ULL) + addend - P;
+			// blx takes Align (P + 4, 4) as its base
+			if (!(lo & 0x1000)) {
+				target += P & 2;
+			}
+			// blx switches to arm state, so it needs 4 alignment
+			const st64 amask = (lo & 0x1000)? 1: 3;
+			// v6T2 (8) and v7 (10) on: +-16MB bl, older +-4MB
+			const int bits = (arm_arch == 8 || arm_arch >= 10)? 25: 23;
+			if ((target & amask) || !disp_fits (target, bits)) {
+				return;
+			}
+			const ut32 sb = (target >> 24) & 1;
+			hi = (hi & 0xf800) | (sb << 10) | ((target >> 12) & 0x3ff);
+			lo = (lo & 0xd000) | ((((target >> 23) & 1) ^ sb ^ 1) << 13)
+				| ((((target >> 22) & 1) ^ sb ^ 1) << 11) | ((target >> 1) & 0x7ff);
+			r_write_ble16 (buf, hi, ie);
+			r_write_ble16 (buf + 2, lo, ie);
+			break;
+		}
+		case R_ARM_THM_JUMP19: {
+			if (arm_reloc_arm_func (bo, rel, L)) {
+				return;
+			}
+			const st64 target = S + addend - P;
+			// the conditional b.w reaches only +-1MB
+			if (!disp_fits (target, 21)) {
+				return;
+			}
+			hi = (hi & 0xfbc0) | (((target >> 20) & 1) << 10) | ((target >> 12) & 0x3f);
+			lo = (lo & 0xd000) | (((target >> 18) & 1) << 13)
+				| (((target >> 19) & 1) << 11) | ((target >> 1) & 0x7ff);
+			r_write_ble16 (buf, hi, ie);
+			r_write_ble16 (buf + 2, lo, ie);
+			break;
+		}
+		case R_ARM_THM_PC11:
+		case R_ARM_THM_PC9: {
+			if (arm_reloc_arm_func (bo, rel, L)) {
+				return;
+			}
+			const st64 target = (S & ~1ULL) + addend - P;
+			const int imm_bits = rel->type == R_ARM_THM_PC9? 8: 11;
+			const ut16 imm_mask = (1 << imm_bits) - 1;
+			if ((target & 1) || !disp_fits (target, imm_bits + 1)) {
+				return;
+			}
+			hi = (hi & ~imm_mask) | ((target >> 1) & imm_mask);
+			r_write_ble16 (buf, hi, ie);
+			// a 16-bit branch only owns its halfword
+			iob->overlay_write_at (iob->io, P, buf, 2);
+			return;
+		}
+		case R_ARM_THM_MOVW_ABS_NC:
+		case R_ARM_THM_MOVT_ABS: {
+			const ut64 val = (S + addend) | T;
+			thumb_mov_set_imm (&hi, &lo, (rel->type == R_ARM_THM_MOVT_ABS)? val >> 16: val);
+			r_write_ble16 (buf, hi, ie);
+			r_write_ble16 (buf + 2, lo, ie);
 			break;
 		}
 		case R_ARM_MOVW_ABS_NC:
 		case R_ARM_MOVW_PREL_NC: {
-			ut64 val = S + addend;
+			ut64 val = (S + addend) | T;
 			if (rel->type == R_ARM_MOVW_PREL_NC) {
 				val -= P;
 			}
 			ut32 imm16 = val & 0xffff;
 			insn &= 0xfff0f000;
 			insn |= ((imm16 & 0xf000) << 4) | (imm16 & 0x0fff);
-			r_write_ble32 (buf, insn, bo->endian);
+			r_write_ble32 (buf, insn, ie);
 			break;
 		}
 		case R_ARM_MOVT_ABS:
@@ -998,36 +1553,42 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 			ut32 imm16 = (val >> 16) & 0xffff;
 			insn &= 0xfff0f000;
 			insn |= ((imm16 & 0xf000) << 4) | (imm16 & 0x0fff);
-			r_write_ble32 (buf, insn, bo->endian);
+			r_write_ble32 (buf, insn, ie);
 			break;
 		}
 		default:
 			if (!rel->sym && rel->mode == DT_REL) {
-				r_write_ble32 (buf, insn, bo->endian);
+				r_write_ble32 (buf, word, bo->endian);
 			} else {
 				V = S + addend;
 				r_write_ble32 (buf, V, bo->endian);
 			}
 			break;
 		}
-		iob->overlay_write_at (iob->io, rel->rva, buf, 4);
+		iob->overlay_write_at (iob->io, P, buf, 4);
 		}
 		break;
 	case EM_AARCH64: {
-		ut32 insn = 0;
+		int word = 0;
+		// only a slotted symbol has a GOT entry; S is its .got.r2 slot
+		if (aarch64_got_reloc (rel->type)) {
+			if (!reloc_has_slot (bo, rel)) {
+				R_LOG_DEBUG ("unpatched aarch64 got reloc %d at 0x%"PFMT64x, rel->type, rel->rva);
+				break;
+			}
+			A = 0; // the addend selects the entry, it is no offset from it
+		}
 		switch (rel->type) {
+		case R_AARCH64_ADR_GOT_PAGE:
 		case R_AARCH64_ADR_PREL_PG_HI21:
 		case R_AARCH64_ADR_PREL_PG_HI21_NC: {
-			iob->read_at (iob->io, rel->rva, buf, 4);
-			insn = r_read_ble32 (buf, bo->endian);
-			st64 page_delta = ((S + A) & ~(st64)0xfff) - (P & ~(st64)0xfff);
-			st64 imm = page_delta >> 12;
-			ut32 immlo = (ut32)(imm & 3);
-			ut32 immhi = (ut32)((imm >> 2) & 0x7ffff);
-			insn &= ~((0x3 << 29) | (0x7ffff << 5));
-			insn |= (immlo << 29) | (immhi << 5);
-			r_write_ble32 (buf, insn, bo->endian);
-			iob->overlay_write_at (iob->io, rel->rva, buf, 4);
+			const st64 imm = (((st64)(S + A) & ~(st64)0xfff) - ((st64)P & ~(st64)0xfff)) >> 12;
+			// the _NC variant is defined to wrap, so only the checked ones are refused
+			if (rel->type != R_AARCH64_ADR_PREL_PG_HI21_NC && !disp_fits (imm, 21)) {
+				R_LOG_DEBUG ("unencodable aarch64 reloc %d at 0x%"PFMT64x, rel->type, rel->rva);
+				break;
+			}
+			aarch64_patch_adr (iob, P, imm);
 			break;
 		}
 		case R_AARCH64_ADD_ABS_LO12_NC:
@@ -1035,9 +1596,8 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 		case R_AARCH64_LDST16_ABS_LO12_NC:
 		case R_AARCH64_LDST32_ABS_LO12_NC:
 		case R_AARCH64_LDST64_ABS_LO12_NC:
+		case R_AARCH64_LD64_GOT_LO12_NC:
 		case R_AARCH64_LDST128_ABS_LO12_NC: {
-			iob->read_at (iob->io, rel->rva, buf, 4);
-			insn = r_read_ble32 (buf, bo->endian);
 			int shift = 0;
 			switch (rel->type) {
 			case R_AARCH64_LDST16_ABS_LO12_NC:
@@ -1047,43 +1607,93 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 				shift = 2;
 				break;
 			case R_AARCH64_LDST64_ABS_LO12_NC:
+			case R_AARCH64_LD64_GOT_LO12_NC:
 				shift = 3;
 				break;
 			case R_AARCH64_LDST128_ABS_LO12_NC:
 				shift = 4;
 				break;
-			default:
-				shift = 0;
-				break;
 			}
-			ut32 imm12 = (ut32)(((S + A) >> shift) & 0xfff);
-			insn &= ~(0xfff << 10);
-			insn |= imm12 << 10;
-			r_write_ble32 (buf, insn, bo->endian);
-			iob->overlay_write_at (iob->io, rel->rva, buf, 4);
+			// the field is bits 11:shift of S + A, not bits shift+11:shift
+			aarch64_patch_insn (iob, P, 0xfff << 10,
+				(ut32)(((S + A) & 0xfff) >> shift) << 10);
 			break;
 		}
+		case R_AARCH64_JUMP26:
+		case R_AARCH64_CALL26:
+			aarch64_patch_branch (iob, rel, P, (st64)(S + A) - (st64)P, 26, 0);
+			break;
+		case R_AARCH64_CONDBR19:
+		case R_AARCH64_LD_PREL_LO19:
+		case R_AARCH64_GOT_LD_PREL19:
+			aarch64_patch_branch (iob, rel, P, (st64)(S + A) - (st64)P, 19, 5);
+			break;
+		case R_AARCH64_TSTBR14:
+			aarch64_patch_branch (iob, rel, P, (st64)(S + A) - (st64)P, 14, 5);
+			break;
+		case R_AARCH64_ADR_PREL_LO21: {
+			const st64 disp = (st64)(S + A) - (st64)P;
+			if (disp_fits (disp, 21)) {
+				aarch64_patch_adr (iob, P, disp);
+			} else {
+				R_LOG_DEBUG ("unencodable aarch64 reloc %d at 0x%"PFMT64x, rel->type, rel->rva);
+			}
+			break;
+		}
+		case R_AARCH64_MOVW_UABS_G0:
+		case R_AARCH64_MOVW_UABS_G0_NC:
+		case R_AARCH64_MOVW_UABS_G1:
+		case R_AARCH64_MOVW_UABS_G1_NC:
+		case R_AARCH64_MOVW_UABS_G2:
+		case R_AARCH64_MOVW_UABS_G2_NC:
+		case R_AARCH64_MOVW_UABS_G3: {
+			// hw already selects the group, only imm16 may be rewritten
+			const int g = (rel->type - R_AARCH64_MOVW_UABS_G0) / 2;
+			aarch64_patch_insn (iob, P, 0xffff << 5,
+				(ut32)(((S + A) >> (g * 16)) & 0xffff) << 5);
+			break;
+		}
+		case R_AARCH64_ABS16:
+			word = 2;
+			V = S + A;
+			break;
+		case R_AARCH64_ABS32:
+			word = 4;
+			V = S + A;
+			break;
+		case R_AARCH64_PREL16:
+			word = 2;
+			V = S + A - P;
+			break;
+		case R_AARCH64_PREL32:
+			word = 4;
+			V = S + A - P;
+			break;
+		case R_AARCH64_PREL64:
+			word = 8;
+			V = S + A - P;
+			break;
 		case R_AARCH64_RELATIVE:
-			V = B + A;
-			r_write_ble64 (buf, V, bo->endian);
-			iob->overlay_write_at (iob->io, rel->rva, buf, 8);
+		case R_AARCH64_IRELATIVE:
+			word = sizeof (Elf_(Addr));
+			V = A + bias;
 			break;
 		case R_AARCH64_GLOB_DAT:
 		case R_AARCH64_JUMP_SLOT:
-		case R_AARCH64_ABS64:
+			word = sizeof (Elf_(Addr));
 			V = S + A;
-			r_write_ble64 (buf, V, bo->endian);
-			iob->overlay_write_at (iob->io, rel->rva, buf, 8);
+			break;
+		case R_AARCH64_ABS64:
+			word = 8;
+			V = S + A;
 			break;
 		default:
-			V = S + A;
-			iob->read_at (iob->io, rel->rva, buf, 8);
-			// only patch the relocs that are initialized with zeroes
-			// if the destination contains a different value it's a constant useful for static analysis
-			ut64 addr = r_read_ble64 (buf, bo->endian);
-			r_write_ble64 (buf, addr? A: S, bo->endian);
-			iob->overlay_write_at (iob->io, rel->rva, buf, 8);
+			R_LOG_DEBUG ("unpatched aarch64 reloc type %d at 0x%"PFMT64x, rel->type, rel->rva);
 			break;
+		}
+		if (word) {
+			r_write_ble (buf, V, bo->endian, word * 8);
+			iob->overlay_write_at (iob->io, P, buf, word);
 		}
 		}
 		break;
@@ -1113,16 +1723,16 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 		case R_PPC64_JMP_SLOT: { // 21 — write the PLT stub vaddr to the GOT slot, S when no stub is known
 			ut64 stub = Elf_(ppc64_get_plt_stub_for_slot) (bo, rel->rva);
 			word = 8;
-			V = (stub != UT64_MAX) ? stub : S;
+			V = (stub != UT64_MAX)? elf_io_addr (bf, bo, stub): S;
 			break;
 		}
 		case R_PPC64_ADDR64: // 38 — S + A (absolute 64-bit)
 			word = 8;
 			V = S + A;
 			break;
-		case R_PPC64_RELATIVE: // 22 — B + A (base-relative, filled by dynamic linker)
+		case R_PPC64_RELATIVE: // 22 — A + load bias
 			word = 8;
-			V = B + A;
+			V = A + bias;
 			break;
 		case R_PPC64_TOC16_HA:
 			if (toc != UT64_MAX) {
@@ -1158,58 +1768,100 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 			switch (low) {
 			case 14:
 				V &= (1 << 14) - 1;
-				iob->read_at (iob->io, rel->rva, buf, 4);
+				if (iob->read_at (iob->io, P, buf, 4) != 4) {
+					return;
+				}
 				r_write_ble32 (buf, (r_read_ble32 (buf, bo->endian) & ~((1<<16) - (1<<2))) | V << 2, bo->endian);
-				iob->overlay_write_at (iob->io, rel->rva, buf, 4);
+				iob->overlay_write_at (iob->io, P, buf, 4);
 				break;
 			case 24:
 				V &= (1 << 24) - 1;
-				iob->read_at (iob->io, rel->rva, buf, 4);
+				if (iob->read_at (iob->io, P, buf, 4) != 4) {
+					return;
+				}
 				r_write_ble32 (buf, (r_read_ble32 (buf, bo->endian) & ~((1<<26) - (1<<2))) | V << 2, bo->endian);
-				iob->overlay_write_at (iob->io, rel->rva, buf, 4);
+				iob->overlay_write_at (iob->io, P, buf, 4);
 				break;
 			}
 		} else if (word) {
 			switch (word) {
 			case 2:
 				r_write_ble16 (buf, V, bo->endian);
-				iob->overlay_write_at (iob->io, rel->rva, buf, 2);
+				iob->overlay_write_at (iob->io, P, buf, 2);
 				break;
 			case 4:
 				r_write_ble32 (buf, V, bo->endian);
-				iob->overlay_write_at (iob->io, rel->rva, buf, 4);
+				iob->overlay_write_at (iob->io, P, buf, 4);
 				break;
 			case 8:
 				r_write_ble64 (buf, V, bo->endian);
-				iob->overlay_write_at (iob->io, rel->rva, buf, 8);
+				iob->overlay_write_at (iob->io, P, buf, 8);
 				break;
 			}
 		} else if (ds) {
-			iob->read_at (iob->io, rel->rva, buf, 2);
+			if (iob->read_at (iob->io, P, buf, 2) != 2) {
+				return;
+			}
 			ut16 cur = r_read_ble16 (buf, bo->endian);
 			r_write_ble16 (buf, (cur & 3) | (V & 0xfffc), bo->endian);
-			iob->overlay_write_at (iob->io, rel->rva, buf, 2);
+			iob->overlay_write_at (iob->io, P, buf, 2);
 		}
 		break;
 	}
 	case EM_386:
- 		switch (rel->type) {
- 		case R_386_32:
- 		case R_386_PC32:
-			{
- 			r_io_read_at (iob->io, rel->rva, buf, 4);
- 			ut32 v = r_read_le32 (buf) + S + A;
- 			if (rel->type == R_386_PC32) {
- 				v -= P;
- 			}
- 			r_write_le32 (buf, v);
-			iob->overlay_write_at (iob->io, rel->rva, buf, 4);
-			}
+		// i386 rel carries no explicit addend: the slot's own word is it
+		if (iob->read_at (iob->io, P, buf, 4) != 4) {
+			return;
+		}
+		if (rel->implicit_addend) {
+			A = r_read_ble32 (buf, bo->endian);
+		}
+		switch (rel->type) {
+		case R_386_32:
+			V = S + A;
 			break;
- 		default:
- 			break;
- 		}
- 		break;
+		case R_386_PC32:
+			V = S + A - P;
+			break;
+		case R_386_GLOB_DAT:
+		case R_386_JMP_SLOT:
+			V = S;
+			break;
+		case R_386_RELATIVE:
+			V = A + bias;
+			break;
+		default:
+			return;
+		}
+		r_write_ble32 (buf, V, bo->endian);
+		iob->overlay_write_at (iob->io, P, buf, 4);
+		break;
+	case EM_PPC: {
+		// R_PPC_RELATIVE addend: RELA field, else the in-place REL word
+		ut64 pA = A;
+		if (rel->implicit_addend) {
+			if (iob->read_at (iob->io, P, buf, 4) != 4) {
+				return;
+			}
+			pA = r_read_ble32 (buf, bo->endian);
+		}
+		switch (rel->type) {
+		case R_PPC_ADDR32:
+			V = S + pA;
+			break;
+		case R_PPC_RELATIVE:
+			V = pA + bias;
+			break;
+		case R_PPC_DTPMOD32:
+		case R_PPC_DTPREL32:
+			return; // tls slots are the runtime linker's to fill
+		default:
+			return; // GLOB_DAT/JMP_SLOT need weak/plt rules first
+		}
+		r_write_ble32 (buf, V, bo->endian);
+		iob->overlay_write_at (iob->io, P, buf, 4);
+		}
+		break;
 	case EM_X86_64: {
 		int word = 0;
 		switch (rel->type) {
@@ -1244,7 +1896,7 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 			break;
 		case R_X86_64_GLOB_DAT:
 		case R_X86_64_JUMP_SLOT:
-			word = 4;
+			word = sizeof (Elf_(Addr));
 			V = S;
 			break;
 		case R_X86_64_PC8:
@@ -1268,11 +1920,16 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 			V = L + A - P;
 			break;
 		case R_X86_64_RELATIVE:
-			word = 8;
-			V = B + A;
+			word = sizeof (Elf_(Addr));
+			V = A + bias;
 			break;
 		default:
 			//eprintf ("relocation %d not handle at this time\n", rel->type);
+			break;
+		}
+		// ld refuses a value the field cannot hold
+		if (!x86_64_fits (rel->type, V, word)) {
+			R_LOG_WARN ("Reloc type %d at 0x%"PFMT64x" overflows with 0x%"PFMT64x" for x64, left unpatched", rel->type, P, V);
 			break;
 		}
 		switch (word) {
@@ -1280,26 +1937,44 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 			break;
 		case 1:
 			buf[0] = V;
-			iob->overlay_write_at (iob->io, rel->rva, buf, 1);
+			iob->overlay_write_at (iob->io, P, buf, 1);
 			break;
 		case 2:
 			r_write_le16 (buf, V);
-			iob->overlay_write_at (iob->io, rel->rva, buf, 2);
+			iob->overlay_write_at (iob->io, P, buf, 2);
 			break;
 		case 4:
 			r_write_le32 (buf, V);
-			iob->overlay_write_at (iob->io, rel->rva, buf, 4);
+			iob->overlay_write_at (iob->io, P, buf, 4);
 			break;
 		case 8:
 			r_write_le64 (buf, V);
-			iob->overlay_write_at (iob->io, rel->rva, buf, 8);
+			iob->overlay_write_at (iob->io, P, buf, 8);
 			break;
 		}
 		break;
 	}
+	case EM_RISCV: {
+		// data words only; code relocs would need instruction encoding
+		switch (rel->type) {
+		case R_RISCV_64:
+		case R_RISCV_JUMP_SLOT:
+			V = S + A;
+			break;
+		case R_RISCV_RELATIVE:
+			V = A + bias;
+			break;
+		default:
+			return;
+		}
+		const int word = sizeof (Elf_(Addr));
+		r_write_ble (buf, V, bo->endian, word * 8);
+		iob->overlay_write_at (iob->io, P, buf, word);
+		break;
+	}
 	case EM_BPF: // CHECK: some older solana programs have set an ehdr.e_machine of EM_BPF
 	case EM_SBPF: {
-		B = bo->user_baddr != UINT64_MAX ? bo->user_baddr : bo->baddr;
+		const ut64 B = (bo->user_baddr != UT64_MAX)? bo->user_baddr: bo->baddr;
 		switch (rel->type) {
 		case R_BPF_64_64: { // 64-bit immediate for lddw instructions
 			// Read the current value from the immediate fields (addend)
@@ -1317,9 +1992,9 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 			}
 			// Write as split 32-bit values to immediate fields (rva+4 and rva+12)
 			r_write_le32 (buf, (ut32)(V & UT32_MAX));
-			iob->overlay_write_at (iob->io, rel->rva + 4 + B, buf, 4);
+			iob->overlay_write_at (iob->io, P + 4, buf, 4);
 			r_write_le32 (buf, (ut32)(V >> 32));
-			iob->overlay_write_at (iob->io, rel->rva + 12 + B, buf, 4);
+			iob->overlay_write_at (iob->io, P + 12, buf, 4);
 			break;
 		}
 
@@ -1351,7 +2026,7 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 				// Apply relocation: B + addend
 				ut64 result = B + addend;
 				// Get the virtual address where this relocation should be written
-				ut64 write_vaddr = rel->rva + B;
+				ut64 write_vaddr = P;
 				// Write to both immediate fields (lddw instruction)
 				r_write_le32 (buf, (ut32)(result & UT32_MAX));
 				iob->overlay_write_at (iob->io, write_vaddr + 4, buf, 4);
@@ -1369,18 +2044,28 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 					rel->rva + B, refd_addr_32, result);
 
 				// Write full 64-bit value at rel->rva
-				ut64 write_vaddr = rel->rva + B;
+				ut64 write_vaddr = P;
 				r_write_le64 (buf, result);
 				iob->overlay_write_at (iob->io, write_vaddr, buf, 8);
 			}
 			break;
 		}
 		case R_BPF_64_32: { // 32-bit function/syscall ID for call instruction
+			if (e_machine == EM_BPF && bo->ehdr.e_type == ET_REL) {
+				if (r_buf_read_at (bo->b, rel->offset + 4, buf, 4) != 4) {
+					break;
+				}
+				st64 addend = ((st64)(st32)r_read_ble32 (buf, bo->endian) + 1) * 8;
+				st64 offset = ((st64)(S - P) + addend) / 8 - 1;
+				r_write_ble32 (buf, offset, bo->endian);
+				iob->overlay_write_at (iob->io, P + 4, buf, 4);
+				break;
+			}
 			const char *sym_name = NULL;
 			ut64 sym_addr = 0;
 			if (rel->sym) {
 				// Check imports first
-				if (rel->sym < bo->imports_by_ord_size && bo->imports_by_ord[rel->sym]) {
+				if (reloc_is_import (bo, rel)) {
 					RBinImport *import = bo->imports_by_ord[rel->sym];
 					if (import && import->name) {
 						sym_name = r_bin_name_tostring (import->name);
@@ -1401,7 +2086,7 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 				ut32 hash_value = murmur3_32 (sym_name, strlen (sym_name), 0);
 				R_LOG_DEBUG ("sBPF R_BPF_64_32: syscall '%s' -> hash 0x%08x", sym_name, hash_value);
 				r_write_le32 (buf, hash_value);
-				iob->overlay_write_at (iob->io, rel->rva + 4 + B, buf, 4);
+				iob->overlay_write_at (iob->io, P + 4, buf, 4);
 			} else if (sym_addr > 0) {
 				// This is a regular function call - compute PC-relative offset
 				st64 current_pc = rel->rva / 8;  // Current instruction in units
@@ -1410,11 +2095,11 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 				R_LOG_DEBUG ("sBPF R_BPF_64_32: function '%s' at 0x%"PFMT64x" -> offset %d (0x%x)",
 					sym_name, sym_addr, offset, offset);
 				r_write_le32 (buf, offset);
-				iob->overlay_write_at (iob->io, rel->rva + 4 + B, buf, 4);
+				iob->overlay_write_at (iob->io, P + 4, buf, 4);
 			} else {
 				R_LOG_WARN ("sBPF R_BPF_64_32: symbol '%s' has no address", sym_name);
 				r_write_le32 (buf, 0);
-				iob->overlay_write_at (iob->io, rel->rva + 4 + B, buf, 4);
+				iob->overlay_write_at (iob->io, P + 4, buf, 4);
 			}
 			break;
 		}
@@ -1427,7 +2112,114 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 	}
 }
 
-static RList* patch_relocs(RBinFile *bf) {
+// parse the exception regions referenced by the eh_frame FDEs
+static RVecRBinTrycatch *trycatch(RBinFile *bf) {
+	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
+	ELFOBJ *eo = bf->bo->bin_obj;
+	if (!eo->trycatch_loaded) {
+		eo->trycatch_loaded = true;
+		r_bin_dwarf_parse_eh_frame (bf, &eo->trycatch);
+		RVecRBinTrycatch_shrink_to_fit (&eo->trycatch);
+	}
+	return &eo->trycatch;
+}
+
+// a fuzzed file must not inflate .got.r2; corpus addends stay below 0x500
+#define GOTR2_ADDEND_MAX 0x1000
+#define GOTR2_GROWTH_MAX (1 << 20)
+
+// kinds whose addend is an offset from S; pc biases and got entries are not
+static bool addend_is_offset(ut16 machine, int type) {
+	switch (machine) {
+	case EM_X86_64:
+		return type == R_X86_64_64 || type == R_X86_64_32 || type == R_X86_64_32S;
+	case EM_386:
+		return type == R_386_32;
+	case EM_PPC:
+		return type == R_PPC_ADDR32;
+	case EM_PPC64:
+		return type == R_PPC64_ADDR64;
+	case EM_RISCV:
+		return type == R_RISCV_64;
+	case EM_ARM:
+		switch (type) {
+		case R_ARM_ABS32:
+		case R_ARM_TARGET1:
+		case R_ARM_REL32:
+		case R_ARM_MOVW_ABS_NC:
+		case R_ARM_THM_MOVW_ABS_NC:
+		case R_ARM_MOVT_ABS:
+		case R_ARM_THM_MOVT_ABS:
+			return true;
+		}
+		break;
+	case EM_AARCH64:
+		switch (type) {
+		case R_AARCH64_ABS64:
+		case R_AARCH64_ABS32:
+		case R_AARCH64_PREL64:
+		case R_AARCH64_PREL32:
+		case R_AARCH64_PREL16:
+		case R_AARCH64_ADR_PREL_PG_HI21:
+		case R_AARCH64_ADR_PREL_PG_HI21_NC:
+		case R_AARCH64_ADD_ABS_LO12_NC:
+		case R_AARCH64_LDST8_ABS_LO12_NC:
+		case R_AARCH64_LDST16_ABS_LO12_NC:
+		case R_AARCH64_LDST32_ABS_LO12_NC:
+		case R_AARCH64_LDST64_ABS_LO12_NC:
+		case R_AARCH64_CALL26:
+		case R_AARCH64_JUMP26:
+			return true;
+		}
+		break;
+	}
+	return false;
+}
+
+static bool offset_addend(RBinFile *bf, ELFOBJ *eo, RIOBind *iob, const RBinElfReloc *rel, st64 *a) {
+	const ut16 m = eo->ehdr.e_machine;
+	if (!addend_is_offset (m, rel->type)) {
+		return false;
+	}
+	*a = rel->addend;
+	if (rel->implicit_addend && (m == EM_ARM || m == EM_386 || m == EM_PPC)) {
+		ut8 buf[4];
+		if (iob->read_at (iob->io, elf_io_addr (bf, eo, rel->rva), buf, 4) != 4) {
+			return false;
+		}
+		*a = (m == EM_ARM)? arm_rel_addend (eo, rel, buf): (st32)r_read_ble32 (buf, eo->endian);
+	}
+	return true;
+}
+
+enum { SLOT_CRAMPED = 1, SLOT_WARNED = 2, SLOT_LISTED = 4, SLOT_NAMED = 8 };
+
+static inline bool offset_fits(st64 a) {
+	return a > -GOTR2_ADDEND_MAX && a < GOTR2_ADDEND_MAX;
+}
+
+// slots may grow up to the next io map, after room for one slot per reloc
+static ut64 span_budget(RBin *b, ELFOBJ *eo, ut64 base, size_t cdsz) {
+	RIOBank *bank = b->iob.bank_get (b->iob.io, b->iob.io->bank);
+	ut64 limit = UT64_MAX;
+	if (bank) {
+		RListIter *iter;
+		RIOMapRef *mapref;
+		r_list_foreach (bank->maprefs, iter, mapref) {
+			RIOMap *map = b->iob.map_get (b->iob.io, mapref->id);
+			if (map && r_io_map_from (map) >= base) {
+				limit = R_MIN (limit, r_io_map_from (map));
+			}
+		}
+	}
+	if (limit == UT64_MAX) {
+		return GOTR2_GROWTH_MAX;
+	}
+	const ut64 slots = (ut64)eo->g_reloc_num * cdsz;
+	return (limit > base && limit - base > slots)? R_MIN (limit - base - slots, GOTR2_GROWTH_MAX): 0;
+}
+
+static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->rbin, NULL);
 	RBinReloc *ptr = NULL;
 	RBin *b = bf->rbin;
@@ -1440,7 +2232,8 @@ static RList* patch_relocs(RBinFile *bf) {
 	   	return NULL;
 	}
 	ELFOBJ *eo = obj->bin_obj;
-	size_t cdsz = obj->info? (obj->info->bits / 8): 0;
+	// a slot holds a pointer; bits is the thumb-biased decode width on arm
+	const size_t cdsz = sizeof (Elf_(Addr));
 	// PPC64 ELFv1 executables (ET_EXEC) have JMP_SLOT/ADDR64 relocs that need
 	// patching at analysis time just like shared libs — the dynamic linker fills these
 	// at runtime but r2 must do it statically.
@@ -1449,8 +2242,7 @@ static RList* patch_relocs(RBinFile *bf) {
 	if (eo->ehdr.e_type != ET_REL && eo->ehdr.e_type != ET_DYN && !is_ppc64v1_exec) {
 		return NULL;
 	}
-	ut64 size = eo->g_reloc_num * cdsz;
-	if (size == 0) {
+	if (!eo->g_reloc_num) {
 		return NULL;
 	}
 	RIOBank *bank = b->iob.bank_get (io, io->bank);
@@ -1469,103 +2261,182 @@ static RList* patch_relocs(RBinFile *bf) {
 		return NULL;
 	}
 	ut64 n_vaddr = g->itv.addr + g->itv.size;
-	// Align ET_REL PPC REL24/REL14 relocs
-	if ((eo->ehdr.e_machine == EM_PPC64 || eo->ehdr.e_machine == EM_PPC)
-			&& eo->ehdr.e_type == ET_REL) {
-		n_vaddr = (n_vaddr + 3) & ~(ut64)3;
+	// the loader put the slot area below its NOBITS block; 0 without shdr
+	if (eo->ehdr.e_type == ET_REL && eo->etrel_slots) {
+		n_vaddr = elf_io_addr (bf, eo, eo->baddr + eo->etrel_slots);
 	}
-	// reserve at least that space
-	size = eo->g_reloc_num * cdsz;
-	char *muri = r_str_newf ("malloc://%" PFMT64u, size);
-	if (!muri) {
-		return NULL;
+	// branch and lo12 relocs cannot encode a misaligned import slot address
+	if (eo->ehdr.e_type == ET_REL && (eo->ehdr.e_machine == EM_PPC64
+			|| eo->ehdr.e_machine == EM_PPC || eo->ehdr.e_machine == EM_AARCH64
+			|| eo->ehdr.e_machine == EM_ARM || eo->ehdr.e_machine == EM_BPF)) {
+		n_vaddr = (n_vaddr + cdsz - 1) & ~(cdsz - 1);
 	}
-	RIODesc *gotr2desc = b->iob.open_at (io, muri, R_PERM_R, 0664, n_vaddr);
-	free (muri);
-	if (!gotr2desc) {
-		return NULL;
-	}
-
-	RIOMap *gotr2map = b->iob.map_get_at (io, n_vaddr);
-	if (!gotr2map) {
-		return NULL;
-	}
-	gotr2map->name = strdup (".got.r2");
-
 	const RVecRBinElfReloc *relocs = Elf_(load_relocs) (eo);
 	if (!relocs) {
 		return NULL;
 	}
-	RList *ret = r_list_newf ((RListFree)r_bin_reloc_free);
+	RVecRBinReloc *ret = RVecRBinReloc_new ();
 	if (!ret) {
 		return NULL;
 	}
 	HtUU *relocs_by_sym = ht_uu_new0 ();
-	if (!relocs_by_sym) {
-		r_list_free (ret);
+	// a slot's room must be known before its first reloc patches it
+	HtUU *lead_by_sym = ht_uu_new0 ();
+	HtUU *tail_by_sym = ht_uu_new0 ();
+	HtUU *slot_flags = ht_uu_new0 ();
+	HtUU *listed_slots = ht_uu_new0 ();
+	if (!relocs_by_sym || !lead_by_sym || !tail_by_sym || !slot_flags || !listed_slots) {
+		ht_uu_free (relocs_by_sym);
+		ht_uu_free (lead_by_sym);
+		ht_uu_free (tail_by_sym);
+		ht_uu_free (slot_flags);
+		ht_uu_free (listed_slots);
+		RVecRBinReloc_free (ret);
 		return NULL;
 	}
+	RBinElfReloc *reloc;
+	R_VEC_FOREACH (relocs, reloc) {
+		if (reloc->laddr) {
+			ht_uu_update (slot_flags, reloc->sym, ht_uu_find (slot_flags, reloc->sym, NULL) | SLOT_NAMED);
+		}
+		st64 a;
+		if (!reloc_has_slot (eo, reloc) || !offset_addend (bf, eo, &b->iob, reloc, &a) || !offset_fits (a)) {
+			continue;
+		}
+		HtUU *side = (a < 0)? lead_by_sym: tail_by_sym;
+		const ut64 mag = R_ABS (a);
+		if (mag > ht_uu_find (side, reloc->sym, NULL)) {
+			ht_uu_update (side, reloc->sym, mag);
+		}
+	}
+	ut64 budget = span_budget (b, eo, n_vaddr, cdsz);
 	ut64 vaddr = n_vaddr;
 	ut64 toc_base = UT64_MAX;
+	const ut64 arm_arch = (eo->ehdr.e_machine == EM_ARM)? arm_cpu_attrs (eo).arch: 0;
 	if (eo->ehdr.e_machine == EM_PPC64) {
 		ut64 t = Elf_(get_section_addr) (eo, ".toc");
 		if (t == UT64_MAX) {
 			t = Elf_(get_section_addr) (eo, ".got");
 		}
 		if (t != UT64_MAX) {
-			toc_base = t + 0x8000;
+			toc_base = elf_io_addr (bf, eo, t) + 0x8000;
 		}
 	}
-	RBinElfReloc *reloc;
+	const ut64 bias = elf_io_addr (bf, eo, eo->baddr) - eo->baddr;
+	const st64 shift = bf->bo->baddr_shift;
 	R_VEC_FOREACH (relocs, reloc) {
 		ut64 plt_entry_addr = vaddr;
 		ut64 sym_addr = UT64_MAX;
+		const bool has_slot = reloc_has_slot (eo, reloc);
+		const RBinElfSpecialSym *ss = special_sym (eo, reloc->sym);
+		bool is_abs = false;
 
-		if (reloc->sym) {
-			if (reloc->sym < eo->imports_by_ord_size && eo->imports_by_ord[reloc->sym]) {
-				bool found;
-				sym_addr = ht_uu_find (relocs_by_sym, reloc->sym, &found);
-				if (found) {
-					plt_entry_addr = sym_addr;
-				}
-			} else if (reloc->sym < eo->symbols_by_ord_size && eo->symbols_by_ord[reloc->sym]) {
-				sym_addr = eo->symbols_by_ord[reloc->sym]->vaddr;
+		if (has_slot) {
+			bool found;
+			sym_addr = ht_uu_find (relocs_by_sym, reloc->sym, &found);
+			if (found) {
 				plt_entry_addr = sym_addr;
 			}
+		} else if (reloc->sym && reloc->sym < eo->symbols_by_ord_size && eo->symbols_by_ord[reloc->sym]) {
+			is_abs = ss && !ss->common;
+			RBinSymbol *sym = eo->symbols_by_ord[reloc->sym];
+			sym_addr = is_abs? ss->value: sym->vaddr;
+			if (!is_abs && !reloc_sym_is_tls (eo, reloc) && sym_addr && sym_addr != UT64_MAX) {
+				sym_addr = elf_io_addr (bf, eo, sym_addr);
+			}
+			plt_entry_addr = sym_addr;
 		}
-		// ut64 raddr = sym_addr? sym_addr: vaddr;
-		// For sBPF, use rel->rva for relocations without symbols (like R_BPF_64_RELATIVE)
-		ut64 raddr;
-		if (sym_addr && sym_addr != UT64_MAX) {
-			raddr = sym_addr;
-		} else {
-			raddr = vaddr;
+		const bool resolved = is_abs || (sym_addr && sym_addr != UT64_MAX);
+		const bool addressable = !resolved && reloc->sym && !reloc_sym_is_tls (eo, reloc);
+		const bool takes_slot = addressable && eo->ehdr.e_machine != EM_SBPF;
+		// S follows the lead: S + A and a word read there stay inside
+		ut64 lead = 0, tail = 0;
+		const ut64 old_flags = ht_uu_find (slot_flags, reloc->sym, NULL);
+		ut64 flags = old_flags;
+		if (takes_slot) {
+			lead = R_ROUND (ht_uu_find (lead_by_sym, reloc->sym, NULL), cdsz);
+			tail = R_ROUND (ht_uu_find (tail_by_sym, reloc->sym, NULL), cdsz);
+			if (lead + tail > budget) {
+				flags |= SLOT_CRAMPED;
+				lead = tail = 0;
+			}
+			budget -= lead + tail;
+			plt_entry_addr = vaddr + lead;
 		}
-		_patch_reloc (eo, eo->ehdr.e_machine, &b->iob, reloc, raddr, eo->baddr, plt_entry_addr, toc_base);
-		ptr = reloc_convert (eo, reloc, n_vaddr);
+		const ut64 slot = vaddr + lead;
+		st64 a = 0;
+		const bool offset = has_slot && offset_addend (bf, eo, &b->iob, reloc, &a) && a;
+		const bool skip = offset && (!offset_fits (a) || (flags & SLOT_CRAMPED));
+		if (skip && !(flags & SLOT_WARNED)) {
+			RBinImport *imp = reloc_is_import (eo, reloc)? eo->imports_by_ord[reloc->sym]: NULL;
+			RBinSymbol *sym = (!imp && reloc->sym < eo->symbols_by_ord_size)? eo->symbols_by_ord[reloc->sym]: NULL;
+			RBinName *name = imp? imp->name: sym? sym->name: NULL;
+			R_LOG_WARN ("No .got.r2 room for %s%+"PFMT64d" at 0x%"PFMT64x", reloc left unpatched",
+				name? r_bin_name_tostring (name): "?", a, reloc->rva);
+			flags |= SLOT_WARNED;
+		}
+		if (flags != old_flags) {
+			ht_uu_update (slot_flags, reloc->sym, flags);
+		}
+		// symbol-less relocs have S = 0 (gABI); a tls value is no address
+		const ut64 raddr = resolved? sym_addr: addressable? slot: 0;
+		if (!skip) {
+			_patch_reloc (bf, eo, eo->ehdr.e_machine, &b->iob, reloc,
+				elf_io_addr (bf, eo, reloc->rva), raddr, bias, plt_entry_addr, toc_base, arm_arch);
+		}
+		RBinSymbol *csym = (takes_slot && ss && ss->common)? eo->symbols_by_ord[reloc->sym]: NULL;
+		if (csym) {
+			csym->vaddr = slot - shift;
+			csym->paddr = Elf_(v2p) (eo, csym->vaddr);
+		}
+		ptr = reloc_convert (eo, reloc, n_vaddr - shift, ret);
 		if (!ptr) {
 			continue;
 		}
-
-		if (sym_addr && sym_addr != UT64_MAX) {
-			// PPC64 ET_REL only: S + A so multiple .rela.opd entries don't
-			// collapse onto the section base. Other architectures emit ET_REL
-			// relocs against section symbols + addend on every reference, and
-			// folding A in would alias ptr->vaddr onto unrelated instruction
-			// addresses (showing up as phantom RELOC comments mid-function).
-			const bool ppc64_etrel = eo->ehdr.e_type == ET_REL && eo->ehdr.e_machine == EM_PPC64;
-			ptr->vaddr = ppc64_etrel ? sym_addr + reloc->addend : sym_addr;
-		} else {
-			// In sBPF, symbol relocations are handled independently as R_BPF_64_64
-			if (eo->ehdr.e_machine != EM_SBPF) {
-				ptr->vaddr = vaddr;
-				ht_uu_insert (relocs_by_sym, reloc->sym, vaddr);
-				vaddr += cdsz;
+		// pd looks a reloc up at the printed address, so the site keeps its row
+		const bool redirects = has_slot && !skip && (resolved || takes_slot)
+			&& (patch_redirects_code (eo->ehdr.e_machine) || reloc_is_import (eo, reloc));
+		RBinSection *s = redirects? r_bin_get_section_at (bf->bo, ptr->vaddr + shift, true): NULL;
+		const ut64 slot_addr = resolved? sym_addr: slot;
+		if (s && (s->perm & R_PERM_X)) {
+			ptr->to_slot = true;
+			if (!(flags & SLOT_LISTED)) {
+				ht_uu_update (slot_flags, reloc->sym, flags | SLOT_LISTED);
+				r_bin_reloc_slot_row (ret, ptr, slot_addr - shift);
+				ht_uu_insert (listed_slots, slot_addr, 1);
+			}
+		} else if (redirects && reloc_is_import (eo, reloc) && !(flags & SLOT_NAMED)) {
+			// the core names laddr rsym.<import>, as for arm32 plt
+			ptr->laddr = slot_addr;
+			ht_uu_update (slot_flags, reloc->sym, flags | SLOT_NAMED);
+		}
+		if (takes_slot) {
+			ht_uu_insert (relocs_by_sym, reloc->sym, slot);
+			vaddr += lead + cdsz + tail;
+		}
+	}
+	// a slot row already names its slot, even one listed after a data site
+	RBinReloc *row;
+	R_VEC_FOREACH (ret, row) {
+		if (row->laddr && ht_uu_find (listed_slots, row->laddr, NULL)) {
+			row->laddr = 0;
+		}
+	}
+	ht_uu_free (listed_slots);
+	ht_uu_free (relocs_by_sym);
+	ht_uu_free (lead_by_sym);
+	ht_uu_free (tail_by_sym);
+	ht_uu_free (slot_flags);
+	if (vaddr > n_vaddr) {
+		char *muri = r_str_newf ("malloc://%" PFMT64u, vaddr - n_vaddr);
+		if (muri && b->iob.open_at (io, muri, R_PERM_R, 0664, n_vaddr)) {
+			RIOMap *gotr2map = b->iob.map_get_at (io, n_vaddr);
+			if (gotr2map) {
+				gotr2map->name = strdup (".got.r2");
 			}
 		}
-		r_list_append (ret, ptr);
+		free (muri);
 	}
-	ht_uu_free (relocs_by_sym);
 	return ret;
 }
 
@@ -1587,7 +2458,7 @@ static void lookup_symbols(RBinFile *bf, RBinInfo *ret) {
 				ret->lang = (ret->lang && !strcmp (ret->lang, "c++"))? "c++ blocks ext.": "c blocks ext.";
 			}
 			if (!ret->has_canary) {
-				if (strstr (oname, "__stack_chk_fail") || strstr (oname, "__stack_smash_handler")) {
+				if (strstr (oname, "__stack_chk") || strstr (oname, "__stack_smash_handler")) {
 					ret->has_canary = true;
 				}
 			}
@@ -1608,12 +2479,11 @@ static void lookup_sections(RBinFile *bf, RBinInfo *ret) {
 	RBinSection *section;
 	bool is_go = false;
 	ret->has_retguard = -1;
-	if (!sections_vec (bf)) {
+	const RVecRBinSection *sections = Elf_(load_sections) (bf, bf->bo->bin_obj);
+	if (!sections) {
 		return;
 	}
-	RVecRBinSection *sections = &(bf->bo->sections_vec);
-	R_VEC_FOREACH (sections, section)
-	{
+	R_VEC_FOREACH (sections, section) {
 		if (is_go && ret->has_retguard != -1) {
 			break;
 		}
@@ -1649,10 +2519,15 @@ static bool has_sanitizers(RBinFile *bf) {
 	if (!imports) {
 		return false;
 	}
+	// runtime entry points imported by -fsanitize= instrumented code
 	RBinImport *imp;
 	R_VEC_FOREACH (imports, imp) {
 		const char *iname = r_bin_name_tostring2 (imp->name, 'o');
-		if (*iname == '_' && (strstr (iname, "__sanitizer") || strstr (iname, "__ubsan"))) {
+		if (iname[0] != '_' || iname[1] != '_') {
+			continue;
+		}
+		const char *name = iname + 2;
+		if (R_STR_STARTSWITH_ANY (name, "sanitizer_", "asan_", "hwasan_", "ubsan_", "tsan_", "msan_")) {
 			return true;
 		}
 	}
@@ -1720,18 +2595,23 @@ static RBinInfo* info(RBinFile *bf) {
 	}
 	ret->arch = str;
 	ret->cpu = Elf_(get_cpu) (obj);
+	// Tag_CPU_arch_profile 'M' is a microcontroller, whose system registers capstone decodes in its M-class mode
+	if (!ret->cpu && ((ELFOBJ *)obj)->ehdr.e_machine == EM_ARM && arm_cpu_attrs (obj).profile == 'M') {
+		ret->cpu = strdup ("cortex");
+	}
 
 	ut32 elf_flags = ((ELFOBJ *)obj)->ehdr.e_flags;
 	if (elf_flags) {
 		ret->flags = r_str_newf ("0x%x", elf_flags);
 	}
 	ret->abi = Elf_(get_abi) (obj);
-	if (ret->abi) {
-		// both abis pick a cc so switching binaries in one session updates anal.cc
-		if (!strcmp (ret->abi, "elfv2")) {
-			ret->default_cc = strdup ("elfv2");
-		} else if (!strcmp (ret->abi, "elfv1")) {
+	const char *abi = ret->abi;
+	if (abi) {
+		// the abi picks a cc so switching binaries in one session updates anal.cc
+		if (!strcmp (abi, "elfv1")) {
 			ret->default_cc = strdup ("ppc-64");
+		} else if (!strcmp (abi, "elfv2") || !strcmp (abi, "o32") || !strcmp (abi, "n32")) {
+			ret->default_cc = strdup (abi);
 		}
 	}
 	ret->rclass = strdup ("elf");
@@ -1831,11 +2711,11 @@ static RList* fields(RBinFile *bf) {
 }
 
 static ut64 size(RBinFile *bf) {
+	const RVecRBinSection *sections = Elf_(load_sections) (bf, bf->bo->bin_obj);
 	ut64 off = 0;
 	ut64 len = 0;
-	if (sections_vec (bf)) {
-		RBinSection *section;
-		RVecRBinSection *sections = &(bf->bo->sections_vec);
+	RBinSection *section;
+	if (sections) {
 		R_VEC_FOREACH (sections, section) {
 			if (section->paddr > off) {
 				off = section->paddr;

@@ -29,7 +29,11 @@ R_API void r_str_trim_path(char *s) {
 				if (s == p && *p == '/') {
 					dst = p + 1;
 				}
-				src = src + 2;
+				src += 2;
+				if (!*src) {
+					// trailing "/..", do not step over the terminator
+					break;
+				}
 			} else {
 				*dst = *src;
 				dst++;
@@ -164,6 +168,16 @@ static bool is_escapable(char ch) {
 	return false;
 }
 
+// Remove one matching pair of outer quotes, preserving the contents literally.
+R_API void r_str_unquote(char *str) {
+	R_RETURN_IF_FAIL (str);
+	size_t len = strlen (str);
+	if (len >= 2 && (*str == '"' || *str == '\'') && str[len - 1] == *str) {
+		str[len - 1] = 0;
+		memmove (str, str + 1, len - 1);
+	}
+}
+
 R_API void r_str_trim_args(char *str) {
 	R_RETURN_IF_FAIL (str);
 	char q = 0;
@@ -238,8 +252,8 @@ R_API void r_str_trim(char *str) {
 	r_str_ntrim (str, strlen (str));
 }
 
-R_API int r_str_ntrim(char *str, int length) {
-	R_RETURN_VAL_IF_FAIL (str && length >= 0, -1);
+R_API size_t r_str_ntrim(char *str, size_t length) {
+	R_RETURN_VAL_IF_FAIL (str, 0);
 	// r_str_trim_head (str);
 	char *p = str;
 	for (; *p && IS_WHITECHAR (*p) && length > 0; p++) {
@@ -250,7 +264,7 @@ R_API int r_str_ntrim(char *str, int length) {
 	}
 	// r_str_trim_tail (str);
 	while (length > 0) {
-		const int newlength = length - 1;
+		const size_t newlength = length - 1;
 		if (IS_WHITECHAR (str[newlength])) {
 			str[newlength] = '\0';
 		} else {

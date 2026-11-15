@@ -29,11 +29,17 @@ extern SdbGperf gperf_types_16;
 extern SdbGperf gperf_types_32;
 extern SdbGperf gperf_types_64;
 extern SdbGperf gperf_types_android;
+extern SdbGperf gperf_types_glib;
+extern SdbGperf gperf_types_gobject;
+extern SdbGperf gperf_types_gio;
+extern SdbGperf gperf_types_index;
 extern SdbGperf gperf_types_jni;
 extern SdbGperf gperf_types_arm_ios_16;
 extern SdbGperf gperf_types_arm_ios_32;
 extern SdbGperf gperf_types_arm_ios_64;
 extern SdbGperf gperf_types_darwin;
+extern SdbGperf gperf_types_darwin_32;
+extern SdbGperf gperf_types_darwin_64;
 extern SdbGperf gperf_types_linux;
 extern SdbGperf gperf_types_x86_macos_64;
 extern SdbGperf gperf_types;
@@ -71,11 +77,17 @@ static const SdbGperf *gperfs_types[] = {
 	&gperf_types_32,
 	&gperf_types_64,
 	&gperf_types_android,
+	&gperf_types_glib,
+	&gperf_types_gobject,
+	&gperf_types_gio,
+	&gperf_types_index,
 	&gperf_types_jni,
 	&gperf_types_arm_ios_16,
 	&gperf_types_arm_ios_32,
 	&gperf_types_arm_ios_64,
 	&gperf_types_darwin,
+	&gperf_types_darwin_32,
+	&gperf_types_darwin_64,
 	&gperf_types_linux,
 	&gperf_types_x86_macos_64,
 	&gperf_types,
@@ -145,8 +157,6 @@ static bool plugin_has_callback(RAnalPlugin *p, RAnalPluginAction action) {
 		return p->analyze_fcn != NULL;
 	case R_ANAL_PLUGIN_ACTION_RECOVER_VARS:
 		return p->recover_vars != NULL;
-	case R_ANAL_PLUGIN_ACTION_GET_DATA_REFS:
-		return p->get_data_refs != NULL;
 	case R_ANAL_PLUGIN_ACTION_POST_ANALYSIS:
 		return p->post_analysis != NULL;
 	}
@@ -228,8 +238,6 @@ static const char *plugin_action_config_key(RAnalPluginAction action) {
 		return "anal.plugins.fcn";
 	case R_ANAL_PLUGIN_ACTION_RECOVER_VARS:
 		return "anal.plugins.vars";
-	case R_ANAL_PLUGIN_ACTION_GET_DATA_REFS:
-		return "anal.plugins.datarefs";
 	case R_ANAL_PLUGIN_ACTION_POST_ANALYSIS:
 		return "anal.plugins.post";
 	}
@@ -272,30 +280,14 @@ static RList *plugin_order_list(RAnal *anal, RAnalPluginAction action) {
 	return plugins;
 }
 
-static void merge_refs(RVecAnalRef **all_refs, RVecAnalRef *refs) {
-	if (all_refs && refs) {
-		if (*all_refs) {
-			RAnalRef *ref;
-			R_VEC_FOREACH (refs, ref) {
-				RVecAnalRef_push_back (*all_refs, ref);
-			}
-			RVecAnalRef_free (refs);
-		} else {
-			*all_refs = refs;
-		}
-	}
-}
-
 // Unified plugin action dispatcher.
 // For ANALYZE_FCN and POST_ANALYSIS: calls all eligible plugins (returns NULL).
 // For RECOVER_VARS: returns first non-NULL RList* of vars from an eligible plugin.
-// For GET_DATA_REFS: returns merged RVecAnalRef* from all eligible plugins.
 R_API void *r_anal_plugin_action(RAnal *anal, RAnalPluginAction action, RAnalFunction *fcn) {
 	R_RETURN_VAL_IF_FAIL (anal, NULL);
 	RList *ordered = plugin_order_list (anal, action);
 	RListIter *iter;
 	RAnalPlugin *p;
-	RVecAnalRef *all_refs = NULL;
 
 	if (ordered) {
 		r_list_foreach (ordered, iter, p) {
@@ -315,16 +307,13 @@ R_API void *r_anal_plugin_action(RAnal *anal, RAnalPluginAction action, RAnalFun
 					}
 				}
 				break;
-			case R_ANAL_PLUGIN_ACTION_GET_DATA_REFS:
-				merge_refs (&all_refs, p->get_data_refs (anal, fcn));
-				break;
 			case R_ANAL_PLUGIN_ACTION_POST_ANALYSIS:
 				p->post_analysis (anal);
 				break;
 			}
 		}
 		r_list_free (ordered);
-		return all_refs; // non-NULL only for GET_DATA_REFS
+		return NULL;
 	}
 
 	// Fallback: iterate all plugins in registration order with eligibility check
@@ -347,16 +336,16 @@ R_API void *r_anal_plugin_action(RAnal *anal, RAnalPluginAction action, RAnalFun
 				}
 			}
 			break;
-		case R_ANAL_PLUGIN_ACTION_GET_DATA_REFS:
-			merge_refs (&all_refs, p->get_data_refs (anal, fcn));
-			break;
 		case R_ANAL_PLUGIN_ACTION_POST_ANALYSIS:
 			p->post_analysis (anal);
 			break;
 		}
 	}
-	return all_refs; // non-NULL only for GET_DATA_REFS
+	return NULL;
 }
+
+// the slot count comes from the file and each new variable rescans the existing ones
+#define VM_ARGS_MAX 256
 
 // For stack-VM archs (JVM, Dalvik, ...) bin parses each method's frame header
 // and attaches (arg_first, arg_count, arg_prefix) to its RBinSymbol. Anal turns
@@ -367,6 +356,10 @@ R_API bool r_anal_function_set_vm_args(RAnalFunction *fcn, const char *prefix, i
 	if (count <= 0 || !prefix) {
 		return false;
 	}
+	if (count > VM_ARGS_MAX) {
+		R_LOG_DEBUG ("Function at 0x%" PFMT64x " declares %d argument slots, keeping the first %d", fcn->addr, count, VM_ARGS_MAX);
+		count = VM_ARGS_MAX;
+	}
 	int i;
 	bool any = false;
 	for (i = 0; i < count; i++) {
@@ -374,7 +367,8 @@ R_API bool r_anal_function_set_vm_args(RAnalFunction *fcn, const char *prefix, i
 		snprintf (name, sizeof (name), "%s%d", prefix, first + i);
 		RRegItem *ri = r_reg_get (fcn->anal->reg, name, -1);
 		if (!ri) {
-			continue;
+			// register banks are contiguous, no later name can resolve
+			break;
 		}
 		int delta = ri->index;
 		r_unref (ri);

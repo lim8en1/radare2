@@ -62,6 +62,7 @@ R_LIB_VERSION_HEADER(r_core);
 #define R_FLAGS_FS_SEGMENTS "segments"
 #define R_FLAGS_FS_SIGNS "sign"
 #define R_FLAGS_FS_STRINGS "strings"
+#define R_FLAGS_FS_TRYCATCH "trycatch"
 #define R_FLAGS_FS_SYMBOLS "symbols"
 #define R_FLAGS_FS_SYMBOLS_SECTIONS "symbols.sections"
 #define R_FLAGS_FS_SYSCALLS "syscalls"
@@ -99,6 +100,7 @@ typedef struct r_core_plugin_session_t {
 	RCore *core;
 	struct r_core_plugin_t *plugin;
 	void *data; // plugin instance data
+	bool command_registered;
 } RCorePluginSession;
 
 typedef bool (*RCorePluginLife) (RCorePluginSession *ctx);
@@ -108,8 +110,18 @@ typedef struct r_core_plugin_t {
 	RPluginMeta meta;
 	RCorePluginLife init;
 	RCorePluginLife fini;
-	RCorePluginCall call;
+	RCorePluginCall call; // legacy callback receiving the complete input line
+	const char *command; // command prefix registered automatically for call_ctx
+	RCmdCtxCb call_ctx; // ctx->handler_user is this plugin's session
 } RCorePlugin;
+
+// script embedded in the binary, registered by static plugins and run at startup like plugins/*.r2.js
+typedef struct r_core_script_t {
+	char *name;
+	char *lang; // "qjs", "r2" or any lang plugin name
+	char *code;
+	int codelen;
+} RCoreScript;
 
 typedef struct r_core_rtr_host_t {
 	int proto;
@@ -356,6 +368,7 @@ typedef struct r_core_esil_t {
 	RReg *reg;
 	REsilCmds cmds;
 	REsilStepback sb;
+	ut32 v_intr;
 	ut8 cfg;
 } RCoreEsil;
 
@@ -426,6 +439,7 @@ struct r_core_t {
 	bool in_search;
 	RList *watchers;
 	RList *scriptstack;
+	RList *scripts; // embedded startup scripts (RCoreScript)
 	RCoreTaskScheduler tasks;
 	int max_cmd_depth;
 	ut8 switch_file_view;
@@ -474,6 +488,8 @@ struct r_core_t {
 	int (*r_main_ragg2)(int argc, const char **argv);
 	int (*r_main_rasm2)(int argc, const char **argv);
 	int (*r_main_rax2)(int argc, const char **argv);
+	int (*r_main_rapatch2)(int argc, const char **argv);
+	int (*r_main_rahash2)(int argc, const char **argv);
 	int skiplines; // used only for disasm
 	void *priv; // Its RCorePriv but only used internally to not break abi
 	bool esil_anal_stop; // sounds like must be deprecated
@@ -522,6 +538,7 @@ typedef int RCmdReturnCode;
 static inline void r_core_return_invalid_command(RCore *core, const char *basecmd, const char subcmd) {
 	R_LOG_ERROR ("Invalid `%c` subcommand, try `%s?`", subcmd? subcmd: ' ', basecmd);
 	r_core_return_value (core, 1);
+	r_core_return_code (core, R_CMD_RC_FAILURE);
 }
 
 R_API RList *r_core_list_themes(RCore *core);
@@ -532,6 +549,7 @@ R_API RCons *r_core_get_cons(RCore *core);
 R_API RBin *r_core_get_bin(RCore *core);
 R_API RConfig *r_core_get_config(RCore *core);
 R_API bool r_core_init(RCore *core);
+R_API bool r_core_signal_init(RCore *core);
 R_API void r_core_bind_cons(RCore *core); // to restore pointers in cons
 R_API RCore *r_core_new(void);
 R_API void r_core_free(RCore *core);
@@ -586,6 +604,7 @@ R_API bool r_core_cmd_lines(RCore *core, const char *lines);
 R_API bool r_core_cmd_command(RCore *core, const char *command);
 R_API void r_core_af(RCore *core, ut64 addr, const char *name, bool anal_calls);
 R_API bool r_core_run_script(RCore *core, const char *file);
+R_API void r_core_script_embed(RCore *core, const char *name, const char *lang, const char *code, int codelen);
 R_API bool r_core_seek(RCore *core, ut64 addr, bool rb);
 R_API bool r_core_visual_bit_editor(RCore *core);
 R_API int r_core_seek_base(RCore *core, const char *hex);
@@ -599,6 +618,7 @@ R_API void r_core_seek_arch_bits(RCore *core, ut64 addr);
 R_API ut8 *r_core_readblock(RCore *core, ut64 size);
 R_API int r_core_block_read(RCore *core);
 R_API int r_core_block_size(RCore *core, int bsize);
+R_API ut32 r_core_block_size_get(RCore *core);
 R_API int r_core_seek_size(RCore *core, ut64 addr, int bsize);
 R_API bool r_core_shift_block(RCore *core, ut64 addr, ut64 b_size, st64 dist);
 R_API void r_core_autocomplete(RCore *core, RLineCompletion *completion, RLineBuffer *buf, RLinePromptType prompt_type);
@@ -606,8 +626,6 @@ R_API void r_core_print_scrollbar(RCore *core);
 R_API void r_core_print_scrollbar_bottom(RCore *core);
 R_API void r_core_visual_prompt_input(RCore *core);
 R_API void r_core_visual_toggle_decompiler_disasm(RCore *core, bool for_graph, bool reset);
-R_IPI void applyDisMode(RCore *core);
-R_IPI void applyHexMode(RCore *core);
 R_API int r_core_visual_refs(RCore *core, bool xref, bool fcnInsteadOfAddr);
 R_API void r_core_visual_append_help(RCore *core, RStrBuf *p, const char *title, const char * const *help);
 R_API bool r_core_prevop_addr(RCore* core, ut64 start_addr, int numinstrs, ut64* prev_addr);
@@ -653,6 +671,8 @@ R_API void r_core_anal_cc_init(RCore *core);
 R_API void r_core_anal_paths(RCore *core, ut64 from, ut64 to, bool followCalls, int followDepth, bool is_json);
 R_API void r_core_anal_esil_function(RCore *core, ut64 addr); /// TODO: better name and move to anal
 
+R_API void r_core_list_bin(RCore *core, PJ *pj, int mode);
+R_API bool r_core_list_bin_plugin(RCore *core, const char *name, PJ *pj, int json);
 R_API int r_core_list_io(RCore *core, const char *name, int mode);
 R_API void r_core_list_lang(RCore *core, int mode);
 
@@ -663,6 +683,7 @@ R_API void r_core_vmark(RCore *core, ut8 ch);
 R_API void r_core_vmark_set(RCore *core, ut8 ch, ut64 addr, int x, int y);
 R_API void r_core_vmark_seek(RCore *core, ut8 ch, RAGraph *g);
 R_API void r_core_vmark_del(RCore *core, ut8 ch);
+R_API ut64 r_core_vmark_get(RCore *core, ut8 ch);
 R_API bool r_core_vmark_dump(RCore *core, int mode);
 R_API void r_core_vmark_reset(RCore *core);
 
@@ -726,7 +747,7 @@ R_API char *r_core_disassemble_instr(RCore *core, ut64 addr, int l);
 R_API char *r_core_disassemble_bytes(RCore *core, ut64 addr, int b);
 
 /* carg.c */
-R_API RList *r_core_get_func_args(RCore *core, const char *func_name);
+R_API RList *r_core_get_func_args(RCore *core, const char *func_name, bool incall);
 R_API void r_core_print_func_args(RCore *core);
 R_API int r_core_get_stacksz(RCore *core, ut64 from, ut64 to);
 
@@ -734,8 +755,10 @@ R_API int r_core_get_stacksz(RCore *core, ut64 from, ut64 to);
 R_API RAnalOp* r_core_anal_op(RCore *core, ut64 addr, int mask);
 R_IPI int core_type_by_addr(RCore *core, ut64 addr);
 R_API void r_core_anal_esil(RCore *core, const char *str, const char *addr);
+R_API void r_core_anal_plt_stubs(RCore *core);
 R_API void r_core_anal_fcn_merge(RCore *core, ut64 addr, ut64 addr2);
 R_API const char *r_core_anal_optype_colorfor(RCore *core, ut64 addr, ut8 ch, bool verbose);
+R_API const char *r_core_patched_byte_color(RCore *core, ut64 addr);
 R_API ut64 r_core_anal_address(RCore *core, ut64 addr);
 R_API void r_core_anal_undefine(RCore *core, ut64 off);
 R_IPI char *core_varvalue(RCore *core, const char *name);
@@ -831,7 +854,7 @@ R_API int r_core_flag_in_middle(RCore *core, ut64 at, int oplen, int *midflags);
 R_API int r_core_bb_starts_in_middle(RCore *core, ut64 at, int oplen);
 
 R_API bool r_core_esil_init(RCore *core);
-R_API void r_core_esil_fini(RCoreEsil *cesil);
+R_API void r_core_esil_fini(RCore *core);
 R_API void r_core_esil_load_arch(RCore *core);
 R_API void r_core_esil_unload_arch(RCore *core);
 R_API bool r_core_esil_run_expr_at(RCore *core, const char *expr, ut64 addr);
@@ -870,13 +893,13 @@ R_API int r_core_project_list(RCore *core, int mode);
 R_API bool r_core_project_save_script(RCore *core, const char *file, int opts);
 R_API bool r_core_project_save(RCore *core, const char *file);
 R_API char *r_core_project_name(RCore *core, const char *file);
+R_IPI char *r_core_project_file(const char *rc_data);
 R_API char *r_core_project_notes_file(RCore *core, const char *file);
 R_API void r_core_project_undirty(RCore *core);
 R_API char *r_core_sysenv_begin(RCore *core, const char *cmd);
 R_API void r_core_sysenv_end(RCore *core, const char *cmd);
 
 R_API void r_core_recover_vars(RCore *core, RAnalFunction *fcn, bool argonly);
-R_API void r_core_anal_plugin_data_refs(RCore *core);
 // XXX dupe from r_bin.h
 /* bin.c */
 #define R_CORE_BIN_ACC_STRINGS	0x001
@@ -907,7 +930,7 @@ R_API void r_core_anal_plugin_data_refs(RCore *core);
 #define R_CORE_BIN_ACC_TRYCATCH 0x20000000
 #define R_CORE_BIN_ACC_SECTIONS_MAPPING (ut64)0x40000000
 #define R_CORE_BIN_ACC_TYPES (ut64) 0x80000000
-#define R_CORE_BIN_ACC_ALL	(ut64) 0xD04FFF
+#define R_CORE_BIN_ACC_ALL	((ut64)0xD04FFF | R_CORE_BIN_ACC_TRYCATCH)
 
 #define R_CORE_PRJ_FLAGS	0x0001
 #define R_CORE_PRJ_EVAL		0x0002
@@ -950,6 +973,7 @@ R_API int r_core_rtr_http_stop(RCore *u);
 R_API int r_core_rtr_gdb(RCore *core, int launch, const char *path);
 R_API bool r_core_session_register(RCore *core, const char *uri, int port);
 R_API bool r_core_session_unregister(RCore *core);
+R_API char *r_core_session_pidfile_write(const char *data);
 
 R_API int r_core_visual_prevopsz(RCore *core, ut64 addr);
 R_API void r_core_visual_config(RCore *core);
@@ -1000,7 +1024,7 @@ R_API void r_core_undo_up(RCore *core);
 R_API void r_core_undo_down(RCore *core);
 
 /* logs */
-typedef int (*RCoreLogCallback)(RCore *core, int count, const char *message);
+typedef void (*RCoreLogCallback)(RCore *core, int count, const char *message);
 R_API void r_core_log_free(RCoreLog *log);
 R_API void r_core_log_view(RCore *core, int num, int shift);
 R_API void r_core_log_init(RCoreLog *log);
@@ -1053,8 +1077,8 @@ R_API int r_line_hist_offset_down(RLine *line);
 // TODO : move into debug or syscall++
 R_API char *cmd_syscall_dostr(RCore *core, st64 num, ut64 addr);
 R_API void cmd_agfb(RCore *core);
-R_API void cmd_agfb2(RCore *core, const char *s);
-R_API void cmd_agfb3(RCore *core, const char *s, int x, int y);
+R_API void cmd_agfb2(RCore *core, const char * R_NONNULL s);
+R_API void cmd_agfb3(RCore *core, const char * R_NONNULL s, int x, int y);
 
 R_API void r_print_list(RCore *core, const char *input);
 R_API void r_core_echo(RCore *core, const char *msg);
@@ -1076,6 +1100,8 @@ extern RCorePlugin r_core_plugin_prj;
 extern RCorePlugin r_core_plugin_writedwarf;
 extern RCorePlugin r_core_plugin_agD;
 extern RCorePlugin r_core_plugin_pseudo;
+extern RCorePlugin r_core_plugin_panels;
+extern RCorePlugin r_core_plugin_mmc;
 
 R_IPI void r_core_plugins_init(RCmd *cmd);
 R_IPI void r_core_plugins_load(RCmd *cmd);

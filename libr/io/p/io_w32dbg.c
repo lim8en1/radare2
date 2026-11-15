@@ -8,6 +8,11 @@
 #if R2__WINDOWS__
 
 #include <windows.h>
+// r_w32.h defines NTSTATUS as a macro for old SDKs; winternl.h provides the
+// real typedef, so drop the macro before including it.
+#ifdef NTSTATUS
+#undef NTSTATUS
+#endif
 #include <winternl.h>
 #include <tlhelp32.h>
 #include <r_util/r_w32dw.h>
@@ -110,7 +115,7 @@ static int __w32_first_thread(int pid) {
 	do {
 		/* get all threads of process */
 		if (te32.th32OwnerProcessID == pid) {
-			HANDLE thid = OpenThread (THREAD_ALL_ACCESS, 0, te32.th32ThreadID);
+			HANDLE thid = OpenThread (R_W32_THREAD_ALL_ACCESS, 0, te32.th32ThreadID);
 			if (!thid) {
 				r_sys_perror ("__w32_first_thread/OpenThread");
 				goto err_first_th;
@@ -132,7 +137,7 @@ static int __open_proc(RIO *io, int pid, bool attach) {
 		io->dbgwrap = r_w32dw_new ();
 	}
 
-	HANDLE h_proc = OpenProcess (PROCESS_ALL_ACCESS, FALSE, pid);
+	HANDLE h_proc = OpenProcess (R_W32_PROCESS_ALL_ACCESS, FALSE, pid);
 
 	if (!h_proc) {
 		r_sys_perror ("__open_proc/OpenProcess");
@@ -191,7 +196,7 @@ static RIODesc *__open(RIO *io, const char *file, int rw, int mode) {
 			wrap->pi.dwThreadId = __w32_first_thread (wrap->pi.dwProcessId);
 		}
 		if (!wrap->pi.hThread) {
-			wrap->pi.hThread = OpenThread (THREAD_ALL_ACCESS, FALSE, wrap->pi.dwThreadId);
+			wrap->pi.hThread = OpenThread (R_W32_THREAD_ALL_ACCESS, FALSE, wrap->pi.dwThreadId);
 		}
 		ret = r_io_desc_new (io, &r_io_plugin_w32dbg,
 				file, rw | R_PERM_X, mode, wrap);
@@ -248,7 +253,7 @@ static char *__system(RIO *io, RIODesc *fd, const char *cmd) {
 		THREAD_BASIC_INFORMATION tbi = {0};
 		NTSTATUS status = r_w32_NtQueryInformationThread (wrap->pi.hThread, 0, &tbi, sizeof (tbi), NULL);
 		if (status == 0) {
-			io->cb_printf ("0x%"PFMT64x"\n", (ut64)tbi.TebBaseAddress);
+			return r_str_newf ("0x%"PFMT64x"\n", (ut64)tbi.TebBaseAddress);
 		} else {
 			R_LOG_ERROR ("NtQueryInformationThread failed");
 		}
@@ -256,7 +261,7 @@ static char *__system(RIO *io, RIODesc *fd, const char *cmd) {
 		if (cmd[3] == ' ') {
 			int pid = atoi (cmd + 3);
 			if (pid > 0 && pid != wrap->pi.dwThreadId && pid != wrap->pi.dwProcessId) {
-				HANDLE ht = OpenThread (PROCESS_ALL_ACCESS, FALSE, pid);
+				HANDLE ht = OpenThread (R_W32_THREAD_ALL_ACCESS, FALSE, pid);
 				if (ht) {
 					wrap->pi.hThread = ht;
 				} else {

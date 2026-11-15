@@ -31,6 +31,15 @@ static char *hack_asm_handle_dp_imm(ut32 insn) {
 }
 
 static char *hack_asm_handle_br_exc_sys(ut32 insn) {
+	if (insn == 0xd503251f) {
+		return strdup ("chkfeat x16");
+	}
+	if (insn == 0xd50322df) {
+		return strdup ("clrbhb");
+	}
+	if (insn == 0xd503227f) {
+		return strdup ("gcsb dsync");
+	}
 	char *buf_asm = NULL;
 	const char *mnemonic = "bti";
 	const ut8 op0 = (insn >> 29) & 0x7;
@@ -221,8 +230,14 @@ static int hacky_arm_asm(RArchSession *a, RAnalOp *op, const ut8 *buf, int len) 
 	char *buf_asm = NULL;
 	// Hacky support for ARMv8.5
 	if (a->config->bits == 64 && len >= 4) {
-		ut32 insn = r_read_ble32 (buf, R_ARCH_CONFIG_IS_BIG_ENDIAN (a->config));
+		ut32 insn = r_read_le32 (buf);
 		int insn_class = (insn >> 25) & 0xf;
+		bool is_ret;
+		const char *pauth_lr = hack_pauth_lr_mnemonic (insn, &is_ret);
+		if (pauth_lr) {
+			op->mnemonic = strdup (pauth_lr);
+			return op->size;
+		}
 		switch (insn_class) {
 		// Data Processing -- Register
 		case 5:

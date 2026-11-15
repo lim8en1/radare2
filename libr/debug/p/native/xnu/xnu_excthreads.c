@@ -164,7 +164,7 @@ static bool modify_trace_bit(RDebug *dbg, xnu_thread_t *th, int enable) {
 				} else {
 					state->__bcr[i] |= BAS_IMVA_0_1;
 				}
-				if (bio->read_at (bio->io, regs->ts_32.__pc, (void *)&op, 2) < 1) {
+				if (bio->read_at (bio->io, regs->ts_32.__pc, (void *)&op, sizeof (op)) != sizeof (op)) {
 					R_LOG_ERROR ("Failed to read opcode modify_trace_bit");
 					return false;
 				}
@@ -215,20 +215,75 @@ static bool modify_trace_bit(RDebug *dbg, xnu_thread *th, int enable) {
 
 // TODO: Tuck this into RDebug; `void *user` seems like a good candidate.
 static xnu_exception_info ex = { {0} };
+#if XNU_PTRACE_STEP
+static mig_reply_error_t pending_exception_reply;
+static bool pending_exception_reply_valid = false;
 
-static bool xnu_restore_exception_ports(int pid) {
-	kern_return_t kr;
-	int i;
-	task_t task = pid_to_task (pid);
-	if (!task) {
+static void xnu_discard_pending_exception(void) {
+	if (pending_exception_reply_valid && pending_exception_reply.Head.msgh_remote_port != MACH_PORT_NULL) {
+		(void)mach_port_deallocate (mach_task_self (), pending_exception_reply.Head.msgh_remote_port);
+	}
+	pending_exception_reply_valid = false;
+}
+
+static bool xnu_reply_pending_exception(void) {
+	if (!pending_exception_reply_valid) {
+		return true;
+	}
+	kern_return_t kr = mach_msg (&pending_exception_reply.Head,
+		MACH_SEND_MSG | MACH_SEND_INTERRUPT,
+		pending_exception_reply.Head.msgh_size, 0,
+		MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+	pending_exception_reply_valid = false;
+	if (kr != MACH_MSG_SUCCESS) {
+		if (pending_exception_reply.Head.msgh_remote_port != MACH_PORT_NULL) {
+			(void)mach_port_deallocate (mach_task_self (),
+				pending_exception_reply.Head.msgh_remote_port);
+		}
+		R_LOG_ERROR ("failed to reply to pending exception");
 		return false;
 	}
-	for (i = 0; i < ex.count; i++) {
-		kr = task_set_exception_ports (task, ex.masks[i], ex.ports[i],
-					       ex.behaviors[i], ex.flavors[i]);
-		if (kr != KERN_SUCCESS) {
-			R_LOG_ERROR ("fail to restore exception ports");
+	return true;
+}
+
+static bool xnu_exception_is_signal(const exc_msg *msg, int sig) {
+	return msg->exception == EXC_SOFTWARE && msg->code_cnt > 1
+		&& msg->code.values[0] == EXC_SOFT_SIGNAL && msg->code.values[1] == sig;
+}
+
+static int xnu_signal_reason(int sig) {
+	switch (sig) {
+	case SIGABRT:
+		return R_DEBUG_REASON_ABORT;
+	case SIGILL:
+		return R_DEBUG_REASON_ILLEGAL;
+	case SIGSEGV:
+		return R_DEBUG_REASON_SEGFAULT;
+	case SIGSTOP:
+		return R_DEBUG_REASON_STOPPED;
+	case SIGTRAP:
+		return R_DEBUG_REASON_BREAKPOINT;
+	default:
+		return R_DEBUG_REASON_SIGNAL;
+	}
+}
+#endif
+
+static bool xnu_restore_exception_ports(int pid, bool is_dead) {
+	kern_return_t kr;
+	int i;
+	if (!is_dead) {
+		task_t task = pid_to_task (pid);
+		if (!task) {
 			return false;
+		}
+		for (i = 0; i < ex.count; i++) {
+			kr = task_set_exception_ports (task, ex.masks[i], ex.ports[i],
+						       ex.behaviors[i], ex.flavors[i]);
+			if (kr != KERN_SUCCESS) {
+				R_LOG_ERROR ("fail to restore exception ports");
+				return false;
+			}
 		}
 	}
 	kr = mach_port_deallocate (mach_task_self (), ex.exception_port);
@@ -317,7 +372,20 @@ static bool handle_dead_notify(RDebug *dbg, exc_msg *msg) {
 static int handle_exception_message(RDebug *dbg, exc_msg *msg, int *ret_code) {
 	int ret = R_DEBUG_REASON_UNKNOWN;
 	kern_return_t kr;
+#if XNU_PTRACE_STEP
+	const bool ptrace_step_signal = xnu_ptrace_step && xnu_exception_is_signal (msg, SIGTRAP);
+	const bool ptrace_attach_signal = xnu_ptrace_attach_stop && xnu_exception_is_signal (msg, SIGSTOP);
+	if (ptrace_attach_signal || ptrace_step_signal) {
+		xnu_ptrace_attach_stop = false;
+	}
+#endif
 	*ret_code = KERN_SUCCESS;
+#if XNU_PTRACE_STEP
+	if (xnu_ptrace_step && msg->exception != EXC_SOFTWARE) {
+		*ret_code = KERN_FAILURE;
+		goto beach;
+	}
+#endif
 	switch (msg->exception) {
 	case EXC_BAD_ACCESS:
 		ret = R_DEBUG_REASON_SEGFAULT;
@@ -344,26 +412,51 @@ static int handle_exception_message(RDebug *dbg, exc_msg *msg, int *ret_code) {
 		R_LOG_ERROR ("EXC_EMULATION");
 		break;
 	case EXC_SOFTWARE:
-#if __POWERPC__
-		R_LOG_ERROR ("EXC_SOFTWARE retry dcu?");
-#else
-		R_LOG_ERROR ("EXC_SOFTWARE code %d retry dcu?", msg->code);
+#if XNU_PTRACE_STEP
+		if (ptrace_attach_signal) {
+			break;
+		}
+		if (ptrace_step_signal) {
+			ret = R_DEBUG_REASON_STEP;
+		} else if (msg->code_cnt > 1 && msg->code.values[0] == EXC_SOFT_SIGNAL) {
+			dbg->reason.signum = msg->code.values[1];
+			ret = xnu_signal_reason (dbg->reason.signum);
+		} else {
 #endif
-		ret = R_DEBUG_REASON_BREAKPOINT;
+#if __POWERPC__
+			R_LOG_ERROR ("EXC_SOFTWARE retry dcu?");
+#else
+			R_LOG_ERROR ("EXC_SOFTWARE code %" PFMT64d " retry dcu?", (st64)msg->code.values[0]);
+#endif
+			ret = R_DEBUG_REASON_BREAKPOINT;
+#if XNU_PTRACE_STEP
+		}
+#endif
 		*ret_code = KERN_SUCCESS;
 		kr = task_suspend (msg->task.name);
+		if (kr != KERN_SUCCESS) {
+			R_LOG_ERROR ("failed to suspend task software exception");
+		}
 		break;
 	case EXC_BREAKPOINT:
+#if XNU_PTRACE_STEP
+		// Forward to BSD so PT_STEP and PT_CONTINUE receive a ptrace stop.
+		*ret_code = KERN_FAILURE;
+#else
 		kr = task_suspend (msg->task.name);
 		if (kr != KERN_SUCCESS) {
 			R_LOG_ERROR ("failed to suspend task breakpoint");
 		}
 		ret = R_DEBUG_REASON_BREAKPOINT;
+#endif
 		break;
 	default:
 		R_LOG_ERROR ("UNKNOWN");
 		break;
 	}
+#if XNU_PTRACE_STEP
+beach:
+#endif
 	kr = mach_port_deallocate (mach_task_self (), msg->task.name);
 	if (kr != KERN_SUCCESS) {
 		R_LOG_ERROR ("failed to deallocate task port");
@@ -423,8 +516,36 @@ static int __xnu_wait(RDebug *dbg, int pid) {
 			continue;
 		}
 
+#if XNU_PTRACE_STEP
+		const bool ptrace_attach_signal = xnu_ptrace_attach_stop
+			&& xnu_exception_is_signal (&msg, SIGSTOP);
+		const bool ptrace_signal = msg.exception == EXC_SOFTWARE
+			&& msg.code_cnt > 1 && msg.code.values[0] == EXC_SOFT_SIGNAL;
+#endif
 		reason = handle_exception_message (dbg, &msg, &ret_code);
+#if XNU_PTRACE_STEP
+		const bool retry_exception = ret_code == KERN_FAILURE &&
+			(xnu_ptrace_step || msg.exception == EXC_BREAKPOINT);
+		bool retry_attach = ptrace_attach_signal;
+		if (ptrace_attach_signal && !xnu_ptrace_step) {
+			// Clear the ptrace attach stop before replying to its Mach exception.
+			if (r_debug_ptrace (dbg, PT_CONTINUE, pid, (caddr_t)1, 0) == -1) {
+				r_sys_perror ("ptrace-continue attach stop");
+				ret_code = KERN_FAILURE;
+				reason = R_DEBUG_REASON_ERROR;
+				retry_attach = false;
+			}
+		}
+#endif
 		encode_reply (&reply, &msg.hdr, ret_code);
+#if XNU_PTRACE_STEP
+		if (ptrace_signal && !ptrace_attach_signal) {
+			pending_exception_reply = reply;
+			pending_exception_reply_valid = true;
+			xnu_ptrace_step = false;
+			break;
+		}
+#endif
 		kr = mach_msg (&reply.Head, MACH_SEND_MSG | MACH_SEND_INTERRUPT,
 				reply.Head.msgh_size, 0,
 				MACH_PORT_NULL, 0,
@@ -434,7 +555,14 @@ static int __xnu_wait(RDebug *dbg, int pid) {
 			if (kr != KERN_SUCCESS) {
 				R_LOG_ERROR ("failed to deallocate reply port");
 			}
+			reason = R_DEBUG_REASON_ERROR;
+			break;
 		}
+#if XNU_PTRACE_STEP
+		if (retry_exception || retry_attach) {
+			continue;
+		}
+#endif
 		break; // to avoid infinite loops
 	}
 	dbg->stopaddr = r_debug_reg_get (dbg, "PC");
@@ -455,7 +583,9 @@ bool xnu_create_exception_thread(RDebug *dbg, int pid) {
 		R_LOG_ERROR ("xnu_start_exception_thread: cannot get task for pid %d", pid);
 		return false;
 	}
+#if !XNU_PTRACE_STEP
 	r_debug_ptrace (dbg, PT_ATTACHEXC, pid, 0, 0);
+#endif
 	if (!MACH_PORT_VALID (task_self)) {
 		R_LOG_ERROR ("cannot get self task");
 		return false;
@@ -482,6 +612,9 @@ bool xnu_create_exception_thread(RDebug *dbg, int pid) {
 		R_LOG_ERROR ("Termination notification request failed");
 	}
 	ex.exception_port = exception_port;
+#if XNU_PTRACE_STEP
+	xnu_ptrace_attach_stop = r_debug_ptrace (dbg, PT_ATTACHEXC, pid, 0, 0) != -1;
+#endif
 	return true;
 #endif
 }

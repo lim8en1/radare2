@@ -2,6 +2,7 @@
 #include <r_userconf.h>
 #include "minunit.h"
 #include <r_bin.h>
+#include <r_muta.h>
 
 //TODO test r_str_chop_path
 
@@ -20,6 +21,317 @@ bool test_r_bin(void) {
 
 	r_bin_free (bin);
 	r_io_free (io);
+	mu_end;
+}
+
+bool test_r_bin_plan9_symbol_names(void) {
+	const ut8 symbols[] =
+		"\x00\x00\x00\x01" "f" "old.c\0"
+		"\x00\x00\x00\x01" "f" "test.c\0"
+		"\x00\x00\x00\x00" "f" "ignored\0"
+		"\x00\x00\x00\x01" "z" "\0\x00\x01\x00\x00"
+		"\x00\x00\x00\x00" "z" "\0\x00\x00"
+		"\x00\x00\x00\x07" "a" "skipped\0"
+		"\x00\x00\x10\x20" "T" "text\0"
+		"\x00\x00\x20\x00" "D" "data\0";
+	ut8 bytes[32 + sizeof (symbols) - 1] = {0};
+	r_write_be32 (bytes, 0x1eb);
+	r_write_be32 (bytes + 20, 0x1020);
+	memcpy (bytes + 32, symbols, sizeof (symbols) - 1);
+	int i;
+	for (i = 0; i < 3; i++) {
+		size_t size = sizeof (bytes) - (i == 2? 1: 0);
+		r_write_be32 (bytes + 16, size - 32);
+		r_write_be32 (bytes + 28, i == 1? 1: 0);
+		RBuffer *buf = r_buf_new_with_bytes (bytes, size);
+		mu_assert_notnull (buf, "Plan 9 symbol buffer");
+		RBin *bin = r_bin_new ();
+		RIO *io = r_io_new ();
+		r_io_bind (io, &bin->iob);
+		RBinFileOptions opt = {0};
+		r_bin_file_options_init (&opt, -1, 0, 0, 0);
+		opt.filename = "symbols.p9";
+		opt.pluginname = "p9";
+		mu_assert_true (r_bin_open_buf (bin, buf, &opt), "Plan 9 symbols could not be opened");
+		RVecRBinSymbol *bin_symbols = r_bin_get_symbols_vec (bin);
+		mu_assert_notnull (bin_symbols, "Plan 9 symbols");
+		mu_assert_eq (RVecRBinSymbol_length (bin_symbols), i == 2? 1: 2, "Plan 9 symbol count");
+		RBinSymbol *symbol = RVecRBinSymbol_at (bin_symbols, 0);
+		mu_assert_streq (symbol->name->oname, "text", "Plan 9 text symbol name survives cleanup");
+		mu_assert_eq (symbol->vaddr, 0x1020, "Plan 9 text symbol address");
+		if (i != 2) {
+			symbol = RVecRBinSymbol_at (bin_symbols, 1);
+			mu_assert_streq (symbol->name->oname, "data", "Plan 9 data symbol name survives cleanup");
+			mu_assert_eq (symbol->vaddr, 0x2000, "Plan 9 data symbol address");
+		}
+		r_bin_free (bin);
+		r_io_free (io);
+		r_unref (buf);
+	}
+	mu_end;
+}
+
+enum { P9_ROOT = 1, P9_A_C, P9_B_H, P9_C_H };
+
+typedef struct {
+	ut32 line; // global line where the entry starts
+	ut8 file; // P9_A_C, P9_B_H, P9_C_H, or 0 to end the included file
+} Plan9Hist;
+
+// Plan 9 386 a.out with one source history attached to its text symbol at
+// 0x1020, followed by a pc/line table starting at that address
+static RBuffer *plan9_history_binary(const Plan9Hist *hist, size_t count, const ut8 *pcline, ut32 pcsz) {
+	const char *names[] = { "/", "a.c", "b.h", "c.h" };
+	// header, names of up to 9 bytes, entries of up to 12, the text symbol
+	ut8 *bytes = calloc (1, 32 + R_ARRAY_SIZE (names) * 9 + count * 12 + 10 + pcsz);
+	if (!bytes) {
+		return NULL;
+	}
+	ut8 *p = bytes + 32;
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (names); i++) {
+		r_write_be32 (p, i + 1);
+		p[4] = 'f';
+		memcpy (p + 5, names[i], strlen (names[i]));
+		p += 5 + strlen (names[i]) + 1;
+	}
+	for (i = 0; i < count; i++) {
+		// a zero byte, then the name indexes of "/" and the file up to a zero
+		r_write_be32 (p, hist[i].line);
+		p[4] = 'z';
+		if (hist[i].file) {
+			r_write_be16 (p + 6, P9_ROOT);
+			r_write_be16 (p + 8, hist[i].file);
+		}
+		p += hist[i].file? 12: 8;
+	}
+	r_write_be32 (p, 0x1020);
+	memcpy (p + 4, "Tmain", 5);
+	p += 10;
+	const ut32 syms = p - bytes - 32;
+	memcpy (p, pcline, pcsz);
+	p += pcsz;
+	r_write_be32 (bytes, 0x1eb);
+	r_write_be32 (bytes + 16, syms);
+	r_write_be32 (bytes + 20, 0x1020);
+	r_write_be32 (bytes + 28, pcsz);
+	RBuffer *buf = r_buf_new_with_bytes (bytes, p - bytes);
+	free (bytes);
+	return buf;
+}
+
+static RBin *plan9_open(RBuffer *buf, RIO *io) {
+	RBin *bin = r_bin_new ();
+	r_io_bind (io, &bin->iob);
+	RBinFileOptions opt = {0};
+	r_bin_file_options_init (&opt, -1, 0, 0, 0);
+	opt.filename = "history.p9";
+	opt.pluginname = "p9";
+	if (!r_bin_open_buf (bin, buf, &opt)) {
+		r_bin_free (bin);
+		return NULL;
+	}
+	return bin;
+}
+
+static char *plan9_addrline(RBin *bin, ut64 addr) {
+	const RBinAddrline *al = r_bin_addrline_get (bin, addr);
+	return al? r_str_newf ("%s:%u", r_bin_addrline_str (bin, al->file), al->line): strdup ("<none>");
+}
+
+bool test_r_bin_plan9_history_lines(void) {
+	const Plan9Hist hist[] = {
+		{ 1, P9_A_C },
+		{ 3, P9_B_H },
+		{ 5, P9_C_H },
+		{ 8, 0 },
+		{ 10, 0 },
+		{ 20, 0 },
+	};
+	// lines 1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 20 and 21
+	const ut8 pcline[] = { 1, 1, 1, 1, 1, 1, 2, 1, 1, 2, 8, 1 };
+	const char *expected[] = {
+		"/a.c:1", "/a.c:2", "/a.c:3", "/b.h:2", "/b.h:3", "/c.h:2",
+		"/c.h:4", "/b.h:4", "/b.h:5", "/a.c:5", "/a.c:13", "<none>",
+	};
+	RBuffer *buf = plan9_history_binary (hist, R_ARRAY_SIZE (hist), pcline, sizeof (pcline));
+	mu_assert_notnull (buf, "Plan 9 history buffer");
+	RIO *io = r_io_new ();
+	RBin *bin = plan9_open (buf, io);
+	mu_assert_notnull (bin, "Plan 9 history binary could not be opened");
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (expected); i++) {
+		mu_assert_streq_free (plan9_addrline (bin, 0x1020 + i), expected[i], "source history file and line");
+	}
+	r_bin_free (bin);
+	r_io_free (io);
+	r_unref (buf);
+	mu_end;
+}
+
+bool test_r_bin_plan9_history_end(void) {
+	// eight entries fill the first allocation of the history vector, and the
+	// last include never ends, so the walk runs into the end of the vector
+	const Plan9Hist hist[] = {
+		{ 1, P9_A_C },
+		{ 2, P9_B_H },
+		{ 3, 0 },
+		{ 4, P9_C_H },
+		{ 5, 0 },
+		{ 6, P9_B_H },
+		{ 7, 0 },
+		{ 8, P9_C_H },
+	};
+	// line 100 at 0x1020, past every entry of the history
+	const ut8 pcline[] = { 0, 0, 0, 0, 100 };
+	RBuffer *buf = plan9_history_binary (hist, R_ARRAY_SIZE (hist), pcline, sizeof (pcline));
+	mu_assert_notnull (buf, "Plan 9 history buffer");
+	RIO *io = r_io_new ();
+	RBin *bin = plan9_open (buf, io);
+	mu_assert_notnull (bin, "Plan 9 history binary could not be opened");
+	mu_assert_streq_free (plan9_addrline (bin, 0x1020), "<unknown>:93", "line past the end of the history");
+	r_bin_free (bin);
+	r_io_free (io);
+	r_unref (buf);
+	mu_end;
+}
+
+bool test_r_bin_plan9_history_depth(void) {
+	// includes nested deeper than the stack could recurse, none of them ended
+	const size_t count = 1 << 18;
+	Plan9Hist *hist = R_NEWS0 (Plan9Hist, count);
+	mu_assert_notnull (hist, "Plan 9 history entries");
+	hist[0].line = 1;
+	hist[0].file = P9_A_C;
+	size_t i;
+	for (i = 1; i < count; i++) {
+		hist[i].line = i + 1;
+		hist[i].file = (i & 1)? P9_B_H: P9_C_H;
+	}
+	// line 3 at 0x1020, then line count + 100 at 0x1021
+	ut8 pcline[6] = { 3, 0 };
+	r_write_be32 (pcline + 2, count + 97);
+	RBuffer *buf = plan9_history_binary (hist, count, pcline, sizeof (pcline));
+	free (hist);
+	mu_assert_notnull (buf, "Plan 9 history buffer");
+	RIO *io = r_io_new ();
+	RBin *bin = plan9_open (buf, io);
+	mu_assert_notnull (bin, "Plan 9 history binary could not be opened");
+	mu_assert_streq_free (plan9_addrline (bin, 0x1020), "/b.h:2", "line in the first include");
+	mu_assert_streq_free (plan9_addrline (bin, 0x1021), "<unknown>:101", "line past the deepest include");
+	r_bin_free (bin);
+	r_io_free (io);
+	r_unref (buf);
+	mu_end;
+}
+
+bool test_r_bin_mach0_chained_fixups(void) {
+	const char *path = "bins/mach0/hello-macos-arm64-chained";
+	int i;
+	for (i = 0; i < 2; i++) {
+		RBin *bin = r_bin_new ();
+		RIO *io = r_io_new ();
+		r_io_bind (io, &bin->iob);
+		mu_assert_null (io->desc, "Mach-O load starts without a selected I/O descriptor");
+		RBinFileOptions opt = {0};
+		r_bin_file_options_init (&opt, -1, 0, 0, 0);
+		opt.filename = path;
+		RBuffer *buf = NULL;
+		bool opened;
+		if (i) {
+			buf = r_buf_new_file (path, O_RDONLY, 0);
+			mu_assert_notnull (buf, "Mach-O input buffer");
+			opened = r_bin_open_buf (bin, buf, &opt);
+		} else {
+			opened = r_bin_open (bin, path, &opt);
+		}
+		mu_assert_true (opened, "Mach-O with chained fixups could not be opened");
+		RBinFile *bf = r_bin_cur (bin);
+		mu_assert_notnull (bf, "Mach-O binfile");
+		mu_assert_notnull (bf->buf, "Mach-O load retains its buffer");
+		ut8 bytes[8];
+		mu_assert_eq (r_buf_read_at (bf->buf, 0, bytes, 4), 4, "Read Mach-O header");
+		mu_assert_eq (r_read_le32 (bytes), 0xfeedfacf, "Mach-O header is intact");
+		mu_assert_eq (r_buf_read_at (bf->buf, 0x8158, bytes, sizeof (bytes)), sizeof (bytes), "Read chained rebase");
+		mu_assert_eq (r_read_le64 (bytes), 0x100003bfcULL, "Chained rebase resolves its target");
+		mu_assert_eq (r_buf_read_at (bf->buf, 0x80f8, bytes, sizeof (bytes)), sizeof (bytes), "Read chained bind");
+		mu_assert_eq (r_read_le64 (bytes), 0, "Chained bind is cleared in the rebased buffer");
+		if (buf) {
+			mu_assert_eq (r_buf_read_at (buf, 0x8158, bytes, sizeof (bytes)), sizeof (bytes), "Read original chained pointer");
+			mu_assert_eq (r_read_le64 (bytes), 0x0010000000003bfcULL, "Rebasing preserves the input buffer");
+		}
+		r_bin_free (bin);
+		r_io_free (io);
+		r_unref (buf);
+	}
+	mu_end;
+}
+
+static bool bin_is_jni(const char *path) {
+	RBin *bin = r_bin_new ();
+	RIO *io = r_io_new ();
+	r_io_bind (io, &bin->iob);
+	RBinFileOptions opt = {0};
+	r_bin_file_options_init (&opt, -1, 0, 0, 0);
+	bool is_jni = r_bin_open (bin, path, &opt)
+		&& bin->cur && bin->cur->bo && bin->cur->bo->info
+		&& R_VPACK_HAS (bin->cur->bo->langs, R_BIN_LANG_JNI)
+		&& bin->cur->bo->info->lang
+		&& !strcmp (bin->cur->bo->info->lang, "jni");
+	r_bin_free (bin);
+	r_io_free (io);
+	return is_jni;
+}
+
+bool test_r_bin_jni_language(void) {
+	mu_assert_true (bin_is_jni ("bins/elf/analysis/libsimplejni.so"),
+		"JNI_OnLoad identifies a JNI binary");
+	mu_assert_true (bin_is_jni ("bins/elf/jni/jniO2-arm64"),
+		"Java_ exports identify a JNI binary");
+	mu_end;
+}
+
+bool test_r_bin_languages(void) {
+	RBinInfo info = { .rclass = "mach0" };
+	RBinObject bo = { .info = &info };
+	RBinFile bf = { .bo = &bo };
+	RVecRBinImport_init (&bo.imports_vec);
+	RBinSymbol c_symbol = { .attr.lang = R_BIN_LANG_C };
+	RBinSymbol rust_symbol = { .attr.lang = R_BIN_LANG_RUST };
+	r_bin_file_add_language (&bf, c_symbol.attr.lang);
+	char *demangled = r_bin_demangle (&bf, NULL, "_RNvNtCs1234_7mycrate3foo3bar", 0, false);
+	mu_assert_notnull (demangled, "valid Rust symbol is demangled");
+	free (demangled);
+
+	mu_assert_true (R_VPACK_HAS (bo.langs, R_BIN_LANG_C), "binary contains C");
+	mu_assert_true (R_VPACK_HAS (bo.langs, R_BIN_LANG_RUST), "binary contains Rust");
+	mu_assert_eq (c_symbol.attr.lang, R_BIN_LANG_C, "C symbol has one language");
+	mu_assert_eq (rust_symbol.attr.lang, R_BIN_LANG_RUST, "Rust symbol has one language");
+	bo.langs = r_bin_load_languages (&bf);
+	mu_assert_streq (info.lang, "rust", "primary language is independent of pack order");
+
+	RBinImport objc_import = { .name = r_bin_name_new ("objc_msgSend") };
+	RVecRBinImport_push_back (&bo.imports_vec, &objc_import);
+	bo.langs = r_bin_load_languages (&bf);
+	mu_assert_streq (info.lang, "objc", "Objective-C is the primary binary language");
+	mu_assert_true (R_VPACK_HAS (bo.langs, R_BIN_LANG_OBJC), "binary contains Objective-C");
+	mu_assert_true (R_VPACK_HAS (bo.langs, R_BIN_LANG_C), "binary retains C symbol language");
+	mu_assert_true (R_VPACK_HAS (bo.langs, R_BIN_LANG_RUST), "binary retains Rust symbol language");
+
+	info.lang = "swift";
+	r_bin_file_add_language (&bf, R_BIN_LANG_SWIFT);
+	bo.langs = r_bin_load_languages (&bf);
+	mu_assert_streq (info.lang, "swift", "Objective-C membership does not override Swift primary");
+	mu_assert_true (R_VPACK_HAS (bo.langs, R_BIN_LANG_OBJC), "mixed Swift binary retains Objective-C");
+
+	RVecRBinImport_fini (&bo.imports_vec);
+	mu_end;
+}
+
+bool test_r_bin_function_kind_attributes(void) {
+	char *attrs = r_bin_attr_tostring (R_BIN_ATTR_ASYNC | R_BIN_ATTR_GENERATOR | R_BIN_ATTR_DESTRUCTOR, false);
+	mu_assert_streq (attrs, "async generator destructor", "function kind attributes");
+	free (attrs);
 	mu_end;
 }
 
@@ -103,6 +415,50 @@ bool test_r_bin_pebble_resources(void) {
 	r_bin_free (bin);
 	r_io_free (io);
 	r_unref (buf);
+	mu_end;
+}
+
+bool test_r_bin_pe_version_resource_ownership(void) {
+	size_t size;
+	ut8 *bytes = (ut8 *)r_file_slurp ("bins/pe/version_std.exe", &size);
+	mu_assert_notnull (bytes, "Read PE version fixture");
+	mu_assert_true (size >= 0x218, "PE resource directory entry fits");
+	// Redirect the VERSION directory to repeated references to the existing data entry.
+	r_write_le32 (bytes + 0x214, 0x80000000 | (size - 0x200));
+	RBuffer *buf = r_buf_new_with_bytes (bytes, size);
+	free (bytes);
+	mu_assert_notnull (buf, "PE version resource buffer");
+	ut8 directory[16 + 64 * 8] = {0};
+	r_write_le16 (directory + 14, 64);
+	int i;
+	for (i = 0; i < 64; i++) {
+		r_write_le32 (directory + 16 + i * 8, i);
+		r_write_le32 (directory + 20 + i * 8, 0x48);
+	}
+	mu_assert_true (r_buf_append_bytes (buf, directory, sizeof (directory)), "Append VERSION directory");
+	RBin *bin = r_bin_new ();
+	RIO *io = r_io_new ();
+	r_io_bind (io, &bin->iob);
+	RBinFileOptions opt = {0};
+	r_bin_file_options_init (&opt, -1, 0, 0, 0);
+	opt.filename = "versions.exe";
+	mu_assert_true (r_bin_open_buf (bin, buf, &opt), "Open repeated VERSION resources");
+	RBinFile *bf = r_bin_cur (bin);
+	mu_assert_notnull (bf, "PE binfile");
+	RVecRBinResource *resources = r_bin_file_get_resources (bf);
+	mu_assert_notnull (resources, "PE resources");
+	mu_assert_eq (RVecRBinResource_length (resources), 64, "All VERSION resources parsed");
+	Sdb *info = sdb_ns (bf->sdb, "info", false);
+	Sdb *versions = sdb_ns (info, "vs_version_info", false);
+	mu_assert_notnull (versions, "VERSION namespace");
+	Sdb *version = sdb_ns (versions, "VS_VERSIONINFO0", false);
+	Sdb *fixed = sdb_ns (version, "fixed_file_info", false);
+	mu_assert_eq (sdb_num_get (fixed, "Signature", 0), 0xfeef04bd, "VERSION contents preserved");
+	int refs = versions->refs;
+	r_bin_free (bin);
+	r_io_free (io);
+	r_unref (buf);
+	mu_assert_eq (refs, 1, "VERSION tree owned only by its parent namespace");
 	mu_end;
 }
 
@@ -354,6 +710,33 @@ bool test_r_bin_resource_raw_extraction(void) {
 	mu_end;
 }
 
+bool test_r_bin_cmd(void) {
+	RBin *bin = r_bin_new ();
+	RIO *io = r_io_new ();
+	r_io_bind (io, &bin->iob);
+	RBinFileOptions opt = {0};
+	r_bin_file_options_init (&opt, -1, 0, 0, 0);
+	mu_assert_true (r_bin_open (bin, "bins/pcap/udp6.pcap", &opt), "PCAP could not be opened");
+
+	char *res = r_bin_cmd (bin, "s");
+	mu_assert_notnull (res, "PCAP stream command was not handled");
+	mu_assert ("PCAP stream command output is missing", strstr (res, "pkts=3") && strstr (res, "pkts=4"));
+	free (res);
+	res = r_bin_cmd (bin, "sa");
+	mu_assert_notnull (res, "PCAP stream payload command was not handled");
+	mu_assert_streq (res, "query?again", "PCAP stream payload output is missing");
+	free (res);
+	res = r_bin_cmd (bin, "s 1");
+	mu_assert_notnull (res, "PCAP stream selection was not handled");
+	mu_assert ("PCAP stream selection output is missing", strstr (res, "* 1 tcp"));
+	free (res);
+	mu_assert_null (r_bin_cmd (bin, "invalid"), "Invalid PCAP command was handled");
+
+	r_bin_free (bin);
+	r_io_free (io);
+	mu_end;
+}
+
 // ELF32 ET_DYN using PN_XNUM: e_phnum is 0xffff and the real program header
 // count is taken from shdr[0].sh_info, so phdr[] holds a single entry
 static RBuffer *elf_pn_xnum_shared_object(void) {
@@ -434,13 +817,57 @@ bool test_r_bin_elf_pn_xnum_phdr(void) {
 }
 
 
+bool test_r_bin_string_charset(void) {
+	const ut8 bytes[] = { 0xc8, 0xc5, 0xd3, 0xd3, 0xd6, 0 };
+	RBin *bin = r_bin_new ();
+	RIO *io = r_io_new ();
+	r_io_bind (io, &bin->iob);
+	RMuta *muta = r_muta_new ();
+	r_muta_bind (muta, &bin->mb);
+	RBuffer *buf = r_buf_new_with_bytes (bytes, sizeof (bytes));
+	RBinInfo info = { .charset = "ebcdic37" };
+	RBinObject object = { .info = &info };
+	RBinFile file = { .rbin = bin, .bo = &object, .buf = buf, .size = sizeof (bytes) };
+	char *old_charset = r_sys_getenv ("RABIN2_CHARSET");
+	r_sys_setenv ("RABIN2_CHARSET", NULL);
+	RVecRBinString *strings = r_bin_raw_strings (&file, 4);
+	r_sys_setenv ("RABIN2_CHARSET", old_charset);
+	free (old_charset);
+	mu_assert_notnull (strings, "plugin charset strings");
+	mu_assert_eq (RVecRBinString_length (strings), 1, "plugin charset string count");
+	mu_assert_streq (RVecRBinString_at (strings, 0)->string, "HELLO", "plugin charset used without core settings");
+	RVecRBinString_free (strings);
+	sdb_set (bin->sdb, "bin.charset", "ascii", 0);
+	strings = r_bin_raw_strings (&file, 4);
+	mu_assert_notnull (strings, "explicit charset strings");
+	mu_assert_eq (RVecRBinString_length (strings), 1, "explicit charset string count");
+	mu_assert ("explicit charset overrides plugin default", strcmp (RVecRBinString_at (strings, 0)->string, "HELLO"));
+	RVecRBinString_free (strings);
+	r_unref (buf);
+	r_bin_free (bin);
+	r_muta_free (muta);
+	r_io_free (io);
+	mu_end;
+}
+
 bool all_tests(void) {
+	mu_run_test (test_r_bin_string_charset);
 	mu_run_test(test_r_bin);
+	mu_run_test(test_r_bin_plan9_symbol_names);
+	mu_run_test(test_r_bin_plan9_history_lines);
+	mu_run_test(test_r_bin_plan9_history_end);
+	mu_run_test(test_r_bin_plan9_history_depth);
+	mu_run_test(test_r_bin_mach0_chained_fixups);
+	mu_run_test(test_r_bin_jni_language);
+	mu_run_test(test_r_bin_languages);
+	mu_run_test(test_r_bin_function_kind_attributes);
 	mu_run_test(test_r_bin_pebble_resources);
+	mu_run_test(test_r_bin_pe_version_resource_ownership);
 	mu_run_test(test_r_bin_le_resources);
 	mu_run_test(test_r_bin_external_resource_data);
 	mu_run_test(test_r_bin_resource_decoding);
 	mu_run_test(test_r_bin_resource_raw_extraction);
+	mu_run_test(test_r_bin_cmd);
 	mu_run_test(test_r_bin_elf_pn_xnum_phdr);
 	return tests_passed != tests_run;
 }

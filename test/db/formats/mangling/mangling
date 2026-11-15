@@ -24,6 +24,20 @@ swift
 EOF
 RUN
 
+NAME=java JVM and JNI descriptors
+FILE=-
+CMDS=<<EOF
+!rabin2 -D java 'nativeGreater(J[J[JJ)V'
+!rabin2 -D java 'nLoadSO(ZILjava/lang/String;)Z'
+!rabin2 -D java 'arrays([[I[[Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Class;'
+EOF
+EXPECT=<<EOF
+void nativeGreater (long, long[], long[], long)
+boolean nLoadSO (boolean, int, java.lang.String)
+java.lang.Class arrays (int[][], java.lang.String[][], java.lang.Object[])
+EOF
+RUN
+
 NAME=pascal demangling
 FILE=-
 CMDS=<<EOF
@@ -62,6 +76,14 @@ Average::getAverage()
 EOF
 RUN
 
+NAME=ibm xl rejects encoded non-symbol names
+FILE=-
+CMDS=!rabin2 -D ibmxl findBasename_28_char_20_const_2a__29_
+EXPECT=<<EOF
+findBasename_28_char_20_const_2a__29_
+EOF
+RUN
+
 NAME=ibm xl cxx constructors operators and templates
 FILE=-
 CMDS=<<EOF
@@ -94,6 +116,28 @@ foo()
 EOF
 RUN
 
+NAME=cfront cxx back references expand within a bounded output size
+FILE=-
+CMDS=<<EOF
+iD ibmxl foo__FiPFN21_N21__v
+iD cxx foo__FiPFT0T0_vPFT1T1_v
+iD cxx foo__FiPFT1T1_vPFT2T2_v
+iD ibmxl foo__FiPFN91_N91_N91__vPFN929_N929_N929__vPFN957_N957_N957__vPFN985_N985_N985__vPFN9113_N9113_N9113__vPFN9141_N9141_N9141__v
+iD cxx foo__FiPFT0T0T0T0T0T0T0T0T0_vPFT1T1T1T1T1T1T1T1T1_vPFT2T2T2T2T2T2T2T2T2_vPFT3T3T3T3T3T3T3T3T3_vPFT4T4T4T4T4T4T4T4T4_vPFT5T5T5T5T5T5T5T5T5_vPFT6T6T6T6T6T6T6T6T6_vPFT7T7T7T7T7T7T7T7T7_vPFT8T8T8T8T8T8T8T8T8_v
+iD cxx foo__FiPFT1T1T1T1T1T1T1T1T1_vPFT2T2T2T2T2T2T2T2T2_vPFT3T3T3T3T3T3T3T3T3_vPFT4T4T4T4T4T4T4T4T4_vPFT5T5T5T5T5T5T5T5T5_vPFT6T6T6T6T6T6T6T6T6_vPFT7T7T7T7T7T7T7T7T7_vPFT8T8T8T8T8T8T8T8T8_vPFT9T9T9T9T9T9T9T9T9_v
+EOF
+EXPECT=<<EOF
+foo(int, void (*)(int, int, int, int))
+foo(int, void (*)(int, int), void (*)(void (*)(int, int), void (*)(int, int)))
+foo(int, void (*)(int, int), void (*)(void (*)(int, int), void (*)(int, int)))
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Cannot demangle string
+ERROR: Cannot demangle string
+ERROR: Cannot demangle string
+EOF
+RUN
+
 NAME=arm cfront cxx templates via cxx chain
 FILE=-
 CMDS=<<EOF
@@ -123,18 +167,43 @@ AAAAAAAAA...
 EOF
 RUN
 
-NAME=freepascal detection
-FILE=bins/efi/freepascal_test_dwarf
-CMDS=i~lang
+NAME=cxx demangle bounds nested local names, special names and packs
+FILE=malloc://70000
+CMDS=<<EOF
+iD cxx _ZZZ1fvE1gvE1x
+iD cxx _ZGVZ1fvE1x
+iD cxx _ZThn8_ZN1A1fEvE1x
+iD cxx _Z1fIJiJicEEEvv
+wow 5a @ 0!65536
+iD cxx _Z`ps 65000 @ 0`
+wow 4741 @ 0!65536
+iD cxx _Z`ps 65000 @ 0`
+wow 4a @ 0!65536
+iD cxx _Z1fI`ps 65000 @ 0`
+wow 3166494c5f5a @ 0!65536
+iD cxx _Z`ps 65000 @ 0`
+?e done
+EOF
 EXPECT=<<EOF
-lang     pascal
+f()::g()::x
+guard variable for f()::x
+non-virtual thunk to A::f()::x
+void f<int, int, char>()
+done
 EOF
 RUN
 
-NAME=bin freepascal detection
+# merged: bin freepascal detection
+NAME=freepascal detection
 FILE=bins/efi/freepascal_test_dwarf
-CMDS=isq
+CMDS=<<EOF
+i~lang
+?e --
+isq
+EOF
 EXPECT=<<EOF
+lang     pascal
+--
 0x00400190 0 .note.abi-tag()
 0x00401000 0 .text()
 0x00434000 0 .rodata()
@@ -3807,5 +3876,77 @@ FILE=-
 CMDS="iD msvc ??_G?$impl@V?$binder2@V?$io_op@V?$basic_stream_socket@Vtcp@ip@asio@boost@@V?$any_executor@U?$context_as_t@AEAVexecution_context@asio@boost@@@execution@asio@boost@@U?$never_t@$0A@@blocking@detail@234@U?$prefer_only@U?$possibly_t@$0A@@blocking@detail@execution@asio@boost@@@234@U?$prefer_only@U?$tracked_t@$0A@@outstanding_work@detail@execution@asio@boost@@@234@U?$prefer_only@U?$untracked_t@$0A@@outstanding_work@detail@execution@asio@boost@@@234@U?$prefer_only@U?$fork_t@$0A@@relationship@detail@execution@asio@boost@@@234@U?$prefer_only@U?$continuation_t@$0A@@relationship@detail@execution@asio@boost@@@234@@execution@34@@asio@boost@@V?$read_op@Vmutable_buffers_1@asio@boost@@@detail@ssl@23@V?$read_op@V?$stream@V?$basic_stream_socket@Vtcp@ip@asio@boost@@V?$any_executor@U?$context_as_t@AEAVexecution_context@asio@boost@@@execution@asio@boost@@U?$never_t@$0A@@blocking@detail@234@U?$prefer_only@U?$possibly_t@$0A@@blocking@detail@execution@asio@boost@@@234@U?$prefer_only@U?$tracked_t@$0A@@outstanding_work@detail@execution@asio@boost@@@234@U?$prefer_only@U?$untracked_t@$0A@@outstanding_work@detail@execution@asio@boost@@@234@U?$prefer_only@U?$fork_t@$0A@@relationship@detail@execution@asio@boost@@@234@U?$prefer_only@U?$continuation_t@$0A@@relationship@detail@execution@asio@boost@@@234@@execution@34@@asio@boost@@@ssl@asio@boost@@Vmutable_buffers_1@34@PEBVmutable_buffer@34@Vtransfer_at_least_t@detail@34@V?$wrapped_handler@Vstrand@io_context@asio@boost@@V?$custom_alloc_handler@V?$_Binder@U_Unforced@std@@P8?$connection@Utransport_config@asio_tls@config@websocketpp@@@asio@transport@websocketpp@@EAAXV?$function@$$A6AXAEBVerror_code@std@@_K@Z@2@AEBVerror_code@system@boost@@_K@ZV?$shared_ptr@V?$connection@Utransport_config@asio_tls@config@websocketpp@@@asio@transport@websocketpp@@@2@AEAV72@AEBU?$_Ph@$00@2@AEBU?$_Ph@$01@2@@std@@@3transport@websocketpp@@Uis_continuation_if_running@detail@34@@834@@523@@detail@ssl@asio@boost@@Verror_code@system@5@_K@detail@asio@boost@@V?$allocator@X@std@@@executor_function@detail@asio@boost@@QEAAPEAXI@Z"
 EXPECT=<<EOF
 public: void * __ptr64 __cdecl boost::asio::detail::executor_function::impl<class boost::asio::detail::binder2<class boost::asio::ssl::detail::io_op<class boost::asio::basic_stream_socket<class boost::asio::ip::tcp, class boost::asio::execution::any_executor<struct boost::asio::execution::context_as_t<class boost::asio::execution_context & __ptr64>, struct boost::asio::execution::detail::blocking::never_t<0>, struct boost::asio::execution::prefer_only<struct boost::asio::execution::detail::blocking::possibly_t<0>>, struct boost::asio::execution::prefer_only<struct boost::asio::execution::detail::outstanding_work::tracked_t<0>>, struct boost::asio::execution::prefer_only<struct boost::asio::execution::detail::outstanding_work::untracked_t<0>>, struct boost::asio::execution::prefer_only<struct boost::asio::execution::detail::relationship::fork_t<0>>, struct boost::asio::execution::prefer_only<struct boost::asio::execution::detail::relationship::continuation_t<0>>>>, class boost::asio::ssl::detail::read_op<class boost::asio::mutable_buffers_1>, class boost::asio::detail::read_op<class boost::asio::ssl::stream<class boost::asio::basic_stream_socket<class boost::asio::ip::tcp, class boost::asio::execution::any_executor<struct boost::asio::execution::context_as_t<class boost::asio::execution_context & __ptr64>, struct boost::asio::execution::detail::blocking::never_t<0>, struct boost::asio::execution::prefer_only<struct boost::asio::execution::detail::blocking::possibly_t<0>>, struct boost::asio::execution::prefer_only<struct boost::asio::execution::detail::outstanding_work::tracked_t<0>>, struct boost::asio::execution::prefer_only<struct boost::asio::execution::detail::outstanding_work::untracked_t<0>>, struct boost::asio::execution::prefer_only<struct boost::asio::execution::detail::relationship::fork_t<0>>, struct boost::asio::execution::prefer_only<struct boost::asio::execution::detail::relationship::continuation_t<0>>>>>, class boost::asio::mutable_buffers_1, class boost::asio::mutable_buffer const * __ptr64, class boost::asio::detail::transfer_at_least_t, class boost::asio::detail::wrapped_handler<class boost::asio::io_context::strand, class websocketpp::transport::asio::custom_alloc_handler<class std::_Binder<struct std::_Unforced, void & (__thiscall websocketpp::transport::asio::connection<struct websocketpp::config::asio_tls::transport_config>::*)(class std::function<void (__cdecl *)(class std::error_code const & __ptr64, unsigned long long(unsigned __int64))>, class boost::system::error_code const & __ptr64, unsigned long long(unsigned __int64)), class std::shared_ptr<class websocketpp::transport::asio::connection<struct websocketpp::config::asio_tls::transport_config>>, class std::function<void (__cdecl *)(class std::error_code const & __ptr64, unsigned long long(unsigned __int64))> & __ptr64, struct std::_Ph<1> const & __ptr64, struct std::_Ph<2> const & __ptr64>>, struct boost::asio::detail::is_continuation_if_running>>>, class boost::system::error_code, unsigned long long(unsigned __int64)>, class std::allocator<void>>::scalar_dtor(unsigned int) __ptr64
+EOF
+RUN
+
+NAME=msvc single letter variable name
+FILE=-
+CMDS="!rabin2 -D msvc ?a@@3HA"
+EXPECT=<<EOF
+int a
+EOF
+RUN
+
+NAME=msvc single letter names in a namespace
+FILE=-
+CMDS="!rabin2 -D msvc ?a@b@cd@@3HA"
+EXPECT=<<EOF
+int cd::b::a
+EOF
+RUN
+
+NAME=msvc single letter function taking nullptr_t
+FILE=-
+CMDS="!rabin2 -D msvc ?f@@YAX\$\$T@Z"
+EXPECT=<<EOF
+void __cdecl f(std::nullptr_t)
+EOF
+RUN
+
+NAME=msvc single letter class constructor
+FILE=-
+CMDS="!rabin2 -D msvc ??0a@@QEAA@XZ"
+EXPECT=<<EOF
+public: void __cdecl a::constructor(void) __ptr64
+EOF
+RUN
+
+NAME=msvc nesting depth is limited
+FILE=-
+CMDS=<<EOF
+'iD msvc ?f@@YAPAPAHXZ
+'iD msvc ?f@@YAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAPAHXZ
+EOF
+EXPECT=<<EOF
+int * * __cdecl f(void)
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Cannot demangle string
+EOF
+RUN
+
+NAME=msvc failed nested names are not parsed again
+FILE=-
+CMDS=<<EOF
+'iD msvc .?AUa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@@
+'iD msvc ?a@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@?!$0?Qa@@3HA
+'iD msvc ?a@?1??foo@@YAXXZ@4HA
+EOF
+EXPECT=<<EOF
+int `void __cdecl foo(void)'::`2'::a
+EOF
+RUN
+
+NAME=msvc anonymous namespace
+FILE=-
+CMDS=<<EOF
+'iD msvc .?AV_ExceptionPtr_normal@?A0x327206fc@@
+'iD msvc ?foo@?A0x12345678@@YAXXZ
+'iD msvc ?x@?A0xdeadbeef@@3HA
+EOF
+EXPECT=<<EOF
+class `anonymous namespace'::_ExceptionPtr_normal
+void __cdecl `anonymous namespace'::foo(void)
+int `anonymous namespace'::x
 EOF
 RUN

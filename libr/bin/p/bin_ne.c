@@ -31,9 +31,12 @@ static void destroy(RBinFile *bf) {
 }
 
 static char *header(RBinFile *bf, int mode) {
+	r_bin_ne_obj_t *ne = bf->bo->bin_obj;
+	if (!ne || !ne->ne_header) {
+		return NULL;
+	}
 	RStrBuf *sb = r_strbuf_new ("");
 #define p(f,...) r_strbuf_appendf (sb, f, ##__VA_ARGS__)
-	r_bin_ne_obj_t *ne = bf->bo->bin_obj;
 	p ("Signature: NE\n");
 	p ("MajLinkerVersion: %d\n", ne->ne_header->MajLinkerVersion);
 	p ("MinLinkerVersion: %d\n", ne->ne_header->MinLinkerVersion);
@@ -96,7 +99,7 @@ static bool imports_vec(RBinFile *bf) {
 	return true;
 }
 
-static RList *relocs(RBinFile *bf) {
+static RVecRBinReloc *relocs(RBinFile *bf) {
 	return r_bin_ne_get_relocs (bf->bo->bin_obj, &bf->bo->symbols_vec, &bf->bo->sections_vec);
 }
 

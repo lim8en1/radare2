@@ -14,6 +14,11 @@ static const char *const r_lib_types[] = {
 
 R_API void *r_lib_dl_open(const char *libname, bool safe_mode) {
 	void *ret = NULL;
+	// loading a library runs its constructors, only self-loading is allowed in sandbox
+	if (R_STR_ISNOTEMPTY (libname) && !r_sandbox_check (R_SANDBOX_GRAIN_EXEC)) {
+		R_LOG_DEBUG ("r_lib_dl_open: sandbox denies loading %s", libname);
+		return NULL;
+	}
 #if WANT_DYLINK
 #if R2__UNIX__
 	if (libname) {
@@ -102,7 +107,11 @@ R_API void *r_lib_dl_sym(void *handler, const char *name) {
 
 R_API bool r_lib_dl_close(void *handler) {
 #if R2__UNIX__ && WANT_DYLINK
-	return dlclose (handler);
+	return handler && dlclose (handler);
+#elif R2__WINDOWS__ && WANT_DYLINK
+	// Windows keeps the DLL mapped until the last reference is released,
+	// so skipping FreeLibrary leaves mismatched plugins locked on disk.
+	return handler && FreeLibrary ((HMODULE)handler);
 #else
 	return handler != NULL;
 #endif
@@ -126,7 +135,7 @@ R_API char *r_lib_path(const char *libname) {
 		r_sys_perror ("SearchPath");
 		goto err;
 	}
-	path = malloc (count * sizeof (WCHAR));
+	path = R_NEWS (WCHAR, count);
 	if (!path) {
 		goto err;
 	}
@@ -287,12 +296,14 @@ R_API bool r_lib_close(RLib *lib, const char *file) {
 	return false;
 }
 
-static bool already_loaded(RLib *lib, const char *name, int type) {
+static bool already_loaded(RLib *lib, const char *name, int type, const char *file) {
 	if (name && type >= 0 && type < R_LIB_TYPE_LAST) {
 		bool found;
 		RLibPlugin *p = ht_pp_find (lib->plugins_ht[type], name, &found);
 		if (found && p) {
-			R_LOG_ERROR ("Not loading library because it has already been loaded from '%s'", p->file);
+			if (strcmp (p->file, file)) {
+				R_LOG_ERROR ("Not loading library because it has already been loaded from '%s'", p->file);
+			}
 			return true;
 		}
 	}
@@ -300,6 +311,13 @@ static bool already_loaded(RLib *lib, const char *name, int type) {
 }
 
 R_API bool r_lib_open(RLib *lib, const char *file) {
+	if (r_str_endswith (file, ".r2so")) {
+		char *libpath = r_str_newf ("%.*s%s",
+			(int)strlen (file) - 4, file, R_LIB_EXT);
+		const bool res = r_lib_open (lib, libpath);
+		free (libpath);
+		return res;
+	}
 	/* ignored by filename */
 	if (!check_filename (file)) {
 		R_LOG_ERROR ("Invalid library extension: %s", file);
@@ -339,8 +357,11 @@ R_API bool r_lib_open(RLib *lib, const char *file) {
 
 	// Step 3: Check plugin metadata and ABI version
 	RPluginMeta *meta = (RPluginMeta *)(stru->data);
-	if (already_loaded (lib, meta->name, stru->type)) {
+	if (already_loaded (lib, meta->name, stru->type, file)) {
 		r_lib_dl_close (handle);
+		if (strf) {
+			free (stru);
+		}
 		return false;
 	}
 
@@ -467,6 +488,7 @@ R_API bool r_lib_open_ptr(RLib *lib, const char *file, void *handle, RLibStruct 
 	bool ret = r_lib_run_handler (lib, p, stru);
 	if (!ret) {
 		R_LOG_DEBUG ("Library handler has failed for '%s'", file);
+		r_lib_dl_close (handle);
 		free (p->file);
 		free (p->name);
 		free (p);
@@ -553,7 +575,7 @@ R_API bool r_lib_add_handler(RLib *lib, int type, const char *desc, RLibCallback
 	R_RETURN_VAL_IF_FAIL (lib && desc, false);
 	RLibHandler *handler = NULL;
 	if (lib->handlers_bytype[type]) {
-		R_LOG_DEBUG ("Redefining library handler constructor for %s (%d)", type, r_lib_type_tostring (type));
+		R_LOG_DEBUG ("Redefining library handler constructor for %s (%d)", r_lib_type_tostring (type), type);
 		handler = lib->handlers_bytype[type];
 	}
 	if (!handler) {

@@ -22,17 +22,14 @@ int=type
 type.int=d
 type.int.size=32
 
-pid_t=type
-type.pid_t=d
-type.pid_t.size=32
+pid_t=typedef
+typedef.pid_t=int32_t
 
-size_t=type
-type.size_t=d
-type.size_t.size=32
+size_t=typedef
+typedef.size_t=uint32_t
 
-time_t=type
-type.time_t=x
-type.time_t.size=64
+time_t=typedef
+typedef.time_t=int64_t
 
 long=type
 type.long=x
@@ -95,9 +92,8 @@ int64_t=type
 type.int64_t=q
 type.int64_t.size=64
 
-uid_t=type
-type.uid_t=i
-type.uid_t.size=64
+uid_t=typedef
+typedef.uid_t=uint32_t
 
 arc4random=func
 func.arc4random.args=0
@@ -126,7 +122,7 @@ func.setstate.ret=const char *
 srandom=func
 func.srandom.args=1
 func.srandom.arg.0=uint32_t,seed
-func.srandom.ret=uint32_t
+func.srandom.ret=void
 
 calloc=func
 func.calloc.args=2
@@ -270,6 +266,55 @@ func.setlocale.args=2
 func.setlocale.arg.0=int,category
 func.setlocale.arg.1=const char *,locale
 func.setlocale.ret=char *
+
+
+dcgettext=func
+func.dcgettext.args=3
+func.dcgettext.arg.0=const char *,domainname
+func.dcgettext.arg.1=const char *,msgid
+func.dcgettext.arg.2=int,category
+func.dcgettext.ret=char *
+func.dcgettext.include=libintl.h
+
+dcngettext=func
+func.dcngettext.args=5
+func.dcngettext.arg.0=const char *,domainname
+func.dcngettext.arg.1=const char *,msgid1
+func.dcngettext.arg.2=const char *,msgid2
+func.dcngettext.arg.3=unsigned long int,n
+func.dcngettext.arg.4=int,category
+func.dcngettext.ret=char *
+func.dcngettext.include=libintl.h
+
+dgettext=func
+func.dgettext.args=2
+func.dgettext.arg.0=const char *,domainname
+func.dgettext.arg.1=const char *,msgid
+func.dgettext.ret=char *
+func.dgettext.include=libintl.h
+
+dngettext=func
+func.dngettext.args=4
+func.dngettext.arg.0=const char *,domainname
+func.dngettext.arg.1=const char *,msgid1
+func.dngettext.arg.2=const char *,msgid2
+func.dngettext.arg.3=unsigned long int,n
+func.dngettext.ret=char *
+func.dngettext.include=libintl.h
+
+gettext=func
+func.gettext.args=1
+func.gettext.arg.0=const char *,msgid
+func.gettext.ret=char *
+func.gettext.include=libintl.h
+
+ngettext=func
+func.ngettext.args=3
+func.ngettext.arg.0=const char *,msgid1
+func.ngettext.arg.1=const char *,msgid2
+func.ngettext.arg.2=unsigned long int,n
+func.ngettext.ret=char *
+func.ngettext.include=libintl.h
 
 strcpy=func
 func.strcpy.args=2
@@ -1786,11 +1831,11 @@ func.quick_exit.args=1
 func.quick_exit.arg.0=int,status
 func.quick_exit.ret=void
 
-*aligned_alloc=func
-func.*aligned_alloc.args=2
-func.*aligned_alloc.arg.0=size_t,alignment
-func.*aligned_alloc.arg.1=size_t,size
-func.*aligned_alloc.ret=void
+aligned_alloc=func
+func.aligned_alloc.args=2
+func.aligned_alloc.arg.0=size_t,alignment
+func.aligned_alloc.arg.1=size_t,size
+func.aligned_alloc.ret=void *
 
 bzero=func
 func.bzero.args=2
@@ -2605,13 +2650,27 @@ lstat=func
 func.lstat.args=2
 func.lstat.arg.0=const char *,path
 func.lstat.arg.1=void *,buf
-func.lstat.ret=void
+func.lstat.ret=int
 
 scanf=func
 func.scanf.args=2
 func.scanf.arg.0=const char *,format
 func.scanf.arg.1=,...
 func.scanf.ret=int
+
+asprintf=func
+func.asprintf.args=3
+func.asprintf.arg.0=char **,ptr
+func.asprintf.arg.1=const char *,format
+func.asprintf.arg.2=,...
+func.asprintf.ret=int
+
+dprintf=func
+func.dprintf.args=3
+func.dprintf.arg.0=int,fd
+func.dprintf.arg.1=const char *,format
+func.dprintf.arg.2=,...
+func.dprintf.ret=int
 
 snprintf=func
 func.snprintf.args=4
@@ -2622,12 +2681,13 @@ func.snprintf.arg.3=,...
 func.snprintf.ret=int
 
 snprintf_chk=func
-func.snprintf_chk.args=5
+func.snprintf_chk.args=6
 func.snprintf_chk.arg.0=char *,s
 func.snprintf_chk.arg.1=size_t,maxlen
 func.snprintf_chk.arg.2=int,flag
 func.snprintf_chk.arg.3=size_t,slen
 func.snprintf_chk.arg.4=const char *,format
+func.snprintf_chk.arg.5=,...
 func.snprintf_chk.ret=int
 
 sprintf=func
@@ -2638,11 +2698,12 @@ func.sprintf.arg.2=,...
 func.sprintf.ret=int
 
 sprintf_chk=func
-func.sprintf_chk.args=4
+func.sprintf_chk.args=5
 func.sprintf_chk.arg.0=char *,s
 func.sprintf_chk.arg.1=int,flag
 func.sprintf_chk.arg.2=size_t,slen
 func.sprintf_chk.arg.3=const char *,format
+func.sprintf_chk.arg.4=,...
 func.sprintf_chk.ret=int
 
 sscanf=func
@@ -2677,6 +2738,20 @@ func.vscanf.args=2
 func.vscanf.arg.0=const char *,format
 func.vscanf.arg.1=va_list,ap
 func.vscanf.ret=int
+
+vasprintf=func
+func.vasprintf.args=3
+func.vasprintf.arg.0=char **,ptr
+func.vasprintf.arg.1=const char *,format
+func.vasprintf.arg.2=va_list,ap
+func.vasprintf.ret=int
+
+vdprintf=func
+func.vdprintf.args=3
+func.vdprintf.arg.0=int,fd
+func.vdprintf.arg.1=const char *,format
+func.vdprintf.arg.2=va_list,ap
+func.vdprintf.ret=int
 
 vsnprintf=func
 func.vsnprintf.args=4
@@ -2794,7 +2869,7 @@ signal=func
 func.signal.args=2
 func.signal.arg.0=int,sig
 func.signal.arg.1=void *,func
-func.signal.ret=void
+func.signal.ret=void *
 
 send=func
 func.send.args=4
@@ -2913,22 +2988,24 @@ func.mktemp.arg.0=char *,template
 func.mktemp.ret=char *
 
 objc_msgSend=func
-func.objc_msgSend.args=2
-func.objc_msgSend.arg.0=void *,instance
-func.objc_msgSend.arg.1=char *,selector
+func.objc_msgSend.args=3
+func.objc_msgSend.arg.0=void *,self
+func.objc_msgSend.arg.1=char *,op
+func.objc_msgSend.arg.2=,...
 func.objc_msgSend.ret=void *
 
 objc_msgSendSuper2=func
-func.objc_msgSendSuper2.args=2
-func.objc_msgSendSuper2.arg.0=void *,instance
-func.objc_msgSendSuper2.arg.1=char *,selector
+func.objc_msgSendSuper2.args=3
+func.objc_msgSendSuper2.arg.0=void *,super
+func.objc_msgSendSuper2.arg.1=char *,op
+func.objc_msgSendSuper2.arg.2=,...
 func.objc_msgSendSuper2.ret=void *
 
 objc_storeStrong=func
 func.objc_storeStrong.args=2
-func.objc_storeStrong.arg.0=void *,instance
-func.objc_storeStrong.arg.1=int,type
-func.objc_storeStrong.ret=void *
+func.objc_storeStrong.arg.0=void **,location
+func.objc_storeStrong.arg.1=void *,obj
+func.objc_storeStrong.ret=void
 
 objc_release=func
 func.objc_release.args=1
@@ -2937,13 +3014,13 @@ func.objc_release.ret=void
 
 objc_retain=func
 func.objc_retain.args=1
-func.objc_retain.arg.0=void *,instance
-func.objc_retain.ret=void
+func.objc_retain.arg.0=void *,obj
+func.objc_retain.ret=void *
 
 objc_retainAutoreleasedReturnValue=func
 func.objc_retainAutoreleasedReturnValue.args=1
-func.objc_retainAutoreleasedReturnValue.arg.0=void *,instance
-func.objc_retainAutoreleasedReturnValue.ret=void
+func.objc_retainAutoreleasedReturnValue.arg.0=void *,obj
+func.objc_retainAutoreleasedReturnValue.ret=void *
 
 objc_enumerationMutation=func
 func.objc_enumerationMutation.args=1
@@ -2955,6 +3032,12 @@ func.bindtextdomain.args=2
 func.bindtextdomain.arg.0=char *,domainname
 func.bindtextdomain.arg.1=char *,dirname
 func.bindtextdomain.ret=char *
+
+bind_textdomain_codeset=func
+func.bind_textdomain_codeset.args=2
+func.bind_textdomain_codeset.arg.0=const char *,domainname
+func.bind_textdomain_codeset.arg.1=const char *,codeset
+func.bind_textdomain_codeset.ret=char *
 
 textdomain=func
 func.textdomain.args=1
@@ -3091,6 +3174,83 @@ func.errc.arg.1=int,code
 func.errc.arg.2=const char *,fmt
 func.errc.ret=void
 
+Unwind_Resume=func
+func.Unwind_Resume.args=1
+func.Unwind_Resume.arg.0=void *,exception_object
+func.Unwind_Resume.noreturn=true
+func.Unwind_Resume.ret=void
+
+Unwind_SjLj_Resume=func
+func.Unwind_SjLj_Resume.args=1
+func.Unwind_SjLj_Resume.arg.0=void *,exception_object
+func.Unwind_SjLj_Resume.noreturn=true
+func.Unwind_SjLj_Resume.ret=void
+
+cxa_end_cleanup=func
+func.cxa_end_cleanup.args=0
+func.cxa_end_cleanup.noreturn=true
+func.cxa_end_cleanup.ret=void
+
+cxa_throw=func
+func.cxa_throw.args=3
+func.cxa_throw.arg.0=void *,thrown_exception
+func.cxa_throw.arg.1=struct std::type_info *,tinfo
+func.cxa_throw.arg.2=void *,dest
+func.cxa_throw.noreturn=true
+func.cxa_throw.ret=void
+
+cxa_rethrow=func
+func.cxa_rethrow.args=0
+func.cxa_rethrow.noreturn=true
+func.cxa_rethrow.ret=void
+
+cxa_bad_cast=func
+func.cxa_bad_cast.args=0
+func.cxa_bad_cast.noreturn=true
+func.cxa_bad_cast.ret=void
+
+cxa_bad_typeid=func
+func.cxa_bad_typeid.args=0
+func.cxa_bad_typeid.noreturn=true
+func.cxa_bad_typeid.ret=void
+
+cxa_throw_bad_array_new_length=func
+func.cxa_throw_bad_array_new_length.args=0
+func.cxa_throw_bad_array_new_length.noreturn=true
+func.cxa_throw_bad_array_new_length.ret=void
+
+cxa_pure_virtual=func
+func.cxa_pure_virtual.args=0
+func.cxa_pure_virtual.noreturn=true
+func.cxa_pure_virtual.ret=void
+
+cxa_call_unexpected=func
+func.cxa_call_unexpected.args=1
+func.cxa_call_unexpected.arg.0=void *,exception_object
+func.cxa_call_unexpected.noreturn=true
+func.cxa_call_unexpected.ret=void
+
+std::terminate__=func
+func.std::terminate__.args=0
+func.std::terminate__.noreturn=true
+func.std::terminate__.ret=void
+
+ZSt9terminatev=func
+func.ZSt9terminatev.args=0
+func.ZSt9terminatev.noreturn=true
+func.ZSt9terminatev.ret=void
+
+objc_exception_throw=func
+func.objc_exception_throw.args=1
+func.objc_exception_throw.arg.0=void *,exception
+func.objc_exception_throw.noreturn=true
+func.objc_exception_throw.ret=void
+
+objc_exception_rethrow=func
+func.objc_exception_rethrow.args=0
+func.objc_exception_rethrow.noreturn=true
+func.objc_exception_rethrow.ret=void
+
 warn=func
 func.warn.args=2
 func.warn.arg.0=const char *,fmt
@@ -3219,3 +3379,150 @@ func.fflush_unlocked.ret=int
 func=type
 type.func=p
 type.func.size=8
+
+lseek=func
+func.lseek.args=3
+func.lseek.arg.0=int,fd
+func.lseek.arg.1=off_t,offset
+func.lseek.arg.2=int,whence
+func.lseek.ret=off_t
+
+fseeko=func
+func.fseeko.args=3
+func.fseeko.arg.0=FILE *,stream
+func.fseeko.arg.1=off_t,offset
+func.fseeko.arg.2=int,whence
+func.fseeko.ret=int
+
+ftello=func
+func.ftello.args=1
+func.ftello.arg.0=FILE *,stream
+func.ftello.ret=off_t
+
+stat=func
+func.stat.args=2
+func.stat.arg.0=const char *,path
+func.stat.arg.1=void *,buf
+func.stat.ret=int
+
+fdopen=func
+func.fdopen.args=2
+func.fdopen.arg.0=int,fd
+func.fdopen.arg.1=const char *,mode
+func.fdopen.ret=file*
+
+fchown=func
+func.fchown.args=3
+func.fchown.arg.0=int,fd
+func.fchown.arg.1=uid_t,owner
+func.fchown.arg.2=gid_t,group
+func.fchown.ret=int
+
+utime=func
+func.utime.args=2
+func.utime.arg.0=const char *,filename
+func.utime.arg.1=const void *,times
+func.utime.ret=int
+
+utimes=func
+func.utimes.args=2
+func.utimes.arg.0=const char *,filename
+func.utimes.arg.1=const void *,times
+func.utimes.ret=int
+
+vsprintf_chk=func
+func.vsprintf_chk.args=5
+func.vsprintf_chk.arg.0=char *,s
+func.vsprintf_chk.arg.1=int,flag
+func.vsprintf_chk.arg.2=size_t,slen
+func.vsprintf_chk.arg.3=const char *,format
+func.vsprintf_chk.arg.4=va_list,ap
+func.vsprintf_chk.ret=int
+
+vsnprintf_chk=func
+func.vsnprintf_chk.args=6
+func.vsnprintf_chk.arg.0=char *,s
+func.vsnprintf_chk.arg.1=size_t,maxlen
+func.vsnprintf_chk.arg.2=int,flag
+func.vsnprintf_chk.arg.3=size_t,slen
+func.vsnprintf_chk.arg.4=const char *,format
+func.vsnprintf_chk.arg.5=va_list,ap
+func.vsnprintf_chk.ret=int
+
+memcpy_chk=func
+func.memcpy_chk.args=4
+func.memcpy_chk.arg.0=void *,dest
+func.memcpy_chk.arg.1=const void *,src
+func.memcpy_chk.arg.2=size_t,len
+func.memcpy_chk.arg.3=size_t,destlen
+func.memcpy_chk.ret=void *
+
+memmove_chk=func
+func.memmove_chk.args=4
+func.memmove_chk.arg.0=void *,dest
+func.memmove_chk.arg.1=const void *,src
+func.memmove_chk.arg.2=size_t,len
+func.memmove_chk.arg.3=size_t,destlen
+func.memmove_chk.ret=void *
+
+memset_chk=func
+func.memset_chk.args=4
+func.memset_chk.arg.0=void *,dest
+func.memset_chk.arg.1=int,c
+func.memset_chk.arg.2=size_t,len
+func.memset_chk.arg.3=size_t,destlen
+func.memset_chk.ret=void *
+
+strncpy_chk=func
+func.strncpy_chk.args=4
+func.strncpy_chk.arg.0=char *,dest
+func.strncpy_chk.arg.1=const char *,src
+func.strncpy_chk.arg.2=size_t,len
+func.strncpy_chk.arg.3=size_t,destlen
+func.strncpy_chk.ret=char *
+
+strcat_chk=func
+func.strcat_chk.args=3
+func.strcat_chk.arg.0=char *,dest
+func.strcat_chk.arg.1=const char *,src
+func.strcat_chk.arg.2=size_t,destlen
+func.strcat_chk.ret=char *
+
+strncat_chk=func
+func.strncat_chk.args=4
+func.strncat_chk.arg.0=char *,dest
+func.strncat_chk.arg.1=const char *,src
+func.strncat_chk.arg.2=size_t,len
+func.strncat_chk.arg.3=size_t,destlen
+func.strncat_chk.ret=char *
+
+stpcpy_chk=func
+func.stpcpy_chk.args=3
+func.stpcpy_chk.arg.0=char *,dest
+func.stpcpy_chk.arg.1=const char *,src
+func.stpcpy_chk.arg.2=size_t,destlen
+func.stpcpy_chk.ret=char *
+
+stpncpy_chk=func
+func.stpncpy_chk.args=4
+func.stpncpy_chk.arg.0=char *,dest
+func.stpncpy_chk.arg.1=const char *,src
+func.stpncpy_chk.arg.2=size_t,len
+func.stpncpy_chk.arg.3=size_t,destlen
+func.stpncpy_chk.ret=char *
+
+strlcpy_chk=func
+func.strlcpy_chk.args=4
+func.strlcpy_chk.arg.0=char *,dest
+func.strlcpy_chk.arg.1=const char *,src
+func.strlcpy_chk.arg.2=size_t,len
+func.strlcpy_chk.arg.3=size_t,destlen
+func.strlcpy_chk.ret=size_t
+
+strlcat_chk=func
+func.strlcat_chk.args=4
+func.strlcat_chk.arg.0=char *,dest
+func.strlcat_chk.arg.1=const char *,src
+func.strlcat_chk.arg.2=size_t,len
+func.strlcat_chk.arg.3=size_t,destlen
+func.strlcat_chk.ret=size_t

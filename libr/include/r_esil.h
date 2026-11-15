@@ -49,72 +49,6 @@ typedef struct r_esil_handler_t {
 	void *user;
 } REsilHandler;
 
-typedef struct r_esil_change_reg_t {
-	int idx;
-	ut64 data;
-} REsilRegChange;
-
-typedef struct r_esil_change_mem_t {
-	int idx;
-	ut8 data;
-} REsilMemChange;
-
-typedef struct {
-	const char *name;
-	ut64 value;
-	// TODO: size
-} REsilRegAccess;
-
-typedef struct {
-	char *data;
-	ut64 addr;
-	// TODO: size
-} REsilMemoryAccess;
-
-typedef struct {
-	union {
-		REsilRegAccess reg;
-		REsilMemoryAccess mem;
-	};
-	bool is_write;
-	bool is_reg;
-} REsilTraceAccess;
-
-typedef struct {
-	ut64 addr;
-	ut32 start;
-	ut32 end; // 1 past the end of the op for this index
-} REsilTraceOp;
-
-static inline void fini_access(REsilTraceAccess *access) {
-	if (access->is_reg) {
-		return;
-	}
-	free (access->mem.data);
-}
-
-R_VEC_TYPE(RVecTraceOp, REsilTraceOp);
-R_VEC_TYPE_WITH_FINI(RVecAccess, REsilTraceAccess, fini_access);
-
-typedef struct {
-	RVecTraceOp ops;
-	RVecAccess accesses;
-	HtUU *loop_counts;
-} REsilTraceDB;
-
-typedef struct r_esil_trace_t {
-	REsilTraceDB db;
-	int idx;
-	int end_idx;
-	int cur_idx;
-	HtUP *registers;
-	HtUP *memory;
-	RRegArena *arena[R_REG_TYPE_LAST];
-	ut64 stack_addr;
-	ut64 stack_size;
-	ut8 *stack_data;
-} REsilTrace;
-
 typedef bool (*REsilHookRegWriteCB)(ESIL *esil, const char *name, ut64 *val);
 
 typedef struct r_esil_callbacks_t {
@@ -164,7 +98,7 @@ typedef struct r_esil_register_interface_t {
 	REsilRegWrite reg_write;
 	REsilRegAlias reg_alias;
 	REsilRegSize reg_size;
-	REsilRegPackedSize reg_packed_size; /// 0 == not packed; lane size in bytes otherwise
+	REsilRegPackedSize reg_packed_size; /// 0 == not packed; lane size in bits otherwise
 } REsilRegInterface;
 
 typedef bool (*REsilSetBits)(void *user, int bits);
@@ -200,6 +134,7 @@ typedef void (*REsilVoyeurMemRead)(void *user, ut64 addr, const ut8 *buf, int le
 typedef	void (*REsilVoyeurMemWrite)(void *user, ut64 addr, const ut8 *old, const ut8 *buf, int len);
 typedef	void (*REsilVoyeurSetBits)(void *user, int bits);
 typedef void (*REsilVoyeurOp)(void *user, const char *op);
+typedef void (*REsilVoyeurInterrupt)(void *user, ut32 intr_num);
 
 typedef struct r_esil_voyeur_t {
 	void *user;
@@ -211,6 +146,7 @@ typedef struct r_esil_voyeur_t {
 		REsilVoyeurMemWrite mem_write;
 		REsilVoyeurSetBits set_bits;
 		REsilVoyeurOp op;
+		REsilVoyeurInterrupt intr;
 		void *vfn;
 	};
 } REsilVoyeur;
@@ -223,6 +159,7 @@ typedef enum {
 	R_ESIL_VOYEUR_MEM_WRITE,
 	R_ESIL_VOYEUR_SET_BITS,
 	R_ESIL_VOYEUR_OP,
+	R_ESIL_VOYEUR_INTERRUPT,
 	R_ESIL_VOYEUR_LAST,
 	R_ESIL_VOYEUR_HIGH_MASK = 0xf,
 	R_ESIL_VOYEUR_ERR = UT32_MAX,
@@ -233,15 +170,20 @@ typedef enum {
 #define	VOYEUR_TYPE_MASK	((ut32)R_ESIL_VOYEUR_HIGH_MASK << VOYEUR_SHIFT_LEFT)
 #define	MAX_VOYEURS	(UT32_MAX ^ VOYEUR_TYPE_MASK)
 
+typedef struct r_esil_trap_t {
+	int type;
+	ut32 code;
+	ut64 addr;
+	bool addr_valid;
+} REsilTrap;
+
 typedef struct r_esil_t {
 	struct r_anal_t *anal; // required for io, reg, and call esil_init/fini of the selected arch plugin
-	// Heapless stack: entries are RStrs slices into `stack_buf`, an append-only
-	// arena that is reset on r_esil_stack_free. Within one expression, popped
-	// slices stay valid across subsequent pushes — the arena never moves.
+	// Fixed-size NUL-terminated ESIL string history.
 	RStrs *stack;
-	char *stack_buf;
-	ut32 stack_buf_cap;
-	ut32 stack_buf_len;
+	char *ring;
+	ut32 ring_size;
+	ut32 ring_head;
 	ut64 addrmask;
 	int stacksize;
 	int stackptr;
@@ -261,7 +203,7 @@ typedef struct r_esil_t {
 	int jump_target_set; 	// mapped to $js in ESIL
 	int trap;
 	int data_align;
-	ut32 trap_code; // extend into a struct to store more exception info?
+	ut32 trap_code;
 	// parity flag? done with cur
 	ut64 old;	//used for carry-flagging and borrow-flagging
 	ut64 cur;	//used for carry-flagging and borrow-flagging
@@ -278,30 +220,26 @@ typedef struct r_esil_t {
 	RList *active_plugins;
 	/* deep esil parsing fills this */
 	Sdb *stats;
-	REsilTrace *trace;
 	REsilRegInterface reg_if;
 	REsilMemInterface mem_if;
 	REsilUtilInterface util_if;
 	RIDStorage voyeur[R_ESIL_VOYEUR_LAST];
 	REsilCallbacks cb;
-	REsilCallbacks ocb;
-	bool ocb_set;
 	// this is so cursed, can we please remove external commands from esil internals.
 	// Function pointers are fine, but not commands
-	char *cmd_step; // r2 (external) command to run before a step is performed
-	char *cmd_step_out; // r2 (external) command to run after a step is performed
-	char *cmd_intr; // r2 (external) command to run when an interrupt occurs
 	char *cmd_trap; // r2 (external) command to run when a trap occurs
-	char *cmd_mdev; // r2 (external) command to run when an memory mapped device address is used
-	char *cmd_todo; // r2 (external) command to run when esil expr contains TODO
-	char *cmd_ioer; // r2 (external) command to run when esil fails to IO
-	char *mdev_range; // string containing the r_str_range to match for read/write accesses
 	bool (*cmd)(ESIL *esil, const char *name, ut64 a0, ut64 a1);
 	void *user;
 	int stack_fd;	// ahem, let's not do this
-	bool in_cmd_step;
 	RLibStore *libstore;
+	ut64 trap_addr;
+	bool trap_addr_valid;
 } REsil;
+
+R_API void r_esil_set_trap(REsil *esil, int type, ut32 code);
+R_API void r_esil_set_fault(REsil *esil, int type, ut64 addr);
+R_API REsilTrap r_esil_get_trap(const REsil *esil);
+R_API void r_esil_restore_trap(REsil *esil, const REsilTrap *trap);
 
 enum {
 	R_ESIL_PARM_INVALID = 0,
@@ -353,6 +291,7 @@ R_API bool r_esil_reg_read(REsil *esil, const char *regname, ut64 *val, ut32 *si
 R_API bool r_esil_reg_read_silent(REsil *esil, const char *name, ut64 *val, ut32 *size);
 R_API bool r_esil_reg_write(REsil *esil, const char *name, ut64 val);
 R_API bool r_esil_reg_write_silent(REsil *esil, const char *dst, ut64 val);
+R_IPI bool r_esil_reg_update(REsil *esil, const char *dst, ut64 old, ut64 val);
 R_API bool r_esil_reg_alias(REsil *esil, int alias, const char *name);
 R_API bool r_esil_set_bits(REsil *esil, int bits);
 R_API bool r_esil_pushnum(REsil *esil, ut64 num);
@@ -370,6 +309,12 @@ typedef struct r_esil_operation_t {
 	// const char* (string literal) and is NUL-terminated for compat with
 	// callbacks that take `const char *`. Also used as the HT key.
 	RStrs name;
+	// Defined op: when `code` is NULL the op runs `tokens` instead —
+	// slices into `body`, a caller-owned string that must outlive esil,
+	// exactly like `name`. Only `tokens` is owned by the op (freed with it).
+	const char *body;
+	RStrs *tokens;
+	ut32 ntokens;
 } REsilOp;
 
 // esil2c
@@ -386,6 +331,7 @@ R_API char *r_esil_toc(REsilC *esil, const char *expr);
 R_API char*r_esil_opstr(REsil*, int mode);
 
 R_API bool r_esil_set_op(REsil *esil, const char *op, REsilOpCb code, ut32 push, ut32 pop, ut32 type, const char *info);
+R_API bool r_esil_define(REsil *esil, const char *op, const char *body, ut32 push, ut32 pop, ut32 type);
 R_API REsilOp *r_esil_get_op(REsil *esil, RStrs w);
 R_API void r_esil_del_op(REsil *esil, const char *op);
 R_API void r_esil_stack_free(REsil *esil);
@@ -442,16 +388,7 @@ R_API void r_esil_mem_ro(REsil *esil, bool mem_readonly);
 //R_API void r_esil_stats(REsil *esil, bool enable);
 R_API void r_esil_stats(REsil *esil, REsilStats *stats, bool enable);
 
-/* trace */
-R_API REsilTrace *r_esil_trace_new(REsil *esil);
-R_API void r_esil_trace_free(REsilTrace *trace);
 #include <r_arch.h>
-R_API void r_esil_trace_op(REsil *esil, struct r_anal_op_t *op);
-R_API void r_esil_trace_list(REsil *esil, int format);
-R_API void r_esil_trace_show(REsil *esil, int idx, int format);
-R_API void r_esil_trace_restore(REsil *esil, int idx);
-R_API ut64 r_esil_trace_loopcount(REsilTrace *etrace, ut64 addr);
-R_API void r_esil_trace_loopcount_increment(REsilTrace *etrace, ut64 addr);
 
 R_API bool r_esil_reg_write_silent(REsil *esil, const char *name, ut64 num);
 R_API bool r_esil_reg_read_nocallback(REsil *esil, const char *regname, ut64 *num, int *size);

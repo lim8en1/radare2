@@ -9,7 +9,7 @@ _INCLUDE_MK_GCC_=
 include ../../mk/${COMPILER}.mk
 SHLR?=..
 LIBAR=libr_java.$(EXT_AR)
-CC_AR=$(AR) -r $(LIBAR)
+CC_AR=$(AR) -rc $(LIBAR)
 
 OSTYPE?=$(shell uname | tr 'A-Z' 'a-z')
 ifeq (${OSTYPE},)
@@ -24,9 +24,9 @@ CFLAGS+=-DMINGW32=1
 endif
 # CFLAGS+=-g
 
-CFLAGS:=-I../../libr/include $(CFLAGS)
+CFLAGS:=-Iinclude -I../../libr/include $(CFLAGS)
 LDFLAGS+=-L../../libr/util
-OBJS=code.o class.o ops.o
+OBJS=code.o class.o descriptor.o ops.o
 
 all: $(LIBAR)
 
@@ -46,4 +46,7 @@ out: ${OBJS} main.o
 		-lr_util ../sdb/src/libsdb.$(EXT_AR) ${LINK} -o out
 
 clean:
-	rm -f ${OBJS} main.o a.out $(LIBAR) out
+	rm -f ${OBJS} ${OBJS:.o=.d} main.o a.out $(LIBAR) out
+
+# autodetect dependencies object
+-include $(OBJS:.o=.d)

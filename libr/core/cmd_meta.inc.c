@@ -68,11 +68,13 @@ static RCoreHelpMessage help_msg_CC = {
 
 // IMHO 'code-line' should be universal concept, instead of dbginfo/dwarf/...
 static RCoreHelpMessage help_msg_CL = {
-	"Usage: CL", ".j-", "@addr - manage code-line references (loaded via bin.dbginfo and shown when asm.dwarf)",
+	"Usage: CL", ".j-", "@addr - code-line refs (bin.dbginfo, asm.dwarf)",
 	"CL", "", "list all code line information (virtual address <-> source file:line)",
 	"CLd", "[aoj*]", "decompile current function from dwarf line info (usable via cmd.pdc)",
 	"CLf", " [addr]", "show filename for current or given offset",
-	"CLj", "", "same as above but in JSON format (See dir.source to change the path to find the referenced lines)",
+	"CLj", "", "same as above, in JSON (see dir.source for paths)",
+	"CLt", " [path]", "show a source-file tree (scr.utf8; r2 filesystem /cl)",
+	"CLu", "[jt]", "list DWARF compilation-unit source paths (JSON/tree; r2 filesystem /cu)",
 	"CL*", "", "same as above but in r2 commands format",
 	"CL.", "", "show list all code line information (virtual address <-> source file:line)",
 	"CL-", "*", "remove all the cached codeline information",
@@ -195,7 +197,7 @@ static bool print_meta_offset(RCore *core, ut64 addr, PJ *pj) {
 	}
 	int line = al->line;
 
-	r_cons_printf (core->cons, "file: %s\nline: %d\ncolu: %d\naddr: 0x%08"PFMT64x"\n", al_file, line, al->column, addr);
+	r_cons_printf (core->cons, "file: %s\nline: %u\ncolu: %u\naddr: 0x%08"PFMT64x"\n", al_file, al->line, al->column, addr);
 	int line_old = line;
 	if (line >= 2) {
 		line -= 2;
@@ -245,10 +247,10 @@ static bool print_addrinfo2_json(void *user, const RBinAddrline *item) {
 			pj_kn (pj, "column", item->column);
 		}
 		pj_kn (pj, "addr", item->addr);
-		const char *cached_existance = sdb_const_get (fs->fscache, file, NULL);
+		const char *cached_existence = sdb_const_get (fs->fscache, file, NULL);
 		bool file_exists = false;
-		if (cached_existance) {
-			file_exists = !strcmp (cached_existance, "1");
+		if (cached_existence) {
+			file_exists = !strcmp (cached_existence, "1");
 		} else {
 			if (r_file_exists (file)) {
 				sdb_set (fs->fscache, file, "1", 0);
@@ -277,10 +279,10 @@ static bool print_addrinfo2(void *user, const RBinAddrline *item) {
 		if (fs->filter_format) {
 			// TODO add column if defined
 			char *sfile = r_str_sanitize_r2 (file);
-			r_cons_printf (fs->core->cons, "'CL 0x%08"PFMT64x" %s:%d\n", item->addr, sfile, item->line);
+			r_cons_printf (fs->core->cons, "'CL 0x%08"PFMT64x" %s:%u\n", item->addr, sfile, item->line);
 			free (sfile);
 		} else {
-			r_cons_printf (fs->core->cons, "file: %s\nline: %d\ncolu: %d\naddr: 0x%08"PFMT64x"\n",
+			r_cons_printf (fs->core->cons, "file: %s\nline: %u\ncolu: %u\naddr: 0x%08"PFMT64x"\n",
 				file, item->line, item->column, item->addr);
 		}
 		fs->filter_count++;
@@ -315,6 +317,66 @@ static bool cmd_meta_lineinfo_print_source(RCore *core, ut64 at) {
 // CLd command family (in its own file to keep this one small)
 #include "cmd_meta_cld.inc.c"
 
+static void cmd_meta_lineinfo_units(RCore *core, bool json) {
+	RList *files = NULL;
+	RBinFile *bf = r_bin_cur (core->bin);
+	if (bf && r_config_get_b (core->config, "bin.dbginfo")) {
+		RVecDwarfAbbrevDecl *abbrevs = r_bin_dwarf_parse_abbrev (bf);
+		if (abbrevs) {
+			files = r_bin_dwarf_parse_comp_unit_files (bf, abbrevs);
+			r_bin_dwarf_free_debug_abbrev (abbrevs);
+		}
+	}
+	PJ *pj = json? r_core_pj_new (core): NULL;
+	if (pj) {
+		pj_a (pj);
+	}
+	RListIter *iter;
+	const char *file;
+	r_list_foreach (files, iter, file) {
+		if (pj) {
+			pj_s (pj, file);
+		} else {
+			r_cons_println (core->cons, file);
+		}
+	}
+	if (pj) {
+		pj_end (pj);
+		r_cons_println (core->cons, pj_string (pj));
+		pj_free (pj);
+	}
+	r_list_free (files);
+}
+
+static int cmd_meta_lineinfo_tree(RCore *core, const char *input, bool units) {
+	if (*input == '?' && !input[1]) {
+		r_cons_cmd_help (core->cons, help_msg_CL);
+		return 0;
+	}
+	if (*input && *input != ' ') {
+		r_core_return_invalid_command (core, units? "CLut": "CLt", *input);
+		return 0;
+	}
+	RFSPlugin *plugin = r_libstore_find_name (core->fs->libstore, "r2");
+	if (!plugin || !plugin->dir) {
+		R_LOG_ERROR ("The r2 filesystem plugin is unavailable");
+		r_core_return_code (core, 1);
+		return 0;
+	}
+	RFSRoot root = { .p = plugin, .cob = core->fs->cob };
+	const char *subpath = r_str_trim_head_ro (input);
+	while (*subpath == '/') {
+		subpath++;
+	}
+	char *path = r_str_newf ("/%s%s%s", units? "cu": "cl", *subpath? "/": "", subpath);
+	if (path) {
+		r_str_trim_path (path);
+		r_core_return_code (core, core_fs_tree (core, &root, path, 64)? 0: 1);
+		free (path);
+	}
+	return 0;
+}
+
 static int cmd_meta_lineinfo(RCore *core, const char *input) {
 	int ret;
 	ut64 offset = UT64_MAX; // use this as error value
@@ -332,6 +394,23 @@ static int cmd_meta_lineinfo(RCore *core, const char *input) {
 	}
 	if (*p == 'd') { // "CLd" - decompile current function from dwarf line info
 		return cmd_meta_lineinfo_decompile (core, p + 1);
+	}
+	if (*p == 't') {
+		return cmd_meta_lineinfo_tree (core, p + 1, false);
+	}
+	if (*p == 'u') {
+		if (p[1] == 't') {
+			return cmd_meta_lineinfo_tree (core, p + 2, true);
+		}
+		if (p[1] == '?' && !p[2]) {
+			r_cons_cmd_help (core->cons, help_msg_CL);
+		} else if (!p[1] || (p[1] == 'j' && !p[2])) {
+			cmd_meta_lineinfo_units (core, p[1] == 'j');
+			r_core_return_code (core, 0);
+		} else {
+			r_core_return_invalid_command (core, "CLu", p[1]);
+		}
+		return 0;
 	}
 	if (*p == 'L') { // "CLL"
 		if (p[1] == 'f') { // "CLLf"
@@ -408,8 +487,7 @@ retry:
 	}
 	if (*p == ' ') { // "CL "
 		p = r_str_trim_head_ro (p + 1);
-		char *arg = strchr (p, ' ');
-		if (!arg) {
+		if (!strchr (p, ' ')) {
 			offset = r_num_math (core->num, p);
 			p = "";
 		}
@@ -512,9 +590,10 @@ static void cmd_meta_comment_del_in_scope(RCore *core, bool basic_block) {
 	}
 	RAnalFunction *fcn = r_anal_get_fcn_in (core->anal, core->addr, 0);
 	if (fcn) {
-		RListIter *iter;
+		RAnalBlock **iter;
 		RAnalBlock *bb;
-		r_list_foreach (fcn->bbs, iter, bb) {
+		R_VEC_FOREACH (&fcn->bbs, iter) {
+			bb = *iter;
 			cmd_meta_comment_del_in_block (core, bb);
 		}
 	}
@@ -698,13 +777,12 @@ static int cmd_meta_comment(RCore *core, const char *input) {
 		break;
 	case 'a': // "CCa"
 		{
-		char *s = strchr (input, ' ');
-		if (s) {
-			s = strdup (s + 1);
-		} else {
+		const char *sp = strchr (input, ' ');
+		if (!sp) {
 			r_cons_cmd_help_match (core->cons, help_msg_CC, "CCa", 0, true);
 			return false;
 		}
+		char *s = strdup (sp + 1);
 		char *p = strchr (s, ' ');
 		if (p) {
 			*p++ = 0;
@@ -997,7 +1075,8 @@ static bool cmd_Cs(RCore *core, const char *input, R_INOUT ut64 *addr, R_INOUT i
 }
 
 static int cmd_meta_others(RCore *core, const char *input) {
-	char *t = 0, *p, *p2, name[256] = {0};
+	char *t = 0, *p, name[256] = {0};
+	const char *p2;
 	int n, repeat = 1;
 	ut64 addr = core->addr;
 
@@ -1037,8 +1116,7 @@ static int cmd_meta_others(RCore *core, const char *input) {
 			r_meta_del (core->anal, input[0], 0, UT64_MAX);
 			break;
 		case ' ':
-			p2 = strchr (input + 3, ' ');
-			if (p2) {
+			if ((p2 = strchr (input + 3, ' '))) {
 				ut64 i;
 				ut64 size = r_num_math (core->num, input + 3);
 				ut64 rep = r_num_math (core->num, p2 + 1);
@@ -1084,14 +1162,22 @@ static int cmd_meta_others(RCore *core, const char *input) {
 			ut64 size;
 			RAnalMetaItem *mi = r_meta_get_at (core->anal, addr, type, &size);
 			if (mi) {
-				r_meta_print (core->anal, mi, addr, size, input[3], NULL, NULL, false);
+				char *m = r_meta_print (core->anal, mi, addr, size, input[3], NULL, NULL, false);
+				if (m) {
+					r_cons_print (core->cons, m);
+					free (m);
+				}
 			}
 			break;
 		} else if (input[2] == 'j') { // "Cs.j"
 			ut64 size;
 			RAnalMetaItem *mi = r_meta_get_at (core->anal, addr, type, &size);
 			if (mi) {
-				r_meta_print (core->anal, mi, addr, size, input[2], NULL, NULL, false);
+				char *m = r_meta_print (core->anal, mi, addr, size, input[2], NULL, NULL, false);
+				if (m) {
+					r_cons_print (core->cons, m);
+					free (m);
+				}
 				r_cons_newline (core->cons);
 			}
 			break;
@@ -1214,109 +1300,148 @@ static int cmd_meta_others(RCore *core, const char *input) {
 			break;
 		}
 		int len = (!input[1] || input[1] == ' ') ? 2 : 3;
-		if (strlen (input) > len) {
-			char *rep = strchr (input + len, '[');
+		t = strdup (input);
+		if (!t) {
+			return false;
+		}
+		if (strlen (t) > len) {
+			char *rep = strchr (t + len, '[');
 			if (!rep) {
-				rep = strchr (input + len, ' ');
+				rep = strchr (t + len, ' ');
 			}
 			if (*input == 'd') {
 				if (rep) {
-					repeat = r_num_math (core->num, rep + 1);
-				}
-			}
-		}
-		int repcnt = 0;
-		if (repeat < 1) {
-			repeat = 1;
-		}
-		while (repcnt < repeat) {
-			int off = (!input[1] || input[1] == ' ') ? 1 : 2;
-			t = strdup (r_str_trim_head_ro (input + off));
-			p = NULL;
-			n = 0;
-			r_str_ncpy (name, t, sizeof (name));
-			if (type != 'C') {
-				n = r_num_math (core->num, t);
-				if (type == 'f') { // "Cf"
-					p = strchr (t, ' ');
-					if (p) {
-						p = (char *)r_str_trim_head_ro (p);
-						if (*p == '.') {
-							const char *realformat = r_print_format_byname (core->print, p + 1);
-							if (realformat) {
-								p = (char *)realformat;
-							} else {
-								R_LOG_WARN ("Cannot resolve format '%s'", p + 1);
+					char *end = NULL;
+					if (*rep == '[') {
+						size_t depth = 1;
+						char *q;
+						for (q = rep + 1; *q; q++) {
+							if (*q == '[') {
+								depth++;
+							} else if (*q == ']' && !--depth) {
+								end = q;
 								break;
 							}
 						}
-						if (n < 1) {
-							n = r_print_format_struct_size (core->print, p, 0, 0);
-							if (n < 1) {
-								R_LOG_WARN ("Cannot resolve struct size for '%s'", p);
-								n = 32; //
-							}
-						}
-						// make sure we do not overflow on r_print_format
-						if (n > core->blocksize) {
-							n = core->blocksize;
-						}
-						int r = r_print_format (core->print, addr, core->block,
-							n, p, 0, NULL, NULL);
-						if (r < 0) {
-							n  = -1;
-						}
-					} else {
-						r_cons_cmd_help_match (core->cons, help_msg_C, "Cf", 0, true);
-						break;
 					}
-				} else if (type == 's') { // "Cs"
-					if (!cmd_Cs (core, input, &addr, &n, name, sizeof (name))) {
-						return false;
+					if (end) {
+						*end = 0;
+					}
+					repeat = r_num_math (core->num, rep + 1);
+					if (end) {
+						*end = ']';
 					}
 				}
-				if (n < 1) {
-					/* invalid length, do not insert into db */
+			}
+		}
+		if (repeat < 1) {
+			repeat = 1;
+		}
+		int off = (!input[1] || input[1] == ' ') ? 1 : 2;
+		char *args = (char *)r_str_trim_head_ro (t + off);
+		bool use_flag_name = false;
+		p = NULL;
+		n = 0;
+		r_str_ncpy (name, args, sizeof (name));
+		if (type != 'C') {
+			n = r_num_math (core->num, args);
+			if (type == 'f') { // "Cf"
+				p = strchr (args, ' ');
+				if (p) {
+					p = (char *)r_str_trim_head_ro (p);
+					if (*p == '.') {
+						const char *realformat = r_print_format_byname (core->print, p + 1);
+						if (realformat) {
+							p = (char *)realformat;
+						} else {
+							R_LOG_WARN ("Cannot resolve format '%s'", p + 1);
+							free (t);
+							break;
+						}
+					}
+					if (n < 1) {
+						n = r_print_format_struct_size (core->print, p, 0, 0);
+						if (n < 1) {
+							R_LOG_WARN ("Cannot resolve struct size for '%s'", p);
+							n = 32; //
+						}
+					}
+					// make sure we do not overflow on r_print_format
+					if (n > core->blocksize) {
+						n = core->blocksize;
+					}
+					int r = r_print_format (core->print, addr, core->block,
+						n, p, 0, NULL, NULL);
+					if (r < 0) {
+						n  = -1;
+					}
+				} else {
+					r_cons_cmd_help_match (core->cons, help_msg_C, "Cf", 0, true);
+					free (t);
+					break;
+				}
+			} else if (type == 's') { // "Cs"
+				// the string contents come from memory, so anything after the size is a mistake
+				const char *extra = strchr (args, ' ');
+				if (extra) {
+					extra = r_str_trim_head_ro (extra);
+				}
+				if (extra && *extra) {
+					R_LOG_ERROR ("Unexpected argument '%s'. Usage: Cs [size] @addr", extra);
+					free (t);
 					return false;
 				}
-				if (!*t || n > 0) {
-					p = strchr (t, ' ');
-					if (p) {
-						*p++ = '\0';
-						p = (char *)r_str_trim_head_ro (p);
-						r_str_ncpy (name, p, sizeof (name));
-					} else {
-						if (type != 'b' && type != 's') {
-							RFlagItem *fi = r_flag_get_in (core->flags, addr);
-							if (fi) {
-								r_str_ncpy (name, fi->name, sizeof (name));
-							}
-						}
+				if (!cmd_Cs (core, input, &addr, &n, name, sizeof (name))) {
+					free (t);
+					return false;
+				}
+			}
+			if (n < 1) {
+				free (t);
+				return false;
+			}
+			if (type != 's' && (!*args || n > 0)) {
+				p = strchr (args, ' ');
+				if (p) {
+					*p++ = '\0';
+					p = (char *)r_str_trim_head_ro (p);
+					r_str_ncpy (name, p, sizeof (name));
+				} else {
+					use_flag_name = type != 'b';
+				}
+			}
+		}
+		if (!n) {
+			n++;
+		}
+		if (type == 's') {
+			switch (input[1]) {
+			case 'a':
+			case '8':
+			case 'z':
+			case 'w':
+				subtype = input[1];
+				break;
+			default:
+				subtype = R_STRING_ENC_GUESS;
+			}
+			r_meta_set_with_subtype (core->anal, type, subtype, addr, n, name);
+		} else {
+			int repcnt;
+			for (repcnt = 0; repcnt < repeat; repcnt++, addr += n) {
+				const char *meta_name = name;
+				char flag_name[256];
+				if (use_flag_name) {
+					RFlagItem *fi = r_flag_get_in (core->flags, addr);
+					if (fi) {
+						r_str_ncpy (flag_name, fi->name, sizeof (flag_name));
+						meta_name = flag_name;
 					}
 				}
+				r_meta_set (core->anal, type, addr, n, meta_name);
 			}
-			if (!n) {
-				n++;
-			}
-			if (type == 's') {
-				switch (input[1]) {
-				case 'a':
-				case '8':
-				case 'z':
-				case 'w':
-					subtype = input[1];
-					break;
-				default:
-					subtype = R_STRING_ENC_GUESS;
-				}
-				r_meta_set_with_subtype (core->anal, type, subtype, addr, n, name);
-			} else {
-				r_meta_set (core->anal, type, addr, n, name);
-			}
-			free (t);
-			repcnt ++;
-			addr += n;
 		}
+		free (t);
 		// r_meta_cleanup (core->anal->meta, 0LL, UT64_MAX);
 		break;
 	default:

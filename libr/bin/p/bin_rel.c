@@ -169,9 +169,14 @@ static int load_reloc_table(RelReloc *out, RBuffer *buf, ut64 addr) {
 	return i;
 }
 
+static int cmp_imp_relocs_paddr(const void *a, const void *b) {
+	const RelImp *ia = a, *ib = b;
+	return (ia->relocs_paddr > ib->relocs_paddr) - (ia->relocs_paddr < ib->relocs_paddr);
+}
+
 static bool vread_at_be32(RBin *b, ut32 vaddr, ut32 *out) {
 	ut8 buf[4] = { 0 };
-	if (!b->iob.read_at (b->iob.io, vaddr, (void *)&buf, sizeof (buf))) {
+	if (b->iob.read_at (b->iob.io, vaddr, (void *)&buf, sizeof (buf)) != sizeof (buf)) {
 		return false;
 	}
 	*out = r_read_be32 (&buf);
@@ -276,12 +281,20 @@ static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
 		goto beach;
 	}
 	r_buf_fread_at (bf->buf, rel->hdr.imp_table_paddr, (void *)imps, "II", num_imps);
+	// walk the tables in file order so shared or overlapping ones are loaded only once
+	qsort (imps, num_imps, sizeof (RelImp), cmp_imp_relocs_paddr);
+	ut64 loaded_end = 0;
 	for (i = 0; i < num_imps; i++) {
 		if (imps[i].relocs_paddr == 0) {
 			continue;
 		}
+		if (imps[i].relocs_paddr < loaded_end) {
+			R_LOG_WARN ("imp %d: reloc table overlaps the previous one, skipping", i);
+			continue;
+		}
 		// Load reloc subtable
 		int num_relocs = load_reloc_table (NULL, bf->buf, imps[i].relocs_paddr);
+		loaded_end = imps[i].relocs_paddr + ((ut64)num_relocs + 1) * sizeof (RelReloc);
 		R_LOG_DEBUG ("imp %d: %d relocs", i, num_relocs);
 		reloc_counts[i] = num_relocs;
 		relocs[i] = R_NEWS0 (RelReloc, num_relocs);
@@ -445,8 +458,9 @@ static bool _overlay_write_at_hack(RIO *io, ut64 addr, const ut8 *buf, int len) 
 
 // Applies a relocation on the current program.
 // Does not generate RBinReloc/RBinImport entries.
-static RBinReloc *patch_reloc(RBin *b, const LoadedRel *rel, const RelReloc *reloc, ut32 module, ut32 P) {
-	ut32 value_old, value; // (*P)
+// patches the reloc and appends it to `out`, returns false if unsupported
+static bool patch_reloc(RBin *b, const LoadedRel *rel, const RelReloc *reloc, ut32 module, ut32 P, RVecRBinReloc *out) {
+	ut32 value_old, value = 0; // (*P)
 	ut32 S; // Section vaddr of symbol
 	ut32 A = reloc->addend; // sym vaddr = S + A
 
@@ -458,15 +472,15 @@ static RBinReloc *patch_reloc(RBin *b, const LoadedRel *rel, const RelReloc *rel
 		S = get_section_vaddr (rel, reloc->section);
 		if (!S) {
 			R_LOG_ERROR ("Invalid reloc against section %d with unknown virtual addr", reloc->section);
-			return NULL;
+			return false;
 		}
 	}
 
 	// Load original slot
 	// if (r_buf_fread_at (buf, paddr, (void *)&V, "I", 1) == -1) {
-	if (!vread_at_be32 (b, P, &value)) {
+	if (b->iob.overlay_write_at != _overlay_write_at_hack && !vread_at_be32 (b, P, &value)) {
 		R_LOG_ERROR ("REL: Cannot read reloc target at %#08x", P);
-		return NULL;
+		return false;
 	}
 	value_old = value;
 	int size = 0;
@@ -475,7 +489,7 @@ static RBinReloc *patch_reloc(RBin *b, const LoadedRel *rel, const RelReloc *rel
 	switch (reloc->type) {
 	case R_RVL_NONE:
 	case R_RVL_SECT:
-		return NULL;
+		return false;
 	case R_PPC_ADDR32:     size = 4; value = S + A;                              break;
 	case R_PPC_ADDR24:     size = 4; value = set_low24 (value, (S + A) >> 2);     break;
 	case R_PPC_REL24:      size = 4; value = set_low24 (value, (S + A - P) >> 2); break;
@@ -486,7 +500,7 @@ static RBinReloc *patch_reloc(RBin *b, const LoadedRel *rel, const RelReloc *rel
 		if (b->iob.overlay_write_at != _overlay_write_at_hack) {
 			R_LOG_ERROR ("REL: Unsupported reloc type %d", reloc->type);
 		}
-		return NULL;
+		return false;
 	}
 	// clang-format on
 
@@ -506,20 +520,12 @@ static RBinReloc *patch_reloc(RBin *b, const LoadedRel *rel, const RelReloc *rel
 	// if (r_buf_fwrite_at (buf, paddr, (void *)&V, "I", 1) == -1) {
 	if (!vwriten_at_be32 (b, P, value, size)) {
 		R_LOG_ERROR ("REL: Cannot write reloc target at %#08x", P);
-		return NULL;
+		return false;
 	}
 
-	RBinReloc *ret = R_NEW0 (RBinReloc);
-	switch (size) {
-	// UNREACHABLE case 1: ret->type = R_BIN_RELOC_8; break;
-	case 2: ret->type = R_BIN_RELOC_16; break;
-	// UNREACHABLE case 3: ret->type = R_BIN_RELOC_24; break;
-	case 4: ret->type = R_BIN_RELOC_32; break;
-	default:
-		R_LOG_DEBUG ("Cannot convert reloc of size %d to RBinReloc", size);
-		free (ret);
-		return NULL;
-	}
+	RBinReloc *ret = RVecRBinReloc_emplace_back (out);
+	// sizes 1 and 3 are unreachable, see the switch above
+	ret->type = (size == 2)? R_BIN_RELOC_16: R_BIN_RELOC_32;
 	ret->ntype = reloc->type;
 	ret->addend = A;
 	ret->vaddr = P;
@@ -527,15 +533,15 @@ static RBinReloc *patch_reloc(RBin *b, const LoadedRel *rel, const RelReloc *rel
 	if (s && s->paddr != 0) {
 		ret->paddr = P - b->cur->bo->baddr;
 	}
-	return ret;
+	return true;
 }
 
-static RList *patch_relocs(RBinFile *bf) {
+static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 	int i, j;
 	RBin *b = bf->rbin;
 	const LoadedRel *rel = b->cur->bo->bin_obj;
 
-	RList *ret = r_list_new ();
+	RVecRBinReloc *ret = RVecRBinReloc_new ();
 	for (i = 0; i < rel->num_imps; i++) {
 		const RelImp *imp = &rel->imps[i];
 		if (imp->module != 0 && imp->module != rel->hdr.module_id) {
@@ -553,23 +559,20 @@ static RList *patch_relocs(RBinFile *bf) {
 			if (!reloc_step_vaddr (rel, reloc, &P)) {
 				break;
 			}
-			RBinReloc *r_reloc = patch_reloc (b, rel, reloc, imp->module, P);
-			if (ret && r_reloc) {
-				r_list_append (ret, r_reloc);
-			}
+			patch_reloc (b, rel, reloc, imp->module, P, ret);
 		}
 	}
 	return ret;
 }
 
-static RList *relocs(RBinFile *bf) {
+static RVecRBinReloc *relocs(RBinFile *bf) {
 	if (!bf || !bf->rbin) {
 		return NULL;
 	}
 	RBin *b = bf->rbin;
 	void *tmp = b->iob.overlay_write_at;
 	b->iob.overlay_write_at = _overlay_write_at_hack;
-	RList *ret = patch_relocs (bf);
+	RVecRBinReloc *ret = patch_relocs (bf);
 	b->iob.overlay_write_at = tmp;
 	return ret;
 }

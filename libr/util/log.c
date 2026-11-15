@@ -18,6 +18,7 @@ static const char *level_tags[] = { // Log level to tag string lookup array
 	[R_LOG_LEVEL_ERROR] = "ERROR",
 	[R_LOG_LEVEL_INFO]  = "INFO",
 	[R_LOG_LEVEL_WARN]  = "WARN",
+	[R_LOG_LEVEL_HINT]  = "HINT",
 	[R_LOG_LEVEL_TODO]  = "TODO",
 	[R_LOG_LEVEL_DEBUG] = "DEBUG",
 	[R_LOG_LEVEL_TRACE] = "TRACE",
@@ -59,6 +60,7 @@ R_API const char *r_log_level_tocolor(int level) {
 		break;
 	case R_LOG_LEVEL_TODO:
 	case R_LOG_LEVEL_TRACE:
+	case R_LOG_LEVEL_HINT:
 		k = Color_CYAN;
 		break;
 	default:
@@ -72,6 +74,7 @@ R_API bool r_log_init(void) {
 	if (!rlog) {
 		rlog = R_NEW0 (RLog);
 		rlog->level = R_LOG_LEVEL_DEFAULT;
+		rlog->hints = true;
 	}
 	return true;
 }
@@ -113,6 +116,16 @@ R_API void r_log_set_traplevel(RLogLevel level) {
 	}
 }
 
+R_API void r_log_set_hints(bool show_hints) {
+	if (r_log_init ()) {
+		rlog->hints = show_hints;
+	}
+}
+
+R_API bool r_log_hints(void) {
+	return r_log_init ()? rlog->hints: true;
+}
+
 R_API void r_log_set_filter(const char *s) {
 	if (r_log_init ()) {
 		R_FREE (rlog->filter);
@@ -141,9 +154,30 @@ R_API void r_log_show_source(bool show_source) {
 	}
 }
 
+static bool log_colors_supported(void) {
+#if R2__WINDOWS__
+	DWORD mode;
+	HANDLE err = GetStdHandle (STD_ERROR_HANDLE);
+	if (!GetConsoleMode (err, &mode) || (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
+		// Pipes may be connected to an ANSI-aware terminal such as mintty.
+		return true;
+	}
+	if (SetConsoleMode (err, mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
+		return true;
+	}
+	// ANSICON provides escape handling on Windows versions without native VT support.
+	char *ansicon = r_sys_getenv ("ANSICON");
+	const bool supported = R_STR_ISNOTEMPTY (ansicon);
+	free (ansicon);
+	return supported;
+#else
+	return true;
+#endif
+}
+
 R_API void r_log_set_colors(bool color) {
 	if (r_log_init ()) {
-		rlog->color = color;
+		rlog->color = color && log_colors_supported ();
 	}
 }
 
@@ -172,6 +206,9 @@ R_API bool r_log_match(int level, const char *origin) {
 			}
 		}
 		rlog->iterating = false;
+	}
+	if (level == R_LOG_LEVEL_HINT && !rlog->hints) {
+		return false;
 	}
 	return level <= rlog->level;
 }
@@ -217,16 +254,10 @@ R_API void r_log_vmessage(RLogLevel level, const char *origin, const char *func,
 			r_strbuf_appendf (sb, " [%s:%d]", func, line);
 		}
 	}
-	char ts[32] = {0};
 	if (rlog->show_ts) {
-		ut64 now = r_time_now ();
-		if (rlog->color) {
-			r_strbuf_appendf (sb, ts, sizeof (ts), Color_CYAN "[ts:%" PFMT64u "]" Color_RESET, now);
-		} else {
-			r_strbuf_appendf (sb, ts, sizeof (ts), "[ts:%" PFMT64u "]", now);
-		}
+		r_strbuf_appendf (sb, " %s[ts:%" PFMT64u "]%s", rlog->color? Color_CYAN: "", r_time_now (), rlog->color? Color_RESET: "");
 	}
-	r_strbuf_appendf (sb, "%s %s\n", ts, out);
+	r_strbuf_appendf (sb, " %s\n", out);
 	char *s = r_strbuf_drain (sb);
 	sb = NULL;
 	if (!rlog->quiet) {
@@ -239,7 +270,7 @@ R_API void r_log_vmessage(RLogLevel level, const char *origin, const char *func,
 		r_file_dump (rlog->file, (const ut8*)s, strlen (s), true);
 	}
 	free (s);
-	if (rlog->traplevel && (level >= rlog->traplevel || level == R_LOG_LEVEL_FATAL)) {
+	if (rlog->traplevel && level != R_LOG_LEVEL_HINT && (level >= rlog->traplevel || level == R_LOG_LEVEL_FATAL)) {
 		r_sys_backtrace ();
 		r_sys_breakpoint ();
 	}
@@ -271,7 +302,7 @@ R_API void r_log_add_callback(RLogCallback cb, void *user) {
 }
 
 R_API void r_log_del_callback(RLogCallback cb) {
-	if (r_log_init ()) {
+	if (r_log_init () && rlog->cbs) {
 		if (rlog->iterating) {
 			R_LOG_ERROR ("cannot delete log callback while iterating");
 			return;

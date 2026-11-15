@@ -26,7 +26,7 @@ typedef struct _RCFParseState {
 	RCFParsePhase phase;
 	RCFIDState idstate;
 	ut32 id;
-	char *key;
+	R_OWNED char *key; // pending dict key, moved into the next RCFKeyValue
 	RCFValueType value_type;
 	RCFValueDict *dict;
 	RCFValueArray *array;
@@ -35,7 +35,7 @@ typedef struct _RCFParseState {
 static RCFParseState *r_cf_parse_state_new(RCFParsePhase phase);
 static void r_cf_parse_state_free(RCFParseState *state);
 
-static RCFKeyValue *r_cf_key_value_new(char *key, RCFValue *value);
+static RCFKeyValue *r_cf_key_value_new(R_OWNED char *key, R_OWNED RCFValue *value);
 static void r_cf_key_value_free(RCFKeyValue *key_value);
 
 static RCFValueDict *r_cf_value_dict_new(void);
@@ -67,8 +67,12 @@ static RCFValueBool *r_cf_value_bool_new(bool value);
 static void r_cf_value_bool_free(RCFValueBool *bool_value);
 static void r_cf_value_bool_print(RCFValueBool *bool_value);
 
-static RCFValue *r_cf_value_clone(RCFValue *value);
+static R_OWNED RCFValue *r_cf_value_clone(RCFValue *value, R_INOUT ut64 *budget);
 static void r_cf_value_free(RCFValue *value);
+
+// IDREF deep-copies the referenced subtree, so bound the copies to stop exponential expansion
+#define R_CF_IDREF_VALUES_PER_BYTE 16
+#define R_CF_IDREF_VALUES_MAX (1 << 20)
 
 RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, int options) {
 	RList *idlist = NULL;
@@ -76,6 +80,12 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 	int i;
 	char *content = NULL;
 
+	// the declared size comes from a section header: never allocate beyond what the buffer holds
+	const ut64 file_size = r_buf_size (file_buf);
+	if (offset >= file_size) {
+		return NULL;
+	}
+	size = R_MIN (size, file_size - offset);
 	ut8 *buf = malloc (size);
 	if (!buf) {
 		return NULL;
@@ -85,6 +95,7 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 		free (buf);
 		return NULL;
 	}
+	ut64 clone_budget = R_MIN ((ut64)buf_len * R_CF_IDREF_VALUES_PER_BYTE, R_CF_IDREF_VALUES_MAX);
 
 	RXml *x = r_xml_new (4096);
 
@@ -110,7 +121,7 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 
 		RXmlRet r = r_xml_parse (x, doc);
 		if (r < 0) {
-			R_LOG_ERROR ("Parse at :%08" PFMT64d ":%" PFMT64d " byte offset %" PFMT64d, x->line, x->byte, x->total);
+			R_LOG_ERROR ("Parse at :%08u:%" PFMT64d " byte offset %" PFMT64d, x->line, x->byte, x->total);
 			goto beach;
 		}
 
@@ -205,16 +216,22 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 					R_LOG_ERROR ("NULL key not supported");
 					goto beach;
 				}
+				free (next_state->key);
 				next_state->key = content;
 			}
 
 			if (state->phase != R_CF_STATE_IN_KEY) {
 				RCFValue *value = NULL;
 
+				if (next_state->phase == R_CF_STATE_IN_DICT && !next_state->key) {
+					R_LOG_ERROR ("Missing key for dict value");
+					goto beach;
+				}
+
 				if (idlist && state->idstate == R_CF_ID_STATE_REF) {
 					value = r_list_get_n (idlist, (int)state->id);
 					if (!value) {
-						R_LOG_ERROR ("Missing value for IDREF %"PFMT64d, state->id);
+						R_LOG_ERROR ("Missing value for IDREF %u", state->id);
 						goto beach;
 					}
 					if (state->phase == R_CF_STATE_IN_DICT) {
@@ -235,7 +252,7 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 						R_LOG_ERROR ("Element with IDREF already has content");
 						goto beach;
 					}
-					value = r_cf_value_clone (value);
+					value = r_cf_value_clone (value, &clone_budget);
 					if (!value) {
 						goto beach;
 					}
@@ -282,7 +299,7 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 						if (value) {
 							r_list_insert (idlist, state->id, value);
 						} else {
-							R_LOG_WARN ("Missing value for ID %"PFMT64d, state->id);
+							R_LOG_WARN ("Missing value for ID %u", state->id);
 						}
 					}
 				}
@@ -290,11 +307,16 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 				if (next_state->phase == R_CF_STATE_IN_DICT) {
 					if (value) {
 						RCFKeyValue *key_value = r_cf_key_value_new (next_state->key, value);
+						// the pair owns the key now, the next value needs its own
+						next_state->key = NULL;
 						r_cf_value_dict_add (next_state->dict, key_value);
 					} else if (state->phase != R_CF_STATE_IN_IGNORE) {
 						R_LOG_ERROR ("Missing value for key %s", next_state->key);
 						r_cf_value_free ((RCFValue *)value);
 						goto beach;
+					} else {
+						// skipped value, its key is consumed too
+						R_FREE (next_state->key);
 					}
 				} else if (next_state->phase == R_CF_STATE_IN_ARRAY) {
 					if (value) {
@@ -403,11 +425,13 @@ static RCFParseState *r_cf_parse_state_new(RCFParsePhase phase) {
 
 static void r_cf_parse_state_free(RCFParseState *state) {
 	if (state) {
+		// a pending key that no value consumed
+		free (state->key);
 		R_FREE (state);
 	}
 }
 
-static RCFKeyValue *r_cf_key_value_new(char *key, RCFValue *value) {
+static RCFKeyValue *r_cf_key_value_new(R_OWNED char *key, R_OWNED RCFValue *value) {
 	RCFKeyValue *key_value = R_NEW0 (RCFKeyValue);
 	if (!key_value) {
 		return NULL;
@@ -588,7 +612,7 @@ static RCFValueData *r_cf_value_data_new(char *string) {
 
 	const int len = strlen (string);
 	int out_len;
-	ut8 *out = r_base64_decode_dyn (string, len, &out_len);
+	ut8 *out = r_base64_decode_dyn (string, len, &out_len, false);
 	if (!out || out_len < 1) {
 		free (out);
 		R_FREE (data);
@@ -668,10 +692,15 @@ static void r_cf_value_bool_print(RCFValueBool *bool_value) {
 	}
 }
 
-static RCFValue *r_cf_value_clone(RCFValue *value) {
+static R_OWNED RCFValue *r_cf_value_clone(RCFValue *value, R_INOUT ut64 *budget) {
 	if (!value) {
 		return NULL;
 	}
+	if (!*budget) {
+		R_LOG_ERROR ("Too many values produced by IDREF expansion");
+		return NULL;
+	}
+	(*budget)--;
 
 	RCFValue *copy = NULL;
 
@@ -689,7 +718,7 @@ static RCFValue *r_cf_value_clone(RCFValue *value) {
 					copy = NULL;
 					break;
 				}
-				RCFValue *clone = r_cf_value_clone (item->value);
+				RCFValue *clone = r_cf_value_clone (item->value, budget);
 				if (!clone) {
 					free (key);
 					r_cf_value_dict_free (dict);
@@ -716,7 +745,7 @@ static RCFValue *r_cf_value_clone(RCFValue *value) {
 			RListIter *iter;
 			RCFValue *item;
 			r_list_foreach (((RCFValueArray *)value)->values, iter, item) {
-				RCFValue *clone = r_cf_value_clone (item);
+				RCFValue *clone = r_cf_value_clone (item, budget);
 				if (clone) {
 					r_cf_value_array_add (array, clone);
 					continue;

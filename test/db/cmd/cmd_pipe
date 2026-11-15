@@ -22,7 +22,7 @@ FILE=bins/elf/_Exit (42)
 CMDS=<<EOF
 ?q `env~?^ASAN=1$`
 ?+ env LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libasan.so.5
-#!pipe python bins/src/get-funcs.py
+#!pipe python3 bins/src/get-funcs.py
 EOF
 EXPECT=<<EOF
 
@@ -66,5 +66,36 @@ cat $a
 EOF
 EXPECT=<<EOF
 helloworld
+EOF
+RUN
+
+NAME=redirect into cfg.editor
+FILE=malloc://512
+CMDS=<<EOF
+e cfg.editor=cat
+wx 90c3
+p8 2 > -
+?e done
+EOF
+EXPECT=<<EOF
+90c3
+done
+EOF
+RUN
+
+NAME=redirect into cfg.editor in sandbox
+FILE=malloc://512
+CMDS=<<EOF
+e cfg.editor=cat
+e cfg.sandbox=true
+p8 2 > -
+?e done
+EOF
+EXPECT=<<EOF
+0000
+done
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Cannot create temporary file for cfg.editor
 EOF
 RUN

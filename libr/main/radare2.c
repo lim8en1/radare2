@@ -29,18 +29,69 @@ static char *get_file_in_cur_dir(const char *filepath) {
 	return NULL;
 }
 
+static int prompt_outdated_plugin(RCons *cons, const char *pkgname) {
+	r_cons_set_raw (cons, false);
+	r_cons_show_cursor (cons, true);
+	for (;;) {
+		r_cons_printf (cons, "Rebuild outdated '%s' plugin? (Y/n/d/a/i, then Enter) ", pkgname);
+		r_cons_flush (cons);
+		char answer[128];
+		if (!fgets (answer, sizeof (answer), cons->fdin)) {
+			return 'i';
+		}
+		bool complete = strchr (answer, '\n') != NULL;
+		if (complete) {
+			r_str_trim (answer);
+			if (!*answer) {
+				return 'y';
+			}
+			int choice = tolower ((ut8)answer[0]);
+			if (!answer[1] && strchr ("yndai", choice)) {
+				return choice;
+			}
+		} else {
+			while (fgets (answer, sizeof (answer), cons->fdin)) {
+				if (strchr (answer, '\n')) {
+					break;
+				}
+			}
+		}
+		R_LOG_ERROR ("Invalid answer. Enter y, n, d, a or i, or press Enter to rebuild");
+	}
+}
+
 static void prompt_rebuild_outdated_plugins(RCore *core) {
 	RList *mismatches = core->lib->plugin_mismatches;
 	if (!r_config_get_b (core->config, "scr.prompt.r2pm")
+			|| !r_config_get_b (core->config, "scr.prompt")
 			|| !r_cons_is_interactive (core->cons)
 			|| r_list_empty (mismatches)) {
 		return;
 	}
+	r_cons_print (core->cons,
+		"\nOutdated r2pm plugins cannot be loaded with this version of radare2.\n"
+		"Enter a choice and press Enter (empty input rebuilds this plugin):\n"
+		"  y        Rebuild this plugin\n"
+		"  n        Skip this plugin\n"
+		"  d        Delete this plugin (r2pm -u)\n"
+		"  a        Rebuild this and all remaining outdated plugins\n"
+		"  i        Ignore all remaining outdated plugins for this session\n\n");
+	bool rebuild_all = false;
+	bool rebuilt = false;
 	RListIter *iter;
 	const char *pkgname;
 	r_list_foreach (mismatches, iter, pkgname) {
-		int choice = r_cons_yesnobut (core->cons, 'y', 'd', "Rebuild outdated '%s' plugin? (Y/n/d) ", pkgname);
-		if (choice == 'n') {
+		int choice = 'y';
+		if (!rebuild_all) {
+			choice = prompt_outdated_plugin (core->cons, pkgname);
+		}
+		if (choice == 'i') {
+			break;
+		}
+		if (choice == 'a') {
+			rebuild_all = true;
+		}
+		if (choice != 'y' && choice != 'd' && choice != 'a') {
 			continue;
 		}
 		char *epkgname = r_str_escape_sh (pkgname);
@@ -51,12 +102,18 @@ static void prompt_rebuild_outdated_plugins(RCore *core) {
 		const char *flag = choice == 'd'? "-u": "-ci";
 		if (!r_sys_cmdf ("r2pm %s \"%s\"", flag, epkgname)) {
 			R_LOG_INFO ("%s outdated r2pm plugin package '%s'", choice == 'd'? "Deleted": "Rebuilt", pkgname);
+			if (choice != 'd') {
+				rebuilt = true;
+			}
 		} else {
 			R_LOG_WARN ("Failed to run 'r2pm %s %s'", flag, pkgname);
 		}
 		free (epkgname);
 	}
 	r_list_purge (core->lib->plugin_mismatches);
+	if (rebuilt && r_config_get_b (core->config, "cfg.plugins")) {
+		r_lib_load_paths (core->lib, R_LIB_LOAD_ALL, r_config_get (core->config, "dir.plugins"));
+	}
 }
 
 static void json_plugins(RCore *core, PJ *pj, const char *name, const char *cmd) {
@@ -82,6 +139,8 @@ static void json_plugins(RCore *core, PJ *pj, const char *name, const char *cmd)
 }
 
 static int r_main_version_verify(RCore *core, bool show, bool json) {
+	bool own_cons;
+	RCons *cons = r_main_cons_init (&own_cons);
 	int i, ret;
 	typedef const char *(*vc) ();
 	const char *base = R2_GITTAP "-" R2_ABIVERSION_STRING;
@@ -209,11 +268,11 @@ static int r_main_version_verify(RCore *core, bool show, bool json) {
 		pj_end (pj);
 		pj_end (pj);
 		char *s = pj_drain (pj);
-		printf ("%s\n", s);
+		r_cons_println (cons, s);
 		free (s);
 	} else {
 		if (show) {
-			printf ("%s  r2\n", base);
+			r_cons_printf (cons, "%s  r2\n", base);
 		}
 		for (i = ret = 0; vcs[i].name; i++) {
 			struct vcs_t *v = &vcs[i];
@@ -222,14 +281,14 @@ static int r_main_version_verify(RCore *core, bool show, bool json) {
 				ret = 1;
 			}
 			if (show) {
-				printf ("%s  %s\n", name, v->name);
+				r_cons_printf (cons, "%s  %s\n", name, v->name);
 			}
 		}
 		if (ret) {
 			R_LOG_WARN ("r2 library versions mismatch! Check r2 -V");
 		}
 	}
-	return ret;
+	return r_main_cons_fini (cons, own_cons, ret);
 }
 
 static int main_help(int line) {
@@ -668,14 +727,8 @@ static RThreadFunctionRet th_binload(RThread *th) {
 	ThreadData *td = (ThreadData *)th->user;
 	RCore *r = td->core;
 	const char *filepath = td->filepath;
-	const ut64 baddr = UT64_MAX;
+	const ut64 baddr = td->baddr;
 	(void)r_core_bin_load (r, filepath, baddr);
-	// check if bin info is loaded and complain if -B was used
-	RBinFile *bi = r_bin_cur (r->bin);
-	bool haveBinInfo = bi && bi->bo && bi->bo->info && bi->bo->info->type;
-	if (!haveBinInfo && baddr != UT64_MAX) {
-		R_LOG_WARN ("Don't use -B on unknown files. Consider using -m");
-	}
 	free (td->filepath);
 	r_cons_free (cons);
 	R_FREE (th->user);
@@ -683,14 +736,17 @@ static RThreadFunctionRet th_binload(RThread *th) {
 	return false;
 }
 
-static void binload(RCore *r, const char *filepath, ut64 baddr) {
-	(void)r_core_bin_load (r, filepath, baddr);
+static bool binload(RCore *r, const char *filepath, ut64 baddr, bool baddr_set) {
+	if (!r_core_bin_load (r, filepath, baddr)) {
+		return false;
+	}
 	// check if bin info is loaded and complain if -B was used
 	RBinFile *bi = r_bin_cur (r->bin);
 	bool haveBinInfo = bi && bi->bo && bi->bo->info && bi->bo->info->type;
-	if (!haveBinInfo && baddr != UT64_MAX) {
+	if (!haveBinInfo && baddr_set) {
 		R_LOG_WARN ("Don't use -B on unknown files. Consider using -m");
 	}
+	return true;
 }
 
 typedef enum {
@@ -717,6 +773,7 @@ typedef struct {
 	int perms;
 	bool sandbox;
 	ut64 baddr;
+	bool baddr_set;
 	ut64 seek;
 	bool do_list_io_plugins;
 	bool do_list_core_plugins;
@@ -794,7 +851,7 @@ static char *dp_read(RCore *core) {
 	if (R_STR_ISNOTEMPTY (dbg_profile)) {
 		if (r_str_startswith (dbg_profile, "base64:")) {
 			int len;
-			char *s = (char *)r_base64_decode_dyn (dbg_profile + 7, -1, &len);
+			char *s = (char *)r_base64_decode_dyn (dbg_profile + 7, -1, &len, false);
 			char *res = r_str_ndup (s, len);
 			free (s);
 			return res;
@@ -818,7 +875,17 @@ static void dp_write(RCore *core, const char *s) {
 
 #define OPTARGS "=012AjMCwxfF:Hhm:e:Enk:NdqQs:p:b:B:a:Lui:I:l:P:R:r:c:D:vVSzuXt"
 
+static int main_radare2(int argc, const char **argv, bool standalone);
+
+static int main_radare2_repl(int argc, const char **argv) {
+	return main_radare2 (argc, argv, false);
+}
+
 R_API int r_main_radare2(int argc, const char **argv) {
+	return main_radare2 (argc, argv, true);
+}
+
+static int main_radare2(int argc, const char **argv, bool standalone) {
 	int c, ret;
 	RMainRadare2 mr;
 	mainr2_init (&mr);
@@ -898,7 +965,7 @@ R_API int r_main_radare2(int argc, const char **argv) {
 		} else if (mr.quiet) {
 			mode = 'q';
 		}
-		int res = r_main_version_print ("radare2", mode);
+		int res = r_main_version_print (NULL, "radare2", mode);
 		mainr2_fini (&mr);
 		return res;
 	}
@@ -909,10 +976,20 @@ R_API int r_main_radare2(int argc, const char **argv) {
 		return 1;
 	}
 	mr.r = r;
-	r->r_main_radare2 = r_main_radare2;
+	if (!r_cons_isatty (0) || !r_cons_isatty (1)) {
+		r_config_set_b (r->config, "scr.interactive", false);
+	}
+	if (!r_core_signal_init (r)) {
+		R_LOG_ERROR ("Cannot initialize user signal handlers");
+		mainr2_fini (&mr);
+		return 1;
+	}
+	r->r_main_radare2 = main_radare2_repl;
 	r->r_main_radiff2 = r_main_radiff2;
+	r->r_main_rapatch2 = r_main_rapatch2;
 	r->r_main_rafind2 = r_main_rafind2;
 	r->r_main_rabin2 = r_main_rabin2;
+	r->r_main_rahash2 = r_main_rahash2;
 	r->r_main_ragg2 = r_main_ragg2;
 	r->r_main_rasm2 = r_main_rasm2;
 	r->r_main_rafs2 = r_main_rafs2;
@@ -983,6 +1060,7 @@ R_API int r_main_radare2(int argc, const char **argv) {
 			break;
 		case 'B':
 			mr.baddr = r_num_math (r->num, opt.arg);
+			mr.baddr_set = true;
 			break;
 		case 'X':
 			r_config_set_b (r->config, "bin.usextr", false);
@@ -1011,7 +1089,9 @@ R_API int r_main_radare2(int argc, const char **argv) {
 			free (mr.debugbackend);
 			mr.debugbackend = strdup (opt.arg);
 			if (!strcmp (opt.arg, "?")) {
-				r_debug_plugin_list (r->dbg, 'q');
+				char *s = r_debug_plugin_list (r->dbg, 'q');
+				r_cons_print (r->cons, r_str_get (s));
+				free (s);
 				r_cons_flush (r->cons);
 				mainr2_fini (&mr);
 				return 0;
@@ -1121,7 +1201,6 @@ R_API int r_main_radare2(int argc, const char **argv) {
 			mr.quiet_leak = true;
 			break;
 		case 'q':
-			r_config_set_b (r->config, "scr.interactive", false);
 			r_config_set_b (r->config, "scr.prompt", false);
 			r_config_set_b (r->config, "cfg.fortunes", false);
 			if (mr.quiet) {
@@ -1256,7 +1335,11 @@ R_API int r_main_radare2(int argc, const char **argv) {
 		run_commands (r, NULL, mr.prefiles, false, mr.do_analysis);
 		run_commands (r, mr.cmds, mr.files, mr.quiet, mr.do_analysis);
 		if (mr.quiet_leak) {
-			exit (0);
+			if (standalone) {
+				exit (0);
+			}
+			ret = 0;
+			goto beach;
 		}
 		const char *arg = argv[opt.ind];
 		if (mr.json) {
@@ -1329,14 +1412,6 @@ R_API int r_main_radare2(int argc, const char **argv) {
 
 	r_bin_force_plugin (r->bin, mr.forcebin);
 
-	if (mr.project_name) {
-		if (!r_core_project_open (r, mr.project_name)) {
-			R_LOG_ERROR ("Cannot find project");
-			mainr2_fini (&mr);
-			return 1;
-		}
-	}
-
 	if (mr.do_connect) {
 		const char *uri = argv[opt.ind];
 		if (opt.ind >= argc) {
@@ -1371,6 +1446,19 @@ R_API int r_main_radare2(int argc, const char **argv) {
 		r_core_parse_radare2rc (r);
 	} else {
 		r_config_set_b (r->config, "scr.utf8", false);
+	}
+	// open the project after the rc files so prj.sandbox and dir.projects are honored
+	if (mr.project_name) {
+		RListIter *iter;
+		char *cmdn;
+		r_list_foreach (mr.evals, iter, cmdn) {
+			free (r_config_eval (r->config, cmdn, false, NULL));
+		}
+		if (!r_core_project_open (r, mr.project_name)) {
+			R_LOG_ERROR ("Cannot find project");
+			mainr2_fini (&mr);
+			return 1;
+		}
 	}
 	prompt_rebuild_outdated_plugins (r);
 
@@ -1545,11 +1633,11 @@ R_API int r_main_radare2(int argc, const char **argv) {
 						// f is a path
 						path = strdup (f);
 					} else {
-						if (isdigit (*f)) {
-							path = strdup (f);
-						} else if (r_file_exists (f)) {
+						if (r_file_exists (f)) {
 							// f is a filename
 							path = r_str_prepend (strdup (f), "./");
+						} else if (isdigit (*f) && r_str_isnumber (f)) {
+							path = strdup (f);
 						} else {
 							path = r_file_path (f);
 						}
@@ -1566,6 +1654,9 @@ R_API int r_main_radare2(int argc, const char **argv) {
 				char *acpfile = r_acp_to_utf8 (f);
 				if (!acpfile) {
 					acpfile = strdup (f);
+				}
+				if (isdigit (*acpfile) && r_str_isnumber (acpfile) && r_file_exists (acpfile)) {
+					acpfile = r_str_prepend (acpfile, ".\\");
 				}
 				// backslashes must be escaped because they are unscaped when parsing the uri
 				char *r = r_str_replace (acpfile, "\\", "\\\\", true);
@@ -1599,6 +1690,14 @@ R_API int r_main_radare2(int argc, const char **argv) {
 			}
 		}
 		if (!mr.debug || mr.debug == 2) {
+			// `-m` maps the file at the given address, so rbin must use it as
+			// base address too. otherwise the addresses of the bin objects
+			// (strings, symbols, sections, ...) are relative to the base
+			// address stored in the binary, while the contents of the file
+			// are mapped somewhere else, so they point outside of the maps
+			if (mr.mapaddr && r_config_get_b (r->config, "file.info")) {
+				mr.baddr = mr.mapaddr;
+			}
 			if (opt.ind == argc && mr.pfile) {
 				if (R_STR_ISEMPTY (mr.pfile)) {
 					R_LOG_ERROR ("Missing file to open");
@@ -1673,6 +1772,14 @@ R_API int r_main_radare2(int argc, const char **argv) {
 							/* the baddr should be set manually here */
 							if (R_STR_ISNOTEMPTY (filepath)) {
 								if (mr.threaded) {
+									RBinPlugin *prj = r_libstore_find_name (r->bin->libstore, "prj");
+									RBuffer *buf = r_buf_new_with_io (&r->bin->iob, mr.iod->fd);
+									if (prj && buf && prj->check (NULL, buf)) {
+										mr.threaded = false;
+									}
+									r_unref (buf);
+								}
+								if (mr.threaded) {
 									ThreadData *td = R_NEW0 (ThreadData);
 									td->filepath = strdup (filepath);
 									td->baddr = mr.baddr;
@@ -1680,7 +1787,11 @@ R_API int r_main_radare2(int argc, const char **argv) {
 									mr.th_bin = r_th_new (th_binload, td, false);
 									r_th_start (mr.th_bin);
 								} else {
-									binload (r, filepath, mr.baddr);
+									if (!binload (r, filepath, mr.baddr, mr.baddr_set)) {
+										ret = 1;
+										goto beach;
+									}
+									mr.fh = r->io->desc;
 								}
 							}
 						} else {
@@ -1713,13 +1824,6 @@ R_API int r_main_radare2(int argc, const char **argv) {
 						}
 					}
 				}
-			}
-			// XXX use UT64_MAX?
-			if (mr.mapaddr && r_config_get_b (r->config, "file.info")) {
-				R_LOG_WARN ("using oba to load the syminfo from different mapaddress");
-				// load symbols when using r2 -m 0x1000 /bin/ls
-				r_core_cmdf (r, "oba 0 0x%" PFMT64x, mr.mapaddr);
-				r_core_cmd0 (r, ".ie*");
 			}
 		} else if (mr.pfile) {
 			RIODesc *f = r_core_file_open (r, mr.pfile, mr.perms, mr.mapaddr);
@@ -1782,7 +1886,7 @@ R_API int r_main_radare2(int argc, const char **argv) {
 				R_LOG_ERROR ("Cannot mount /root");
 			}
 		}
-		r_core_cmd0 (r, "=!"); // initalize io subsystem
+		r_core_cmd0 (r, "=!"); // initialize io subsystem
 		mr.iod = r_io_desc_get (r->io, mr.fh->fd);
 		if (mr.mapaddr) {
 			r_core_seek (r, mr.mapaddr, true);
@@ -1805,7 +1909,7 @@ R_API int r_main_radare2(int argc, const char **argv) {
 			r_config_set (r->config, "asm.os", mr.asmos);
 		}
 
-		mr.debug = r->io->desc && mr.iod && (r->io->desc->fd == mr.iod->fd) && mr.iod->plugin && mr.iod->plugin->isdbg;
+		mr.debug = r_io_desc_info (mr.iod).isdbg && r->io->desc && r->io->desc->fd == mr.iod->fd;
 		if (mr.debug) {
 			r_core_setup_debugger (r, mr.debugbackend, mr.baddr == UT64_MAX);
 		}
@@ -1869,13 +1973,12 @@ R_API int r_main_radare2(int argc, const char **argv) {
 		// no flagspace selected by default the beginning
 		r_flag_space_set (r->flags, NULL);
 		/* load <file>.r2 */
-		{
+		if (mr.run_rc) {
 			char *f = r_str_newf ("%s.r2", mr.pfile);
 			const char *uri_splitter = strstr (f, "://");
 			const char *path = uri_splitter? uri_splitter + 3: f;
 			if (r_file_exists (path)) {
-				// TODO: should 'q' unset the interactive bit?
-				const bool isint = r_cons_is_interactive (r->cons);
+				const bool isint = !mr.quiet && r_cons_is_interactive (r->cons);
 				if (isint && r_cons_yesno (r->cons, 'n', "Do you want to run the '%s' script? (y/N) ", path)) {
 					r_core_cmd_file (r, path);
 				}
@@ -1896,7 +1999,7 @@ R_API int r_main_radare2(int argc, const char **argv) {
 		r_core_cmd0 (r, "aei"); // should be implicit
 		r_core_block_read (r);
 	}
-	{
+	if (mr.run_rc) {
 		char *global_rc = r_str_r2_prefix (R2_GLOBAL_RC);
 		if (r_file_exists (global_rc)) {
 			(void)r_core_run_script (r, global_rc);
@@ -2095,7 +2198,7 @@ R_API int r_main_radare2(int argc, const char **argv) {
 
 	ret = r->rc;
 beach:
-	if (mr.quiet_leak) {
+	if (mr.quiet_leak && standalone) {
 		exit (r->rc);
 		return ret;
 	}

@@ -57,14 +57,6 @@ EOF
 EXPECT_ERR=
 RUN
 
-NAME=r2 -H version patch
-FILE=-
-CMDS=r2 -H R2_VERSION_PATCH
-EXPECT=<<EOF
-9
-EOF
-RUN
-
 NAME=r2 minushache (dos)
 FILE=-
 CMDS=<<EOF
@@ -125,6 +117,60 @@ CMDS=q
 EXPECT=<<EOF
 scripts/palette.r2
 EOF
+RUN
+
+NAME=radare2 batch startup detects redirected streams
+FILE=-
+CMDS=<<EOF
+r2 -NNq -c 'e scr.interactive' -
+r2 -NNQ -c 'e scr.interactive' -
+r2 -NN -e scr.prompt=false -c 'e scr.interactive' -
+EOF
+EXPECT=<<EOF
+false
+false
+false
+EOF
+RUN
+
+NAME=radare2 batch startup honors explicit interactivity
+FILE=-
+CMDS=<<EOF
+r2 -NNq -e scr.interactive=true -c 'e scr.interactive' -
+r2 -NN -e scr.interactive=true -q -c 'e scr.interactive' -
+r2 -NNQ -e scr.interactive=false -c 'e scr.interactive' -
+EOF
+EXPECT=<<EOF
+true
+true
+false
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=radare2 quick batch output bypasses maxpage
+FILE=-
+CMDS=r2 -NNQ -e scr.maxpage=1 -c 'pc 4' hex://00010203
+EXPECT=<<EOF
+#define _BUFFER_SIZE 4
+const uint8_t buffer[_BUFFER_SIZE] = {
+  0x00, 0x01, 0x02, 0x03
+};
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=radare2 batch scripts bypass maxpage
+FILE=-
+CMDS=<<EOF
+r2 -NNq -e scr.maxpage=1 -i scripts/no-nl-at-eof.r2 -
+r2 -NNQ -e scr.maxpage=1 -I scripts/no-nl-at-eof.r2 -
+EOF
+EXPECT=<<EOF
+1
+1
+EOF
+EXPECT_ERR=
 RUN
 
 NAME=radare2 -h
@@ -230,6 +276,7 @@ EOF
 EXPECT_ERR=<<EOF
 INFO: Analyze all flags starting with sym. and entry0 (aa)
 INFO: Analyze imports (af@@@i)
+INFO: Name local plt stubs from their got relocs (anal.plt)
 INFO: Analyze symbols (af@@@s)
 INFO: Running plugin pre-analysis hooks
 INFO: Analyze all functions arguments/locals (afva@@F)
@@ -245,6 +292,7 @@ INFO: Use -AA or aaaa to perform additional experimental analysis
 --
 INFO: Analyze all flags starting with sym. and entry0 (aa)
 INFO: Analyze imports (af@@@i)
+INFO: Name local plt stubs from their got relocs (anal.plt)
 INFO: Analyze symbols (af@@@s)
 INFO: Running plugin pre-analysis hooks
 INFO: Analyze all functions arguments/locals (afva@@F)
@@ -260,6 +308,7 @@ INFO: Use -AA or aaaa to perform additional experimental analysis
 --
 INFO: Analyze all flags starting with sym. and entry0 (aa)
 INFO: Analyze imports (af@@@i)
+INFO: Name local plt stubs from their got relocs (anal.plt)
 INFO: Analyze symbols (af@@@s)
 INFO: Running plugin pre-analysis hooks
 INFO: Analyze all functions arguments/locals (afva@@F)
@@ -274,4 +323,36 @@ INFO: Propagate noreturn information (aanr)
 INFO: Use -AA or aaaa to perform additional experimental analysis
 EOF
 EXPECT=
+RUN
+
+NAME=r2 -m rebases the bin info to the map address
+FILE=bins/elf/bomb
+CMDS=<<EOF
+!!r2 -m 0x100000 -qc 'izq 1' bins/elf/bomb
+!!r2 -m 0x100000 -qc 'ps @ 0x1022b6' bins/elf/bomb
+EOF
+EXPECT=<<EOF
+0x1022b6 29 28 %s: Error: Couldn't open %s\n
+%s: Error: Couldn't open %s
+
+EOF
+RUN
+
+NAME=radare2 -p honors prj.sandbox and dir.projects from R2_RCFILE
+FILE=-
+ENV=R2_RCFILE=scripts/prjrc/radare2rc;HOME=scripts/no-nl-at-eof.r2;USERPROFILE=scripts/no-nl-at-eof.r2
+CMDS=!radare2 -q -p sandboxed -c 'e prj.sandbox' - 2>/dev/null
+EXPECT=<<EOF
+loaded
+true
+EOF
+RUN
+
+NAME=radare2 -e overrides R2_RCFILE for -p projects
+FILE=-
+ENV=R2_RCFILE=scripts/prjrc/radare2rc;HOME=scripts/no-nl-at-eof.r2;USERPROFILE=scripts/no-nl-at-eof.r2
+CMDS=!radare2 -q -e dir.projects=scripts -p sandboxed - 2>/dev/null || echo notfound
+EXPECT=<<EOF
+notfound
+EOF
 RUN

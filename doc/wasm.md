@@ -1,240 +1,167 @@
-# WebAssembly (WASI) Support in radare2
+# WebAssembly (WASI) support
 
-## Introduction
+Build with WASI SDK 29 using `sys/wasi.sh` (CLI), `sys/wasi-api.sh`
+(reactor exporting the C APIs), or `sys/wasi-browser.sh` (browser console
+and HTTP imports). Set `WASI_SDK` and `WASI_SYSROOT` to use an installed SDK.
+These builds disable native debugging, process execution and raw sockets.
+Only explicitly preopened directories are shared with the guest.
 
-radare2 can be compiled to WebAssembly (WASM) using the WASI (WebAssembly System Interface) standard, allowing it to run in web browsers or other WASM-compatible environments. This enables radare2 to be used in client-side applications without server-side execution.
+## Build without networking
 
-## Building radare2 for WASI
+`./configure --disable-network` or `meson setup build -Dnetwork=false` disables
+libr_socket networking on native and WASI targets. Socket operations use failure
+stubs (`false`, `NULL` or `-1`, according to the return type). HTTP GET/POST and
+download also fail, including with `R2_CURL=1`; the built-in `curl` command cannot
+launch external curl. Disabled builds contain no host HTTP imports, even when
+WASM HTTP was requested. This is a build capability limit, independent of the
+runtime sandbox. It does not restrict programs explicitly launched with `!` or
+third-party plugins implementing their own networking.
 
-To build radare2 for WASI, you need the WASI SDK installed. The build process is automated in `sys/wasi.sh`.
+## Optional HTTP GET and POST
 
-### Prerequisites
+The HTTP API and browser variants use one `r2.http_request` import. There is no low-level socket ABI or WebSocket proxy.
 
-- Install the WASI SDK from https://github.com/WebAssembly/wasi-sdk/releases
-- Set the `WASI_SDK` environment variable to the installation path
-
-### Building
-
-Run the WASI build script:
-
-```bash
-./sys/wasi.sh
+```sh
+# Use a clean checkout when changing build flags.
+WASI_HTTP=1 sys/wasi-api.sh
+# Produces radare2-<version>-wasi-api-http.zip
 ```
 
-This script configures radare2 with the following options:
+Release CI builds both ordinary and HTTP API variants. The ordinary API
+build retains its import set and has no HTTP access. Browser builds already
+include these HTTP imports; no extra browser variant is needed.
 
-```bash
-./configure \
-  --with-static-themes \
-  --without-gperf \
-  --with-compiler=wasi \
-  --disable-debugger \
-  --without-fork \
-  --with-ostype=wasi \
-  --with-checks-level=0 \
-  --disable-threads \
-  --without-dylink \
-  --with-libr \
-  --without-gpl
+`r_socket_http_get()`, `r_socket_http_post()` and `r_socket_http_download()`
+keep their C signatures and ownership rules. WASM routes GET/POST directly
+to the host, including HTTPS, before the native curl/socket code. The
+`R2_CURL` environment variable cannot make these APIs spawn a process in WASM.
+The built-in `curl` command and HTTP file IO use the same C APIs.
+
+Two gates apply independently: the host adapter defaults to `enabled: false`,
+and each C request checks the radare2 sandbox. When sandboxing is enabled,
+**both `socket` and `network` grains are required**, even for localhost:
+host clients can follow redirects to other hosts. No execution permission is
+required. Tightening the sandbox prevents subsequent requests. It does not
+cancel a synchronous request already in progress. Browser CORS, restricted
+headers and credential policies still apply.
+
+## Host ABI
+
+| Import in `r2` | wasm32 arguments | Result |
+| --- | --- | --- |
+| `http_request` | post, url, headers, data, status pointer, length pointer | response pointer or 0 |
+
+`post` is 0 for GET and 1 for POST. This replaces the earlier two-import ABI;
+update host adapters together with the module. Imports are required at
+instantiation: an omitted callback causes a WebAssembly link error. The supplied
+adapter installs a denial callback when disabled, allowing radare2 to start
+and returning an HTTP failure without a host request.
+
+Strings are UTF-8 and NUL-terminated; headers are newline-separated
+`Name: value` lines (or NULL). POST data is a string, matching the existing
+C API. Status/length output pointers may be NULL. On failure return NULL
+with status/length zero; HTTP error responses can still return a body and
+status such as 404. Allocate the response with the **guest's** `malloc`,
+append NUL, and report the body length in **bytes**, excluding NUL. The C
+caller owns and frees that buffer. Binary responses may contain NUL bytes.
+
+`sys/wasm-http.mjs` handles encoding, bounds checks and response ownership:
+
+```js
+import { createHttpImports } from './sys/wasm-http.mjs';
+let instance;
+const r2 = createHttpImports(() => instance.exports, {
+  enabled: true,
+  // Optional synchronous application callback:
+  // request(method, url, headers, body) => ({ status, body: Uint8Array })
+});
+// Instantiate with { ...wasiImports, r2 }, then initialize the reactor.
 ```
 
-Then compiles and packages the WASM binaries for tools like `radare2`, `rabin2`, etc., into a `radare2-<version>-wasi.zip` file.
+The ABI is synchronous. A plain async function or Promise-returning `fetch`
+callback cannot be passed directly as an import. For custom callbacks,
+`headers` is a newline-separated string of `Name: value` lines and `body` is the POST string
+(or undefined for GET). Accept only HTTP(S) and enforce application-specific
+host restrictions inside your callback if needed.
 
-## Instantiating the WASM Module
+## Browser
 
-To use the generated `.wasm` files in a web application, instantiate them using the WebAssembly API.
+Use the helper's default request implementation in a **dedicated Web Worker**.
+It performs synchronous XMLHttpRequest and returns byte-exact response data.
+The host UI stays responsive. With the browser CLI build, merge the returned
+HTTP functions into your existing `r2` console imports (`is_tty`,
+`set_raw_mode`, `key_next`, etc.); with the HTTP reactor only the HTTP
+function are needed in that namespace. Both still require a WASI provider.
 
-### Basic Instantiation
-
-```javascript
-const response = await fetch('radare2.wasm');
-const buffer = await response.arrayBuffer();
-const module = await WebAssembly.compile(buffer);
-
-// Define imports
-const imports = {
-  r2: {
-    is_tty: () => 1,  // Assume TTY available
-    set_raw_mode: (raw) => { /* set terminal mode */ },
-    key_next: () => { /* return next key code */ },
-    http_get: (url, headers_str, code_ptr, rlen_ptr) => {
-      // Implement HTTP GET using fetch
-      // Allocate memory for response, set code and rlen
-      return response_ptr;
-    },
-    http_post: (url, headers_str, data, code_ptr, rlen_ptr) => {
-      // Implement HTTP POST using fetch
-      return response_ptr;
-    }
-  }
-};
-
-const instance = await WebAssembly.instantiate(module, imports);
+```js
+// Inside the Worker; wasiImports comes from your browser WASI provider.
+const { instance: loaded } = await WebAssembly.instantiate(wasmBytes, {
+  ...wasiImports,
+  r2: createHttpImports(() => instance.exports, { enabled: true }),
+});
+instance = loaded;
+instance.exports._initialize();
+const core = instance.exports.r_core_new();
+// Use the C API; send command results back to the UI with postMessage.
+instance.exports.r_core_free(core);
 ```
 
-### Import Functions
+## Node.js
 
-The WASM module requires the following imports in the `r2` module:
+Node's fetch is asynchronous, so the small adapter runs it on another worker
+while the C call waits. It exposes only whole HTTP requests, no socket handles.
+It defaults to a 30-second deadline and a 16 MiB response limit, configurable
+as `timeout` (milliseconds) and `maxResponse` (bytes). TLS uses normal
+certificate verification. Close the worker when finished.
 
-- `is_tty()`: Returns 1 if running in a TTY environment, 0 otherwise
-- `set_raw_mode(raw)`: Set terminal to raw mode (raw=1) or cooked mode (raw=0)
-- `key_next()`: Return the next key code from input
-- `http_get(url, headers_str, code_ptr, rlen_ptr)`: Perform HTTP GET request
-- `http_post(url, headers_str, data, code_ptr, rlen_ptr)`: Perform HTTP POST request
+```js
+import { readFileSync } from 'node:fs';
+import { WASI } from 'node:wasi';
+import { createHttpImports } from './sys/wasm-http.mjs';
+import { createNodeHttp } from './sys/wasm-http-node.mjs';
 
-For HTTP functions:
-- `url`: Null-terminated string
-- `headers_str`: Headers as "Header: value\nHeader2: value\n"
-- `data`: POST data (for POST only)
-- `code_ptr`: Pointer to int for HTTP status code
-- `rlen_ptr`: Pointer to int for response length
-- Return: Pointer to allocated response string in WASM memory
-
-## Using with xterm.js
-
-xterm.js is a terminal emulator for the web. To integrate radare2 WASM with xterm.js:
-
-1. Set up xterm.js in your HTML:
-
-```html
-<div id="terminal"></div>
-<script src="https://cdn.jsdelivr.net/npm/xterm@5/lib/xterm.min.js"></script>
-```
-
-2. Initialize xterm.js and connect to WASM I/O:
-
-```javascript
-const term = new Terminal();
-term.open(document.getElementById('terminal'));
-
-// WASM memory buffer
-let wasmMemory;
-
-// Instantiate WASM with imports
-const imports = {
-  r2: {
-    is_tty: () => 1,
-    set_raw_mode: (raw) => {
-      // Configure xterm.js for raw/cooked mode
-      term.setOption('cursorBlink', !raw);
-    },
-    key_next: () => {
-      // This is tricky - xterm.js input is event-driven
-      // You might need to buffer input or use a promise-based approach
-      return term.buffer.active.getLine(term.buffer.active.cursorY).translateToString(
-        term.buffer.active.cursorX
-      ).charCodeAt(0) || 0;
-    },
-    http_get: async (urlPtr, headersPtr, codePtr, rlenPtr) => {
-      const url = getStringFromWasm(urlPtr);
-      const headers = getStringFromWasm(headersPtr);
-      
-      try {
-        const response = await fetch(url, {
-          headers: parseHeaders(headers)
-        });
-        
-        const data = await response.text();
-        const dataPtr = allocateStringInWasm(data);
-        
-        setInt32(codePtr, response.status);
-        setInt32(rlenPtr, data.length);
-        
-        return dataPtr;
-      } catch (error) {
-        setInt32(codePtr, 500);
-        setInt32(rlenPtr, 0);
-        return 0;
-      }
-    },
-    http_post: async (urlPtr, headersPtr, dataPtr, codePtr, rlenPtr) => {
-      const url = getStringFromWasm(urlPtr);
-      const headers = getStringFromWasm(headersPtr);
-      const data = getStringFromWasm(dataPtr);
-      
-      try {
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: parseHeaders(headers),
-          body: data
-        });
-        
-        const responseData = await response.text();
-        const responsePtr = allocateStringInWasm(responseData);
-        
-        setInt32(codePtr, response.status);
-        setInt32(rlenPtr, responseData.length);
-        
-        return responsePtr;
-      } catch (error) {
-        setInt32(codePtr, 500);
-        setInt32(rlenPtr, 0);
-        return 0;
-      }
-    }
-  }
-};
-
-WebAssembly.instantiateStreaming(fetch('radare2.wasm'), imports)
-  .then(({ instance }) => {
-    wasmMemory = instance.exports.memory;
-    
-    // Connect WASM stdout to xterm.js
-    // This requires hooking the WASM write functions or using WASI stdout
-    
-    // For input, you may need to handle xterm.js 'data' events
-    term.onData(data => {
-      // Send data to WASM input buffer
-    });
-  });
-```
-
-### Helper Functions
-
-```javascript
-function getStringFromWasm(ptr) {
-  const view = new Uint8Array(wasmMemory.buffer);
-  let str = '';
-  let i = ptr;
-  while (view[i]) {
-    str += String.fromCharCode(view[i]);
-    i++;
-  }
-  return str;
-}
-
-function allocateStringInWasm(str) {
-  const bytes = new TextEncoder().encode(str + '\0');
-  const ptr = instance.exports.malloc(bytes.length);
-  const view = new Uint8Array(wasmMemory.buffer);
-  view.set(bytes, ptr);
-  return ptr;
-}
-
-function setInt32(ptr, value) {
-  const view = new DataView(wasmMemory.buffer);
-  view.setInt32(ptr, value, true);
-}
-
-function parseHeaders(headersStr) {
-  const headers = {};
-  headersStr.split('\n').forEach(line => {
-    const [key, ...valueParts] = line.split(':');
-    if (key && valueParts.length) {
-      headers[key.trim()] = valueParts.join(':').trim();
-    }
-  });
-  return headers;
+let instance;
+const http = createNodeHttp({ enabled: true });
+const wasi = new WASI({ version: 'preview1', args: ['radare2'],
+  env: {}, preopens: {}, returnOnExit: true });
+try {
+  ({ instance } = await WebAssembly.instantiate(readFileSync('radare2.wasm'), {
+    ...wasi.getImportObject(),
+    r2: createHttpImports(() => instance.exports, { enabled: true, request: http.request }),
+  }));
+  wasi.initialize(instance);
+  const core = instance.exports.r_core_new();
+  // Call r_core_cmd_str / r_socket_http_get / r_socket_http_post, then free results.
+  instance.exports.r_core_free(core);
+} finally {
+  await http.close();
 }
 ```
 
-## Limitations
+## Python and AI clients
 
-- WASI build disables some features like debugger and threading
-- Network access is limited to HTTP via imports
-- File system access is restricted to WASI APIs
-- Performance may be lower than native builds
+The Python Wasmer wrapper in `radareorg/radare2-r2pipe/python-wasm` accepts
+`open(wasm='radare2.wasm', network=True)` and provides HTTP(S) GET/POST through
+Python's standard library. Networking defaults off there too.
 
-## Examples
+For r2ai compiled into the guest, `e r2ai.http.backend=socket` selects the
+existing `r_socket_http_*` path; `e r2ai.stream=false` requests a complete
+response. Native plugins cannot be dynamically loaded into a WASM build.
+All QuickJS-enabled builds expose `r2.http(method, url, headers, data?)`,
+returning `{status, body}` synchronously. `method` is `GET` or `POST`,
+`headers` is a newline-separated string (use `""` for no headers), and
+`data` is the optional POST string. `body` is a JavaScript string, including
+embedded NULs; this is a text API, not a binary buffer API. HTTP error
+responses retain their status and body. Transport failures, disabled
+networking and sandbox denials throw an exception.
 
-See the radare2 web interface at `shlr/www/` for examples of WASM integration.
+The binding delegates to `r_socket_http_get/post` on every platform. Native
+builds use their existing socket/curl transport; WASI HTTP builds use the host
+import described above. Scripts need no platform-specific HTTP implementation.
+WASI builds still provide no arbitrary shell command emulation.
+
+Run the real C API regression with:
+
+```sh
+node test/scripts/wasm-http.mjs binr/radare2/radare2.wasm
+```

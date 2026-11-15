@@ -27,6 +27,7 @@
 #include <r_types.h>
 
 #define XFS_INODE_EXTENTS 9
+#define GRUB_XFS_MAX_SYMLNK_LEN 4096
 
 #define XFS_INODE_FORMAT_INO 1
 #define XFS_INODE_FORMAT_EXT 2
@@ -162,7 +163,7 @@ struct grub_xfs_data {
 	(((fsb) >> (data)->sblock.log2_agblk) *(data)->agsize + ((fsb) &((1LL << (data)->sblock.log2_agblk) - 1)))
 
 #define GRUB_XFS_EXTENT_OFFSET(exts, ex) \
-	((grub_be_to_cpu32 (exts[ex][0]) & ~ (1 << 31)) << 23 | grub_be_to_cpu32 (exts[ex][1]) >> 9)
+	((grub_uint64_t)(grub_be_to_cpu32 (exts[ex][0]) & 0x7fffffffU) << 23 | grub_be_to_cpu32 (exts[ex][1]) >> 9)
 
 #define GRUB_XFS_EXTENT_BLOCK(exts, ex) \
 	((grub_uint64_t) (grub_be_to_cpu32 (exts[ex][1]) &(0x1ff)) << 43 | (grub_uint64_t)grub_be_to_cpu32 (exts[ex][2]) << 11 | grub_be_to_cpu32 (exts[ex][3]) >> 21)
@@ -210,17 +211,23 @@ grub_xfs_read_inode(struct grub_xfs_data *data, grub_uint64_t ino, struct grub_x
 	return 0;
 }
 
+static inline bool records_fit(const void *recs, const char *end, int nrec, size_t recsize) {
+	return nrec >= 0 && nrec <= (end - (const char *)recs) / (ptrdiff_t)recsize;
+}
+
 static grub_disk_addr_t
 grub_xfs_read_block(grub_fshelp_node_t node, grub_disk_addr_t fileblock) {
 	struct grub_xfs_btree_node *leaf = 0;
+	const char *end = (const char *)&node->inode + (1 << node->data->sblock.log2_inode);
 	int ex, nrec;
 	grub_xfs_extent *exts;
 	grub_uint64_t ret = 0;
 
 	if (node->inode.format == XFS_INODE_FORMAT_BTREE) {
 		grub_unaligned_uint64_t *keys;
+		int level = grub_be_to_cpu16 (node->inode.data.btree.level);
 
-		leaf = grub_malloc (node->data->sblock.bsize);
+		leaf = grub_malloc (node->data->bsize);
 		if (leaf == 0) {
 			return 0;
 		}
@@ -230,6 +237,12 @@ grub_xfs_read_block(grub_fshelp_node_t node, grub_disk_addr_t fileblock) {
 		do {
 			int i;
 
+			// nrec keys are followed by nrec block numbers
+			if (!records_fit (keys, end, nrec, 2 * sizeof (*keys))) {
+				grub_free (leaf);
+				grub_error (GRUB_ERR_BAD_FS, "invalid number of XFS BMAP keys");
+				return 0;
+			}
 			for (i = 0; i < nrec; i++) {
 				if (fileblock < grub_be_to_cpu64 (keys[i])) {
 					break;
@@ -246,12 +259,14 @@ grub_xfs_read_block(grub_fshelp_node_t node, grub_disk_addr_t fileblock) {
 				grub_be_to_cpu64 (keys[i - 1 + nrec])
 					<< (node->data->sblock.log2_bsize - GRUB_DISK_SECTOR_BITS),
 				0,
-				node->data->sblock.bsize,
+				node->data->bsize,
 				leaf)) {
+				grub_free (leaf);
 				return 0;
 			}
 
-			if (strncmp ((char *)leaf->magic, "BMAP", 4)) {
+			// each child is one level below its parent, so cycles cannot loop forever
+			if (strncmp ((char *)leaf->magic, "BMAP", 4) || grub_be_to_cpu16 (leaf->level) != --level) {
 				grub_free (leaf);
 				grub_error (GRUB_ERR_BAD_FS, "not a correct XFS BMAP node");
 				return 0;
@@ -259,6 +274,7 @@ grub_xfs_read_block(grub_fshelp_node_t node, grub_disk_addr_t fileblock) {
 
 			nrec = grub_be_to_cpu16 (leaf->numrecs);
 			keys = &leaf->keys[0];
+			end = (const char *)leaf + node->data->bsize;
 		} while (leaf->level);
 		exts = (grub_xfs_extent *)keys;
 	} else if (node->inode.format == XFS_INODE_FORMAT_EXT) {
@@ -268,6 +284,11 @@ grub_xfs_read_block(grub_fshelp_node_t node, grub_disk_addr_t fileblock) {
 		grub_error (GRUB_ERR_NOT_IMPLEMENTED_YET,
 			"XFS does not support inode format %d yet",
 			node->inode.format);
+		return 0;
+	}
+	if (!records_fit (exts, end, nrec, sizeof (grub_xfs_extent))) {
+		grub_free (leaf);
+		grub_error (GRUB_ERR_BAD_FS, "invalid number of XFS extents");
 		return 0;
 	}
 
@@ -287,10 +308,7 @@ grub_xfs_read_block(grub_fshelp_node_t node, grub_disk_addr_t fileblock) {
 		}
 	}
 
-	if (leaf) {
-		grub_free (leaf);
-	}
-
+	grub_free (leaf);
 	return GRUB_XFS_FSB_TO_BLOCK (node->data, ret);
 }
 
@@ -312,11 +330,12 @@ grub_xfs_read_file(grub_fshelp_node_t node,
 
 static char *
 grub_xfs_read_symlink(grub_fshelp_node_t node) {
-	int size = grub_be_to_cpu64 (node->inode.size);
+	/* Clamp corrupt sizes and keep whatever part of the target can be read.  */
+	const grub_size_t size = R_MIN (grub_be_to_cpu64 (node->inode.size), GRUB_XFS_MAX_SYMLNK_LEN);
 
 	switch (node->inode.format) {
 	case XFS_INODE_FORMAT_INO:
-		return grub_strndup (node->inode.data.raw, size);
+		return grub_strndup (node->inode.data.raw, R_MIN (size, sizeof (node->inode.data.raw)));
 
 	case XFS_INODE_FORMAT_EXT:
 		{
@@ -329,11 +348,11 @@ grub_xfs_read_symlink(grub_fshelp_node_t node) {
 			}
 
 			numread = grub_xfs_read_file (node, 0, 0, 0, 0, size, symlink);
-			if (numread != size) {
+			if (numread < 0) {
 				grub_free (symlink);
 				return 0;
 			}
-			symlink[size] = '\0';
+			symlink[numread] = '\0';
 			return symlink;
 		}
 	}
@@ -405,6 +424,8 @@ grub_xfs_iterate_dir(grub_fshelp_node_t dir,
 		{
 			struct grub_xfs_dir_entry *de = &diro->inode.data.dir.direntry[0];
 			int smallino = !diro->inode.data.dir.dirhead.smallino;
+			int inosize = smallino? sizeof (grub_uint32_t): sizeof (grub_uint64_t);
+			char *end = (char *)&diro->inode + (1 << diro->data->sblock.log2_inode);
 			int i;
 			grub_uint64_t parent;
 
@@ -430,17 +451,27 @@ grub_xfs_iterate_dir(grub_fshelp_node_t dir,
 
 			for (i = 0; i < diro->inode.data.dir.dirhead.count; i++) {
 				grub_uint64_t ino;
-				void *inopos = (((char *)de) + sizeof (struct grub_xfs_dir_entry) + de->len - 1);
+				void *inopos;
+
+				/* The name and the inode number after it have to be
+				inside the inode.  */
+				if ((char *)de + sizeof (struct grub_xfs_dir_entry) > end
+					|| (char *)de + sizeof (struct grub_xfs_dir_entry) + de->len - 1 + inosize > end) {
+					grub_error (GRUB_ERR_BAD_FS, "invalid XFS directory entry");
+					return 0;
+				}
+
+				inopos = (((char *)de) + sizeof (struct grub_xfs_dir_entry) + de->len - 1);
 #ifndef _MSC_VER
 				char name[de->len + 1];
 #else
 				char *name = grub_malloc (de->len + 1);
 #endif
 				if (smallino) {
-					ino = grub_be_to_cpu32 (*(grub_uint32_t *)inopos);
+					ino = r_read_be32 (inopos);
 					ino = grub_cpu_to_be64 (ino);
 				} else {
-					ino = *(grub_uint64_t *)inopos;
+					grub_memcpy (&ino, inopos, sizeof (ino));
 				}
 
 				grub_memcpy (name, de->name, de->len);
@@ -449,7 +480,7 @@ grub_xfs_iterate_dir(grub_fshelp_node_t dir,
 					return 1;
 				}
 
-				de = ((struct grub_xfs_dir_entry *) (((char *)de) + sizeof (struct grub_xfs_dir_entry) + de->len + ((smallino? sizeof (grub_uint32_t): sizeof (grub_uint64_t))) - 1));
+				de = ((struct grub_xfs_dir_entry *) (((char *)de) + sizeof (struct grub_xfs_dir_entry) + de->len + inosize - 1));
 			}
 			break;
 		}
@@ -501,11 +532,22 @@ grub_xfs_iterate_dir(grub_fshelp_node_t dir,
 
 					if (*freetag == 0XFFFF) {
 						grub_uint16_t *skip = (grub_uint16_t *) (freetag + 1);
+						if (!*skip) {
+							break;
+						}
 
 						/* This entry is not used, go to the next one.  */
 						pos += grub_be_to_cpu16 (*skip);
 
 						continue;
+					}
+
+					/* The name and the byte after it have to be inside
+					the block.  */
+					if (pos + (int)sizeof (*direntry) + direntry->len >= dirblk_size) {
+						grub_error (GRUB_ERR_BAD_FS, "invalid XFS directory entry");
+						grub_free (dirblock);
+						return 0;
 					}
 
 					filename = &dirblock[pos + sizeof (*direntry)];
@@ -560,6 +602,13 @@ grub_xfs_mount(grub_disk_t disk) {
 		grub_error (GRUB_ERR_BAD_FS, "not a XFS filesystem");
 		goto fail;
 	}
+	// 512 byte to 64 KiB blocks, 256 byte to 2 KiB inodes as the on-disk format allows
+	const grub_uint8_t log2_bsize = data->sblock.log2_bsize;
+	const grub_uint8_t log2_inode = data->sblock.log2_inode;
+	if (log2_bsize < GRUB_DISK_SECTOR_BITS || log2_bsize > 16 || grub_be_to_cpu32 (data->sblock.bsize) != 1U << log2_bsize || log2_inode < 8 || log2_inode > 11) {
+		grub_error (GRUB_ERR_BAD_FS, "invalid XFS block or inode size");
+		goto fail;
+	}
 
 	data = grub_realloc (data,
 		sizeof (struct grub_xfs_data) - sizeof (struct grub_xfs_inode) + (1 << data->sblock.log2_inode));
@@ -607,6 +656,7 @@ iterate(const char *filename,
 	struct grub_dirhook_info info;
 	grub_memset (&info, 0, sizeof (info));
 	info.dir = ((filetype & GRUB_FSHELP_TYPE_MASK) == GRUB_FSHELP_DIR);
+	info.symlink = ((filetype & GRUB_FSHELP_TYPE_MASK) == GRUB_FSHELP_SYMLINK);
 	grub_free (node);
 	return c->hook (filename, &info, c->closure);
 }

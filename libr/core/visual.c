@@ -1,6 +1,7 @@
 /* radare - LGPL - Copyright 2009-2026 - pancake */
 
-#include <r_core.h>
+#include <r_core_priv.h>
+#include "visual_modes.h"
 #include <r_vec.h>
 
 #define NPF 5
@@ -119,7 +120,6 @@ static const char *printfmtColumns[NPF] = {
 };
 
 // to print the stack in the debugger view
-#define PRINT_HEX_FORMATS 14
 #define PRINT_3_FORMATS 2
 #define PRINT_4_FORMATS 11
 #define PRINT_5_FORMATS 7
@@ -145,29 +145,6 @@ static const char *print4Formats[PRINT_4_FORMATS] = {
 static const char *print5Formats[PRINT_5_FORMATS] = {
 	"pca", "pcA", "p8x", "pcc", "psb", "pcp", "pcd",
 };
-
-R_IPI void applyHexMode(RCore *core) {
-	int hexMode = core->visual.hexMode;
-	core->visual.currentFormat = R_ABS (hexMode) % PRINT_HEX_FORMATS;
-	bool compact = false;
-	bool comments = false;
-	switch (core->visual.currentFormat) {
-	case 0: /* px */
-	case 1: /* pxa */
-	case 3: /* prx */
-	case 6: /* pxw */
-	case 10: /* pxr */
-		comments = true;
-		break;
-	case 4: /* pxb */
-	case 7: /* pxq */
-		compact = true;
-		comments = true;
-		break;
-	}
-	r_config_set_b (core->config, "hex.compact", compact);
-	r_config_set_b (core->config, "hex.comments", comments);
-}
 
 R_API void r_core_visual_toggle_decompiler_disasm(RCore *core, bool for_graph, bool reset) {
 	if (core->visual.hold) {
@@ -767,7 +744,10 @@ R_API void r_core_visual_prompt_input(RCore *core) {
 	r_cons_show_cursor (core->cons, true);
 	core->vmode = false;
 	const int ovtmode = r_config_get_i (core->config, "scr.vtmode");
-	r_config_set_i (core->config, "scr.vtmode", 1);
+	if (ovtmode > 0) {
+		// do not force vt sequences on consoles without vt support
+		r_config_set_i (core->config, "scr.vtmode", 1);
+	}
 
 	int curbs = core->blocksize;
 	if (core->visual.autoblocksize) {
@@ -1345,7 +1325,7 @@ static ut64 visual_align_code(RCore *core, ut64 addr) {
 }
 
 #define OPDELTA 32
-static ut64 prevop_addr(RCore *core, ut64 addr) {
+static ut64 prevop_addr(RCore *core, ut64 addr, bool align) {
 	ut8 buf[OPDELTA * 2];
 	ut64 target, base;
 	RAnalOp op;
@@ -1367,7 +1347,7 @@ static ut64 prevop_addr(RCore *core, ut64 addr) {
 			}
 		}
 	}
-	ut64 aligned = visual_align_code (core, addr);
+	ut64 aligned = align? visual_align_code (core, addr): addr;
 	if (aligned != addr) {
 		return aligned;
 	}
@@ -1444,7 +1424,7 @@ R_API bool r_core_prevop_addr(RCore *core, ut64 start_addr, int numinstrs, ut64 
 		if (r_anal_bb_opaddr_at (bb, start_addr) != UT64_MAX) {
 			int i;
 			for (i = 0; i < numinstrs; i++) {
-				*prev_addr = prevop_addr (core, start_addr);
+				*prev_addr = prevop_addr (core, start_addr, true);
 				start_addr = *prev_addr;
 			}
 			return true;
@@ -1460,7 +1440,7 @@ R_API bool r_core_prevop_addr(RCore *core, ut64 start_addr, int numinstrs, ut64 
 R_API ut64 r_core_prevop_addr_force(RCore *core, ut64 start_addr, int numinstrs) {
 	int i;
 	for (i = 0; i < numinstrs; i++) {
-		start_addr = prevop_addr (core, start_addr);
+		start_addr = prevop_addr (core, start_addr, true);
 	}
 	return start_addr;
 }
@@ -1472,7 +1452,7 @@ R_API int r_line_hist_offset_up(RLine *line) {
 		return false;
 	}
 	line->offset_hist_index--;
-	ut64 off = undo->seek[undo->idx + line->offset_hist_index].off;
+	ut64 off = undo->seek[(undo->idx + line->offset_hist_index + R_IO_UNDOS) % R_IO_UNDOS].off;
 	RFlagItem *f = r_flag_get_at (core->flags, off, false);
 	char *command = (f && f->addr == off && f->addr > 0)
 		? r_str_newf ("%s", f->name)
@@ -1486,16 +1466,17 @@ R_API int r_line_hist_offset_up(RLine *line) {
 R_API int r_line_hist_offset_down(RLine *line) {
 	RCore *core = line->user;
 	RIOUndo *undo = &core->io->undo;
-	if (line->offset_hist_index >= undo->redos) {
+	int end = undo->redos? undo->redos + 1: 0;
+	if (line->offset_hist_index >= end) {
 		return false;
 	}
 	line->offset_hist_index++;
-	if (line->offset_hist_index == undo->redos) {
+	if (line->offset_hist_index == end) {
 		line->state.buffer.data[0] = '\0';
 		line->state.buffer.index = line->state.buffer.length = 0;
 		return false;
 	}
-	ut64 off = undo->seek[undo->idx + line->offset_hist_index].off;
+	ut64 off = undo->seek[(undo->idx + line->offset_hist_index + R_IO_UNDOS) % R_IO_UNDOS].off;
 	RFlagItem *f = r_flag_get_at (core->flags, off, false);
 	char *command = (f && f->addr == off && f->addr > 0)
 		? r_str_newf ("%s", f->name)
@@ -1533,7 +1514,7 @@ R_API void r_core_visual_offset(RCore *core) {
 }
 
 R_API int r_core_visual_prevopsz(RCore *core, ut64 addr) {
-	ut64 prev_addr = prevop_addr (core, addr);
+	ut64 prev_addr = prevop_addr (core, addr, true);
 	return addr - prev_addr;
 }
 
@@ -2092,7 +2073,7 @@ static void visual_textlogs(RCore *core) {
 				r_line_set_prompt (cons->line, "cmd.vprompt> ");
 				I->line->state.contents = strdup (cmd);
 				buf = r_line_readline (core->cons);
-				I->line->state.contents = NULL;
+				R_FREE (I->line->state.contents);
 				(void)r_config_set (core->config, "cmd.vprompt", buf);
 				r_core_visual_showcursor (core, false);
 			}
@@ -2238,12 +2219,8 @@ static void nextOpcode(RCore *core) {
 	ut64 opaddr = insoff (core, core->print->cur);
 	RAnalOp *aop = r_core_anal_op (core, opaddr, R_ARCH_OP_MASK_BASIC);
 	RPrint *p = core->print;
-	if (aop) {
-		p->cur += aop->size;
-		r_anal_op_free (aop);
-	} else {
-		p->cur += 4;
-	}
+	p->cur += visual_op_size (core, core->addr + p->cur, aop? aop->size: 0);
+	r_anal_op_free (aop);
 }
 
 static void prevOpcode(RCore *core) {
@@ -2415,7 +2392,7 @@ static void cursor_prevrow(RCore *core, bool use_ocur) {
 		prev_roff = row > 0? r_print_rowoff (p, row - 1): UT32_MAX;
 		delta = p->cur - roff;
 		if (prev_roff == UT32_MAX) {
-			ut64 prev_addr = prevop_addr (core, core->addr + roff);
+			ut64 prev_addr = prevop_addr (core, core->addr + roff, true);
 			if (prev_addr > core->addr) {
 				prev_roff = 0;
 				prev_sz = 1;
@@ -2491,11 +2468,10 @@ static bool fix_cursor(RCore *core) {
 			reset_print_cur (p);
 		} else if ((!cur_is_visible && is_close) || !off_is_visible) {
 			RAnalOp op;
+			r_asm_set_pc (core->rasm, core->addr);
 			int sz = r_asm_disassemble (core->rasm,
-				&op, core->block, 32);
-			if (sz < 1) {
-				sz = 1;
-			}
+				&op, core->block, R_MIN (core->blocksize, 32));
+			sz = visual_op_size (core, core->addr, sz);
 			r_core_seek_delta (core, sz);
 			p->cur = R_MAX (p->cur - sz, 0);
 			if (p->ocur != -1) {
@@ -3025,7 +3001,7 @@ static void handle_space_key(RCore *core, bool force) {
 		RAnalFunction *fun = r_anal_get_fcn_in (core->anal, core->addr, R_ANAL_FCN_TYPE_NULL);
 		if (!fun) {
 			r_cons_message (core->cons, "Not in a function. Type 'df' to define it here");
-		} else if (r_list_empty (fun->bbs)) {
+		} else if (RVecAnalBlockPtr_empty (&fun->bbs)) {
 			r_cons_message (core->cons, "No basic blocks in this function. You may want to use 'afb+'.");
 		} else {
 			const int ocolor = r_config_get_i (core->config, "scr.color");
@@ -3257,7 +3233,7 @@ R_API int r_core_visual_cmd(RCore *core, const char *arg) {
 			r_line_set_prompt (core->cons->line, "cmd.vprompt> ");
 			core->cons->line->state.contents = strdup (cmd);
 			const char *buf = r_line_readline (core->cons);
-			core->cons->line->state.contents = NULL;
+			R_FREE (core->cons->line->state.contents);
 			(void)r_config_set (core->config, "cmd.vprompt", buf);
 			r_core_visual_showcursor (core, false);
 		}
@@ -3933,23 +3909,20 @@ R_API int r_core_visual_cmd(RCore *core, const char *arg) {
 			r_cons_flush (core->cons);
 			r_core_vmark (core, r_cons_readchar (core->cons));
 			break;
-		case 'M':
-			r_cons_gotoxy (core->cons, 0, 0);
-			if (r_core_vmark_dump (core, 'v')) {
-				r_cons_printf (core->cons, R_CONS_CLEAR_LINE"Remove a shortcut key from the list\n");
-				r_cons_flush (core->cons);
-				const int ch = r_cons_readchar (core->cons);
+		case 'M': {
+			int ch = r_core_vmark_select (core, true);
+			if (ch >= 0) {
 				r_core_vmark_del (core, ch);
 			}
 			break;
-		case '\'':
-			r_cons_gotoxy (core->cons, 0, 2);
-			if (r_core_vmark_dump (core, 'v')) {
-				r_cons_flush (core->cons);
-				const int ch = r_cons_readchar (core->cons);
+		}
+		case '\'': {
+			int ch = r_core_vmark_select (core, false);
+			if (ch >= 0) {
 				r_core_vmark_seek (core, ch, NULL);
 			}
 			break;
+		}
 		case 'y':
 			if (core->print->ocur == -1) {
 				r_core_yank (core, core->addr + core->print->cur, 1);
@@ -4706,8 +4679,7 @@ R_IPI void visual_refresh(RCore *core) {
 	r_cons_print (cons, cons->context->pal.bgprompt);
 	cons->context->noflush = true;
 
-	int hex_cols = r_config_get_i (core->config, "hex.cols");
-	int split_w = 12 + 4 + hex_cols + (hex_cols * 3);
+	int split_w = 0;
 	bool ce = core->print->cur_enabled;
 
 	const char *vi = r_config_get (core->config, "cmd.cprompt");
@@ -4716,8 +4688,8 @@ R_IPI void visual_refresh(RCore *core) {
 	if (vsplit) {
 		// XXX: slow
 		cons->blankline = false;
-		int hex_cols = r_config_get_i (core->config, "hex.cols");
-		int split_w = 12 + 4 + hex_cols + (hex_cols * 3);
+		const int hex_cols = r_config_get_i (core->config, "hex.cols");
+		split_w = 12 + 4 + hex_cols + (hex_cols * 3);
 		if (split_w <= w) {
 			r_cons_printf (cons, "[cmd.cprompt=%s]\n", vi);
 			if (core->visual.oseek != UT64_MAX) {
@@ -4780,12 +4752,19 @@ R_IPI void visual_refresh(RCore *core) {
 		}
 	}
 	if (R_STR_ISNOTEMPTY (cmd_str)) {
-		char *res = r_core_cmd_str (core, cmd_str);
-		if (vsplit) {
-			res = r_str_ansi_crop (res, 0, 0, split_w, -1);
+		// Keep cursor marks and custom filters isolated from the surrounding frame.
+		if (vsplit || ce || core->visual.tabs || R_STR_ISNOTEMPTY (vcmd) || cons->context->is_html) {
+			char *res = r_core_cmd_str (core, cmd_str);
+			if (vsplit) {
+				char *cropped = r_str_ansi_crop (res, 0, 0, split_w, -1);
+				free (res);
+				res = cropped;
+			}
+			r_cons_print (cons, res);
+			free (res);
+		} else {
+			r_core_cmd0 (core, cmd_str);
 		}
-		r_cons_print (cons, res);
-		free (res);
 	}
 	free (cmd_str);
 	core->print->cur_enabled = ce;
@@ -4858,7 +4837,7 @@ R_API void r_core_visual_disasm_up(RCore *core, int *cols) {
 			*cols = 4;
 		}
 	} else {
-		int delta = r_core_visual_prevopsz (core, core->addr);
+		int delta = core->addr - prevop_addr (core, core->addr, false);
 		if (f && core->addr == f->addr) {
 			if (core->skiplines > 0) {
 				core->skiplines--;
@@ -4880,38 +4859,33 @@ R_API void r_core_visual_disasm_up(RCore *core, int *cols) {
 }
 
 R_API void r_core_visual_disasm_down(RCore *core, RAnalOp *op, int *cols) {
+	R_RETURN_IF_FAIL (core && op && cols);
+	r_anal_op_init (op);
 	ut64 aligned = visual_align_code (core, core->addr);
 	if (aligned != core->addr) {
 		r_core_seek (core, aligned, true);
 	}
 	RAnalFunction *f = r_anal_get_fcn_in (core->anal, core->addr, 0);
 	ut64 orig = core->addr;
-	op->size = 1;
+	op->size = *cols = visual_op_size (core, orig, 0);
 	if (f && f->folded) {
-		*cols = core->addr - r_anal_function_max_addr (f);
+		ut64 end = r_anal_function_max_addr (f);
+		if (end > orig) {
+			*cols = visual_op_size (core, orig, R_MIN (end - orig, INT_MAX));
+		}
+		return;
 	} else {
 		r_asm_set_pc (core->rasm, core->addr);
 		int maxopsize = r_arch_info (core->anal->arch,
 			R_ARCH_INFO_MAXOP_SIZE);
-		size_t bufsize = maxopsize > -1? R_MAX (maxopsize, 32): 32;
+		size_t bufsize = R_MIN (R_MAX (maxopsize, 32), R_MAX (core->blocksize, 32));
 		ut8 *buf = calloc (bufsize, sizeof (ut8));
 		if (!buf) {
 			R_LOG_ERROR ("Cannot allocate %d byte(s)", (int)bufsize);
-			return;
-		};
-		size_t bufpos = 0;
-		size_t cpysize = 0;
-		while (bufpos < bufsize) {
-			cpysize = bufsize - bufpos;
-			if (cpysize > core->blocksize) {
-				cpysize = core->blocksize;
-			}
-			memcpy (buf + bufpos, core->block, cpysize);
-			bufpos += cpysize;
-			r_core_seek (core, orig + bufpos, true);
+		} else if (r_io_read_at (core->io, orig, buf, bufsize)) {
+			int size = r_asm_disassemble (core->rasm, op, buf, bufsize);
+			*cols = visual_op_size (core, orig, size > (int)bufsize? 0: size);
 		}
-		r_core_seek (core, orig, true);
-		*cols = r_asm_disassemble (core->rasm, op, buf, bufsize);
 		free (buf);
 
 		int middle_delta = visual_middle_delta (core, core->addr, *cols);
@@ -4919,7 +4893,7 @@ R_API void r_core_visual_disasm_down(RCore *core, RAnalOp *op, int *cols) {
 			*cols = middle_delta;
 		}
 	}
-	int nvars = varcount (core, f);
+	int nvars = f && f->addr == orig? varcount (core, f): 0;
 	int delta = visual_meta_delta (core, orig, *cols);
 	if (delta > 0) {
 		*cols = delta;
@@ -4927,14 +4901,11 @@ R_API void r_core_visual_disasm_down(RCore *core, RAnalOp *op, int *cols) {
 	if (f && f->addr == orig && nvars < 20) {
 		// skip line by line here
 		if (nvars <= core->skiplines) {
-			*cols = op->size > 1 ? op->size : 1;
 			core->skiplines = 0;
 		} else {
 			core->skiplines ++;
 			*cols = 0;
 		}
-	} else if (*cols < 1) {
-		*cols = op->size > 1 ? op->size : 1;
 	}
 }
 
@@ -4974,7 +4945,11 @@ R_API int r_core_visual(RCore *core, const char *input) {
 	}
 
 	int ovtmode = r_config_get_i (core->config, "scr.vtmode");
-	r_config_set_i (core->config, "scr.vtmode", 2);
+	if (ovtmode > 0) {
+		// do not force vt sequences on consoles without vt support, the
+		// w32 legacy console path translates the ansi escapes instead
+		r_config_set_i (core->config, "scr.vtmode", 2);
+	}
 	core->visual.obs = core->blocksize;
 	//r_cons_set_cup (true);
 	if (strchr (input, '?')) {

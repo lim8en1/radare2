@@ -10,6 +10,31 @@ place to start if you are looking to contribute.
 For information about the git process, see
 [CONTRIBUTING.md](CONTRIBUTING.md#How_to_contribute).
 
+## Commit messages
+
+- Write the subject on one line. Start with a capital letter and a present-tense
+  action: `Fix`, `Add`, `Remove`.
+- Describe the change, preferably in fewer than 100 characters. Quote command
+  names with backticks.
+- Omit the body unless extra context is needed. If needed, separate it from the
+  subject with a blank line and use only short bullet points.
+- For changelog-worthy changes, end the subject with exactly one existing
+  `##tag`, separated by a space. Choose from the
+  [tag list](CONTRIBUTING.md#commit-message-tag-list) or recent `git log` entries;
+  do not invent tags. Tags are lowercase; established names such as `r2js` and
+  `r2r` include digits. Changes that do not belong in the changelog need no tag.
+- Use `##crash` for security fixes, even when another subsystem tag also fits.
+- When fixing an issue, optionally start with `Fix #number - ` and describe the
+  fix before the final tag. Follow any specific message requested by the user.
+
+Examples:
+
+```text
+Fix #12345 - Reject truncated binary headers ##crash
+Add help for `aflj` ##analysis
+Clarify build instructions ##doc
+```
+
 ## IDE settings
 ### generate compile_commands.json
 compile_commands.json records the dependency relationship between `.c/.h` file.
@@ -34,15 +59,11 @@ corresponding plugin for your IDE.
 
 ## Documentation
 
-Functions should have descriptive names and parameters. It should be clear what
-the function and its arguments do from the declaration. Comments should be used
-to explain purpose or clarify something that may not be immediately apparent or
-relatively complicated.
-
-```c
-/* Find the min and max addresses in an RList of maps. Returns (max-min)/width. */
-static int findMinMax(RList *maps, ut64 *min, ut64 *max, int skip, int width);
-```
+Use descriptive function, parameter and variable names so the code is readable
+without comments in most cases. A declaration should make the function's purpose
+and its arguments clear. Do not add multiline comments. Use short single-line
+comments only to explain non-obvious intent or constraints; do not restate what
+the code already says.
 
 ## Error diagnosis
 
@@ -56,6 +77,23 @@ with features.
 * `R2_DEBUG=1`: Set `R2_DEBUG_ASSERT`, setup just-in-time debugger and max `R2_LOG_LEVEL`
   * `R2_DEBUG_ASSERT=1`: Show backtrace and trap when assert checks fail.
   * `R2_LOG_LEVEL=10`: Show debug log messages, Used for plugin loading issues.
+
+### JavaScript errors
+
+QuickJS errors include their stack traces by default, including errors passed to
+`console.error(error)` and errors from bundled modules or core plugin callbacks.
+Script files retain their filenames in the trace. Pass the error object rather
+than just `error.message` or a string: converting it to a string loses the stack.
+Frames are logged separately so long traces do not share one log buffer.
+radare2 requests up to 64 frames, the bundled engine's maximum. Scripts can
+lower `Error.stackTraceLimit` if needed. This does not change the stack size
+limit or enable tracing of every call.
+
+The bundled QuickJS engine does not apply source maps, including inline maps.
+A minified bundle's trace reports generated line and column numbers. Keep the
+matching source map and remap those positions with an external source-map
+consumer, or use an unminified build for debugging. A source map alone does not
+make QuickJS report original source locations or remove its 64-frame limit.
 
 ### ABI stability and versioning
 
@@ -85,14 +123,20 @@ r2 provides several empty macros to make function signatures more informative.
 
 * `R_OUT`: Parameter is output - written to instead of read.
 * `R_INOUT`: Parameter is read/write.
-* `R_OWN`: Pointer ownership is transferred from the caller.
-* `R_BORROW`: The caller retains ownership of the pointer - the reciever must
-  not free it.
+* `R_OWNED`: Pointer ownership is transferred. On a return value the caller
+  owns it; on a parameter the callee takes it.
+* `R_UNOWNED`: Pointer ownership is not transferred; a borrowed return value
+  must not be freed by the caller.
+* `R_TRANSIENT`: Borrowed pointer only valid until the next call that mutates
+  its owner. Use it with `R_UNOWNED`.
+* `R_NOALIAS`: Argument must not point into storage modified by the call.
 * `R_NONNULL`: Pointer must not be null.
 * `R_NULLABLE`: Pointer may ne null.
 * `R_DEPRECATE`: Do not use in new code and will be removed in the future.
 * `R_IFNULL(x)`: Default value for a pointer when null.
 * `R_UNUSED`: Not used.
+
+See [doc/borrow.md](doc/borrow.md) for pointer lifetime rules.
 
 ## Code style
 
@@ -361,8 +405,8 @@ grep -R 'function_name(' libr
 grep -R 'function_name (' libr
 ```
 
-* Function names should be explicit enough to not require a comment explaining
-  what it does when seen elsewhere in code.
+* Function and variable names should make their purpose clear without explanatory
+  comments in most cases; see [Documentation](#documentation).
 
 * **Do not use global variables**. The only acceptable time to use them is for
   singletons and WIP code. Make a comment explaining why it is needed.
@@ -436,9 +480,7 @@ functions to interpret byte streams in a given endianness.
 ```c
 val32 = r_read_be32 (buffer)         // reads 4 bytes from a stream in BE
 val32 = r_read_le32 (buffer)         // reads 4 bytes from a stream in LE
-val32 = r_read_ble32 (buffer, isbig) // reads 4 bytes from a stream:
-                                     //   if isbig is true, reads in BE
-                                     //   otherwise reads in LE
+val32 = r_read_ble32 (buffer, isbig) // reads 4 bytes in BE if isbig, otherwise LE
 ```
 
 Such helper functions exist for 64, 32, 16, and 8 bit reads and writes.
@@ -612,7 +654,7 @@ be configured with eval variables.
             log.cons: Log messages using rcons (handy for monochannel r2pipe)
             log.file: Save log messages to given filename
           log.filter: Filter only messages matching given origin
-           log.level: Target log level/severity (0:FATAL 1:ERROR 2:INFO 3:WARN 4:TODO 5:DEBUG)
+           log.level: Target log level/severity (0:FATAL 1:ERROR 2:INFO 3:WARN 4:HINT 5:TODO 6:DEBUG)
           log.origin: Show [origin] in log messages
            log.quiet: Be quiet, dont log anything to console
           log.source: Show source [file:line] in the log message
@@ -683,8 +725,11 @@ make
 
 while inside a modified module (eg: `libr/core`).
 
-Note that if you have radare2 already installed, you don't have to reinstall it
-again after recompilation, as the compiled libraries are connected through the symlinks.
+If radare2 was installed with `symstall`, its symlinks use rebuilt files without
+reinstalling.
+
+The compiler generates `.d` files for build dependencies. If one causes a build
+failure, remove it and rebuild; do not edit it.
 
 ## Repeated installation
 
@@ -738,14 +783,32 @@ git reset --hard
 
 ## Regression testing
 
-Use `r2r` to run the radare2 regression test suite, e.g.:
+With a `symstall` installation pointing to this checkout, rebuild and test:
 
 ```sh
-sys/install.sh
-r2r
+make -j2
+r2r -C test db/cmd/cmd_print
 ```
 
-r2r's source can be found in the `test/` directory, while binaries used for
+Check that the installed executables, libraries and plugins point to this checkout.
+For a full clean rebuild and symlink installation, run `sys/install.sh --without-pull`.
+It runs `make mrproper` before rebuilding. Without `--without-pull`, the script
+may pull from upstream on `master`.
+
+For an uninstalled build, `R2R_RADARE2` and `R2R_RASM2` must be absolute paths
+(`r2r -C` changes directory).
+These overrides only select executables: also configure the platform library
+search path and `R2_LIBR_PLUGINS` for the checkout; otherwise installed
+libraries or plugins may be loaded silently.
+On Linux, set `LD_LIBRARY_PATH` to the absolute `libr/*/` library directories
+and `R2_LIBR_PLUGINS` to the checkout's absolute `libr` path.
+
+C unit tests live in `test/unit/`; `make -C test unit-tests` uses the configured
+installation prefix too. For new regressions exposed through `r2`, add command
+tests in `test/db/`, reusing existing test files and fixtures when appropriate.
+Use C unit tests for behavior that needs direct API coverage.
+
+r2r's source can be found in the `binr/r2r/` directory, while binaries used for
 tests are located in the following GitHub repository:
 
 ```sh

@@ -1,4 +1,4 @@
-/* radare - LGPL - Copyright 2009-2025 - pancake */
+/* radare - LGPL - Copyright 2009-2026 - pancake */
 
 #define R_LOG_ORIGIN "cmdapi"
 #include <r_core.h>
@@ -10,7 +10,35 @@
 typedef struct {
 	RCmdCtxCb callback;
 	void *user;
+	size_t active_calls;
+	RCmdArgFlags flags;
 } RCmdHandler;
+
+typedef struct r_cmd_handler_frame_t {
+	RCmdHandler *handler;
+	struct r_cmd_handler_frame_t *parent;
+} RCmdHandlerFrame;
+
+static R_TH_LOCAL RCmdHandlerFrame *current_handler_frame;
+
+static bool cmd_handler_is_current(const RCmdHandler *handler) {
+	RCmdHandlerFrame *frame;
+	for (frame = current_handler_frame; frame; frame = frame->parent) {
+		if (frame->handler == handler) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void cmd_handler_call_end(RCmd *cmd, RCmdHandler *handler) {
+	r_th_lock_enter (cmd->handlers_lock);
+	handler->active_calls--;
+	if (!handler->active_calls) {
+		r_th_cond_signal_all (cmd->handlers_idle);
+	}
+	r_th_lock_leave (cmd->handlers_lock);
+}
 
 static void alias_freefn(HtPPKv *kv) {
 	if (kv) {
@@ -53,19 +81,30 @@ static int alias_cmp(const void *k1, const void *k2) {
 	return strcmp ((const char *)k1, (const char *)k2);
 }
 
-static ut32 alias_hashfn(const void *k_in) {
-	/* djb2 algorithm by Dan Bernstein */
-	ut32 hash = 5381;
-	ut8 c;
-	const char *k = k_in;
-
-	while (*k) {
-		c = *k++;
-		/* hash * 33 + c */
-		hash += (hash << 5) + c;
+static inline ut32 alias_hash(const char *key, size_t len) {
+	if (len > 32) {
+		return (ut32)r_str_hash64_seed (key, len, 0);
 	}
+	ut32 h = 5381;
+	size_t i;
+	for (i = 0; i < len; i++) {
+		h = h * 33 + (ut8)key[i];
+	}
+	return h;
+}
 
-	return hash;
+static ut32 alias_hashfn(const void *key) {
+	// Short callback keys need only one scan, without a separate strlen.
+	const char *name = key;
+	ut32 h = 5381;
+	size_t i = 0;
+	while (i < 32 && name[i]) {
+		h = h * 33 + (ut8)name[i++];
+	}
+	if (i < 32 || !name[i]) {
+		return h;
+	}
+	return (ut32)r_str_hash64_seed (name, i + strlen (name + i), 0);
 }
 
 R_API void r_cmd_alias_init(RCmd *cmd) {
@@ -77,6 +116,7 @@ R_API void r_cmd_alias_init(RCmd *cmd) {
 	opt.calcsizeK = alias_calcsizeK;
 	opt.calcsizeV = alias_calcsizeV;
 	opt.freefn = alias_freefn;
+	opt.elem_size = sizeof (HtPPKv);
 	cmd->aliases = ht_pp_new_opt (&opt);
 }
 
@@ -89,6 +129,15 @@ R_API RCmd *r_cmd_new(void *data) {
 	}
 	cmd->nullcallback = NULL;
 	cmd->handlers = r_trie_new (free);
+	cmd->handlers_lock = r_th_lock_new (false);
+	cmd->handlers_idle = r_th_cond_new ();
+	if (!cmd->handlers || !cmd->handlers_lock || !cmd->handlers_idle) {
+		r_trie_free (cmd->handlers);
+		r_th_lock_free (cmd->handlers_lock);
+		r_th_cond_free (cmd->handlers_idle);
+		free (cmd);
+		return NULL;
+	}
 	// cmd->root_cmd_desc = create_cmd_desc (cmd, NULL, R_CMD_DESC_TYPE_ARGV, "", &root_help, true);
 	r_cmd_macro_init (&cmd->macro);
 	r_cmd_alias_init (cmd);
@@ -105,6 +154,8 @@ R_API void r_cmd_free(RCmd *cmd) {
 	r_cmd_macro_fini (&cmd->macro);
 	r_core_plugins_fini (cmd);
 	r_trie_free (cmd->handlers);
+	r_th_lock_free (cmd->handlers_lock);
+	r_th_cond_free (cmd->handlers_idle);
 	for (i = 0; i < NCMDS; i++) {
 		if (cmd->cmds[i]) {
 			R_FREE (cmd->cmds[i]);
@@ -112,31 +163,6 @@ R_API void r_cmd_free(RCmd *cmd) {
 	}
 	// cmd_desc_free (cmd->root_cmd_desc);
 	free (cmd);
-}
-
-// This struct exists to store the index during hashtable foreach.
-typedef struct {
-	const char **keys;
-	size_t current_key;
-} AliasKeylist;
-
-static bool get_keys(void *keylist_in, const void *k, const void *v) {
-	AliasKeylist *keylist = keylist_in;
-	keylist->keys[keylist->current_key++] = (const char *)k;
-	return true;
-}
-
-R_API const char **r_cmd_alias_keys(RCmd *cmd) {
-	AliasKeylist keylist = {
-		.current_key = 0,
-		.keys = R_NEWS (const char *, cmd->aliases->count)
-	};
-	if (!keylist.keys) {
-		return NULL;
-	}
-	ht_pp_foreach (cmd->aliases, get_keys, &keylist);
-	// We don't need to return a count - it's already in cmd->aliases.
-	return keylist.keys;
 }
 
 R_API void r_cmd_alias_free(RCmd *cmd) {
@@ -154,9 +180,6 @@ R_API bool r_cmd_alias_set_cmd(RCmd *cmd, const char *k, const char *v) {
 	R_RETURN_VAL_IF_FAIL (cmd && k && v, false);
 	RCmdAliasVal val;
 	val.data = (ut8 *)v;
-	if (!val.data) {
-		return true;
-	}
 	val.sz = strlen (v) + 1;
 	val.is_str = true;
 	val.is_data = false;
@@ -164,169 +187,86 @@ R_API bool r_cmd_alias_set_cmd(RCmd *cmd, const char *k, const char *v) {
 	return ht_pp_update (cmd->aliases, k, &val);
 }
 
-R_API int r_cmd_alias_set_str(RCmd *cmd, const char *k, const char *v) {
-	RCmdAliasVal val;
-	val.data = (ut8 *)strdup (v);
-	if (!val.data) {
-		return 1;
-	}
-	val.is_str = true;
-	val.is_data = true;
-
-	/* No trailing newline */
-	int len = strlen (v);
-	while (len-- > 0) {
-		if (v[len] == '\r' || v[len] == '\n') {
-			val.data[len] = '\0';
-		} else {
-			break;
+R_API bool r_cmd_alias_set_raw(RCmd *cmd, const char *k, const ut8 *v, int sz, bool append) {
+	R_RETURN_VAL_IF_FAIL (cmd && k && sz >= 0 && (v || !sz), false);
+	v = v? v: (const ut8 *)"";
+	ut8 *owned = NULL;
+	RCmdAliasVal *old = append? r_cmd_alias_get (cmd, k): NULL;
+	if (old) {
+		if (!old->is_data) {
+			return false;
 		}
+		const int old_sz = old->sz - old->is_str;
+		if (old_sz < 0 || sz > ST32_MAX - old_sz) {
+			return false;
+		}
+		const int new_sz = old_sz + sz;
+		owned = malloc ((size_t)new_sz + 1);
+		if (!owned) {
+			return false;
+		}
+		memcpy (owned, old->data, old_sz);
+		memcpy (owned + old_sz, v, sz);
+		v = owned;
+		sz = new_sz;
 	}
-	// len is strlen()-1 now
-	val.sz = len + 2;
 
-	int ret = ht_pp_update (cmd->aliases, k, &val);
-	free (val.data);
-	return ret;
-}
-
-R_API int r_cmd_alias_set_raw(RCmd *cmd, const char *k, const ut8 *v, int sz) {
 	int i;
-
-	if (sz < 1) {
-		return 1;
-	}
-
-	RCmdAliasVal val;
-	val.data = malloc (sz);
-	if (!val.data) {
-		return 1;
-	}
-
-	memcpy (val.data, v, sz);
-	val.sz = sz;
-
-	/* If it's a string already, we speed things up later by checking now */
-	const ut8 *firstnull = NULL;
-	bool is_binary = false;
+	bool is_str = true;
+	int len = sz;
 	for (i = 0; i < sz; i++) {
-		/* \0 before expected -> not string */
-		if (v[i] == '\0') {
-			firstnull = &v[i];
+		if (!v[i]) {
+			is_str = i == sz - 1;
+			len = i;
 			break;
 		}
-
-		/* Non-ascii character -> not string */
 		if (!IS_PRINTABLE (v[i]) && !IS_WHITECHAR (v[i])) {
-			is_binary = true;
+			is_str = false;
 			break;
 		}
 	}
 
-	if (firstnull == &v[sz-1] && !is_binary) {
-		/* Data is already a string */
-		val.is_str = true;
-	} else if (!firstnull && !is_binary) {
-		/* Data is an unterminated string */
-		val.sz++;
-		ut8 *data = realloc (val.data, val.sz);
-		if (!data) {
-			free (val.data);
-			return 1;
+	if (is_str) {
+		while (len > 0 && (v[len - 1] == '\r' || v[len - 1] == '\n')) {
+			len--;
 		}
-		val.data = data;
-		val.data[val.sz - 1] = '\0';
-		val.is_str = true;
-	} else {
-		/* Data has nulls or non-ascii, not a string */
-		val.is_str = false;
+		if (len == ST32_MAX) {
+			free (owned);
+			return false;
+		}
+		if (!owned) {
+			owned = (ut8 *)(len? r_str_newlen ((const char *)v, len): strdup (""));
+		}
+		if (!owned) {
+			return false;
+		}
+		owned[len] = 0;
 	}
 
-	val.is_data = true;
-
-	if (val.is_str) {
-		/* No trailing newline */
-		int len = val.sz - 1;
-		while (len-- > 0) {
-			if (v[len] == '\r' || v[len] == '\n') {
-				val.data[len] = '\0';
-			} else {
-				break;
-			}
-		}
-		// len is strlen()-1 now
-		val.sz = len + 2;
-	}
-
-	int ret = ht_pp_update (cmd->aliases, k, &val);
-	free (val.data);
+	RCmdAliasVal val = {
+		.data = owned? owned: (ut8 *)v,
+		.sz = is_str? len + 1: sz,
+		.is_str = is_str,
+		.is_data = true
+	};
+	bool ret = ht_pp_update (cmd->aliases, k, &val);
+	free (owned);
 	return ret;
 }
 
 R_API RCmdAliasVal *r_cmd_alias_get(RCmd *cmd, const char *k) {
 	R_RETURN_VAL_IF_FAIL (cmd && cmd->aliases && k, NULL);
-	return ht_pp_find (cmd->aliases, k, NULL);
-}
-
-static ut8 *alias_append_internal(int *out_szp, const RCmdAliasVal *first, const ut8 *second, int second_sz) {
-	/* If appending to a string, always overwrite the trailing \0 */
-	const int bytes_from_first = first->is_str
-		? first->sz - 1
-		: first->sz;
-
-	const int out_sz = bytes_from_first + second_sz;
-	ut8 *out = malloc (out_sz);
-	if (!out) {
-		return NULL;
-	}
-
-	/* Copy full buffer if raw bytes. Stop before \0 if string. */
-	memcpy (out, first->data, bytes_from_first);
-	/* Always copy all bytes from second, including trailing \0 */
-	memcpy (out + bytes_from_first, second, second_sz);
-
-	if (out_sz) {
-		*out_szp = out_sz;
-	}
-	return out;
-}
-
-R_API bool r_cmd_alias_append_str(RCmd *cmd, const char *k, const char *a) {
-	R_RETURN_VAL_IF_FAIL (cmd && k && a, 1);
-	RCmdAliasVal *v_old = r_cmd_alias_get (cmd, k);
-	if (v_old) {
-		if (!v_old->is_data) {
-			return true;
+	const size_t len = strlen (k);
+	HtPP *aliases = cmd->aliases;
+	HtPPBucket *bucket = &aliases->table[alias_hash (k, len) % aliases->size];
+	ut32 i;
+	for (i = 0; i < bucket->count; i++) {
+		HtPPKv *kv = &bucket->arr[i];
+		if (kv->key_len == len && (kv->key == k || !memcmp (kv->key, k, len))) {
+			return kv->value;
 		}
-		int new_len = 0;
-		ut8* new = alias_append_internal (&new_len, v_old, (ut8 *)a, strlen (a) + 1);
-		if (!new) {
-			return true;
-		}
-		r_cmd_alias_set_raw (cmd, k, new, new_len);
-		free (new);
-	} else {
-		r_cmd_alias_set_str (cmd, k, a);
 	}
-	return false;
-}
-
-R_API bool r_cmd_alias_append_raw(RCmd *cmd, const char *k, const ut8 *a, int sz) {
-	RCmdAliasVal *v_old = r_cmd_alias_get (cmd, k);
-	if (v_old) {
-		if (!v_old->is_data) {
-			return false;
-		}
-		int new_len = 0;
-		ut8 *new = alias_append_internal (&new_len, v_old, a, sz);
-		if (new) {
-			r_cmd_alias_set_raw (cmd, k, new, new_len);
-			free (new);
-		}
-	} else {
-		r_cmd_alias_set_raw (cmd, k, a, sz);
-	}
-	return true;
+	return NULL;
 }
 
 /* Returns a new copy of v->data. If !v->is_str, hex escaped */
@@ -349,31 +289,118 @@ R_API void r_cmd_set_data(RCmd *cmd, void *data) {
 	cmd->data = data;
 }
 
-// TODO: Synchronize registry mutation with concurrent command dispatch.
 R_API bool r_cmd_register(RCmd *cmd, const char *name, RCmdCtxCb callback, void *handler_user) {
 	R_RETURN_VAL_IF_FAIL (cmd && name && callback, false);
+	return r_cmd_register_args (cmd, name, callback, handler_user, R_CMD_ARGS_DEFAULT);
+}
+
+R_IPI bool r_cmd_register_args(RCmd *cmd, const char *name, RCmdCtxCb callback, void *handler_user, RCmdArgFlags flags) {
+	R_RETURN_VAL_IF_FAIL (cmd && name && callback, false);
 	RStrs key = r_strs_from (name);
+	r_th_lock_enter (cmd->handlers_lock);
 	if (r_strs_empty (key) || r_trie_find (cmd->handlers, key)) {
+		r_th_lock_leave (cmd->handlers_lock);
 		return false;
 	}
 	RCmdHandler *handler = R_NEW (RCmdHandler);
 	handler->callback = callback;
 	handler->user = handler_user;
+	handler->active_calls = 0;
+	handler->flags = flags;
 	if (!r_trie_insert (cmd->handlers, key, handler)) {
+		r_th_lock_leave (cmd->handlers_lock);
 		free (handler);
 		return false;
 	}
+	r_th_lock_leave (cmd->handlers_lock);
 	return true;
 }
 
 R_API bool r_cmd_unregister(RCmd *cmd, const char *name) {
 	R_RETURN_VAL_IF_FAIL (cmd && name, false);
-	return r_trie_delete (cmd->handlers, r_strs_from (name));
+	r_th_lock_enter (cmd->handlers_lock);
+	const RStrs key = r_strs_from (name);
+	RCmdHandler *handler = r_trie_find (cmd->handlers, key);
+	if (!handler || cmd_handler_is_current (handler)) {
+		r_th_lock_leave (cmd->handlers_lock);
+		return false;
+	}
+	handler = r_trie_take (cmd->handlers, key);
+	while (handler->active_calls) {
+		r_th_cond_wait (cmd->handlers_idle, cmd->handlers_lock, 0);
+	}
+	r_th_lock_leave (cmd->handlers_lock);
+	free (handler);
+	return true;
+}
+
+typedef struct {
+	RList *keys;
+	bool valid;
+} RCmdHandlerKeys;
+
+static bool cmd_handler_collect_key(RStrs name, void *value, void *user) {
+	RCmdHandlerKeys *result = user;
+	if (cmd_handler_is_current (value)) {
+		result->valid = false;
+		return false;
+	}
+	const size_t length = r_strs_len (name);
+	if (length > ST32_MAX) {
+		result->valid = false;
+		return false;
+	}
+	char *key = r_str_ndup (name.a, (int)length);
+	if (!key || !r_list_append (result->keys, key)) {
+		free (key);
+		result->valid = false;
+		return false;
+	}
+	return true;
 }
 
 R_API size_t r_cmd_unregister_prefix(RCmd *cmd, const char *prefix) {
 	R_RETURN_VAL_IF_FAIL (cmd && prefix, 0);
-	return r_trie_delete_prefix (cmd->handlers, r_strs_from (prefix));
+	RCmdHandlerKeys result = {
+		.keys = r_list_newf (free),
+		.valid = true,
+	};
+	if (!result.keys) {
+		return 0;
+	}
+	r_th_lock_enter (cmd->handlers_lock);
+	const bool collected = r_trie_foreach_prefix (cmd->handlers,
+		r_strs_from (prefix), cmd_handler_collect_key, &result);
+	if (!collected || !result.valid) {
+		r_th_lock_leave (cmd->handlers_lock);
+		r_list_free (result.keys);
+		return 0;
+	}
+	RList *handlers = r_list_newf (free);
+	if (!handlers) {
+		r_th_lock_leave (cmd->handlers_lock);
+		r_list_free (result.keys);
+		return 0;
+	}
+	RListIter *iter;
+	char *key;
+	r_list_foreach (result.keys, iter, key) {
+		RCmdHandler *handler = r_trie_take (cmd->handlers, r_strs_from (key));
+		if (handler) {
+			r_list_append (handlers, handler);
+		}
+	}
+	RCmdHandler *handler;
+	r_list_foreach (handlers, iter, handler) {
+		while (handler->active_calls) {
+			r_th_cond_wait (cmd->handlers_idle, cmd->handlers_lock, 0);
+		}
+	}
+	r_th_lock_leave (cmd->handlers_lock);
+	const size_t count = r_list_length (handlers);
+	r_list_free (result.keys);
+	r_list_free (handlers);
+	return count;
 }
 
 typedef struct {
@@ -389,27 +416,30 @@ static bool cmd_foreach_handler(RStrs name, void *value, void *user) {
 
 R_API bool r_cmd_foreach_prefix(const RCmd *cmd, const char *prefix, RCmdForeachCb callback, void *user) {
 	R_RETURN_VAL_IF_FAIL (cmd && prefix && callback, false);
+	r_th_lock_enter (cmd->handlers_lock);
 	RCmdForeachContext context = {
 		.callback = callback,
 		.user = user
 	};
-	return r_trie_foreach_prefix (cmd->handlers, r_strs_from (prefix), cmd_foreach_handler, &context);
+	const bool res = r_trie_foreach_prefix (cmd->handlers, r_strs_from (prefix), cmd_foreach_handler, &context);
+	r_th_lock_leave (cmd->handlers_lock);
+	return res;
 }
 
-R_API bool r_cmd_add(RCmd *c, const char *cmd, RCmdCb cb) {
-	int idx = (ut8)cmd[0];
-	RCmdItem *item = c->cmds[idx];
+R_API bool r_cmd_add(RCmd *cmd, const char *name, RCmdCb cb) {
+	const ut8 idx = name[0];
+	RCmdItem *item = cmd->cmds[idx];
 	if (!item) {
 		item = R_NEW0 (RCmdItem);
-		c->cmds[idx] = item;
+		cmd->cmds[idx] = item;
 	}
-	strncpy (item->cmd, cmd, sizeof (item->cmd)-1);
+	strncpy (item->cmd, name, sizeof (item->cmd)-1);
 	item->callback = cb;
 	return true;
 }
 
 R_API void r_cmd_del(RCmd *cmd, const char *command) {
-	int idx = (ut8)command[0];
+	const ut8 idx = command[0];
 	R_FREE (cmd->cmds[idx]);
 }
 
@@ -475,11 +505,15 @@ static bool cmd_context_parse_args(RCmdContext *context, RStrs rest, bool raw) {
 	RVecRStrs_fini (&context->args);
 	free (context->args_storage);
 	context->args_storage = NULL;
+	if (r_strs_empty (rest)) {
+		return true;
+	}
 	char *storage = malloc (r_strs_len (rest) + 1);
 	if (!storage) {
 		return false;
 	}
 	context->args_storage = storage;
+	*storage = 0;
 	const char *src = rest.a;
 	char *dst = storage;
 	while (src < rest.b) {
@@ -520,17 +554,14 @@ static bool cmd_context_parse_args(RCmdContext *context, RStrs rest, bool raw) {
 			return false;
 		}
 		*arg = r_strs_new (begin, dst);
+		*dst++ = 0;
 	}
-	*dst = 0;
 	return true;
 }
 
-static void cmd_context_free(RCmdContext *context) {
-	if (context) {
-		RVecRStrs_fini (&context->args);
-		free (context->args_storage);
-		free (context);
-	}
+static void cmd_context_fini(RCmdContext *context) {
+	RVecRStrs_fini (&context->args);
+	free (context->args_storage);
 }
 
 static RCons *cmd_legacy_capture_begin(RCmd *cmd, RCmdContext *parent) {
@@ -561,46 +592,74 @@ static void cmd_legacy_capture_end(RCmd *cmd, RCmdContext *parent, RCons *cons) 
 
 static RCmdResult cmd_call_registered(RCmd *cmd, RCmdContext *parent, RStrs input, bool raw) {
 	RStrs lookup = input;
-	RCmdContext *context = NULL;
+	RCmdContext storage = {
+		.parent = parent,
+		.cmd = cmd,
+		.cons = parent? parent->cons: cmd->get_cons? cmd->get_cons (cmd->data): cmd->cons,
+		.user = cmd->data,
+		.remaining_depth = parent? parent->remaining_depth: 0,
+		.blocksize = parent? parent->blocksize: cmd->get_blocksize? cmd->get_blocksize (cmd->data): 0,
+	};
+	RCmdContext *context = &storage;
 	const char *parsed_from = NULL;
+	RCmdArgFlags parsed_flags = R_CMD_ARGS_DEFAULT;
 	while (!r_strs_empty (lookup)) {
 		size_t matched = 0;
+		RCmdCtxCb callback = NULL;
+		void *handler_user = NULL;
+		RCmdArgFlags flags = R_CMD_ARGS_DEFAULT;
+		r_th_lock_enter (cmd->handlers_lock);
 		RCmdHandler *handler = r_trie_find_longest_prefix (cmd->handlers, lookup, &matched);
-		if (!handler || !matched) {
+		if (handler && matched) {
+			callback = handler->callback;
+			handler_user = handler->user;
+			flags = handler->flags;
+			handler->active_calls++;
+		}
+		r_th_lock_leave (cmd->handlers_lock);
+		if (!callback) {
 			break;
 		}
-		if (!context) {
-			context = R_NEW0 (RCmdContext);
-			context->parent = parent;
-			context->cmd = cmd;
-			context->cons = parent
-				? parent->cons
-				: cmd->get_cons? cmd->get_cons (cmd->data): cmd->cons;
-			context->user = cmd->data;
-			context->remaining_depth = parent? parent->remaining_depth: 0;
-			context->raw = raw;
-		}
 		const char *sub_end = input.a + matched;
-		while (sub_end < input.b && !isspace ((ut8)*sub_end)) {
+		if (!(flags & R_CMD_ARGS_ATTACHED)) {
+			while (sub_end < input.b && !isspace ((ut8)*sub_end)) {
+				sub_end++;
+			}
+		} else if (sub_end < input.b && *sub_end == '?' &&
+				(sub_end + 1 == input.b || isspace ((ut8)sub_end[1]))) {
 			sub_end++;
 		}
-		if (parsed_from != sub_end) {
-			if (!cmd_context_parse_args (context, r_strs_new (sub_end, input.b), raw)) {
-				cmd_context_free (context);
+		context->raw = raw || (flags & R_CMD_ARGS_VERBATIM);
+		if (parsed_from != sub_end || parsed_flags != flags) {
+			RStrs args = r_strs_new (sub_end, input.b);
+			if (flags & R_CMD_ARGS_VERBATIM) {
+				args.a = args.b;
+			}
+			if (!cmd_context_parse_args (context, args, raw)) {
+				cmd_handler_call_end (cmd, handler);
+				cmd_context_fini (context);
 				return cmd_result (R_CMD_ACTION_ABORT, 2);
 			}
 			parsed_from = sub_end;
+			parsed_flags = flags;
 		}
 		context->subcmd = r_strs_new (input.a + matched, sub_end);
-		context->handler_user = handler->user;
-		RCmdResult result = handler->callback (context);
+		context->handler_user = handler_user;
+		RCmdHandlerFrame frame = {
+			.handler = handler,
+			.parent = current_handler_frame,
+		};
+		current_handler_frame = &frame;
+		RCmdResult result = callback (context);
+		current_handler_frame = frame.parent;
+		cmd_handler_call_end (cmd, handler);
 		if (result.action != R_CMD_ACTION_UNHANDLED) {
-			cmd_context_free (context);
+			cmd_context_fini (context);
 			return result;
 		}
 		lookup.b = lookup.a + matched - 1;
 	}
-	cmd_context_free (context);
+	cmd_context_fini (context);
 	return cmd_result (R_CMD_ACTION_UNHANDLED, 127);
 }
 
@@ -608,6 +667,10 @@ R_IPI RCmdResult r_cmd_call_result(RCmd *cmd, RCmdContext *parent, const char *i
 	RCore *core = cmd->data;
 	RCons *capture = NULL;
 	RCmdResult result;
+	// Skipping redundant single quotes on command calls
+	while (*input == '\'') {
+		input++;
+	}
 	if (!*input) {
 		if (!cmd->nullcallback) {
 			return cmd_result (R_CMD_ACTION_UNHANDLED, 127);
@@ -642,7 +705,8 @@ R_IPI RCmdResult r_cmd_call_result(RCmd *cmd, RCmdContext *parent, const char *i
 			}
 		}
 	}
-	RCmdItem *item = cmd->cmds[(ut8)input[0]];
+	const ut8 idx = input[0];
+	RCmdItem *item = cmd->cmds[idx];
 	if (item && item->callback) {
 		result = cmd_result_from_legacy (item->callback (cmd->data, input + 1));
 		goto beach;
@@ -940,7 +1004,7 @@ R_API char *r_cmd_macro_label_process(RCmdMacro *mac, RCmdMacroLabel *labels, in
 	for (; *ptr == ' '; ptr++) {
 		;
 	}
-	if (ptr[strlen (ptr) - 1] == ':' && !strchr (ptr, ' ')) {
+	if (r_str_endswith (ptr, ":") && !strchr (ptr, ' ')) {
 		/* label detected */
 		if (ptr[0] == '.') {
 		//	eprintf("---> GOTO '%s'\n", ptr+1);
@@ -985,17 +1049,26 @@ R_API char *r_cmd_macro_label_process(RCmdMacro *mac, RCmdMacroLabel *labels, in
 				return NULL;
 			}
 		} else {
+			bool known = false;
 			for (i = 0; i < *labels_n; i++) {
 		//	eprintf("---| chk '%s'\n", labels[i].name);
-				if (!strcmp (ptr + 1, labels[i].name)) {
-					i = 0;
+				if (!strcmp (ptr, labels[i].name)) {
+					known = true;
 					break;
 				}
 			}
 			/* Add label */
 		//	eprintf("===> ADD LABEL(%s)\n", ptr);
-			if (i == 0) {
-				strncpy (labels[*labels_n].name, ptr, 64);
+			if (!known) {
+				if (*labels_n >= MACRO_LABELS) {
+					R_LOG_ERROR ("Too many labels in macro (max %d)", MACRO_LABELS);
+					return NULL;
+				}
+				if (strlen (ptr) >= sizeof (labels[0].name)) {
+					R_LOG_ERROR ("Label name '%s' is too long", ptr);
+					return NULL;
+				}
+				r_str_ncpy (labels[*labels_n].name, ptr, sizeof (labels[0].name));
 				labels[*labels_n].ptr = ptr + strlen (ptr) + 1;
 				*labels_n = *labels_n + 1;
 			}
@@ -1053,8 +1126,6 @@ R_API int r_cmd_macro_call(RCmdMacro *mac, const char *name) {
 	r_cons_break_push (core->cons, NULL, NULL);
 	r_list_foreach (mac->macros, iter, m) {
 		if (!strcmp (str, m->name)) {
-			char *ptr = m->code;
-			char *end = strchr (ptr, '\n');
 			if (m->nargs != 0 && nargs != m->nargs) {
 				R_LOG_ERROR ("Macro '%s' expects %d args, not %d", m->name, m->nargs, nargs);
 				mac->macro_level--;
@@ -1062,6 +1133,16 @@ R_API int r_cmd_macro_call(RCmdMacro *mac, const char *name) {
 				r_cons_break_pop (core->cons);
 				return false;
 			}
+			// the body can remove or redefine this same macro, so walk a private copy of its code
+			char *code = strdup (m->code);
+			if (!code) {
+				mac->macro_level--;
+				free (str);
+				r_cons_break_pop (core->cons);
+				return false;
+			}
+			char *ptr = code;
+			char *end = strchr (ptr, '\n');
 			mac->brk = 0;
 			do {
 				if (end) {
@@ -1069,9 +1150,7 @@ R_API int r_cmd_macro_call(RCmdMacro *mac, const char *name) {
 				}
 				if (r_cons_is_breaked (core->cons)) {
 					R_LOG_INFO ("Interrupted at (%s)", ptr);
-					if (end) {
-						*end = '\n';
-					}
+					free (code);
 					free (str);
 					r_cons_break_pop (core->cons);
 					return false;
@@ -1081,7 +1160,10 @@ R_API int r_cmd_macro_call(RCmdMacro *mac, const char *name) {
 				ptr2 = r_cmd_macro_label_process (mac, &(labels[0]), &labels_n, ptr);
 				if (!ptr2) {
 					R_LOG_ERROR ("Oops. invalid label name");
-					break;
+					mac->macro_level--;
+					free (code);
+					free (str);
+					goto out_clean;
 				} else if (ptr != ptr2) {
 					ptr = ptr2;
 					if (end) {
@@ -1098,6 +1180,7 @@ R_API int r_cmd_macro_call(RCmdMacro *mac, const char *name) {
 					// quit, exits the macro. like a break
 					Gvalue = mac->num->value;
 					if (r < 0) {
+						free (code);
 						free (str);
 						r_cons_break_pop (core->cons);
 						return r;
@@ -1108,6 +1191,7 @@ R_API int r_cmd_macro_call(RCmdMacro *mac, const char *name) {
 					ptr = end + 1;
 				} else {
 					mac->macro_level--;
+					free (code);
 					free (str);
 					goto out_clean;
 				}
@@ -1115,11 +1199,14 @@ R_API int r_cmd_macro_call(RCmdMacro *mac, const char *name) {
 				/* Fetch next command */
 				end = strchr (ptr, '\n');
 			} while (!mac->brk);
+			free (code);
 			if (mac->brk) {
 				mac->macro_level--;
 				free (str);
 				goto out_clean;
 			}
+			// the list node may have been deleted by the body, do not iterate from it
+			break;
 		}
 	}
 	R_LOG_ERROR ("No macro named '%s'", str);

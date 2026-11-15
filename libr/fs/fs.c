@@ -18,6 +18,10 @@
 
 R_LIB_VERSION(r_fs);
 
+#if !defined(R_FS_STATIC_PLUGINS)
+#define R_FS_STATIC_PLUGINS 0
+#endif
+
 static const RFSPlugin *fs_static_plugins[] = {
 	R_FS_STATIC_PLUGINS
 };
@@ -144,25 +148,22 @@ R_API RFSRoot *r_fs_mount_with_options(RFS *fs, const char *R_NULLABLE fstype, c
 		heapFsType = r_fs_name (fs, delta);
 		fstype = (const char *)heapFsType;
 	}
-	if (fstype == NULL) {
-		return NULL;
-	}
-	RFSPlugin *p = r_libstore_find_name (fs->libstore, fstype);
+	RFSPlugin *p = fstype? r_libstore_find_name (fs->libstore, fstype): NULL;
 	if (!p) {
-		R_LOG_ERROR ("Invalid filesystem type '%s'", fstype);
-		free (heapFsType);
+		R_LOG_ERROR ("Unknown filesystem type: %s", fstype? fstype: "autodetect");
+	}
+	free (heapFsType);
+	if (!p) {
 		return NULL;
 	}
 	str = strdup (path);
 	if (!str) {
-		free (heapFsType);
 		return NULL;
 	}
 	r_str_trim_path (str);
 	if (*str && strchr (str + 1, '/')) {
 		R_LOG_ERROR ("mountpoint must have no subdirectories");
 		free (str);
-		free (heapFsType);
 		return NULL;
 	}
 	/* Check if path exists */
@@ -178,38 +179,35 @@ R_API RFSRoot *r_fs_mount_with_options(RFS *fs, const char *R_NULLABLE fstype, c
 			}
 			R_LOG_ERROR ("Invalid mount point");
 			free (str);
-			free (heapFsType);
 			return NULL;
 		}
 	}
 	RFSFile *file = r_fs_open (fs, str, false);
 	if (file) {
 		r_fs_close (fs, file);
+		r_fs_file_free (file);
 		R_LOG_ERROR ("Invalid mount point");
-		free (heapFsType);
 		free (str);
 		return NULL;
 	}
 	RList *list = r_fs_dir (fs, str);
 	if (!r_list_empty (list)) {
-		// XXX: list need free??
+		r_list_free (list);
 		R_LOG_ERROR ("r_fs_mount: Invalid mount point");
 		free (str);
-		free (heapFsType);
 		return NULL;
 	}
+	r_list_free (list);
 	// TODO: we should just construct the root with the rfs instance
 	root = r_fs_root_new (str, delta);
 	if (!root) {
 		free (str);
-		free (heapFsType);
 		return NULL;
 	}
 	if (R_STR_ISNOTEMPTY (options)) {
 		root->options = strdup (options);
 		if (!root->options) {
 			free (str);
-			free (heapFsType);
 			r_fs_root_free (root);
 			return NULL;
 		}
@@ -219,14 +217,12 @@ R_API RFSRoot *r_fs_mount_with_options(RFS *fs, const char *R_NULLABLE fstype, c
 	root->cob = fs->cob;
 	if (p->mount && !p->mount (root)) {
 		free (str);
-		free (heapFsType);
 		r_fs_root_free (root);
 		return NULL;
 	}
 	r_list_append (fs->roots, root);
-	R_LOG_DEBUG ("Mounted %s on %s at 0x%" PFMT64x, fstype, str, delta);
+	R_LOG_DEBUG ("Mounted %s on %s at 0x%" PFMT64x, p->meta.name, str, delta);
 	free (str);
-	free (heapFsType);
 	return root;
 }
 
@@ -329,7 +325,7 @@ R_API RFSFile *r_fs_open(RFS *fs, const char *p, bool create) {
 			}
 		}
 	}
-	free (roots);
+	r_list_free (roots);
 	free (path);
 	return f;
 }
@@ -358,9 +354,12 @@ R_API int r_fs_write(RFS *fs, RFSFile *file, ut64 addr, const ut8 *data, int len
 R_API int r_fs_read(RFS *fs, RFSFile *file, ut64 addr, int len) {
 	R_RETURN_VAL_IF_FAIL (fs && file && len > 0, -1);
 	if (file->p && file->p->read) {
+		// some plugins write len bytes into the existing buffer, so it must be
+		// sized for every request, not only for the first one
+		free (file->data);
+		file->data = calloc (1, (size_t)len + 1);
 		if (!file->data) {
-			free (file->data);
-			file->data = calloc (1, len + 1);
+			return -1;
 		}
 		return file->p->read (file, addr, len);
 	}
@@ -465,8 +464,21 @@ R_API bool r_fs_mkdir(RFS *fs, const char *path) {
 	return res;
 }
 
-R_API bool r_fs_dir_dump(RFS *fs, const char *path, const char *name) {
-	R_RETURN_VAL_IF_FAIL (fs && path && name, false);
+// image directories can contain themselves, so recursive walks are bounded
+#define FS_WALK_MAX_DEPTH 64
+#define FS_WALK_BUDGET 0x400000
+
+// path lookups resolve every component again, so deeper entries cost more
+static bool fs_walk_spend(int depth, int *budget) {
+	if (depth > FS_WALK_MAX_DEPTH || *budget < depth) {
+		*budget = -1;
+		return false;
+	}
+	*budget -= depth;
+	return true;
+}
+
+static bool fs_dir_dump(RFS *fs, const char *path, const char *name, int depth, int *budget) {
 	RListIter *iter;
 	RFSFile *file, *item;
 
@@ -477,6 +489,7 @@ R_API bool r_fs_dir_dump(RFS *fs, const char *path, const char *name) {
 	if (!r_sys_mkdir (name)) {
 		if (r_sys_mkdir_failed ()) {
 			R_LOG_ERROR ("Cannot create \"%s\"", name);
+			r_list_free (list);
 			return false;
 		}
 	}
@@ -484,15 +497,25 @@ R_API bool r_fs_dir_dump(RFS *fs, const char *path, const char *name) {
 		if (!strcmp (file->name, ".") || !strcmp (file->name, "..")) {
 			continue;
 		}
+		if (!*file->name || strchr (file->name, '/') || strchr (file->name, '\\')) {
+			R_LOG_WARN ("Skipping unsafe filename \"%s\"", file->name);
+			continue;
+		}
+		if (!fs_walk_spend (depth, budget)) {
+			R_LOG_ERROR ("Directory tree is too large or too deep");
+			r_list_free (list);
+			return false;
+		}
 		char *str = r_str_newf ("%s/%s", name, file->name);
 		char *npath = r_str_newf ("%s/%s", path, file->name);
 
 		switch (file->type) {
 		// DON'T FOLLOW MOUNTPOINTS
 		case R_FS_FILE_TYPE_DIRECTORY:
-			if (!r_fs_dir_dump (fs, npath, str)) {
+			if (!fs_dir_dump (fs, npath, str, depth + 1, budget)) {
 				free (npath);
 				free (str);
+				r_list_free (list);
 				return false;
 			}
 			break;
@@ -503,6 +526,7 @@ R_API bool r_fs_dir_dump(RFS *fs, const char *path, const char *name) {
 				if (!r_file_dump (str, item->data, item->size, 0)) {
 					free (npath);
 					free (str);
+					r_list_free (list);
 					return false;
 				}
 				r_fs_close (fs, item);
@@ -512,116 +536,137 @@ R_API bool r_fs_dir_dump(RFS *fs, const char *path, const char *name) {
 		free (npath);
 		free (str);
 	}
+	r_list_free (list);
 	return true;
 }
 
-static void r_fs_find_off_aux(RFS *fs, const char *name, ut64 offset, RList *list) {
+R_API bool r_fs_dir_dump(RFS *fs, const char *path, const char *name) {
+	R_RETURN_VAL_IF_FAIL (fs && path && name, false);
+	int budget = FS_WALK_BUDGET;
+	return fs_dir_dump (fs, path, name, 1, &budget);
+}
+
+static void fs_find(RFS *fs, const char *path, const char *glob, ut64 offset, RList *list, int depth, int *budget) {
 	RListIter *iter;
-	RFSFile *item, *file;
-	RList *dirs = r_fs_dir (fs, name);
+	RFSFile *item;
+	RList *dirs = r_fs_dir (fs, path);
 	r_list_foreach (dirs, iter, item) {
 		if (!strcmp (item->name, ".") || !strcmp (item->name, "..")) {
 			continue;
 		}
-
-		char *found = r_str_newf ("%s/%s", name, item->name);
+		if (!fs_walk_spend (depth, budget)) {
+			break;
+		}
+		char *found = r_str_newf ("%s/%s", !strcmp (path, "/")? "": path, item->name);
 		if (!found) {
 			break;
 		}
-
-		if (item->type == R_FS_FILE_TYPE_DIRECTORY) {
-			r_fs_find_off_aux (fs, found, offset, list);
-		} else {
-			file = r_fs_open (fs, found, false);
+		bool matches = glob && r_str_glob (item->name, glob);
+		if (!glob && item->type != R_FS_FILE_TYPE_DIRECTORY) {
+			RFSFile *file = r_fs_open (fs, found, false);
 			if (file) {
-				if (file->size > 0) {
-					int rlen = file->size > ST32_MAX ? ST32_MAX : (int)file->size;
-					r_fs_read (fs, file, 0, rlen);
-				}
-				if (file->off == offset) {
-					r_list_append (list, found);
-					found = NULL;
-				}
+				matches = file->off == offset;
 				r_fs_close (fs, file);
+				r_fs_file_free (file);
 			}
 		}
-		free (found);
-	}
-}
-
-R_API RList *r_fs_find_off(RFS *fs, const char *name, ut64 off) {
-	RList *list = r_list_new ();
-	if (!list) {
-		return NULL;
-	}
-	list->free = free;
-	r_fs_find_off_aux (fs, name, off, list);
-	return list;
-}
-
-static void r_fs_find_name_aux(RFS *fs, const char *name, const char *glob, RList *list) {
-	RListIter *iter;
-	RFSFile *item;
-	char *found;
-
-	RList *dirs = r_fs_dir (fs, name);
-	r_list_foreach (dirs, iter, item) {
-		if (r_str_glob (item->name, glob)) {
-			found = r_str_newf ("%s/%s", name, item->name);
-			if (!found) {
-				break;
-			}
+		if (matches) {
 			r_list_append (list, found);
 		}
-		if (!strcmp (item->name, ".") || !strcmp (item->name, "..")) {
-			continue;
-		}
 		if (item->type == R_FS_FILE_TYPE_DIRECTORY) {
-			found = r_str_newf ("%s/%s", name, item->name);
-			if (!found) {
-				break;
-			}
-			r_fs_find_name_aux (fs, found, glob, list);
+			fs_find (fs, found, glob, offset, list, depth + 1, budget);
+		}
+		if (!matches) {
 			free (found);
 		}
 	}
+	r_list_free (dirs);
+}
+
+static RList *fs_find_paths(RFS *fs, const char *name, const char *glob, ut64 offset) {
+	char *path = strdup (name);
+	if (!path) {
+		return NULL;
+	}
+	r_str_trim_path (path);
+	RList *list = r_list_newf (free);
+	int budget = FS_WALK_BUDGET;
+	if (!*path || !strcmp (path, "/")) {
+		RListIter *iter;
+		RFSRoot *root;
+		r_list_foreach (fs->roots, iter, root) {
+			fs_find (fs, root->path, glob, offset, list, 1, &budget);
+		}
+	} else {
+		fs_find (fs, path, glob, offset, list, 1, &budget);
+	}
+	if (budget < 0) {
+		R_LOG_WARN ("Search stopped: directory tree is too large or too deep");
+	}
+	free (path);
+	return list;
+}
+
+R_API RList *r_fs_find_off(RFS *fs, const char *name, ut64 off) {
+	R_RETURN_VAL_IF_FAIL (fs && name, NULL);
+	return fs_find_paths (fs, name, NULL, off);
 }
 
 R_API RList *r_fs_find_name(RFS *fs, const char *name, const char *glob) {
 	R_RETURN_VAL_IF_FAIL (fs && name && glob, NULL);
-	RList *list = r_list_newf (free);
-	if (list) {
-		r_fs_find_name_aux (fs, name, glob, list);
-	}
-	return list;
+	return fs_find_paths (fs, name, glob, 0);
 }
 
-R_API RFSFile *r_fs_slurp(RFS *fs, const char *path) {
-	R_RETURN_VAL_IF_FAIL (fs && path, NULL);
+// returns the file with its whole contents in file->data and the plugin handle
+// already closed, release it with r_fs_file_free
+R_API RFSFile *r_fs_slurp(RFS *fs, const char *p) {
+	R_RETURN_VAL_IF_FAIL (fs && p, NULL);
 	RFSFile *file = NULL;
 	RFSRoot *root;
-	RList *roots = r_fs_root (fs, path);
 	RListIter *iter;
+	char *path = r_str_trim_dup (p);
+	r_str_trim_path (path);
+	RList *roots = r_fs_root (fs, path);
 	r_list_foreach (roots, iter, root) {
 		if (!root || !root->p) {
 			continue;
 		}
-		if (root->p->open && root->p->read && root->p->close) {
-			file = root->p->open (root, path, false);
+		const char *dir = strlen (root->path) == 1? path: path + strlen (root->path);
+		if (!*dir) {
+			dir = "/";
+		}
+		if (root->p->open && root->p->read) {
+			file = root->p->open (root, dir, false);
+			if (!file) {
+				continue;
+			}
+			int len = file->size > 0? r_fs_read (fs, file, 0, file->size): 0;
+			ut8 *data = file->data;
+			file->data = NULL;
+			if (root->p->close) {
+				root->p->close (file);
+			}
+			if (len < 0 || (!data && !(data = calloc (1, 1)))) {
+				free (data);
+				r_fs_file_free (file);
+				file = NULL;
+				continue;
+			}
+			file->data = data;
+			break;
+		}
+		if (root->p->slurp) {
+			file = root->p->slurp (root, dir);
 			if (file) {
-				root->p->read (file, 0, file->size); // file->data
-			} else {
-				R_LOG_ERROR ("cannot open file");
+				break;
 			}
-		} else {
-			if (root->p->slurp) {
-				free (roots);
-				return root->p->slurp (root, path);
-			}
-			R_LOG_ERROR ("null root->p->slurp");
 		}
 	}
-	free (roots);
+	if (!file) {
+		R_LOG_ERROR ("cannot slurp %s", path);
+	}
+	r_list_free (roots);
+	free (path);
 	return file;
 }
 
@@ -784,11 +829,15 @@ R_API char *r_fs_name(RFS *fs, ut64 offset) {
 	for (i = 0; fstypes[i].name; i++) {
 		const RFSType *f = &fstypes[i];
 		len = R_MIN (f->buflen, sizeof (buf) - 1);
-		fs->iob.read_at (fs->iob.io, offset + f->bufoff, buf, len);
+		if (fs->iob.read_at (fs->iob.io, offset + f->bufoff, buf, len) != len) {
+			continue;
+		}
 		if (f->buflen > 0 && !memcmp (buf, f->buf, f->buflen)) {
 			ret = true;
 			len = R_MIN (f->bytelen, sizeof (buf));
-			fs->iob.read_at (fs->iob.io, offset + f->byteoff, buf, len);
+			if (fs->iob.read_at (fs->iob.io, offset + f->byteoff, buf, len) != len) {
+				continue;
+			}
 			// for (j = 0; j < f->bytelen; j++) {
 			for (j = 0; j < len; j++) {
 				if (buf[j] != f->byte) {

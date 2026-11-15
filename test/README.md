@@ -17,10 +17,42 @@ Originally based on work by and now in collaboration with pancake.
  * r2pipe tests require Python and r2pipe (in CI uses python3 and r2pipe from git, but users may be good with latests releases)
  * Valgrind (optional).
 
+The V850 integer and exception matrix can run without binary fixtures:
+
+```sh
+R2=/path/to/matching/r2 python3 test/scripts/test-v850-esil.py
+```
+
+It checks native ESIL over flat memory, including operand aliases, CPU address
+widths, arithmetic flags and nested exception contexts. For uninstalled builds,
+configure the library search path as described in `DEVELOPERS.md` too.
+
+On 64-bit Linux, `make -C test r2k` runs the r2k command regressions with a
+mock ioctl driver after building and installing radare2. It requires a C
+compiler and does not load a kernel module or access kernel memory.
+
 # Usage
 
  * To run *all* tests, use `make -k all`.
  * To execute only the unit tests use `make -k unit-tests`.
+ * To check HTTP sandbox enforcement on a local server, use `make http-sandbox`
+   after building and installing this checkout. This requires Python 3 and
+   permission to open localhost sockets.
+ * To check 9P directory listing limits and recovery after a failed listing,
+   run `python3 test/scripts/test-p9-directory.py` from the repository root
+   after building. This requires Python 3 and localhost sockets. Set `R2`
+   to select another radare2 executable.
+ * To check the QuickJS HTTP binding with native socket and curl transports,
+   run `python3 test/scripts/test-quickjs-http.py` from the repository root
+   after building. This requires QuickJS, networking, Python 3 and localhost
+   sockets; the curl transport is tested when curl is installed. Set `R2`
+   to select another radare2 executable.
+ * To check the JSLinux guest HTTP transport, run
+   `python3 test/scripts/test-jslinux-guest-http.py` after building. It uses
+   QuickJS and a local filesystem mock of TinyEMU's XHR protocol; it needs
+   neither an AI provider nor a running emulator. The PHP relay is tested
+   separately with `python3 test/scripts/test-jslinux-http.py` (PHP cURL and
+   localhost sockets required).
 
 ## Failure Levels
 
@@ -75,6 +107,10 @@ Example tests for `db/asm/*`:
 	aB "nop" 90
 	dB "nop" 90
 
+        REQUIRE=cs5 or REQUIRE=cs6 restricts subsequent assembly tests to that
+        Capstone major version. REQUIRE= resets the requirement for subsequent
+        tests. Use separate expectations for instructions whose output differs.
+
         The filename is very important. It is used to tell radare which architecture to use.
 
         Format:
@@ -115,6 +151,7 @@ Example commands tests for the other `db/` folders:
 * **EXPECT** is the expected output of the test
 * **BROKEN** (optional) is 1 if the tests is expected to be fail, 0 otherwise
 * **TIMEOUT** (optional) is the number of seconds to wait before considering the test timeout
+* **REQUIRE** (optional) lists requirements separated by whitespace, commas or semicolons; all must be satisfied. `cs5` and `cs6` select the Capstone major version reported by the tested radare2 executable. Use `cs5+` for Capstone 5 or later. For version-dependent output, pair a `REQUIRE=cs5` test with a `REQUIRE=cs6` test.
 
 You must end the test by adding RUN keyword
 

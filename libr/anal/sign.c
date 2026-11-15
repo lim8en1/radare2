@@ -17,16 +17,14 @@ static inline const char *get_xrefname(RCore *core, ut64 addr) {
 }
 
 static const char *get_refname(RCore *core, ut64 addr) {
-	const RList *list = r_flag_get_list (core->flags, addr);
-	if (list) {
-		RFlagItem *item;
-		RListIter *iter;
-		r_list_foreach (list, iter, item) {
-			if (!item->name || !r_str_startswith (item->name, "sym.")) {
-				continue;
-			}
-			return item->name;
+	const RVecFlagItemPtr *list = r_flag_get_vec (core->flags, addr);
+	RFlagItem **iter;
+	RFlagItem *item;
+	r_flag_item_vec_foreach (list, iter, item) {
+		if (!item->name || !r_str_startswith (item->name, "sym.")) {
+			continue;
 		}
+		return item->name;
 	}
 	return NULL;
 }
@@ -71,13 +69,10 @@ static RFlagItem *get_sym_flag_at(RCore *core, ut64 addr) {
 	if (!core || !core->flags) {
 		return NULL;
 	}
-	const RList *list = r_flag_get_list (core->flags, addr);
-	if (!list) {
-		return NULL;
-	}
-	RListIter *it;
+	const RVecFlagItemPtr *list = r_flag_get_vec (core->flags, addr);
+	RFlagItem **it;
 	RFlagItem *fi;
-	r_list_foreach (list, it, fi) {
+	r_flag_item_vec_foreach (list, it, fi) {
 		if (fi && fi->name && r_str_startswith (fi->name, "sym.")) {
 			return fi;
 		}
@@ -278,13 +273,13 @@ R_API bool r_sign_deserialize(RAnal *a, RSignItem *it, const char *k, const char
 		switch (st) {
 		case R_SIGN_RAWNAME: {
 			DBL_VAL_FAIL (it->rawname, R_SIGN_RAWNAME);
-			char *dec = (char *)r_base64_decode_dyn (token, -1, NULL);
+			char *dec = (char *)r_base64_decode_dyn (token, -1, NULL, false);
 			it->rawname = dec? dec: strdup (token);
 			break;
 		}
 		case R_SIGN_DEMANGLED: {
 			DBL_VAL_FAIL (it->demangled, R_SIGN_DEMANGLED);
-			char *dec = (char *)r_base64_decode_dyn (token, -1, NULL);
+			char *dec = (char *)r_base64_decode_dyn (token, -1, NULL, false);
 			it->demangled = dec? dec: strdup (token);
 			break;
 		}
@@ -345,7 +340,7 @@ R_API bool r_sign_deserialize(RAnal *a, RSignItem *it, const char *k, const char
 			break;
 		case R_SIGN_COLLISIONS:
 			DBL_VAL_FAIL (it->collisions, R_SIGN_COLLISIONS);
-			if (!(it->collisions = r_str_split_duplist (token, ",", true))) {
+			if (!(it->collisions = strdup (token))) {
 				success = false;
 				goto out;
 			}
@@ -415,7 +410,7 @@ static bool serialize_str_list(RList *l, RStrBuf *sb, RSignType t) {
 		if (strchr (e, ',')) {
 			return false;
 		}
-		if (!r_strbuf_appendf (sb, "%s%s", c, e)) {
+		if (!r_strbuf_append (sb, c) || !r_strbuf_append (sb, e)) {
 			return false;
 		}
 		if (!*c) {
@@ -461,6 +456,9 @@ static inline size_t serial_val_reserv(RSignItem *it) {
 	}
 	if (it->vars) {
 		reserve += mul * r_list_length (it->vars);
+	}
+	if (it->collisions) {
+		reserve += strlen (it->collisions) + 3;
 	}
 	return reserve;
 }
@@ -514,7 +512,10 @@ static char *serialize_value(RSignItem *it) {
 
 	FreeRet_on_fail (serialize_str_list (it->refs, sb, R_SIGN_REFS), sb);
 	FreeRet_on_fail (serialize_str_list (it->xrefs, sb, R_SIGN_XREFS), sb);
-	FreeRet_on_fail (serialize_str_list (it->collisions, sb, R_SIGN_COLLISIONS), sb);
+	if (it->collisions) {
+		FreeRet_on_fail (r_strbuf_appendf (sb, "|%c:", R_SIGN_COLLISIONS), sb);
+		FreeRet_on_fail (r_strbuf_append (sb, it->collisions), sb);
+	}
 
 	if (it->vars && !r_list_empty (it->vars)) {
 		char *vrs = r_anal_var_prot_serialize (it->vars, false);
@@ -633,7 +634,7 @@ static inline void merge_item_clobber(RSignItem *dst, RSignItem *src) {
 	quick_merge (refs, r_list_free);
 	quick_merge (xrefs, r_list_free);
 	quick_merge (vars, r_list_free);
-	quick_merge (collisions, r_list_free);
+	quick_merge (collisions, free);
 }
 #undef quick_merge
 
@@ -815,24 +816,23 @@ static RSignGraph *r_sign_fcn_graph(RAnalFunction *fcn) {
 	RSignGraph *graph = R_NEW0 (RSignGraph);
 	if (graph) {
 		graph->cc = r_anal_function_complexity (fcn),
-		graph->nbbs = r_list_length (fcn->bbs);
+		graph->nbbs = (int)RVecAnalBlockPtr_length (&fcn->bbs);
 		graph->edges = r_anal_function_count_edges (fcn, &graph->ebbs);
 		graph->bbsum = r_anal_function_realsize (fcn);
 	}
 	return graph;
 }
 
-static int cmpaddr(const void *_a, const void *_b);
 
 static RSignBytes *r_sign_func_empty_mask(RAnal *a, RAnalFunction *fcn) {
-	if (!fcn->bbs || !fcn->bbs->head) {
+	if (RVecAnalBlockPtr_empty (&fcn->bbs)) {
 		return NULL;
 	}
 	RCore *core = a->coreb.core;
 	int maxsz = a->coreb.cfgGetI (core, "zign.maxsz");
-	r_list_sort (fcn->bbs, &cmpaddr);
+	r_anal_function_sort_blocks (fcn);
 	ut64 ea = fcn->addr;
-	RAnalBlock *bb = (RAnalBlock *)fcn->bbs->tail->data;
+	RAnalBlock *bb = *RVecAnalBlockPtr_last (&fcn->bbs);
 	int size = R_MIN (bb->addr + bb->size - ea, maxsz);
 
 	// alloc space for signature
@@ -841,7 +841,7 @@ static RSignBytes *r_sign_func_empty_mask(RAnal *a, RAnalFunction *fcn) {
 		sig->bytes = malloc (size);
 		sig->mask = R_NEWS0 (ut8, size);
 		sig->size = size;
-		if (sig->bytes && sig->mask && a->iob.read_at (a->iob.io, ea, sig->bytes, size)) {
+		if (sig->bytes && sig->mask && a->iob.read_at (a->iob.io, ea, sig->bytes, size) == size) {
 			return sig;
 		}
 	}
@@ -859,8 +859,9 @@ static RSignBytes *r_sign_fcn_bytes(RAnal *a, RAnalFunction *fcn) {
 	int size = sig->size;
 	ut8 *tmpmask = NULL;
 	RAnalBlock *bb;
-	RListIter *iter;
-	r_list_foreach (fcn->bbs, iter, bb) {
+	RAnalBlock **iter;
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		bb = *iter;
 		if (bb->addr >= ea) {
 			size_t delta = bb->addr - ea;
 			size_t rsize = bb->size;
@@ -906,7 +907,7 @@ static RSignHash *r_sign_fcn_bbhash(RAnal *a, RAnalFunction *fcn) {
 static char *real_function_name(RAnal *a, RAnalFunction *fcn);
 
 static RSignItem *item_from_func(RAnal *a, RAnalFunction *fcn, const char *name) {
-	if (r_list_empty (fcn->bbs)) {
+	if (RVecAnalBlockPtr_empty (&fcn->bbs)) {
 		R_LOG_WARN ("Function with no basic blocks at 0x%08"PFMT64x, fcn->addr);
 		return NULL;
 	}
@@ -1511,30 +1512,31 @@ R_API RList *r_sign_find_closest_fcn(RAnal *a, RSignItem *it, int count, double 
 	return output;
 }
 
-R_API bool r_sign_diff(RAnal *a, RSignOptions *options, const char *other_space_name) {
-	R_RETURN_VAL_IF_FAIL (a && other_space_name, false);
+R_API char *r_sign_diff(RAnal *a, RSignOptions *options, const char *other_space_name) {
+	R_RETURN_VAL_IF_FAIL (a && other_space_name, NULL);
 
 	RSpace *current_space = r_spaces_current (&a->zign_spaces);
 	if (!current_space) {
-		return false;
+		return NULL;
 	}
 	RSpace *other_space = r_spaces_get (&a->zign_spaces, other_space_name);
 	if (!other_space) {
-		return false;
+		return NULL;
 	}
 
 	RList *la = deserialize_sign_space (a, current_space);
 	if (!la) {
-		return false;
+		return NULL;
 	}
 	RList *lb = deserialize_sign_space (a, other_space);
 	if (!lb) {
 		r_list_free (la);
-		return false;
+		return NULL;
 	}
 
 	R_LOG_INFO ("Diff %d %d", (int)ls_length (la), (int)ls_length (lb));
 
+	RStrBuf *sb = r_strbuf_new ("");
 	RListIter *itr;
 	RListIter *itr2;
 	RSignItem *si;
@@ -1555,56 +1557,56 @@ R_API bool r_sign_diff(RAnal *a, RSignOptions *options, const char *other_space_
 			bool graphMatch = graphScore >= (options ? options->graph_diff_threshold : SIGN_DIFF_MATCH_GRAPH_THRESHOLD);
 
 			if (bytesMatch) {
-				a->cb_printf ("0x%08" PFMT64x " 0x%08"PFMT64x " %02.5lf B %s\n", si->addr, si2->addr, bytesScore, si->name);
+				r_strbuf_appendf (sb, "0x%08" PFMT64x " 0x%08"PFMT64x " %02.5lf B %s\n", si->addr, si2->addr, bytesScore, si->name);
 			}
 
 			if (graphMatch) {
-				a->cb_printf ("0x%08" PFMT64x " 0x%08"PFMT64x" %02.5lf G %s\n", si->addr, si2->addr, graphScore, si->name);
+				r_strbuf_appendf (sb, "0x%08" PFMT64x " 0x%08"PFMT64x" %02.5lf G %s\n", si->addr, si2->addr, graphScore, si->name);
 			}
 		}
 	}
 
 	r_list_free (la);
 	r_list_free (lb);
-	return true;
+	return r_strbuf_drain (sb);
 }
 
-R_API bool r_sign_diff_by_name(RAnal *a, RSignOptions *options, const char *other_space_name, bool not_matching) {
-	R_RETURN_VAL_IF_FAIL (a && other_space_name, false);
+R_API char *r_sign_diff_by_name(RAnal *a, RSignOptions *options, const char *other_space_name, bool not_matching) {
+	R_RETURN_VAL_IF_FAIL (a && other_space_name, NULL);
 
 	RSpace *current_space = r_spaces_current (&a->zign_spaces);
 	if (!current_space) {
-		return false;
+		return NULL;
 	}
 	RSpace *other_space = r_spaces_get (&a->zign_spaces, other_space_name);
 	if (!other_space) {
-		return false;
+		return NULL;
 	}
 
 	RList *la = deserialize_sign_space (a, current_space);
 	if (!la) {
-		return false;
+		return NULL;
 	}
 	RList *lb = deserialize_sign_space (a, other_space);
 	if (!lb) {
-		return false;
+		r_list_free (la);
+		return NULL;
 	}
 
 	R_LOG_INFO ("Diff by name %d %d (%s)", (int)ls_length (la), (int)ls_length (lb), not_matching? "not matching" : "matching");
 
+	RStrBuf *sb = r_strbuf_new ("");
 	RListIter *itr;
 	RListIter *itr2;
 	RSignItem *si;
 	RSignItem *si2;
-	size_t current_space_name_len = strlen (current_space->name);
-	size_t other_space_name_len = strlen (other_space->name);
 
 	r_list_foreach (la, itr, si) {
 		if (strstr (si->name, "imp.")) {
 			continue;
 		}
 		r_list_foreach (lb, itr2, si2) {
-			if (strcmp (si->name + current_space_name_len + 1, si2->name + other_space_name_len + 1)) {
+			if (strcmp (si->name, si2->name)) {
 				continue;
 			}
 			// TODO: add config variable for threshold
@@ -1613,17 +1615,17 @@ R_API bool r_sign_diff_by_name(RAnal *a, RSignOptions *options, const char *othe
 			bool bytesMatch = bytesScore >= (options ? options->bytes_diff_threshold : SIGN_DIFF_MATCH_BYTES_THRESHOLD);
 			bool graphMatch = graphScore >= (options ? options->graph_diff_threshold : SIGN_DIFF_MATCH_GRAPH_THRESHOLD);
 			if ((bytesMatch && !not_matching) || (!bytesMatch && not_matching)) {
-				a->cb_printf ("0x%08"PFMT64x" 0x%08"PFMT64x" %02.5f B %s\n", si->addr, si2->addr, bytesScore, si->name);
+				r_strbuf_appendf (sb, "0x%08"PFMT64x" 0x%08"PFMT64x" %02.5f B %s\n", si->addr, si2->addr, bytesScore, si->name);
 			}
 			if ((graphMatch && !not_matching) || (!graphMatch && not_matching)) {
-				a->cb_printf ("0x%08"PFMT64x" 0x%08"PFMT64x" %02.5f G %s\n", si->addr, si2->addr, graphScore, si->name);
+				r_strbuf_appendf (sb, "0x%08"PFMT64x" 0x%08"PFMT64x" %02.5f G %s\n", si->addr, si2->addr, graphScore, si->name);
 			}
 		}
 	}
 
 	r_list_free (la);
 	r_list_free (lb);
-	return true;
+	return r_strbuf_drain (sb);
 }
 
 struct ctxListCB {
@@ -1632,10 +1634,11 @@ struct ctxListCB {
 	int format;
 	PJ *pj;
 	ut64 addr;
+	RStrBuf *sb;
 };
 
 
-static void listBytes(RAnal *a, RSignItem *it, PJ *pj, int format) {
+static void listBytes(RStrBuf *sb, RSignItem *it, PJ *pj, int format) {
 	RSignBytes *bytes = it->bytes;
 
 	if (!bytes->bytes) {
@@ -1661,32 +1664,32 @@ static void listBytes(RAnal *a, RSignItem *it, PJ *pj, int format) {
 	r_str_sanitize (strmask);
 	if (format == '*') {
 		if (masked == bytes->size) {
-			a->cb_printf ("za %s b %s\n", it->name, strbytes);
+			r_strbuf_appendf (sb, "za %s b %s\n", it->name, strbytes);
 		} else {
-			a->cb_printf ("za %s b %s:%s\n", it->name, strbytes, strmask);
+			r_strbuf_appendf (sb, "za %s b %s:%s\n", it->name, strbytes, strmask);
 		}
 	} else if (format == 'q') {
-		a->cb_printf (" b(%d/%d)", masked, bytes->size);
+		r_strbuf_appendf (sb, " b(%d/%d)", masked, bytes->size);
 	} else if (format == 'j') {
 		pj_ks (pj, "bytes", strbytes);
 		pj_ks (pj, "mask", strmask);
 	} else {
-		a->cb_printf ("  bytes: %s\n", strbytes);
-		a->cb_printf ("  mask: %s\n", strmask);
+		r_strbuf_appendf (sb, "  bytes: %s\n", strbytes);
+		r_strbuf_appendf (sb, "  mask: %s\n", strmask);
 	}
 
 	free (strbytes);
 	free (strmask);
 }
 
-static void listGraph(RAnal *a, RSignItem *it, PJ *pj, int format) {
+static void listGraph(RStrBuf *sb, RSignItem *it, PJ *pj, int format) {
 	RSignGraph *graph = it->graph;
 
 	if (format == 'q') {
-		a->cb_printf (" g(cc=%d,nb=%d,e=%d,eb=%d,h=%d)",
+		r_strbuf_appendf (sb, " g(cc=%d,nb=%d,e=%d,eb=%d,h=%d)",
 			graph->cc, graph->nbbs, graph->edges, graph->ebbs, graph->bbsum);
 	} else if (format == '*') {
-		a->cb_printf ("za %s g cc=%d nbbs=%d edges=%d ebbs=%d bbsum=%d\n",
+		r_strbuf_appendf (sb, "za %s g cc=%d nbbs=%d edges=%d ebbs=%d bbsum=%d\n",
 			it->name, graph->cc, graph->nbbs, graph->edges, graph->ebbs, graph->bbsum);
 	} else if (format == 'j') {
 		pj_ko (pj, "graph");
@@ -1697,12 +1700,12 @@ static void listGraph(RAnal *a, RSignItem *it, PJ *pj, int format) {
 		pj_kN (pj, "bbsum", graph->bbsum);
 		pj_end (pj);
 	} else {
-		a->cb_printf ("  graph: cc=%d nbbs=%d edges=%d ebbs=%d bbsum=%d\n",
+		r_strbuf_appendf (sb, "  graph: cc=%d nbbs=%d edges=%d ebbs=%d bbsum=%d\n",
 			graph->cc, graph->nbbs, graph->edges, graph->ebbs, graph->bbsum);
 	}
 }
 
-static void liststring(RAnal *a, RSignType t, char *value, PJ *pj, int format, const char *name) {
+static void liststring(RStrBuf *sb, RSignType t, char *value, PJ *pj, int format, const char *name) {
 	if (!value) {
 		return;
 	}
@@ -1715,46 +1718,46 @@ static void liststring(RAnal *a, RSignType t, char *value, PJ *pj, int format, c
 			r_str_sanitize (print_value);
 		}
 		if (format == 'q') {
-			a->cb_printf ("\n ; %s\n", print_value);
+			r_strbuf_appendf (sb, "\n ; %s\n", print_value);
 		} else if (format == '*') {
 			// comment injection via CCu..
 			if (t == R_SIGN_RAWNAME || t == R_SIGN_DEMANGLED || t == R_SIGN_NAME) {
 				char *b64 = r_base64_encode_dyn ((const ut8 *)print_value, -1);
 				if (b64) {
-					a->cb_printf ("za %s %c %s\n", name, t, b64);
+					r_strbuf_appendf (sb, "za %s %c %s\n", name, t, b64);
 					free (b64);
 				}
 			} else {
-				a->cb_printf ("za %s %c %s\n", name, t, print_value);
+				r_strbuf_appendf (sb, "za %s %c %s\n", name, t, print_value);
 			}
 		} else {
-			a->cb_printf ("  %s: %s\n", type, print_value);
+			r_strbuf_appendf (sb, "  %s: %s\n", type, print_value);
 		}
 		free (print_value);
 	}
 }
 
-static void listOffset(RAnal *a, RSignItem *it, PJ *pj, int format) {
+static void listOffset(RStrBuf *sb, RSignItem *it, PJ *pj, int format) {
 	if (format == 'q') {
 		// nop
 	} else if (format == '*') {
-		a->cb_printf ("za %s o 0x%08"PFMT64x"\n", it->name, it->addr);
+		r_strbuf_appendf (sb, "za %s o 0x%08"PFMT64x"\n", it->name, it->addr);
 	} else if (format == 'j') {
 		pj_kN (pj, "addr", it->addr);
 	} else {
-		a->cb_printf ("  addr: 0x%08"PFMT64x"\n", it->addr);
+		r_strbuf_appendf (sb, "  addr: 0x%08"PFMT64x"\n", it->addr);
 	}
 }
 
-static void inline list_vars_abs(RAnal *a, RSignItem *it, bool rad) {
+static void inline list_vars_abs(RStrBuf *sb, RSignItem *it, bool rad) {
 	if (it->vars && !r_list_empty (it->vars)) {
 		char *ser = r_anal_var_prot_serialize (it->vars, true);
 		if (ser) {
 			r_str_sanitize (ser);
 			if (rad) {
-				a->cb_printf ("za %s %c %s\n", it->name, R_SIGN_VARS, ser);
+				r_strbuf_appendf (sb, "za %s %c %s\n", it->name, R_SIGN_VARS, ser);
 			} else {
-				a->cb_printf ("  vars: %s\n", ser);
+				r_strbuf_appendf (sb, "  vars: %s\n", ser);
 			}
 		}
 		free (ser);
@@ -1780,86 +1783,117 @@ static void inline list_vars_json(RSignItem *it, PJ *pj) {
 	pj_end (pj);
 }
 
-static void inline list_vars(RAnal *a, RSignItem *it, PJ *pj, int fmt) {
+static void inline list_vars(RStrBuf *sb, RSignItem *it, PJ *pj, int fmt) {
 	switch (fmt) {
 	case '*':
-		list_vars_abs (a, it, true);
+		list_vars_abs (sb, it, true);
 		break;
 	case 'q':
 		if (it->vars) {
-			a->cb_printf (" vars[%d]", r_list_length (it->vars));
+			r_strbuf_appendf (sb, " vars[%d]", r_list_length (it->vars));
 		}
 		break;
 	case 'j':
 		list_vars_json (it, pj);
 		break;
 	default:
-		list_vars_abs (a, it, false);
+		list_vars_abs (sb, it, false);
 		break;
 	}
 }
 
-static void list_sign_list(RAnal *a, RList *l, PJ *pj, int fmt, int type, const char *name) {
+static bool list_sign_begin(RStrBuf *sb, PJ *pj, int fmt, int type, const char *name, int count) {
 	const char *tname = r_sign_type_to_name (type);
 	switch (fmt) {
 	case '*':
-		a->cb_printf ("za %s %c ", name, type);
+		r_strbuf_appendf (sb, "za %s %c ", name, type);
 		break;
 	case 'q':
-		a->cb_printf (" %s[%d]", tname, r_list_length (l));
-		return;
+		r_strbuf_appendf (sb, " %s[%d]", tname, count);
+		return false;
 	case 'j':
 		pj_ka (pj, tname);
 		break;
 	default:
-		if (l && !r_list_empty (l)) {
-			a->cb_printf ("  %s: ", tname);
+		if (count > 0) {
+			r_strbuf_appendf (sb, "  %s: ", tname);
 		}
 	}
+	return true;
+}
 
-	int i = 0;
-	char *ref = NULL;
-	RListIter *iter = NULL;
-	r_list_foreach (l, iter, ref) {
+static void list_sign_entry(RStrBuf *sb, PJ *pj, int fmt, char *ref, bool first) {
+	if (fmt == '*') {
+		r_str_sanitize (ref);
+	}
+	if (!first) {
 		if (fmt == '*') {
-			r_str_sanitize (ref);
+			r_strbuf_append (sb, " ");
+		} else if (fmt != 'j') {
+			r_strbuf_append (sb, ", ");
 		}
-		if (i > 0) {
-			if (fmt == '*') {
-				a->cb_printf (" ");
-			} else if (fmt != 'j') {
-				a->cb_printf (", ");
-			}
-		}
-		if (fmt == 'j') {
-			pj_s (pj, ref);
-		} else {
-			a->cb_printf ("%s", ref);
-		}
-		i++;
 	}
-
 	if (fmt == 'j') {
-		pj_end (pj);
+		pj_s (pj, ref);
 	} else {
-		a->cb_printf ("\n");
+		r_strbuf_append (sb, ref);
 	}
 }
 
-static void listHash(RAnal *a, RSignItem *it, PJ *pj, int format) {
+static void list_sign_end(RStrBuf *sb, PJ *pj, int fmt) {
+	if (fmt == 'j') {
+		pj_end (pj);
+	} else {
+		r_strbuf_append (sb, "\n");
+	}
+}
+
+static void list_sign_list(RStrBuf *sb, RList *l, PJ *pj, int fmt, int type, const char *name) {
+	if (!list_sign_begin (sb, pj, fmt, type, name, r_list_length (l))) {
+		return;
+	}
+	char *ref;
+	RListIter *iter;
+	r_list_foreach (l, iter, ref) {
+		list_sign_entry (sb, pj, fmt, ref, iter == l->head);
+	}
+	list_sign_end (sb, pj, fmt);
+}
+
+static void list_sign_collisions(RStrBuf *sb, const char *cols, PJ *pj, int fmt, const char *name) {
+	int count = !cols? 0: fmt == 'q'? r_str_char_count (cols, ',') + 1: 1;
+	if (!list_sign_begin (sb, pj, fmt, R_SIGN_COLLISIONS, name, count)) {
+		return;
+	}
+	char *dup = cols? strdup (cols): NULL;
+	char *ref = dup;
+	while (ref) {
+		char *next = strchr (ref, ',');
+		if (next) {
+			*next++ = 0;
+		}
+		r_str_trim (ref);
+		list_sign_entry (sb, pj, fmt, ref, ref == dup);
+		ref = next;
+	}
+	free (dup);
+	list_sign_end (sb, pj, fmt);
+}
+
+static void listHash(RStrBuf *sb, RSignItem *it, PJ *pj, int format) {
 	if (!it->hash) {
 		return;
 	}
 	switch (format) {
 	case 'q':
 		if (it->hash->bbhash) {
-			a->cb_printf (" h(%08x)", r_str_hash (it->hash->bbhash));
+			r_strbuf_appendf (sb, " h(%08x)", r_str_hash (it->hash->bbhash));
 		}
 		break;
 	case '*':
 		if (it->hash->bbhash) {
 			r_str_sanitize (it->hash->bbhash);
-			a->cb_printf ("za %s h %s\n", it->name, it->hash->bbhash);
+			r_strbuf_appendf (sb, "za %s h %s\n", it->name, it->hash->bbhash);
 		}
 		break;
 	case 'j':
@@ -1872,7 +1906,7 @@ static void listHash(RAnal *a, RSignItem *it, PJ *pj, int format) {
 	default:
 		if (it->hash->bbhash) {
 			r_str_sanitize (it->hash->bbhash);
-			a->cb_printf ("  bbhash: %s\n", it->hash->bbhash);
+			r_strbuf_appendf (sb, "  bbhash: %s\n", it->hash->bbhash);
 		}
 		break;
 	}
@@ -1901,15 +1935,15 @@ static bool listCB(RSignItem *it, void *user) {
 	switch (ctx->format) {
 	case '*':
 		if (it->space) {
-			a->cb_printf ("zs %s\n", it->space->name);
+			r_strbuf_appendf (ctx->sb, "zs %s\n", it->space->name);
 		} else {
-			a->cb_printf ("zs *\n");
+			r_strbuf_append (ctx->sb, "zs *\n");
 		}
 		break;
 	case 'q':
-		a->cb_printf ("0x%08" PFMT64x " ", it->addr);
+		r_strbuf_appendf (ctx->sb, "0x%08" PFMT64x " ", it->addr);
 		const char *pad = r_str_pad (padstr, sizeof (padstr), ' ', 30 - strlen (it->name));
-		a->cb_printf ("%s:%s", it->name, pad);
+		r_strbuf_appendf (ctx->sb, "%s:%s", it->name, pad);
 		break;
 	case 'j':
 		if (it->space) {
@@ -1919,66 +1953,64 @@ static bool listCB(RSignItem *it, void *user) {
 		break;
 	default:
 		if (!r_spaces_current (&a->zign_spaces) && it->space) {
-			a->cb_printf ("(%s) ", it->space->name);
+			r_strbuf_appendf (ctx->sb, "(%s) ", it->space->name);
 		}
-		a->cb_printf ("%s:\n", it->name);
+		r_strbuf_appendf (ctx->sb, "%s:\n", it->name);
 		break;
 	}
 
 	// Bytes pattern
 	if (it->bytes) {
-		listBytes (a, it, ctx->pj, ctx->format);
+		listBytes (ctx->sb, it, ctx->pj, ctx->format);
 	} else if (ctx->format == 'j') {
 		pj_ks (ctx->pj, "bytes", "");
 	}
 	// Graph metrics
 	if (it->graph) {
-		listGraph (a, it, ctx->pj, ctx->format);
+		listGraph (ctx->sb, it, ctx->pj, ctx->format);
 	} else if (ctx->format == 'j') {
 		pj_ko (ctx->pj, "graph");
 		pj_end (ctx->pj);
 	}
 	// Offset
 	if (it->addr != UT64_MAX) {
-		listOffset (a, it, ctx->pj, ctx->format);
+		listOffset (ctx->sb, it, ctx->pj, ctx->format);
 	} else if (ctx->format == 'j') {
 		pj_kN (ctx->pj, "addr", -1);
 	}
 
-	liststring (a, R_SIGN_NAME, it->realname, ctx->pj, ctx->format, it->name);
-	liststring (a, R_SIGN_RAWNAME, it->rawname, ctx->pj, ctx->format, it->name);
-	liststring (a, R_SIGN_DEMANGLED, it->demangled, ctx->pj, ctx->format, it->name);
-	liststring (a, R_SIGN_COMMENT, it->comment, ctx->pj, ctx->format, it->name);
-	liststring (a, R_SIGN_NEXT, it->next, ctx->pj, ctx->format, it->name);
-	liststring (a, R_SIGN_TYPES, it->types, ctx->pj, ctx->format, it->name);
+	liststring (ctx->sb, R_SIGN_NAME, it->realname, ctx->pj, ctx->format, it->name);
+	liststring (ctx->sb, R_SIGN_RAWNAME, it->rawname, ctx->pj, ctx->format, it->name);
+	liststring (ctx->sb, R_SIGN_DEMANGLED, it->demangled, ctx->pj, ctx->format, it->name);
+	liststring (ctx->sb, R_SIGN_COMMENT, it->comment, ctx->pj, ctx->format, it->name);
+	liststring (ctx->sb, R_SIGN_NEXT, it->next, ctx->pj, ctx->format, it->name);
+	liststring (ctx->sb, R_SIGN_TYPES, it->types, ctx->pj, ctx->format, it->name);
 
 	// References
 	if (it->refs) {
-		list_sign_list (a, it->refs, ctx->pj, ctx->format, R_SIGN_REFS, it->name);
+		list_sign_list (ctx->sb, it->refs, ctx->pj, ctx->format, R_SIGN_REFS, it->name);
 	} else if (ctx->format == 'j') {
 		pj_ka (ctx->pj, "refs");
 		pj_end (ctx->pj);
 	}
 	// XReferences
 	if (it->xrefs) {
-		list_sign_list (a, it->xrefs, ctx->pj, ctx->format, R_SIGN_XREFS, it->name);
+		list_sign_list (ctx->sb, it->xrefs, ctx->pj, ctx->format, R_SIGN_XREFS, it->name);
 	} else if (ctx->format == 'j') {
 		pj_ka (ctx->pj, "xrefs");
 		pj_end (ctx->pj);
 	}
 	// Collisions
-	if (it->collisions) {
-		list_sign_list (a, it->collisions, ctx->pj, ctx->format, R_SIGN_COLLISIONS, it->name);
-	} else if (ctx->format == 'j') {
-		list_sign_list (a, it->collisions, ctx->pj, ctx->format, R_SIGN_COLLISIONS, it->name);
+	if (it->collisions || ctx->format == 'j') {
+		list_sign_collisions (ctx->sb, it->collisions, ctx->pj, ctx->format, it->name);
 	}
 
 	// Vars
-	list_vars (a, it, ctx->pj, ctx->format);
+	list_vars (ctx->sb, it, ctx->pj, ctx->format);
 
 	// Hash
 	if (it->hash) {
-		listHash (a, it, ctx->pj, ctx->format);
+		listHash (ctx->sb, it, ctx->pj, ctx->format);
 	} else if (ctx->format == 'j') {
 		pj_ko (ctx->pj, "hash");
 		pj_end (ctx->pj);
@@ -1989,16 +2021,17 @@ static bool listCB(RSignItem *it, void *user) {
 		pj_end (ctx->pj);
 	}
 	if (ctx->format == 'q') {
-		a->cb_printf ("\n");
+		r_strbuf_append (ctx->sb, "\n");
 	}
 
 	ctx->idx++;
 	return true;
 }
 
-R_API void r_sign_list(RAnal *a, int format) {
-	R_RETURN_IF_FAIL (a);
+R_API char *r_sign_list(RAnal *a, int format) {
+	R_RETURN_VAL_IF_FAIL (a, NULL);
 	PJ *pj = NULL;
+	RStrBuf *sb = r_strbuf_new ("");
 
 	if (format == 'j') {
 		pj = a->coreb.pjWithEncoding (a->coreb.core);
@@ -2008,15 +2041,16 @@ R_API void r_sign_list(RAnal *a, int format) {
 	{ // R2_600 - we need to pass addr as argument
 		RCore *core = a->coreb.core;
 		ut64 addr = core? core->addr: UT64_MAX;
-		struct ctxListCB ctx = { a, 0, format, pj, addr};
+		struct ctxListCB ctx = { a, 0, format, pj, addr, sb };
 		r_sign_foreach (a, listCB, &ctx);
 	}
 
 	if (format == 'j') {
 		pj_end (pj);
-		a->cb_printf ("%s\n", pj_string (pj));
+		r_strbuf_appendf (sb, "%s\n", pj_string (pj));
 		pj_free (pj);
 	}
+	return r_strbuf_drain (sb);
 }
 
 static bool listGetCB(RSignItem *it, void *user) {
@@ -2060,29 +2094,25 @@ R_API const char *r_sign_type_to_name(int type) {
 	}
 }
 
-static int cmpaddr(const void *_a, const void *_b) {
-	const RAnalBlock *a = _a, *b = _b;
-	return (a->addr > b->addr)? 1: (a->addr < b->addr)? -1: 0;
-}
-
 // Include SHA256 implementation for standalone use
 #define R_CRYPTO_INTERNAL 1
 #include "../muta/hash/sha2.c"
 
 R_API char *r_sign_calc_bbhash(RAnal *a, RAnalFunction *fcn) {
-	RListIter *iter = NULL;
+	RAnalBlock **iter;
 	RAnalBlock *bbi = NULL;
 
 	RSha256Context ctx;
 	R_SHA2_API (r_sha256_init) (&ctx);
 
-	r_list_sort (fcn->bbs, &cmpaddr);
-	r_list_foreach (fcn->bbs, iter, bbi) {
+	r_anal_function_sort_blocks (fcn);
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		bbi = *iter;
 		ut8 *buf = malloc (bbi->size);
 		if (!buf) {
 			return NULL;
 		}
-		if (!a->iob.read_at (a->iob.io, bbi->addr, buf, bbi->size)) {
+		if (a->iob.read_at (a->iob.io, bbi->addr, buf, bbi->size) != bbi->size) {
 			free (buf);
 			return NULL;
 		}
@@ -2471,129 +2501,62 @@ static int str_list_cmp(RList *la, RList *lb) {
 	return 0;
 }
 
-static bool type_in_array(RSignType *arr, RSignType needle) {
-	while (*arr != R_SIGN_END) {
-		if (*arr == needle) {
-			return true;
-		}
-		arr++;
-	}
-	return false;
+static inline bool collision_is(RListIter *iter, RSignType type) {
+	return iter && *(const char *)iter->data == type;
 }
 
-static RListIter *collision_skip_unused(RListIter *iter, RSignType *used) {
-	char *n = (char *)r_list_iter_get_data (iter);
-	if (!n) {
-		return r_list_iter_get_next (iter);
-	}
-	RSignType skip = n[0];
-	if (type_in_array (used, skip)) {
-		return iter;
-	}
-	RListIter *next;
-	while ((next = r_list_iter_get_next (iter))) {
-		n = r_list_iter_get_data (next);
-		if (n) {
-			RSignType t = n[0];
-			if (skip != t) {
-				if (type_in_array (used, t)) {
-					return iter;
-				}
-			}
-		}
-		iter = next;
+static RListIter *collision_group(RList *collisions, RSignType type) {
+	RListIter *iter = r_list_head (collisions);
+	while (iter && !collision_is (iter, type)) {
+		iter = iter->n;
 	}
 	return iter;
 }
 
-// return NULL one error, otherwise return a, possibly empty, list of
-// collisions. Relies on sets being ordered in groups of types. Returns NULL no
-// error, otherwise an RList of collisions. RList will be empty when there are
-// no collisions
+// names colliding under every matched bytes/graph type; NULL means unknown
 static RList *check_collisions(RList *collisions, RSignType *types) {
-	if (!collisions || types[0] == R_SIGN_END) {
+	if (r_list_empty (collisions)) {
 		return r_list_new ();
 	}
-
-	RListIter *iter = r_list_iterator (collisions);
-	if (!iter) {
+	bool bytes = false;
+	bool graph = false;
+	for (; *types != R_SIGN_END; types++) {
+		bytes |= *types == R_SIGN_BYTES;
+		graph |= *types == R_SIGN_GRAPH;
+	}
+	if (!bytes && !graph) {
 		return NULL;
 	}
-
-	// skip over types that were not matched against
-	if (!(iter = collision_skip_unused (iter, types))) {
-		return r_list_new ();
+	RListIter *iter;
+	char *col;
+	r_list_foreach (collisions, iter, col) {
+		if (R_STR_ISEMPTY (col) || col[1] != R_SIGN_COL_DELEM) {
+			return NULL;
+		}
 	}
-
-	char *col = (char *)r_list_iter_get_data (iter);
-	if (!col || col[1] != ':') {
-		return NULL;
-	}
-
 	RList *set = r_list_new ();
-	if (!set) {
-		return NULL;
-	}
-	RList *holder = NULL;
-
-	// add the names from first matched type to return set
-	RSignType thistype = col[0];
-	while (iter) {
-		r_list_append (set, col + 2);
-		if ((iter = r_list_iter_get_next (iter))) {
-			col = (char *)r_list_iter_get_data (iter);
-			if (!col || col[1] != ':') {
-				goto collerr;
-			}
-			RSignType t = col[1];
-			if (t != thistype) {
-				break;
+	if (!bytes || !graph) {
+		RSignType type = bytes? R_SIGN_BYTES: R_SIGN_GRAPH;
+		r_list_foreach (collisions, iter, col) {
+			if (*col == type) {
+				r_list_append (set, col + 2);
 			}
 		}
+		return set;
 	}
-
-	holder = r_list_new ();
-	if (!holder) {
-		goto collerr;
-	}
-
-	// now we interset return set with next relevent type and repeat
-	while (iter && (iter = collision_skip_unused (iter, types))) { // loop over new type group
-		col = (char *)r_list_iter_get_data (iter);
-		if (!col || col[1] != ':') {
-			goto collerr;
+	r_list_sort (collisions, list_str_cmp);
+	RListIter *g = collision_group (collisions, R_SIGN_GRAPH);
+	for (iter = collision_group (collisions, R_SIGN_BYTES); collision_is (iter, R_SIGN_BYTES); iter = iter->n) {
+		char *name = (char *)iter->data + 2;
+		int cmp = -1;
+		while (collision_is (g, R_SIGN_GRAPH) && (cmp = strcmp ((char *)g->data + 2, name)) < 0) {
+			g = g->n;
 		}
-
-		// interset current type
-		RSignType t = col[0];
-		RSignType nexttype = t;
-		while (t == nexttype) {
-			char *name = col + 2;
-			if (r_list_find (set, name, list_str_cmp)) {
-				r_list_append (holder, col + 2);
-			}
-			nexttype = R_SIGN_END;
-			if ((iter = r_list_iter_get_next (iter))) {
-				col = (char *)r_list_iter_get_data (iter);
-				if (!col || col[1] != ':') {
-					goto collerr;
-				}
-				nexttype = col[1];
-			}
+		if (!cmp) {
+			r_list_append (set, name);
 		}
-		r_list_purge (set);
-		RList *tmplist = set;
-		set = holder;
-		holder = tmplist;
 	}
-
-	r_list_free (holder);
 	return set;
-
-collerr:
-	r_list_free (set);
-	r_list_free (holder);
-	return NULL;
 }
 
 struct metric_ctx {
@@ -2635,6 +2598,8 @@ static bool match_metrics(RSignItem *it, struct metric_ctx *ctx) {
 	bool keep_searching = true;
 	if (count) {
 		RList *col = NULL;
+		char *coldup = NULL;
+		RList *cols = NULL;
 		if (ctx->suggest) {
 			// Collisions are not possible here, assuming collisions are being
 			// used. This is b/c we would not recieve a suggestion unless the
@@ -2646,7 +2611,11 @@ static bool match_metrics(RSignItem *it, struct metric_ctx *ctx) {
 			types[count] = R_SIGN_END;
 		} else {
 			types[count] = R_SIGN_END;
-			col = check_collisions (it->collisions, types);
+			if (it->collisions && (coldup = strdup (it->collisions))) {
+				cols = r_str_split_list (coldup, ",", 0);
+			}
+			// a NULL col counts as colliding, so a failed split cannot look unique
+			col = (it->collisions && !cols)? NULL: check_collisions (cols, types);
 		}
 
 		ctx->matched += count;
@@ -2661,6 +2630,8 @@ static bool match_metrics(RSignItem *it, struct metric_ctx *ctx) {
 			it->next = NULL;
 		}
 		r_list_free (col);
+		r_list_free (cols);
+		free (coldup);
 	} else {
 		free (ctx->suggest);
 		ctx->suggest = NULL;
@@ -2669,56 +2640,64 @@ static bool match_metrics(RSignItem *it, struct metric_ctx *ctx) {
 }
 
 static bool _sig_to_vec_cb(RSignItem *it, void *user) {
-	if (it->collisions) {
-		r_list_free (it->collisions);
-		it->collisions = NULL;
-	}
 	RSignItem **slot = RVecRSignItemPtr_emplace_back ((RVecRSignItemPtr *)user);
 	*slot = it;
 	return true;
 }
 
-static bool item_addto_collisions(RSignItem *it, const char *add) {
-	if (!it->collisions) {
-		it->collisions = r_list_newf (free);
-		if (!it->collisions) {
-			return false;
-		}
-	}
-	RList *l = it->collisions;
-	if (r_list_find (l, (void *)add, list_str_cmp)) {
-		return true;
-	}
-	char *dup = strdup (add);
-	if (!dup) {
+static int sign_name_cmp(const void *a, const void *b) {
+	const RSignItem *ia = *(RSignItem *const *)a;
+	const RSignItem *ib = *(RSignItem *const *)b;
+	return strcmp (ia->name, ib->name);
+}
+
+static bool append_collide(RSignItem *it, const char *names, size_t len, size_t skip, size_t skip_end) {
+	size_t old = it->collisions? strlen (it->collisions) + 1: 0;
+	size_t add = skip + len - skip_end - 1;
+	char *s = malloc (old + add + 1);
+	if (!s) {
 		return false;
 	}
-	return r_list_append (l, dup) != NULL;
+	if (old) {
+		memcpy (s, it->collisions, old - 1);
+		s[old - 1] = ',';
+	}
+	memcpy (s + old, names, skip);
+	memcpy (s + old + skip, names + skip_end, len - skip_end);
+	s[old + add] = 0;
+	free (it->collisions);
+	it->collisions = s;
+	return true;
 }
 
 static bool update_collide(RVecRSignItemPtr *sigs, int start, int end, int type) {
-	int i, ii;
-	for (i = start; i <= end; i++) {
-		RSignItem *it = *RVecRSignItemPtr_at (sigs, i);
-		if (!it) {
-			return false;
+	RSignItem **group = RVecRSignItemPtr_at (sigs, start);
+	const int n = end - start + 1;
+	qsort (group, n, sizeof (RSignItem *), sign_name_cmp);
+	size_t *beg = R_NEWS (size_t, n);
+	RStrBuf *sb = r_strbuf_new (NULL);
+	bool ok = beg && sb;
+	int i;
+	// a name shared with another zignspace is listed once, and kept by both
+	for (i = 0; ok && i < n; i++) {
+		if (i && !strcmp (group[i]->name, group[i - 1]->name)) {
+			beg[i] = beg[i - 1];
+		} else {
+			beg[i] = r_strbuf_length (sb);
+			ok = r_strbuf_appendf (sb, "%c:%s,", type, group[i]->name);
 		}
-		char *fmt = r_str_newf ("%c:%s", type, it->name);
-		if (!fmt) {
-			return false;
-		}
-		for (ii = start; ii <= end; ii++) {
-			if (i != ii) {
-				RSignItem *itt = *RVecRSignItemPtr_at (sigs, ii);
-				if (!item_addto_collisions (itt, fmt)) {
-					free (fmt);
-					return false;
-				}
-			}
-		}
-		free (fmt);
 	}
-	return true;
+	const char *names = ok? r_strbuf_get (sb): NULL;
+	const size_t len = ok? r_strbuf_length (sb): 0;
+	for (i = 0; ok && i < n; i++) {
+		const bool shared = (i && beg[i - 1] == beg[i]) || (i + 1 < n && beg[i + 1] == beg[i]);
+		const size_t skip = shared? len: beg[i];
+		const size_t skip_end = shared? len: beg[i] + strlen (group[i]->name) + 3;
+		ok = append_collide (group[i], names, len, skip, skip_end);
+	}
+	free (beg);
+	r_strbuf_free (sb);
+	return ok;
 }
 
 static bool item_has_type(RSignItem *it, RSignType t) {
@@ -2857,24 +2836,40 @@ R_API bool r_sign_resolve_collisions(RAnal *a) {
 		RVecRSignItemPtr_free (sigs);
 		return false;
 	}
-	int i = 0;
-	RSignType types[] = { R_SIGN_BYTES, R_SIGN_GRAPH, R_SIGN_END };
-	for (i = 0; types[i] != R_SIGN_END; i++) {
-		sign_collide_by (sigs, types[i]);
+	// sign_collide_by sorts sigs, so keep each item next to its old list
+	const size_t n = RVecRSignItemPtr_length (sigs);
+	RSignItem **items = R_NEWS (RSignItem *, n);
+	char **old = R_NEWS0 (char *, n);
+	bool success = !n || (items && old);
+	size_t i;
+	for (i = 0; success && i < n; i++) {
+		items[i] = *RVecRSignItemPtr_at (sigs, i);
+		old[i] = items[i]->collisions;
+		items[i]->collisions = NULL;
 	}
-
-	// save updated signatures
-	RSignItem **p;
-	R_VEC_FOREACH (sigs, p) {
-		RSignItem *it = *p;
-		if (it->collisions) {
-			r_list_sort (it->collisions, list_str_cmp);
-			r_sign_add_item (a, it);
+	RSignType types[] = { R_SIGN_BYTES, R_SIGN_GRAPH, R_SIGN_END };
+	int t;
+	for (t = 0; success && types[t] != R_SIGN_END; t++) {
+		success = sign_collide_by (sigs, types[t]);
+	}
+	// an item that stopped colliding is rewritten too, without its old list
+	for (i = 0; success && i < n; i++) {
+		const char *cur = items[i]->collisions;
+		if (old[i]? !cur || strcmp (old[i], cur): cur != NULL) {
+			success = r_sign_set_item (a->sdb_zigns, items[i], NULL);
 		}
 	}
-
+	for (i = 0; old && i < n; i++) {
+		free (old[i]);
+	}
+	RSignItem **p;
+	R_VEC_FOREACH (sigs, p) {
+		r_sign_item_free (*p);
+	}
+	free (items);
+	free (old);
 	RVecRSignItemPtr_free (sigs);
-	return true;
+	return success;
 }
 
 // returns true if you should keep searching
@@ -2947,7 +2942,7 @@ R_API void r_sign_item_free(RSignItem *item) {
 		r_list_free (item->refs);
 		r_list_free (item->vars);
 		r_list_free (item->xrefs);
-		r_list_free (item->collisions);
+		free (item->collisions);
 		free (item);
 	}
 }
@@ -3122,6 +3117,20 @@ static bool sign_load_r2(RAnal *a, const char *path) {
 	return true;
 }
 
+static RList *json_strlist(const RJson *array) {
+	if (!array || array->type != R_JSON_ARRAY) {
+		return NULL;
+	}
+	RList *list = r_list_newf (free);
+	const RJson *p;
+	for (p = array->children.first; p; p = p->next) {
+		if (p->type == R_JSON_STRING) {
+			r_list_append (list, strdup (p->str_value));
+		}
+	}
+	return list;
+}
+
 static bool load_json_signature(RAnal *a, const RJson *child) {
 	const char *n = r_json_type (child);
 	if (strcmp (n, "object")) {
@@ -3151,14 +3160,15 @@ static bool load_json_signature(RAnal *a, const RJson *child) {
 	if (jd && jd->type == R_JSON_STRING) {
 		it->demangled = strdup (jd->str_value);
 	}
-	const RJson *bytes = r_json_get (child, "bytes");
-	const RJson *mask = r_json_get (child, "mask");
-	if (bytes && mask) {
+	const char *bytes = r_json_get_str (child, "bytes");
+	const char *mask = r_json_get_str (child, "mask");
+	// the mask is applied to every byte, it cannot be shorter
+	if (bytes && mask && strlen (bytes) == strlen (mask)) {
 		it->bytes = R_NEW0 (RSignBytes);
-		it->bytes->bytes = (ut8*)strdup (bytes->str_value);
-		it->bytes->size = r_hex_str2bin (bytes->str_value, it->bytes->bytes);
-		it->bytes->mask = (ut8*)strdup (mask->str_value);
-		(void)r_hex_str2bin (mask->str_value, it->bytes->mask);
+		it->bytes->bytes = (ut8*)strdup (bytes);
+		it->bytes->size = r_hex_str2bin (bytes, it->bytes->bytes);
+		it->bytes->mask = (ut8*)strdup (mask);
+		(void)r_hex_str2bin (mask, it->bytes->mask);
 	}
 
 	const RJson *types = r_json_get (child, "types");
@@ -3170,51 +3180,25 @@ static bool load_json_signature(RAnal *a, const RJson *child) {
 	if (next && next->type == R_JSON_STRING) {
 		it->next = strdup (next->str_value);
 	}
-	const RJson *addr = r_json_get (child, "addr");
-	if (addr) {
-		it->addr = addr->num.u_value;
+	if (r_json_get (child, "addr")) {
+		it->addr = r_json_get_num (child, "addr");
 	}
 	const RJson *graph = r_json_get (child, "graph");
-	if (graph && graph ->type == R_JSON_OBJECT) {
-		const RJson *bcc = r_json_get (graph, "cc");
-		const RJson *nbb = r_json_get (graph, "nbbs");
-		const RJson *edg = r_json_get (graph, "edges");
-		const RJson *ebb = r_json_get (graph, "ebbs");
-		const RJson *bbs = r_json_get (graph, "bbsum");
+	if (graph && graph->type == R_JSON_OBJECT) {
 		it->graph = R_NEW0 (RSignGraph);
-		it->graph->cc = bcc? bcc->num.u_value: 0;
-		it->graph->nbbs = nbb? nbb->num.u_value: 0;
-		it->graph->edges = edg? edg->num.u_value: 0;
-		it->graph->ebbs = ebb? ebb->num.u_value: 0;
-		it->graph->bbsum = bbs? bbs->num.u_value: 0;
+		it->graph->cc = r_json_get_num (graph, "cc");
+		it->graph->nbbs = r_json_get_num (graph, "nbbs");
+		it->graph->edges = r_json_get_num (graph, "edges");
+		it->graph->ebbs = r_json_get_num (graph, "ebbs");
+		it->graph->bbsum = r_json_get_num (graph, "bbsum");
 	}
-	const RJson *refs = r_json_get (child, "refs");
-	if (refs) {
-		it->refs = r_list_new ();
-		RJson *p = refs->children.first;
-		while (p) {
-			if (p->type == R_JSON_STRING) {
-				r_list_append (it->refs, strdup (p->str_value));
-			}
-			p = p->next;
-		}
-	}
-	const RJson *xrefs = r_json_get (child, "xrefs");
-	if (xrefs) {
-		it->xrefs = r_list_new ();
-		RJson *p = xrefs->children.first;
-		while (p) {
-			if (p->type == R_JSON_STRING) {
-				r_list_append (it->xrefs, strdup (p->str_value));
-			}
-			p = p->next;
-		}
-	}
+	it->refs = json_strlist (r_json_get (child, "refs"));
+	it->xrefs = json_strlist (r_json_get (child, "xrefs"));
 	const RJson *hash = r_json_get (child, "hash");
-	if (hash && hash->type == R_JSON_OBJECT) {
-		const RJson *bbhash = r_json_get (hash, "bbhash");
+	const char *bbhash = (hash && hash->type == R_JSON_OBJECT)? r_json_get_str (hash, "bbhash"): NULL;
+	if (bbhash) {
 		it->hash = R_NEW0 (RSignHash);
-		it->hash->bbhash = strdup (bbhash->str_value);
+		it->hash->bbhash = strdup (bbhash);
 	}
 
 	r_sign_set_item (a->sdb_zigns, it, NULL);
@@ -3230,7 +3214,7 @@ static bool sign_load_json(RAnal *a, const char *path) {
 	}
 	bool res = false;
 	RJson *rj = r_json_parse (text);
-	if (rj->type != R_JSON_ARRAY) {
+	if (!rj || rj->type != R_JSON_ARRAY) {
 		R_LOG_ERROR ("Invalid json");
 	} else {
 		res = true;
@@ -3352,6 +3336,11 @@ out:
 
 R_API bool r_sign_save(RAnal *a, const char *file) {
 	R_RETURN_VAL_IF_FAIL (a && file, false);
+	// sdb creates the file and its directories by itself
+	if (r_sandbox_enable (false) && !r_sandbox_check_writepath (file)) {
+		R_LOG_ERROR ("Cannot save zignatures to %s in sandbox mode", file);
+		return false;
+	}
 
 	if (sdb_isempty (a->sdb_zigns)) {
 		R_LOG_WARN ("no zignatures to save");

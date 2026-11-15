@@ -22,8 +22,19 @@ R_API RDiff *r_diff_new(void) {
 R_API void r_diff_free(RDiff *d) {
 	if (d) {
 		free (d->diff_cmd);
+		free (d->label_a);
+		free (d->label_b);
 		free (d);
 	}
+}
+
+// names shown in the ---/+++ header of r_diff_buffers_unified instead of the temporary files
+R_API void r_diff_set_labels(RDiff *d, const char *label_a, const char *label_b) {
+	R_RETURN_IF_FAIL (d);
+	free (d->label_a);
+	free (d->label_b);
+	d->label_a = label_a? strdup (label_a): NULL;
+	d->label_b = label_b? strdup (label_b): NULL;
 }
 
 R_API int r_diff_set_callback(RDiff *d, RDiffCallback callback, void *user) {
@@ -118,7 +129,7 @@ static st32 lev_parse_matrix(Levrow *matrix, ut32 len, bool invert, RLevOp **chg
 				goto leave;
 			}
 			size *= 2;
-			RLevOp *tmp = realloc (changes, (1 + size) * sizeof (RLevOp));
+			RLevOp *tmp = r_array_resize (changes, 1 + size, sizeof (RLevOp));
 			if (!tmp) {
 				goto leave;
 			}
@@ -147,7 +158,7 @@ static st32 lev_parse_matrix(Levrow *matrix, ut32 len, bool invert, RLevOp **chg
 			goto leave;
 		}
 		size += j - (size - insert);
-		RLevOp *tmp = realloc (changes, (1 + size) * sizeof (RLevOp));
+		RLevOp *tmp = r_array_resize (changes, 1 + size, sizeof (RLevOp));
 		if (!tmp) {
 			goto leave;
 		}
@@ -318,7 +329,16 @@ R_API char *r_diff_buffers_unified(RDiff *d, const ut8 *a, int la, const ut8 *b,
 	char *err = NULL;
 	char *out = NULL;
 	int out_len;
-	char *diff_cmdline = r_str_newf ("%s %s %s", d->diff_cmd, fa, fb);
+	char *diff_cmdline;
+	if (d->label_a && d->label_b) {
+		char *la_sh = r_str_escape_sh (d->label_a);
+		char *lb_sh = r_str_escape_sh (d->label_b);
+		diff_cmdline = r_str_newf ("%s -L \"%s\" -L \"%s\" %s %s", d->diff_cmd, la_sh, lb_sh, fa, fb);
+		free (la_sh);
+		free (lb_sh);
+	} else {
+		diff_cmdline = r_str_newf ("%s %s %s", d->diff_cmd, fa, fb);
+	}
 	if (diff_cmdline) {
 		(void)r_sys_cmd_str_full (diff_cmdline, NULL, 0, &out, &out_len, &err);
 		free (diff_cmdline);
@@ -417,7 +437,7 @@ R_API bool r_diff_buffers_distance_levenshtein(RDiff *diff, const ut8 *a, ut32 l
 		b = t;
 	}
 
-	if (sizeof (ut32) > SIZE_MAX / (lb + 1) || ! (d = malloc ((lb + 1) * sizeof (ut32)))) {
+	if (! (d = R_NEWS (ut32, lb + 1))) {
 		return false;
 	}
 	for (i = 0; i <= lb; i++) {
@@ -846,7 +866,7 @@ static st32 r_diff_levenshtein_nopath(RLevBuf *bufa, RLevBuf *bufb, ut32 maxdst,
 
 /**
  ** \brief Return Levenshtein distance and put array of changes, of unknown
- ** lenght, in chgs
+ ** length, in chgs
  ** \param bufa Structure to represent starting buffer
  ** \param bufb Structure to represent the buffer to reach
  ** \param maxdst Max Levenshtein distance need, send UT32_MAX if unknown.
@@ -864,7 +884,7 @@ R_API st32 r_diff_levenshtein_path(RLevBuf *bufa, RLevBuf *bufb, ut32 maxdst, RL
 	R_RETURN_VAL_IF_FAIL (bufa && bufb && bufa->buf && bufb->buf, -1);
 	R_RETURN_VAL_IF_FAIL (!chgs || !*chgs, -1); // if chgs then it must point at NULL
 
-	// force buffer b to be longer, this will invert add/del resulsts
+	// force buffer b to be longer, this will invert add/del results
 	bool invert = false;
 	if (bufb->len < bufa->len) {
 		invert = true;

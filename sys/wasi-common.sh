@@ -70,9 +70,10 @@ wasi_setup_sdk() {
 	echo "Using WASI_SYSROOT=$WASI_SYSROOT"
 }
 
-# Setup plugins configuration
+# Apply the WASI plugins after configure selects its no-GPL defaults.
 wasi_setup_plugins() {
-	cp -f dist/plugins-cfg/plugins.wasi.cfg plugins.cfg
+	cp -f dist/plugins-cfg/plugins.wasi.cfg plugins.cfg || return 1
+	./configure-plugins
 }
 
 # Build tools for WASI
@@ -84,10 +85,8 @@ wasi_build_tools() {
 	mkdir -p "$OUTPUT_DIR"
 
 	for a in ${TOOLS} ; do
-		if [ ! -f "binr/$a/$a.wasm" ]; then
-			echo "Building $a..."
-			make -C "binr/$a" -s || ERR=1
-		fi
+		echo "Building $a..."
+		make -C "binr/$a" -s || ERR=1
 		cp -f binr/$a/$a.wasm "$OUTPUT_DIR" || ERR=1
 	done
 

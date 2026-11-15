@@ -1,3 +1,50 @@
+NAME=Scanned charset strings preserve question marks
+FILE=-
+CMDS=<<EOF
+wx c8c5d3d3d66fe6d6d9d3c400
+e bin.charset=ebcdic37
+izzj
+EOF
+EXPECT=<<EOF
+[{"vaddr":0,"paddr":0,"ordinal":0,"size":12,"length":11,"section":"","type":"ascii","string":"HELLO?WORLD"}]
+EOF
+RUN
+
+NAME=bin charset overrides environment and can be cleared
+FILE=-
+CMDS=<<EOF
+%RABIN2_CHARSET=ascii
+wx c8c5d3d3d600
+e bin.charset=ebcdic37
+izzj
+e bin.charset=none
+izzj
+%RABIN2_CHARSET=
+e bin.charset=
+izzj
+EOF
+EXPECT=<<EOF
+[{"vaddr":0,"paddr":0,"ordinal":0,"size":6,"length":5,"section":"","type":"ascii","string":"HELLO"}]
+[]
+[]
+EOF
+RUN
+
+NAME=bin charset rejects non charset plugins
+FILE=-
+CMDS=<<EOF
+e bin.charset=ebcdic37
+e bin.charset=aes
+e bin.charset
+EOF
+EXPECT=<<EOF
+ebcdic37
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Unknown string charset 'aes'
+EOF
+RUN
+
 NAME=ebcdic37 rabin env
 FILE=-
 CMDS=<<EOF
@@ -246,9 +293,9 @@ s 0x000017f4
 pdui ret
 EOF
 EXPECT=<<EOF
-0x000017f4      add x0, sp, 0x28                  ; int64_t arg1
+0x000017f4      add x0, sp, 0x28
 0x000017f8      mov x1, x0                        ; char *arg2
-0x000017fc      ldr w0, [var_clob_8ch]
+0x000017fc      ldr w0, [var_clob_8ch]            ; int64_t arg1
 0x00001800      bl sym.getXa_int__char_const_     ; getXa(int, char const*) ; sym.getXa_int__char_const_(0x0, 0x178028)
 0x00001804      str x0, [var_clob_80h]
 0x00001808      ldr x1, [var_clob_80h]
@@ -268,7 +315,7 @@ EXPECT=<<EOF
 0x00001838      add x0, x0, 0xa08                 ; 0x1a08 ; "\n步数地址=%lx\n" ; const char *format ; str._n_lx_n
 0x0000183c      bl sym.imp.printf                 ; int printf(const char *format, ...)
                                                   ; int printf("步数地址=%lx", 0)
-0x00001840      mov w1, 0x63                      ; 'c'
+0x00001840      mov w1, 0x63                      ; 'c' ; int64_t arg2
 0x00001844      ldr x0, [var_clob_78h]            ; int64_t arg1
 0x00001848      bl sym.WriteAddress_DWORD_long__int_ ; WriteAddress_DWORD(long, int) ; sym.WriteAddress_DWORD_long__int_(0x0, 0x63)
 0x0000184c      adrp x0, 0x1000
@@ -294,9 +341,9 @@ s 0x000017f4
 pdui ret
 EOF
 EXPECT=<<EOF
-0x000017f4      add x0, sp, 0x28                  ; int64_t arg1
+0x000017f4      add x0, sp, 0x28
 0x000017f8      mov x1, x0                        ; char *arg2
-0x000017fc      ldr w0, [var_clob_8ch]
+0x000017fc      ldr w0, [var_clob_8ch]            ; int64_t arg1
 0x00001800      bl sym.getXa_int__char_const_     ; getXa(int, char const*) ; sym.getXa_int__char_const_(0x0, 0x178028)
 0x00001804      str x0, [var_clob_80h]
 0x00001808      ldr x1, [var_clob_80h]
@@ -316,7 +363,7 @@ EXPECT=<<EOF
 0x00001838      add x0, x0, 0xa08                 ; 0x1a08 ; "\n步数地址=%lx\n" ; const char *format ; str._n_lx_n
 0x0000183c      bl sym.imp.printf                 ; int printf(const char *format, ...)
                                                   ; int printf("\n\xe6\xad\xa5\xe6\x95\xb0\xe5\x9c\xb0\xe5\x9d\x80=%lx\n", 0)
-0x00001840      mov w1, 0x63                      ; 'c'
+0x00001840      mov w1, 0x63                      ; 'c' ; int64_t arg2
 0x00001844      ldr x0, [var_clob_78h]            ; int64_t arg1
 0x00001848      bl sym.WriteAddress_DWORD_long__int_ ; WriteAddress_DWORD(long, int) ; sym.WriteAddress_DWORD_long__int_(0x0, 0x63)
 0x0000184c      adrp x0, 0x1000
@@ -344,5 +391,72 @@ EXPECT=<<EOF
 0x00000000  2121 2122 4142 4330 3132 0000 0000 0000  ..ABC012??????
 0x00000010  0000 0000 0000 0000 0000 0000 0000 0000  ????????????????
 1f0167d51c8f6e4eb1f0286f52cf9cf97d904baf9ddda8a4
+EOF
+RUN
+
+NAME=Assembly charset encoding and raw reset
+FILE=malloc://64
+CMDS=<<EOF
+"pa .charset \"pokered\";.ascii \"A<LINE>B\";.byte 0x50"
+"pa .charset \"ebcdic37\";.string \"ABé\""
+"pa .charset \"base64\";.string \"AB\""
+"pa .charset \"pokered\";.ascii \"#;\""
+"pa .charset \"ebcdic37\";.ascii \"\\n\""
+"pa .charset \"pokered\";.ascii \"A\";.charset \"raw\";.string \"AB\""
+pa .string "AB"
+EOF
+EXPECT=<<EOF
+804f8150
+c1c25100
+5155493d00
+549d
+e095
+80414200
+414200
+EOF
+RUN
+
+NAME=Assembly charsets preserve layout and independent base64 literals
+FILE=malloc://64
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+"pa .ascii \"A\";.charset \"base64\";.ascii \"AB\";end:;.uint16 end"
+"pa .charset \"base64\";.ascii \"A\";.ascii \"B\""
+"pa .charset \"ebcdic37\";.string \"A\x00B\""
+"pa .charset \"pokered\";.byte 65;.hex 4243;nop"
+EOF
+EXPECT=<<EOF
+415155493d0500
+51513d3d51673d3d
+c100c200
+41424390
+EOF
+RUN
+
+NAME=Assembly rejects unknown and unsupported charsets without partial output
+FILE=malloc://64
+CMDS=<<EOF
+"pa .byte 0x41;.charset \"missing\""
+"pa .charset \"missing\""
+"pa .charset \"ascii.oem\""
+"pa .charset \"aes\""
+"pa .charset \"pokered\";.ascii \"A☃\""
+pa .string "AB"
+EOF
+EXPECT=<<EOF
+414200
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Unknown or unsupported assembly charset 'missing'
+ERROR: Cannot assemble '.charset "missing"' at line 2
+ERROR: Unknown or unsupported assembly charset 'missing'
+ERROR: Cannot assemble '.charset "missing"' at line 1
+ERROR: Unknown or unsupported assembly charset 'ascii.oem'
+ERROR: Cannot assemble '.charset "ascii.oem"' at line 1
+ERROR: Unknown or unsupported assembly charset 'aes'
+ERROR: Cannot assemble '.charset "aes"' at line 1
+ERROR: Cannot encode string with 'pokered' at byte 1
+ERROR: Cannot assemble '.ascii "A☃"' at line 2
 EOF
 RUN

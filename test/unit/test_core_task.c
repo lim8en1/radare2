@@ -25,7 +25,7 @@ static void task_started(REvent *ev, int type, void *user, void *data) {
 	state->started = true;
 	r_th_cond_signal_all (state->cond);
 	while (!state->release) {
-		r_th_cond_wait (state->cond, state->lock);
+		r_th_cond_wait (state->cond, state->lock, 0);
 	}
 	r_th_lock_leave (state->lock);
 }
@@ -74,7 +74,7 @@ bool test_task_join_uses_thread_identity(void) {
 
 	r_th_lock_enter (state.lock);
 	while (!state.started) {
-		r_th_cond_wait (state.cond, state.lock);
+		r_th_cond_wait (state.cond, state.lock, 0);
 	}
 	r_th_lock_leave (state.lock);
 
@@ -137,7 +137,7 @@ static RCmdResult task_context_handler(RCmdContext *ctx) {
 	state->entered = true;
 	r_th_cond_signal_all (state->cond);
 	while (!state->release) {
-		r_th_cond_wait (state->cond, state->lock);
+		r_th_cond_wait (state->cond, state->lock, 0);
 	}
 	state->broken = state->cons->context->breaked;
 	r_th_lock_leave (state->lock);
@@ -152,7 +152,7 @@ static RCmdResult task_context_handler(RCmdContext *ctx) {
 static void task_context_wait(TaskContextState *state) {
 	r_th_lock_enter (state->lock);
 	while (!state->entered) {
-		r_th_cond_wait (state->cond, state->lock);
+		r_th_cond_wait (state->cond, state->lock, 0);
 	}
 	r_th_lock_leave (state->lock);
 }
@@ -162,6 +162,96 @@ static void task_context_release(TaskContextState *state) {
 	state->release = true;
 	r_th_cond_signal_all (state->cond);
 	r_th_lock_leave (state->lock);
+}
+
+typedef struct {
+	RThreadLock *lock;
+	RThreadCond *cond;
+	ut32 before;
+	ut32 after;
+	ut32 nested;
+	bool entered;
+	bool release;
+} BlockSizeContextState;
+
+static RCmdResult blocksize_child_handler(RCmdContext *ctx) {
+	BlockSizeContextState *state = ctx->handler_user;
+	state->nested = ctx->blocksize;
+	return (RCmdResult) { 0 };
+}
+
+static RCmdResult blocksize_parent_handler(RCmdContext *ctx) {
+	BlockSizeContextState *state = ctx->handler_user;
+	r_th_lock_enter (state->lock);
+	state->before = ctx->blocksize;
+	state->entered = true;
+	r_th_cond_signal_all (state->cond);
+	while (!state->release) {
+		r_th_cond_wait (state->cond, state->lock, 0);
+	}
+	r_th_lock_leave (state->lock);
+	state->after = r_core_block_size_get (ctx->user);
+	r_core_call (ctx->user, "blocksizechild");
+	return (RCmdResult) { 0 };
+}
+
+static void blocksize_context_wait(BlockSizeContextState *state) {
+	r_th_lock_enter (state->lock);
+	while (!state->entered) {
+		r_th_cond_wait (state->cond, state->lock, 0);
+	}
+	r_th_lock_leave (state->lock);
+}
+
+static void blocksize_context_release(BlockSizeContextState *state) {
+	r_th_lock_enter (state->lock);
+	state->release = true;
+	r_th_cond_signal_all (state->cond);
+	r_th_lock_leave (state->lock);
+}
+
+bool test_task_context_blocksize_snapshot(void) {
+	RCore *core = r_core_new ();
+	mu_assert_notnull (core, "create core");
+	const ut32 initial = r_core_block_size_get (core);
+	BlockSizeContextState state = {
+		.lock = r_th_lock_new (false),
+		.cond = r_th_cond_new ()
+	};
+	mu_assert_true (r_cmd_register (core->rcmd, "blocksizeparent", blocksize_parent_handler, &state), "register parent block size command");
+	mu_assert_true (r_cmd_register (core->rcmd, "blocksizechild", blocksize_child_handler, &state), "register child block size command");
+	RCoreTask *task = r_core_task_new (core, R_CORE_TASK_MODE_THREAD, true, "blocksizeparent", NULL, NULL);
+	mu_assert_notnull (task, "create block size task");
+	mu_assert_eq (r_core_task_run_threaded (&core->tasks, task), task->id, "run block size task");
+	blocksize_context_wait (&state);
+
+	const ut32 changed = initial + 32;
+	bool resized = r_core_block_size (core, changed);
+	bool global_changed = r_core_block_size_get (core) == changed;
+	blocksize_context_release (&state);
+	r_core_task_join (&core->tasks, core->tasks.main_task, task->id);
+
+	bool snapshot_stable = state.before == initial && state.after == initial;
+	bool nested_inherited = state.nested == initial;
+	state.nested = 0;
+	r_core_call (core, "blocksizechild");
+	bool new_root_changed = state.nested == changed;
+	char *output = r_core_cmd_str (core, "b 96;b+4;b");
+	bool explicit_update = output && !strcmp (output, "0x64\n");
+	free (output);
+	r_cmd_unregister (core->rcmd, "blocksizeparent");
+	r_cmd_unregister (core->rcmd, "blocksizechild");
+	r_core_free (core);
+	r_th_cond_free (state.cond);
+	r_th_lock_free (state.lock);
+
+	mu_assert_true (resized, "resize shared block size");
+	mu_assert_true (global_changed, "new roots observe changed block size");
+	mu_assert_true (snapshot_stable, "running command keeps its block size snapshot");
+	mu_assert_true (nested_inherited, "nested command inherits the parent block size");
+	mu_assert_true (new_root_changed, "later root snapshots the changed block size");
+	mu_assert_true (explicit_update, "explicit b updates the current command context");
+	mu_end;
 }
 
 bool test_task_context_console_isolation(void) {
@@ -295,11 +385,49 @@ bool test_registered_echo_nested_task(void) {
 	mu_end;
 }
 
+bool test_registered_mount_task_output(void) {
+	RCore *core = r_core_new ();
+	mu_assert_notnull (core, "create core");
+	mu_assert_eq (r_core_call (core, "m /tmp tmp"), 0, "mount temporary filesystem");
+	mu_assert_eq (r_core_call (core, "mw '/tmp/a b' 'a  b'"), 0, "write quoted path and data");
+	RCoreTask *task = r_core_task_new (core, R_CORE_TASK_MODE_THREAD, true,
+		"mc '/tmp/a b'; mfn /tmp 'a b'; mdq /tmp", NULL, NULL);
+	mu_assert_notnull (task, "create mount command task");
+	mu_assert_eq (r_core_task_run_threaded (&core->tasks, task), task->id, "run mount command task");
+	r_core_task_join (&core->tasks, core->tasks.main_task, task->id);
+	mu_assert_streq (task->res, "a  b\n/tmp/a b\na b\n", "mount output stays in the task console");
+	size_t len = 0;
+	r_cons_get_buffer (core->cons, &len);
+	mu_assert_eq (len, 0, "mount output does not leak to the main console");
+	r_core_free (core);
+	mu_end;
+}
+
+bool test_sandbox_command_queue(void) {
+	RCore *core = r_core_new ();
+	r_core_cmd0 (core, "&:f queued");
+	r_core_prompt_exec (core);
+	mu_assert_notnull (r_flag_get (core->flags, "queued"), "unsandboxed commands can be queued");
+
+	int old_grain = r_sandbox_grain (R_SANDBOX_GRAIN_NONE);
+	mu_assert_true (r_sandbox_enable (true), "enable sandbox");
+	r_core_cmd0 (core, "&:f forbidden");
+	r_core_prompt_exec (core);
+	mu_assert_null (r_flag_get (core->flags, "forbidden"), "sandboxed commands cannot queue work for later");
+	r_core_free (core);
+	r_sandbox_grain (old_grain);
+	r_sandbox_disable (true);
+	mu_end;
+}
+
 int all_tests(void) {
 	mu_run_test (test_task_join_uses_thread_identity);
+	mu_run_test (test_task_context_blocksize_snapshot);
 	mu_run_test (test_task_context_console_isolation);
 	mu_run_test (test_task_cancel_breaks_child_console);
 	mu_run_test (test_registered_echo_nested_task);
+	mu_run_test (test_registered_mount_task_output);
+	mu_run_test (test_sandbox_command_queue);
 	return tests_passed != tests_run;
 }
 

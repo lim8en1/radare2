@@ -72,16 +72,6 @@ static char *collapse_whitespace(RStrs s) {
 	return out;
 }
 
-static const char *find_char_between(const char *p, const char *end, char ch) {
-	while (p < end) {
-		if (*p == ch) {
-			return p;
-		}
-		p++;
-	}
-	return NULL;
-}
-
 #include "pp.inc.c"
 
 static const char kvc_getch(KVCParser *kvc) {
@@ -197,14 +187,60 @@ static bool skip_until(KVCParser *kvc, char ch) {
 	return false;
 }
 
-static inline void skip_only_spaces(KVCParser *kvc) {
-	while (true) {
-		char ch = kvc_peek (kvc, 0);
-		if (!isspace (ch)) {
-			break;
-		}
-		kvc_getch (kvc);
+static size_t literal_len(const char *lit, const char *end) {
+	const char *p = lit + 1;
+	while (p < end && *p != *lit) {
+		p += (*p == '\\' && p + 1 < end)? 2: 1;
 	}
+	return (p < end? p + 1: end) - lit;
+}
+
+// NULL also means an unmatched bracket
+static const char *scan_toplevel(RStrs s, char ch) {
+	int parens = 0;
+	int brackets = 0;
+	const char *p;
+	for (p = s.a; p < s.b; p++) {
+		if (*p == ch && !parens && !brackets) {
+			return p;
+		}
+		if (*p == '"' || *p == '\'') {
+			p += literal_len (p, s.b) - 1;
+		} else if (*p == '(') {
+			parens++;
+		} else if (*p == ')') {
+			if (parens > 0) {
+				parens--;
+			} else if (brackets > 0) {
+				return NULL;
+			}
+		} else if (*p == '[') {
+			brackets++;
+		} else if (*p == ']') {
+			if (!brackets) {
+				return NULL;
+			}
+			brackets--;
+		}
+	}
+	return NULL;
+}
+
+static bool capture_paren_group(KVCParser *kvc, RStrs *parm) {
+	const char *start = kvc->s.a + 1;
+	const char *end = scan_toplevel (r_strs_new (start, kvc->s.b), ')');
+	if (!end) {
+		return false;
+	}
+	*parm = r_strs_new (start, end);
+	kvc_skipn (kvc, end - kvc->s.a + 1);
+	return true;
+}
+
+static inline void skip_only_spaces(KVCParser *kvc) {
+	RStrs s = kvc->s;
+	r_strs_skip_chars (&s, " \t\n\r\v\f");
+	kvc_skipn (kvc, s.a - kvc->s.a);
 }
 
 static void skip_spaces(KVCParser *kvc) {
@@ -232,16 +268,9 @@ static void skip_spaces(KVCParser *kvc) {
 }
 
 static void skip_semicolons(KVCParser *kvc) {
-	while (true) {
-		char ch = kvc_peek (kvc, 0);
-		if (!ch || ch == '\n') {
-			break;
-		}
-		if (ch != ';' && !isspace (ch)) {
-			break;
-		}
-		kvc_getch (kvc);
-	}
+	RStrs s = kvc->s;
+	r_strs_skip_chars (&s, " \t\r\v\f;");
+	kvc_skipn (kvc, s.a - kvc->s.a);
 }
 
 static void skip_ws(KVCParser *kvc) {
@@ -340,6 +369,10 @@ static bool parse_attributes(KVCParser *kvc) {
 			}
 		}
 		if (!duppedkey) {
+			if (kvc->attrs.count >= R_ARRAY_SIZE (kvc->attrs.keys)) {
+				R_LOG_WARN ("Too many attributes at line %d, ignoring @%.*s", kvc->line, (int)r_strs_len (attr_name), attr_name.a);
+				continue;
+			}
 			kvc->attrs.count++;
 			kvc->attrs.keys[atidx] = attr_name;
 		}
@@ -376,6 +409,25 @@ static void token_trim_semi(RStrs *t) {
 	r_strs_trim_chars (t, " \t\n\r\v\f;");
 }
 
+static const char *array_suffix_start(RStrs s) {
+	const char *start = NULL;
+	int depth = 0;
+	const char *p;
+	for (p = s.a; p < s.b; p++) {
+		if (*p == '"' || *p == '\'') {
+			p += literal_len (p, s.b) - 1;
+		} else if (*p == '[') {
+			if (!depth && (!start || p[-1] != ']')) {
+				start = p;
+			}
+			depth++;
+		} else if (*p == ']' && depth > 0) {
+			depth--;
+		}
+	}
+	return (start && !depth)? start: s.b - 1;
+}
+
 static void token_typename(RStrs *fun_rtyp, RStrs *fun_name) {
 	fun_rtyp->b = fun_name->b;
 	token_trim_semi (fun_rtyp);
@@ -386,7 +438,7 @@ static void token_typename(RStrs *fun_rtyp, RStrs *fun_name) {
 		return;
 	}
 	const bool accept_dots_in_function_names = true;
-	const char *p = fun_rtyp->b - 1;
+	const char *p = fun_rtyp->b[-1] == ']'? array_suffix_start (*fun_rtyp): fun_rtyp->b - 1;
 	while (p >= fun_rtyp->a) {
 		bool pass = false;
 		if (accept_dots_in_function_names) {
@@ -525,9 +577,13 @@ static bool parse_c_attributes(KVCParser *kvc) {
 	}
 	skip_spaces (kvc);
 	// Store attribute
-	int idx = kvc->attrs.count++;
-	kvc->attrs.keys[idx] = attr_name;
-	kvc->attrs.values[idx] = attr_value;
+	if (kvc->attrs.count < R_ARRAY_SIZE (kvc->attrs.keys)) {
+		int idx = kvc->attrs.count++;
+		kvc->attrs.keys[idx] = attr_name;
+		kvc->attrs.values[idx] = attr_value;
+	} else {
+		R_LOG_WARN ("Too many attributes at line %d, ignoring __attribute__((%.*s))", kvc->line, (int)r_strs_len (attr_name), attr_name.a);
+	}
 	kvc_getch (kvc);
 	return true;
 }
@@ -550,44 +606,10 @@ static const char *kvc_lookup_typedef(KVCParser *kvc, const char *name) {
 	return NULL;
 }
 
-static int emit_func_args(KVCParser *kvc, const char *fname, const char *args) {
-	int arg_idx = 0;
-	RStrBuf *fnames = r_strbuf_new ("");
-	if (R_STR_ISNOTEMPTY (args)) {
-		char *args_copy = strdup (args);
-		char *p = args_copy;
-		while (p) {
-			char *comma = strchr (p, ',');
-			char *tok = comma? r_str_ndup (p, comma - p): strdup (p);
-			p = comma? comma + 1: NULL;
-			r_str_trim (tok);
-			char *last_space = strrchr (tok, ' ');
-			char *arg_type, *arg_name;
-			if (last_space) {
-				arg_type = r_str_ndup (tok, last_space - tok);
-				r_str_trim (arg_type);
-				arg_name = strdup (last_space + 1);
-				r_str_trim (arg_name);
-			} else {
-				arg_type = strdup (tok);
-				r_str_trim (arg_type);
-				arg_name = strdup ("");
-			}
-			r_strbuf_appendf (fnames, "%s%s", arg_idx? ",": "", arg_name);
-			r_strbuf_appendf (kvc->sb, "func.%s.arg.%d=%s,%s\n", fname, arg_idx, arg_type, arg_name);
-			free (arg_type);
-			free (arg_name);
-			free (tok);
-			arg_idx++;
-		}
-		free (args_copy);
-	}
-	char *fnames_s = r_strbuf_drain (fnames);
-	r_strbuf_appendf (kvc->sb, "func.%s=%s\n", fname, fnames_s);
-	r_strbuf_appendf (kvc->sb, "func.%s.cc=cdecl\n", fname);
-	r_strbuf_appendf (kvc->sb, "func.%s.args=%d\n", fname, arg_idx);
-	free (fnames_s);
-	return arg_idx;
+static void emit_func_signature(KVCParser *kvc, const char *fn, RStrs fun_parm, bool is_static);
+
+static void emit_func_args(KVCParser *kvc, const char *fname, const char *args) {
+	emit_func_signature (kvc, fname, r_strs_from (args), false);
 }
 
 static void emit_func_typedef(KVCParser *kvc, const char *name, const char *rtype, const char *args) {
@@ -595,7 +617,7 @@ static void emit_func_typedef(KVCParser *kvc, const char *name, const char *rtyp
 		return;
 	}
 	emit_func_args (kvc, name, args);
-	r_strbuf_appendf (kvc->sb, "func.%s.ret=%s\n", name, rtype? rtype: "void");
+	r_strbuf_appendf (kvc->sb, "func.%s.ret=%s\n", name, r_str_get_fail (rtype, "void"));
 }
 
 static int parse_ptr_depth(KVCParser *kvc) {
@@ -1108,7 +1130,7 @@ static bool parse_typedef(KVCParser *kvc, const char *unused) {
 						args_str = collapse_whitespace (r_strs_new (args_open + 1, args_end));
 					}
 				}
-				char *fulltype = r_str_newf ("%s * (%s)", rtype, args_str? args_str: "");
+				char *fulltype = r_str_newf ("%s * (%s)", rtype, r_str_get (args_str));
 				// Map typedef alias to a canonical func.<alias> handle and emit func entries so the typedef
 				// can be resolved even if it is never referenced by a struct field.
 				r_strbuf_appendf (kvc->sb, "typedef.%s=func.%s\n", alias_str, alias_str);
@@ -1122,9 +1144,7 @@ static bool parse_typedef(KVCParser *kvc, const char *unused) {
 				}
 				free (alias_str);
 				free (rtype);
-				if (args_str) {
-					free (args_str);
-				}
+				free (args_str);
 				free (fulltype);
 				return true;
 			}
@@ -1164,6 +1184,49 @@ static bool parse_typedef(KVCParser *kvc, const char *unused) {
 	}
 }
 
+static bool split_fnptr_member(RStrs full, RStrs *name, RStrs *args, char **ret) {
+	const char *p;
+	for (p = full.a; p < full.b; p++) {
+		if (*p != '(') {
+			continue;
+		}
+		RStrs inner = r_strs_new (p + 1, full.b);
+		r_strs_skip_chars (&inner, " \t\n\r\v\f");
+		if (r_strs_at (inner, 0) != '*') {
+			continue;
+		}
+		r_strs_skip_chars (&inner, "* \t\n\r\v\f");
+		RStrs ident;
+		do {
+			ident = r_strs_take_ident (&inner);
+			r_strs_skip_chars (&inner, " \t\n\r\v\f");
+		} while (r_strs_equals_str (ident, "const") || r_strs_equals_str (ident, "volatile"));
+		if (r_strs_empty (ident) || r_strs_at (inner, 0) != ')') {
+			continue;
+		}
+		inner.a++;
+		r_strs_skip_chars (&inner, " \t\n\r\v\f");
+		if (r_strs_at (inner, 0) != '(') {
+			continue;
+		}
+		const char *end = scan_toplevel (r_strs_new (inner.a + 1, full.b), ')');
+		if (!end) {
+			return false;
+		}
+		char *raw = r_str_newf ("%.*s%.*s", (int)(p - full.a), full.a,
+			(int)(full.b - end - 1), end + 1);
+		if (!raw) {
+			return false;
+		}
+		*ret = collapse_whitespace (r_strs_from (raw));
+		free (raw);
+		*name = ident;
+		*args = r_strs_new (inner.a + 1, end);
+		return *ret != NULL;
+	}
+	return false;
+}
+
 // works for unions and structs
 static bool parse_struct(KVCParser *kvc, const char *type) {
 	RStrs struct_name = { .a = consume_word (kvc) };
@@ -1177,7 +1240,8 @@ static bool parse_struct(KVCParser *kvc, const char *type) {
 	skip_spaces (kvc);
 	const char p0 = kvc_peek (kvc, 0);
 	if (p0 == ';') {
-		// forward declaration: struct Foo;
+		// forward declaration: struct Foo; its attributes must not leak into the next declaration
+		kvc->attrs.count = 0;
 		kvc_getch (kvc);
 		return true;
 	}
@@ -1253,7 +1317,9 @@ static bool parse_struct(KVCParser *kvc, const char *type) {
 		RStrs member_dimm = { 0 };
 		member_type.a = kvc->s.a;
 		// Support function pointer fields: allow parentheses when scanning semicolon
-		if (r_strs_find_strs ((RStrs){ member_type.a, kvc->s.b }, R_STRS_LIT (" (*"))) {
+		// only look inside this member, searching the rest of the input is quadratic
+		const char *semi = r_strs_findc (kvc->s, ';');
+		if (r_strs_find_strs ((RStrs){ member_type.a, semi? semi: kvc->s.b }, R_STRS_LIT ("(*"))) {
 			member_type.b = scan_to_semicolon (kvc, true);
 		} else {
 			member_type.b = scan_to_semicolon (kvc, false);
@@ -1300,78 +1366,31 @@ static bool parse_struct(KVCParser *kvc, const char *type) {
 		skip_semicolons (kvc);
 		parse_trailing_attributes (kvc); // Handle trailing /// comments on same line
 		r_strs_trim (&member_type);
-		// Special-case function pointer fields
-		if (r_strs_find_strs (member_type, R_STRS_LIT (" (*"))) {
-			// member_type spans entire function pointer declaration including args
-			const char *start = member_type.a;
-			const char *starp = r_strs_find_strs (member_type, R_STRS_LIT (" (*"));
-			if (starp) {
-				// return type
-				RStrs rtype_tok = { start, starp };
-				r_strs_trim (&rtype_tok);
-				char *rtype = r_strs_tostring (rtype_tok);
-				// member name
-				const char *name_start = starp + 3;
-				const char *name_end = find_char_between (name_start, member_type.b, ')');
-				char *mname = NULL;
-				if (name_end && name_end > name_start) {
-					RStrs mname_tok = { name_start, name_end };
-					r_strs_trim (&mname_tok);
-					mname = r_strs_tostring (mname_tok);
-				}
-				if (!mname) {
-					// unnamed function pointer member, malformed input
-					free (rtype);
-					continue;
-				}
-				// argument types
-				const char *args_start = NULL;
-				if (name_end) {
-					args_start = find_char_between (name_end + 1, member_type.b, '(');
-				}
-				char *args = NULL;
-				if (args_start && args_start < member_type.b) {
-					const char *args_end = member_type.b;
-					// skip trailing ')'
-					if (args_end > args_start && args_end[-1] == ')') {
-						args_end--;
-					}
-					args = collapse_whitespace (r_strs_new (args_start + 1, args_end));
-				}
-				// build full type string
-				char *fulltype = r_str_newf ("%s * (%s)", rtype, args? args: "");
-				// We'll reference the function-pointer's type by a struct-prefixed name: <struct>.<member>
-				char *type_name = r_str_newf ("%s.%s", sn, mname);
-				if (!strcmp (type, "struct")) {
-					kvc_align_offset (kvc, &off, kvc->ptr_size);
-				}
-				// Add the member referring to that type name (no commas in the type)
-				kvc_basetype_add_member (bt, mname, type_name, off, 0);
-				char *fname = r_str_newf ("%s.%s", sn, mname);
-				emit_func_args (kvc, fname, args);
-				free (fname);
-				// return type
-				r_strbuf_appendf (kvc->sb, "type.%s.%s=func\n", sn, mname);
-				r_strbuf_appendf (kvc->sb, "%s.%s=func\n", sn, mname);
-				r_strbuf_appendf (kvc->sb, "func.%s.%s.ret=%s\n", sn, mname, rtype? rtype: "void");
-				// store the canonical signature too
-				r_strbuf_appendf (kvc->sb, "func.%s.%s=%s\n", sn, mname, args? args: "");
-				off += kvc_typesize (kvc, fulltype, 1);
-				{
-					r_strf_var (full_scope, 512, "%s.%s", sn, mname);
-					apply_attributes (kvc, "struct", full_scope);
-				}
-				free (type_name);
-				free (fulltype);
-				free (rtype);
-				if (args) {
-					free (args);
-				}
-				free (mname);
-				/* mt_check is not defined in this scope */
-				continue;
+		RStrs fn_name, fn_args;
+		char *rtype = NULL;
+		if (split_fnptr_member (member_type, &fn_name, &fn_args, &rtype)) {
+			char *mname = r_strs_tostring (fn_name);
+			char *args = collapse_whitespace (fn_args);
+			char *type_name = r_str_newf ("%s.%s", sn, mname);
+			if (!is_union) {
+				kvc_align_offset (kvc, &off, kvc->ptr_size);
 			}
+			kvc_basetype_add_member (bt, mname, type_name, off, 0);
+			emit_func_args (kvc, type_name, args);
+			r_strbuf_appendf (kvc->sb, "type.%s=func\n", type_name);
+			r_strbuf_appendf (kvc->sb, "%s=func\n", type_name);
+			r_strbuf_appendf (kvc->sb, "func.%s.ret=%s\n", type_name, r_str_get_fail (rtype, "void"));
+			if (!is_union) {
+				off += kvc->ptr_size;
+			}
+			apply_attributes (kvc, "struct", type_name);
+			free (type_name);
+			free (rtype);
+			free (args);
+			free (mname);
+			continue;
 		}
+
 		// Check for typedef aliases that represent function pointers
 		{
 			char *mt_check = r_strs_tostring (member_type);
@@ -1403,7 +1422,9 @@ static bool parse_struct(KVCParser *kvc, const char *type) {
 							kvc_align_offset (kvc, &off, kvc->ptr_size);
 						}
 						kvc_basetype_add_member (bt, mname, mt_check, off, 0);
-						off += kvc_typesize (kvc, tdef, 1);
+						if (!is_union) {
+							off += kvc_typesize (kvc, tdef, 1);
+						}
 						{
 							r_strf_var (full_scope, 512, "%s.%s", sn, mname);
 							apply_attributes (kvc, "struct", full_scope);
@@ -1412,9 +1433,7 @@ static bool parse_struct(KVCParser *kvc, const char *type) {
 						r_strbuf_appendf (kvc->sb, "func.%s.ret=%s\n", mt_check, rtype);
 						free (mname);
 						free (rtype);
-						if (args_str) {
-							free (args_str);
-						}
+						free (args_str);
 						free (mt_check);
 						continue;
 					}
@@ -1572,77 +1591,111 @@ static bool parse_enum(KVCParser *kvc, const char *name) {
 	return true;
 }
 
-static int emit_func_signature(KVCParser *kvc, const char *fn, RStrs fun_parm, bool is_static) {
+static bool split_fnptr_param(RStrs full, const char *open, char **type, char **name) {
+	RStrs inner = r_strs_new (open + 1, full.b);
+	r_strs_skip_chars (&inner, " \t\n\r\v\f");
+	if (r_strs_at (inner, 0) != '*') {
+		return false;
+	}
+	r_strs_skip_chars (&inner, "* \t\n\r\v\f");
+	RStrs prefix = r_strs_new (full.a, inner.a);
+	r_strs_trim (&prefix);
+	RStrs ident;
+	do {
+		ident = r_strs_take_ident (&inner);
+		r_strs_skip_chars (&inner, " \t\n\r\v\f");
+	} while (r_strs_equals_str (ident, "const") || r_strs_equals_str (ident, "volatile"));
+	if (r_strs_at (inner, 0) != ')') {
+		return false;
+	}
+	RStrs suffix = r_strs_new (inner.a, full.b);
+	char *raw_type = r_str_newf ("%.*s%.*s", (int)r_strs_len (prefix), prefix.a,
+		(int)r_strs_len (suffix), suffix.a);
+	if (!raw_type) {
+		return false;
+	}
+	*type = collapse_whitespace (r_strs_from (raw_type));
+	free (raw_type);
+	*name = r_strs_empty (ident)? NULL: r_strs_tostring (ident);
+	if (!*type || (!r_strs_empty (ident) && !*name)) {
+		free (*type);
+		free (*name);
+		*type = *name = NULL;
+		return false;
+	}
+	return true;
+}
+
+static void emit_func_signature(KVCParser *kvc, const char *fn, RStrs fun_parm, bool is_static) {
 	RStrBuf *func_args_sb = r_strbuf_new ("");
 	int arg_idx = 0;
-	if (fun_parm.a < fun_parm.b) {
-		const char *pa = fun_parm.a;
-		const char *pb = fun_parm.b;
-		const char *argp = pa;
-		const char *comma = NULL;
-		do {
-			while (pa < pb && isspace ((unsigned char)*pa)) {
-				pa++;
-			}
-			comma = r_str_nchr (pa, ',', pb - pa);
-			pa = comma? comma: pb;
-			RStrs arg_type = { argp, pa };
-			RStrs arg_name = { argp, pa };
+	RStrs parms = fun_parm;
+	r_strs_trim (&parms);
+	// C spells the empty parameter list as (void); () and ( ) trim down to nothing
+	if (!r_strs_empty (parms) && !r_strs_equals_str (parms, "void")) {
+		while (!r_strs_empty (parms)) {
+			const char *comma = scan_toplevel (parms, ',');
+			RStrs full = r_strs_new (parms.a, comma? comma: parms.b);
+			parms.a = comma? comma + 1: parms.b;
+			r_strs_trim (&full);
+			const char *open = scan_toplevel (full, '(');
+			RStrs arg_type = full;
+			RStrs arg_name = full;
 			token_typename (&arg_type, &arg_name);
 			char *an = r_strs_tostring (arg_name);
 			char *at = r_strs_tostring (arg_type);
-			RStrs full_tok = { argp, pa };
-			r_strs_trim (&full_tok);
-			char *full = r_strs_tostring (full_tok);
-			if (!strcmp (full, "...")) {
+			if (r_strs_equals_str (full, "...")) {
+				// canonical types.sdb.txt form: empty type, "..." as the name
 				free (at);
-				at = full;
+				at = strdup ("");
 				free (an);
-				an = strdup ("varg");
+				an = r_strs_tostring (full);
+			} else if (open) {
+				char *ft = NULL;
+				char *fnm = NULL;
+				if (split_fnptr_param (full, open, &ft, &fnm)) {
+					free (at);
+					at = ft;
+					free (an);
+					an = fnm; // NULL when unnamed, renamed to argN below
+				}
 			} else if (!r_strs_len (arg_type)) {
 				free (at);
-				at = full;
+				at = r_strs_tostring (full);
 				free (an);
-				an = r_str_newf ("arg%d", arg_idx);
-			} else {
-				free (full);
+				an = NULL; // named argN by the fallback below
 			}
-			massage_type (&at);
-			if (R_STR_ISEMPTY (an) && strcmp (at, "...") != 0) {
+			if (at && !strchr (at, '(')) {
+				massage_type (&at);
+			}
+			if (R_STR_ISEMPTY (an)) {
 				free (an);
 				an = r_str_newf ("arg%d", arg_idx);
 			}
 			if (an) {
-				if (R_STR_ISEMPTY (at) && !strcmp (an, "void") && arg_idx == 0) {
-					arg_idx--;
-				} else {
-					r_strbuf_appendf (kvc->sb, "func.%s.arg.%d=%s,%s\n", fn, arg_idx, at, an);
-					r_strbuf_appendf (func_args_sb, "%s%s", arg_idx? ",": "", an);
-				}
+				r_strbuf_appendf (kvc->sb, "func.%s.arg.%d=%s,%s\n", fn, arg_idx, at, an);
+				r_strbuf_appendf (func_args_sb, "%s%s", arg_idx? ",": "", an);
 				free (an);
 			}
 			free (at);
 			arg_idx++;
-			pa++;
-			argp = pa;
-		} while (comma);
+		}
 	}
 	char *func_args = r_strbuf_drain (func_args_sb);
 	r_strbuf_appendf (kvc->sb, "func.%s.cc=cdecl\n", fn);
 	r_strbuf_appendf (kvc->sb, "func.%s=%s\n", fn, func_args);
+	r_strbuf_appendf (kvc->sb, "func.%s.args=%d\n", fn, arg_idx);
 	if (is_static) {
 		r_strbuf_appendf (kvc->sb, "func.%s.@.static=true\n", fn);
 	}
 	free (func_args);
-	return arg_idx;
 }
 
 static void emit_func_decl(KVCParser *kvc, const char *fn, const char *fr, RStrs fun_parm, bool is_static) {
 	r_strbuf_appendf (kvc->sb, "%s=func\n", fn);
 	apply_attributes (kvc, "func", fn);
-	int arg_idx = emit_func_signature (kvc, fn, fun_parm, is_static);
+	emit_func_signature (kvc, fn, fun_parm, is_static);
 	r_strbuf_appendf (kvc->sb, "func.%s.ret=%s\n", fn, fr);
-	r_strbuf_appendf (kvc->sb, "func.%s.args=%d\n", fn, arg_idx);
 }
 
 static bool parse_function(KVCParser *kvc) {
@@ -1685,14 +1738,10 @@ static bool parse_function(KVCParser *kvc) {
 			kvc->s.a = saved_pos;
 			return false;
 		}
-		kvc_getch (kvc);
-		const char *parm_start = kvc->s.a;
-		if (!skip_until (kvc, ')')) {
+		if (!capture_paren_group (kvc, &fun_parm)) {
 			kvc->s.a = saved_pos;
 			return false;
 		}
-		fun_parm = r_strs_new (parm_start, kvc->s.a);
-		kvc_getch (kvc);
 		skip_ws (kvc);
 		char *fn = r_strs_tostring (fp_name);
 		char *fr = r_strs_tostring (fun_rtyp);
@@ -1706,14 +1755,11 @@ static bool parse_function(KVCParser *kvc) {
 		return false;
 	}
 	fun_name.b = kvc->s.a;
-	const char *parm_start = kvc->s.a + 1;
-	if (!skip_until (kvc, ')')) {
+	if (!capture_paren_group (kvc, &fun_parm)) {
 		kvc_error (kvc, "Cannot find ) in function definition");
 		return false;
 	}
 	token_typename (&fun_rtyp, &fun_name);
-	fun_parm = r_strs_new (parm_start, kvc->s.a);
-	kvc_skipn (kvc, 1);
 	skip_ws (kvc);
 	char *fn = r_strs_tostring (fun_name);
 	char *fr = r_strs_tostring (fun_rtyp);
@@ -1753,6 +1799,42 @@ static bool tryparse(KVCParser *kvc, const char *word, const char *type, KVCPars
 	return false;
 }
 
+static const char *blank_comments(char *s) {
+	const char *str_end = s + strlen (s);
+	int depth = 0;
+	while (*s) {
+		if (*s == '"' || *s == '\'') {
+			s += literal_len (s, str_end);
+		} else if (s[0] == '/' && s[1] == '/') {
+			// keep /// attribute annotations for parse_attributes
+			const bool keep = s[2] == '/' && depth == 0;
+			for (; *s && *s != '\n'; s++) {
+				if (!keep) {
+					*s = ' ';
+				}
+			}
+		} else if (s[0] == '/' && s[1] == '*') {
+			char *end = strstr (s + 2, "*/");
+			if (!end) {
+				return s;
+			}
+			for (end += 2; s < end; s++) {
+				if (*s != '\n') {
+					*s = ' ';
+				}
+			}
+		} else {
+			if (*s == '(') {
+				depth++;
+			} else if (*s == ')' && depth > 0) {
+				depth--;
+			}
+			s++;
+		}
+	}
+	return NULL;
+}
+
 R_IPI char *kvc_parse(const char *header_content, int ptr_size, char **errmsg) {
 	// Initialize a preprocessing state for this parse
 	PPState *pps = pp_new ();
@@ -1765,6 +1847,11 @@ R_IPI char *kvc_parse(const char *header_content, int ptr_size, char **errmsg) {
 	KVCParser _kvc = { 0 };
 	KVCParser *kvc = &_kvc;
 	kvcparser_init (&_kvc, pre);
+	const char *unclosed = blank_comments (pre);
+	if (unclosed) {
+		kvc_skipn (kvc, unclosed - kvc->s.a);
+		kvc_error (kvc, "Unclosed comment");
+	}
 	kvc->ptr_size = ptr_size > 0? ptr_size: 8;
 	while (!r_strs_empty (kvc->s)) {
 		skip_ws (kvc);
@@ -1801,7 +1888,7 @@ R_IPI char *kvc_parse(const char *header_content, int ptr_size, char **errmsg) {
 	}
 	char *res = NULL;
 	if (kvc->error && errmsg) {
-		*errmsg = kvc->error_msg? strdup (kvc->error_msg): strdup (kvc->error);
+		*errmsg = strdup (r_str_get_fail (kvc->error_msg, kvc->error));
 	}
 	if (!kvc->error) {
 		res = r_strbuf_drain (kvc->sb);

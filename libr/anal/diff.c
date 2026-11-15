@@ -55,7 +55,7 @@ R_API int r_anal_diff_fingerprint_bb(RAnal *anal, RAnalBlock *bb) {
 		free (bb->fingerprint);
 		return 0;
 	}
-	if (anal->iob.read_at (anal->iob.io, bb->addr, buf, bb->size)) {
+	if (anal->iob.read_at (anal->iob.io, bb->addr, buf, bb->size) == bb->size) {
 		memcpy (bb->fingerprint, buf, bb->size);
 		if (anal->diff_ops) { // diff using only the opcode
 			if (!(op = r_anal_op_new ())) {
@@ -67,34 +67,25 @@ R_API int r_anal_diff_fingerprint_bb(RAnal *anal, RAnalBlock *bb) {
 				if ((oplen = r_anal_op (anal, op, 0, buf+idx, bb->size-idx, R_ARCH_OP_MASK_BASIC)) < 1) {
 					break;
 				}
-				if (op->nopcode != 0) {
-					memset (bb->fingerprint+idx+op->nopcode, 0, oplen-op->nopcode);
+				// plugins can report the full length of an instruction that does not fit
+				const int len = R_MIN (oplen, bb->size - idx);
+				if (op->nopcode > 0 && op->nopcode < len) {
+					memset (bb->fingerprint + idx + op->nopcode, 0, len - op->nopcode);
 				}
 				idx += oplen;
+				r_anal_op_fini (op);
 			}
-			free (op);
+			r_anal_op_free (op);
 		}
 	}
 	free (buf);
 	return bb->size;
 }
 
-static int bb_sort_by_addr(const void *x, const void *y) {
-	ut64 a_addr = ((RAnalBlock *)x)->addr;
-	ut64 b_addr = ((RAnalBlock *)y)->addr;
-	if (a_addr > b_addr) {
-		return 1;
-	}
-	if (a_addr < b_addr) {
-		return -1;
-	}
-	return 0;
-}
-
 R_API size_t r_anal_diff_fingerprint_fcn(RAnal *anal, RAnalFunction *fcn) {
 	R_RETURN_VAL_IF_FAIL (anal && fcn, 0);
 	RAnalBlock *bb;
-	RListIter *iter;
+	RAnalBlock **iter;
 
 	if (anal->cur && anal->cur->fingerprint_fcn) {
 		return (anal->cur->fingerprint_fcn (anal, fcn));
@@ -102,8 +93,9 @@ R_API size_t r_anal_diff_fingerprint_fcn(RAnal *anal, RAnalFunction *fcn) {
 
 	fcn->fingerprint = NULL;
 	fcn->fingerprint_size = 0;
-	r_list_sort (fcn->bbs, &bb_sort_by_addr);
-	r_list_foreach (fcn->bbs, iter, bb) {
+	r_anal_function_sort_blocks (fcn);
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		bb = *iter;
 		fcn->fingerprint_size += bb->size;
 		fcn->fingerprint = realloc (fcn->fingerprint, fcn->fingerprint_size + 1);
 		if (!fcn->fingerprint) {
@@ -117,22 +109,24 @@ R_API size_t r_anal_diff_fingerprint_fcn(RAnal *anal, RAnalFunction *fcn) {
 R_API bool r_anal_diff_bb(RAnal *anal, RAnalFunction *fcn, RAnalFunction *fcn2) {
 	R_RETURN_VAL_IF_FAIL (anal && fcn && fcn2, false);
 	RAnalBlock *bb, *bb2, *mbb, *mbb2;
-	RListIter *iter, *iter2;
+	RAnalBlock **iter, **iter2;
 	double t, ot;
 
 	if (anal->cur && anal->cur->diff_bb) {
 		return (anal->cur->diff_bb (anal, fcn, fcn2));
 	}
 	fcn->diff->type = fcn2->diff->type = R_ANAL_DIFF_TYPE_MATCH;
-	r_list_sort (fcn->bbs, &bb_sort_by_addr);
-	r_list_foreach (fcn->bbs, iter, bb) {
+	r_anal_function_sort_blocks (fcn);
+	r_anal_function_sort_blocks (fcn2);
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		bb = *iter;
 		if (bb->diff && bb->diff->type != R_ANAL_DIFF_TYPE_NULL) {
 			continue;
 		}
 		ot = 0;
 		mbb = mbb2 = NULL;
-		r_list_sort (fcn2->bbs, &bb_sort_by_addr);
-		r_list_foreach (fcn2->bbs, iter2, bb2) {
+		R_VEC_FOREACH (&fcn2->bbs, iter2) {
+			bb2 = *iter2;
 			if (!bb2->diff || bb2->diff->type == R_ANAL_DIFF_TYPE_NULL) {
 				r_diff_buffers_distance (NULL, bb->fingerprint, bb->size,
 						bb2->fingerprint, bb2->size, NULL, &t);
@@ -191,7 +185,8 @@ R_API int r_anal_diff_fcn(RAnal *anal, RList *fcns, RList *fcns2) {
 	if (anal->cur && anal->cur->diff_fcn) {
 		return anal->cur->diff_fcn (anal, fcns, fcns2);
 	}
-	if (fcns == fcns2 || (r_list_length (fcns) == 1 && 1 == r_list_length (fcns2))) {
+	if (fcns == fcns2 || (r_list_length (fcns) == 1 && r_list_length (fcns2) == 1
+			&& ((RAnalFunction *)r_list_first (fcns))->anal == ((RAnalFunction *)r_list_first (fcns2))->anal)) {
 		RCore *core = anal->coreb.core;
 		RCons *cons = core->cons;
 		double threshold = 0.8; // XXX make this configurable by the user

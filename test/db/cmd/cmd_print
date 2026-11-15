@@ -215,13 +215,34 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: pxa test
 NAME=pri cows
 FILE=bins/other/cows128.data
-CMDS=pri
+CMDS=<<EOF
+pri
+?e --
+f test=$$
+f win=$$+7
+f oops=$$+22
+pxa 32
+e hex.compact=true
+pxa 32
+EOF
 EXPECT=<<EOF
 ::::::::::++++++
 ++**++**********
 **%%%
+--
+- offset -   0 1  2 3  4 5  6 7  8 9  A B  C D  E F  0123456789ABCDEF
+            /test            /win                                  
+0x00000000  3758 8634 5586 2c4f 8029 4c7e 2d4b 7f3c  7X.4U.,O.)L~-K.<
+                           /oops                                   
+0x00000010  4c7f 4d51 8156 5e8a 5261 8d4f 6a91 6884  L.MQ.V^.Ra.Oj.h.
+- offset -   0 1 2 3 4 5 6 7 8 9 A B C D E F  0123456789ABCDEF
+            /test          /win                                    
+0x00000000  3758863455862c4f80294c7e2d4b7f3c  7X.4U.,O.)L~-K.<
+                        /oops                                      
+0x00000010  4c7f4d5181565e8a52618d4f6a916884  L.MQ.V^.Ra.Oj.h.
 EOF
 RUN
 
@@ -276,6 +297,25 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=p8x last row length
+FILE=malloc://16
+CMDS=<<EOF
+w hello world
+e hex.cols=4
+p8x 11
+p8x 3
+p8x* 5
+EOF
+EXPECT=<<EOF
+68656c6c
+6f20776f
+726c64
+68656c
+wx+ 68656c6c
+wx+ 6f
+EOF
+RUN
+
 NAME=pi 3
 FILE=malloc://512
 CMDS=<<EOF
@@ -300,7 +340,7 @@ wx b8010000004839ca7f
 pij 3
 EOF
 EXPECT=<<EOF
-[{"addr":0,"val":1,"esil":"1,rax,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":5,"opcode":"mov eax, 1","disasm":"mov eax, 1","bytes":"b801000000","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0},{"addr":5,"esil":"rcx,rdx,==,$z,zf,:=,64,$b,cf,:=,$p,pf,:=,63,$s,sf,:=,rcx,0x8000000000000000,-,!,63,$o,^,of,:=,3,$b,af,:=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":3,"opcode":"cmp rdx, rcx","disasm":"cmp rdx, rcx","bytes":"4839ca","family":"cpu","type":"cmp","reloc":false,"type_num":15,"type2_num":0},{"addr":8,"esil":"sf,of,!,^,zf,!,&,?{,10,rip,=,}","refptr":0,"fcn_addr":0,"fcn_last":0,"size":2,"opcode":"jg 0xa","disasm":"jg 0xa","bytes":"7f00","family":"cpu","type":"cjmp","reloc":false,"type_num":2147483649,"type2_num":0,"jump":10,"fail":10}]
+[{"addr":0,"val":1,"esil":"1,rax,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":5,"opcode":"mov eax, 1","disasm":"mov eax, 1","bytes":"b801000000","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0},{"addr":5,"esil":"rcx,rdx,==,$z,zf,:=,64,$b,cf,:=,$p,pf,:=,63,$s,sf,:=,rcx,0x8000000000000000,-,!,63,$o,^,of,:=,4,$b,af,:=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":3,"opcode":"cmp rdx, rcx","disasm":"cmp rdx, rcx","bytes":"4839ca","family":"cpu","type":"cmp","reloc":false,"type_num":15,"type2_num":0},{"addr":8,"esil":"sf,of,!,^,zf,!,&,?{,10,rip,=,}","refptr":0,"fcn_addr":0,"fcn_last":0,"size":2,"opcode":"jg 0xa","disasm":"jg 0xa","bytes":"7f00","family":"cpu","type":"cjmp","reloc":false,"type_num":2147483649,"type2_num":0,"jump":10,"fail":10}]
 EOF
 RUN
 
@@ -322,25 +362,14 @@ jg 0x14
 EOF
 RUN
 
+# merged: pi -5 @ 0x0040050f (anal)
 NAME=pi -5 @ 0x0040050f
 FILE=bins/elf/analysis/main
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
 pi -5 @ 0x0040050f
-EOF
-EXPECT=<<EOF
-pop rbp
-jmp sym.register_tm_clones
-push rbp
-mov rbp, rsp
-mov edi, str.Hello_World
-EOF
-RUN
-
-NAME=pi -5 @ 0x0040050f (anal)
-FILE=bins/elf/analysis/main
-CMDS=<<EOF
+?e --
 e asm.arch=x86
 e asm.bits=64
 aaa
@@ -352,30 +381,31 @@ jmp sym.register_tm_clones
 push rbp
 mov rbp, rsp
 mov edi, str.Hello_World
+--
+pop rbp
+jmp sym.register_tm_clones
+push rbp
+mov rbp, rsp
+mov edi, str.Hello_World
 EOF
 RUN
 
+# merged: pi -5
 NAME=pij -5 @ 0x0040050f
 FILE=bins/elf/analysis/main
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
 pij -3 @ 0x0040050f
-EOF
-EXPECT=<<EOF
-[{"addr":4195590,"esil":"rbp,8,rsp,-,=[8],8,rsp,-=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":1,"opcode":"push rbp","disasm":"push rbp","bytes":"55","family":"cpu","type":"rpush","reloc":false,"type_num":268435468,"type2_num":0,"flags":["main","sym.main"]},{"addr":4195591,"esil":"rsp,rbp,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":3,"opcode":"mov rbp, rsp","disasm":"mov rbp, rsp","bytes":"4889e5","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0},{"addr":4195594,"ptr":4195780,"val":4195780,"esil":"4195780,rdi,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":5,"opcode":"mov edi, 0x4005c4","disasm":"mov edi, str.Hello_World","bytes":"bfc4054000","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0}]
-EOF
-RUN
-
-NAME=pi -5
-FILE=bins/elf/analysis/main
-CMDS=<<EOF
+?e --
 e asm.arch=x86
 e asm.bits=64
 s 0x0040050f
 pi -5
 EOF
 EXPECT=<<EOF
+[{"addr":4195590,"esil":"rbp,8,rsp,-,=[8],8,rsp,-=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":1,"opcode":"push rbp","disasm":"push rbp","bytes":"55","family":"cpu","type":"rpush","reloc":false,"type_num":268435468,"type2_num":0,"flags":["main","sym.main"]},{"addr":4195591,"esil":"rsp,rbp,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":3,"opcode":"mov rbp, rsp","disasm":"mov rbp, rsp","bytes":"4889e5","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0},{"addr":4195594,"ptr":4195780,"val":4195780,"esil":"4195780,rdi,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":5,"opcode":"mov edi, 0x4005c4","disasm":"mov edi, str.Hello_World","bytes":"bfc4054000","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0}]
+--
 pop rbp
 jmp sym.register_tm_clones
 push rbp
@@ -471,7 +501,7 @@ wx b8010000004839ca7f
 pij 3
 EOF
 EXPECT=<<EOF
-[{"addr":0,"val":1,"esil":"1,rax,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":5,"opcode":"mov eax, 1","disasm":"mov eax, 1","bytes":"b801000000","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0},{"addr":5,"esil":"rcx,rdx,==,$z,zf,:=,64,$b,cf,:=,$p,pf,:=,63,$s,sf,:=,rcx,0x8000000000000000,-,!,63,$o,^,of,:=,3,$b,af,:=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":3,"opcode":"cmp rdx, rcx","disasm":"cmp rdx, rcx","bytes":"4839ca","family":"cpu","type":"cmp","reloc":false,"type_num":15,"type2_num":0},{"addr":8,"esil":"sf,of,!,^,zf,!,&,?{,10,rip,=,}","refptr":0,"fcn_addr":0,"fcn_last":0,"size":2,"opcode":"jg 0xa","disasm":"jg 0xa","bytes":"7f00","family":"cpu","type":"cjmp","reloc":false,"type_num":2147483649,"type2_num":0,"jump":10,"fail":10}]
+[{"addr":0,"val":1,"esil":"1,rax,=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":5,"opcode":"mov eax, 1","disasm":"mov eax, 1","bytes":"b801000000","family":"cpu","type":"mov","reloc":false,"type_num":9,"type2_num":0},{"addr":5,"esil":"rcx,rdx,==,$z,zf,:=,64,$b,cf,:=,$p,pf,:=,63,$s,sf,:=,rcx,0x8000000000000000,-,!,63,$o,^,of,:=,4,$b,af,:=","refptr":0,"fcn_addr":0,"fcn_last":0,"size":3,"opcode":"cmp rdx, rcx","disasm":"cmp rdx, rcx","bytes":"4839ca","family":"cpu","type":"cmp","reloc":false,"type_num":15,"type2_num":0},{"addr":8,"esil":"sf,of,!,^,zf,!,&,?{,10,rip,=,}","refptr":0,"fcn_addr":0,"fcn_last":0,"size":2,"opcode":"jg 0xa","disasm":"jg 0xa","bytes":"7f00","family":"cpu","type":"cjmp","reloc":false,"type_num":2147483649,"type2_num":0,"jump":10,"fail":10}]
 EOF
 RUN
 
@@ -537,7 +567,7 @@ EXPECT=<<EOF
   },
   {
     "addr": 5,
-    "esil": "rcx,rdx,==,$z,zf,:=,64,$b,cf,:=,$p,pf,:=,63,$s,sf,:=,rcx,0x8000000000000000,-,!,63,$o,^,of,:=,3,$b,af,:=",
+    "esil": "rcx,rdx,==,$z,zf,:=,64,$b,cf,:=,$p,pf,:=,63,$s,sf,:=,rcx,0x8000000000000000,-,!,63,$o,^,of,:=,4,$b,af,:=",
     "refptr": 0,
     "fcn_addr": 0,
     "fcn_last": 0,
@@ -788,18 +818,17 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: psW 32 widestring leading zeros
 NAME=psW 32 widestring
 FILE=bins/elf/crackme0x00b
-CMDS=psW @ obj.pass.1964
+CMDS=<<EOF
+psW @ obj.pass.1964
+?e --
+psW @ 0x0804a03e
+EOF
 EXPECT=<<EOF
 w0wgreat
-EOF
-RUN
-
-NAME=psW 32 widestring leading zeros
-FILE=bins/elf/crackme0x00b
-CMDS=psW @ 0x0804a03e
-EXPECT=<<EOF
+--
 w0wgreat
 EOF
 RUN
@@ -843,30 +872,6 @@ EXPECT=<<EOF
 [38;2;19;161;14m0x0001000a[0m [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;86;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;100;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;117;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;76;57;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;86;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;76;57;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [0m
 [38;2;19;161;14m0x0001001a[0m [38;2;240;240;240m[48;2;86;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;135;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;29;117m[38;2;240;240;240men[38;2;0;0;0m[48;2;255;195;15m[38;2;0;0;0m  [38;2;240;240;240m[48;2;86;86;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;25;0;76m[38;2;240;240;240m  [38;2;240;240;240m[48;2;50;76;0m[38;2;240;240;240m  [38;2;0;0;0m[48;2;147;94;255m[38;2;0;0;0m  [38;2;240;240;240m[48;2;0;76;76m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;0;0;0m[48;2;135;135;0m[38;2;0;0;0m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [0m
 [38;2;19;161;14m0x0001002a[0m [38;2;240;240;240m[48;2;76;57;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;86;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [38;2;240;240;240m[48;2;0;0;0m[38;2;240;240;240m  [0m
-EOF
-RUN
-
-NAME=pxa test
-FILE=bins/other/cows128.data
-CMDS=<<EOF
-f test=$$
-f win=$$+7
-f oops=$$+22
-pxa 32
-e hex.compact=true
-pxa 32
-EOF
-EXPECT=<<EOF
-- offset -   0 1  2 3  4 5  6 7  8 9  A B  C D  E F  0123456789ABCDEF
-            /test            /win                                  
-0x00000000  3758 8634 5586 2c4f 8029 4c7e 2d4b 7f3c  7X.4U.,O.)L~-K.<
-                           /oops                                   
-0x00000010  4c7f 4d51 8156 5e8a 5261 8d4f 6a91 6884  L.MQ.V^.Ra.Oj.h.
-- offset -   0 1 2 3 4 5 6 7 8 9 A B C D E F  0123456789ABCDEF
-            /test          /win                                    
-0x00000000  3758863455862c4f80294c7e2d4b7f3c  7X.4U.,O.)L~-K.<
-                        /oops                                      
-0x00000010  4c7f4d5181565e8a52618d4f6a916884  L.MQ.V^.Ra.Oj.h.
 EOF
 RUN
 
@@ -1183,5 +1188,99 @@ poE aes-wrap 000102030405060708090A0B0C0D0E0F 0102030405060708
 EOF
 EXPECT=<<EOF
 1f0167d51c8f6e4eb1f0286f52cf9cf97d904baf9ddda8a4
+EOF
+RUN
+
+NAME=pss reads a private copy, not the freed block
+FILE=malloc://65536
+CMDS=<<EOF
+wow 41 @ 0!0x10000
+pss~?\\x
+pss~?A
+b
+EOF
+EXPECT=<<EOF
+0
+8
+0x100
+EOF
+RUN
+
+NAME=pss with @x: and explicit length
+FILE=malloc://32
+CMDS=<<EOF
+pss 2 @x:41424344
+pss @x:41424344~?ABCD
+b
+EOF
+EXPECT=<<EOF
+AB
+1
+0x100
+EOF
+RUN
+
+NAME=prgl lz4 block
+FILE=malloc://64
+CMDS=<<EOF
+wx 104101001042
+b 6
+prgl
+EOF
+EXPECT=<<EOF
+wx+414141414142
+EOF
+RUN
+
+NAME=prgl rejects lz4 match offset 0
+FILE=malloc://64
+CMDS=<<EOF
+wx 104100001042
+b 6
+prgl
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+ERROR: Invalid input size 0
+EOF
+RUN
+
+NAME=pFBj shared objects and self containing arrays
+FILE=malloc://256
+CMDS=<<EOF
+wx 62706c6973743030a301010110410008000c000000000000020100000000000000020000000000000000000000000000000e
+pFBj 50
+wx 62706c6973743030a1000008000000000000020100000000000000010000000000000000000000000000000a
+pFBj 44~?[[[
+EOF
+EXPECT=<<EOF
+[65,65,65]
+1
+EOF
+RUN
+
+NAME=print rejects a length whose magnitude exceeds signed int
+FILE=-
+CMDS=<<EOF
+pd -2147483648
+?e done
+EOF
+EXPECT=<<EOF
+done
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid print length
+EOF
+RUN
+
+NAME=pFBj stops expanding shared arrays past the output limit
+FILE=malloc://256
+TIMEOUT=120
+CMDS=<<EOF
+wx 62706c6973743030ae0101010101010101010101010101ae0202020202020202020202020202ae0303030303030303030303030303ae0404040404040404040404040404ae0505050505050505050505050505ae0606060606060606060606060606ae0707070707070707070707070707ae0808080808080808080808080808ae09090909090909090909090909091041000800170026003500440053006200710080008f0000000000000201000000000000000a00000000000000000000000000000091
+pFBj 197~?
+EOF
+EXPECT=<<EOF
+1
 EOF
 RUN

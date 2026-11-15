@@ -249,10 +249,13 @@ static bool objc_find_refs(RCore *core) {
 	}
 	R_LOG_INFO ("Parsing metadata in ObjC to find hidden xrefs");
 
+	// classes may share or overlap their method lists, handle every method once
+	SetU *seen = set_u_new ();
 	ut64 off;
 	size_t total_xrefs = 0;
 	bool readSuccess = true;
-	for (off = 0; off < objc->_data->vsize && readSuccess; off += objc2ClassSize) {
+	const ut64 ss_data = R_MIN (objc->_data->vsize, objc->file_size);
+	for (off = 0; off < ss_data && readSuccess; off += objc2ClassSize) {
 		if (!readSuccess || r_cons_is_breaked (core->cons)) {
 			break;
 		}
@@ -280,7 +283,7 @@ static bool objc_find_refs(RCore *core) {
 
 		classMethodsVA += 8; // advance to start of class methods array
 		ut64 max_delta = objc->_const->vaddr + objc->_const->vsize - classMethodsVA;
-		ut64 max_count = max_delta / objc2ClassMethSize;
+		ut64 max_count = R_MIN (max_delta, objc->file_size) / objc2ClassMethSize;
 		if (count > max_count) {
 			R_LOG_WARN ("Clamping objc method count from %u to %u", (unsigned int)count, (unsigned int)max_count);
 			count = max_count;
@@ -295,6 +298,10 @@ static bool objc_find_refs(RCore *core) {
 			if (r_cons_is_breaked (core->cons)) {
 				break;
 			}
+			if (set_u_contains (seen, va)) {
+				continue;
+			}
+			set_u_add (seen, va);
 			bool found = false;
 			ut64 selRefVA = getRefPtr (objc, va, &found);
 			if (!found) {
@@ -318,6 +325,7 @@ static bool objc_find_refs(RCore *core) {
 			RVecAnalRef_free (xrefs);
 		}
 	}
+	set_u_free (seen);
 	// R_LOG_INFO ("Found %u objc xrefs", (unsigned int)total_xrefs);
 
 	const ut64 va_selrefs = objc->_selrefs->vaddr;
@@ -386,7 +394,7 @@ static void objc_recover_class(RAnal *anal, RBinClass *klass) {
 			continue;
 		}
 		char *class_method_name = NULL;
-		if (method->attr & R_BIN_ATTR_CLASS) {
+		if (method->attr.flags & R_BIN_ATTR_CLASS) {
 			class_method_name = r_str_newf ("class.%s", method_name);
 			if (!class_method_name) {
 				continue;
@@ -396,7 +404,8 @@ static void objc_recover_class(RAnal *anal, RBinClass *klass) {
 		RAnalMethod meth = {
 			.name = (char *)method_name,
 			.addr = method->vaddr,
-			.vtable_offset = -1
+			.vtable_offset = -1,
+			.vtable_addr = UT64_MAX
 		};
 		r_anal_class_method_set (anal, class_name, &meth);
 		free (class_method_name);
@@ -413,7 +422,7 @@ R_API bool r_core_anal_objc_recover_classes(RCore *core) {
 	RListIter *iter;
 	RBinClass *klass;
 	r_list_foreach (classes, iter, klass) {
-		if (klass && klass->lang == R_BIN_LANG_OBJC) {
+		if (klass && klass->attr.lang == R_BIN_LANG_OBJC) {
 			objc_recover_class (core->anal, klass);
 			recovered = true;
 		}

@@ -189,6 +189,22 @@ R_API bool r_file_is_directory(const char *str) {
 	return S_IFDIR == (S_IFDIR & buf.st_mode);
 }
 
+// true for symlinks (and reparse points on windows) without following them
+R_API bool r_file_is_symlink(const char *file) {
+	R_RETURN_VAL_IF_FAIL (!R_STR_ISEMPTY (file), false);
+#if R2__WINDOWS__
+	LPTSTR file_ = r_sys_conv_utf8_to_win (file);
+	DWORD attrs = GetFileAttributes (file_);
+	free (file_);
+	return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT);
+#elif R2__UNIX__
+	struct stat st;
+	return !lstat (file, &st) && S_ISLNK (st.st_mode);
+#else
+	return false;
+#endif
+}
+
 static bool is_writable_directory(const char *path) {
 	if (R_STR_ISEMPTY (path) || !r_file_is_directory (path)) {
 		return false;
@@ -215,6 +231,10 @@ R_API bool r_file_fexists(const char *fmt, ...) {
 
 R_API bool r_file_exists(const char *str) {
 	R_RETURN_VAL_IF_FAIL (str, false);
+	// files the sandbox does not let us open do not exist for the caller
+	if (r_sandbox_enable (false) && !r_sandbox_check_path (str) && !r_sandbox_check_writepath (str)) {
+		return false;
+	}
 	return r_file_is_regular (str);
 }
 
@@ -228,8 +248,9 @@ R_API ut64 r_file_size(const char *str) {
 }
 
 R_API bool r_file_is_abspath(const char *file) {
-	R_RETURN_VAL_IF_FAIL (!R_STR_ISEMPTY (file), 0);
-	return ((*file && file[1] == ':') || *file == '/');
+	R_RETURN_VAL_IF_FAIL (file, false);
+	return *file == '/' || (*file == '\\' && file[1] == '\\')
+		|| (isalpha ((ut8)*file) && file[1] == ':' && (file[2] == '/' || file[2] == '\\'));
 }
 
 R_API char *r_file_abspath_rel(const char *cwd, const char *file) {
@@ -307,46 +328,75 @@ R_API char *r_file_binsh(void) {
 	return bin_sh;
 }
 
+#if R2__WINDOWS__
+// PATHEXT suffixes to try for bin, or just "" when bin already has one of them
+static RList *file_path_exts(const char *bin) {
+	char *pathext = r_sys_getenv ("PATHEXT");
+	RList *exts = r_str_split_duplist (R_STR_ISNOTEMPTY (pathext)? pathext: ".COM;.EXE;.BAT;.CMD", ";", true);
+	free (pathext);
+	RListIter *iter;
+	const char *ext;
+	r_list_foreach (exts, iter, ext) {
+		if (*ext && r_str_iendswith (bin, ext)) {
+			r_list_purge (exts);
+			break;
+		}
+	}
+	if (r_list_empty (exts)) {
+		r_list_append (exts, strdup (""));
+	}
+	return exts;
+}
+#endif
+
 // Returns bin location in PATH, NULL if not found
 R_API char *r_file_path(const char *bin) {
 	R_RETURN_VAL_IF_FAIL (bin, NULL);
-	char *file = NULL;
-	char *path = NULL;
-	char *str, *ptr;
-	const char *extension = "";
 	if (r_str_startswith (bin, "./")) {
 		return r_file_exists (bin)
 			? r_file_abspath (bin)
 			: NULL;
 	}
 	char *path_env = r_sys_getenv ("PATH");
+	if (!path_env) {
+		return NULL;
+	}
 #if R2__WINDOWS__
-	if (!r_str_iendswith (bin, ".exe")) {
-		extension = ".exe";
-	}
+	RList *exts = file_path_exts (bin);
 #endif
-	if (path_env) {
-		str = path = strdup (path_env);
-		do {
-			ptr = strchr (str, R_SYS_ENVSEP[0]);
-			if (ptr) {
-				*ptr = '\0';
-			}
-			file = r_str_newf (R_JOIN_2_PATHS ("%s", "%s%s"), str, bin, extension);
+	char *file = NULL;
+	char *str = path_env;
+	char *ptr;
+	do {
+		ptr = strchr (str, R_SYS_ENVSEP[0]);
+		if (ptr) {
+			*ptr = '\0';
+		}
+#if R2__WINDOWS__
+		RListIter *iter;
+		const char *ext;
+		r_list_foreach (exts, iter, ext) {
+			file = r_str_newf (R_JOIN_2_PATHS ("%s", "%s%s"), str, bin, ext);
 			if (r_file_exists (file)) {
-				free (path);
-				free (path_env);
-				return file;
+				break;
 			}
-			if (ptr) {
-				str = ptr + 1;
-			}
-			free (file);
-		} while (ptr);
-	}
+			R_FREE (file);
+		}
+#else
+		file = r_str_newf (R_JOIN_2_PATHS ("%s", "%s"), str, bin);
+		if (!r_file_exists (file)) {
+			R_FREE (file);
+		}
+#endif
+		if (ptr) {
+			str = ptr + 1;
+		}
+	} while (!file && ptr);
+#if R2__WINDOWS__
+	r_list_free (exts);
+#endif
 	free (path_env);
-	free (path);
-	return NULL;
+	return file;
 }
 
 R_API char *r_stdin_readline(int *sz) {
@@ -359,17 +409,15 @@ R_API char *r_stdin_readline(int *sz) {
 	char buf[4096];
 	for (;;) {
 		int n = read (0, buf, sizeof (buf));
+		if (n < 1 && l > 0) {
+			break;
+		}
 		if (n < 1) {
 			r_strbuf_free (sb);
 			return NULL;
 		}
 		r_strbuf_append_n (sb, buf, n);
 		l += n;
-		if (0 && buf[n - 1] == '\n') {
-			l--;
-			buf[n - 1] = 0;
-			break;
-		}
 		if (n < sizeof (buf)) {
 			break;
 		}
@@ -433,7 +481,9 @@ beach:
 #endif
 	return buf;
 #else
+#if !__wasi__
 #warning TODO r_stdin_slurp
+#endif
 	return NULL;
 #endif
 }
@@ -716,7 +766,7 @@ R_API bool r_file_dump_line(const char *file, int line, const char *msg, bool re
 		r_strbuf_append (sb, ptr + i + 1);
 		free (str);
 	}
-	int sblen = r_strbuf_length (sb);
+	size_t sblen = r_strbuf_length (sb);
 	char *res = r_strbuf_drain (sb);
 	eprintf ("%s\n", res);
 	bool rc = r_file_dump (file, (const ut8*)res, sblen, false);
@@ -833,19 +883,17 @@ R_API char *r_file_slurp_lines(const char *file, int line, int count) {
 
 R_API char *r_file_root(const char *root, const char *path) {
 	R_RETURN_VAL_IF_FAIL (root && path, NULL);
-	char *ret, *s = r_str_replace (strdup (path), "..", "", 1);
+	char *s = r_str_replace (strdup (path), "..", "", 1);
 	// XXX ugly hack
-	while (strstr (s, "..")) {
-		s = r_str_replace (s, "..", "", 1);
+	s = r_str_replace (s, "./", "", 1);
+	s = r_str_replace (s, "//", "", 1);
+	RStrs sp = r_strs_from (s);
+	r_strs_skip_chars (&sp, "/");
+	size_t rlen = strlen (root);
+	while (rlen > 0 && root[rlen - 1] == R_SYS_DIR[0]) {
+		rlen--;
 	}
-	while (strstr (s, "./")) {
-		s = r_str_replace (s, "./", "", 1);
-	}
-	while (strstr (s, "//")) {
-		s = r_str_replace (s, "//", "", 1);
-	}
-	ret = r_str_append (strdup (root), R_SYS_DIR);
-	ret = r_str_append (ret, s);
+	char *ret = r_str_newf ("%.*s%s%s", (int)rlen, root, R_SYS_DIR, sp.a);
 	free (s);
 	return ret;
 }
@@ -894,15 +942,9 @@ R_API bool r_file_touch(const char *file) {
 	return r_file_dump (file, NULL, 0, true);
 }
 
-R_API bool r_file_dump(const char *file, const ut8 *buf, int len, bool append) {
+R_API bool r_file_dump(const char *file, const ut8 *buf, st64 len, bool append) {
 	R_RETURN_VAL_IF_FAIL (!R_STR_ISEMPTY (file), false);
-	FILE *fd;
-	if (append) {
-		fd = r_sandbox_fopen (file, "ab");
-	} else {
-		r_sys_truncate (file, 0);
-		fd = r_sandbox_fopen (file, "wb");
-	}
+	FILE *fd = r_sandbox_fopen (file, append? "ab": "wb");
 	if (!fd) {
 		R_LOG_ERROR ("Cannot open '%s' for writing", file);
 		return false;
@@ -961,7 +1003,8 @@ R_API bool r_file_rm(const char *file) {
 		free (file_);
 		return !ret;
 #else
-		return !rmdir (file);
+		// unlink directory symlinks instead of failing to rmdir them
+		return r_file_is_symlink (file)? !unlink (file): !rmdir (file);
 #endif
 	} else {
 #if R2__WINDOWS__
@@ -1010,7 +1053,11 @@ R_API char *r_file_temp(const char * R_NULLABLE prefix) {
 		prefix = "";
 	}
 	char *path = r_file_tmpdir ();
-	char *res = r_str_newf ("%s/%s.%"PFMT64x, path, prefix, r_time_now ());
+	if (!path) {
+		return NULL;
+	}
+	const char *separator = r_str_endswith (path, "/")? "": "/";
+	char *res = r_str_newf ("%s%s%s.%"PFMT64x, path, separator, prefix, r_time_now ());
 	free (path);
 	return res;
 }
@@ -1022,7 +1069,8 @@ R_API char *r_file_temp_ex(const char * R_NULLABLE prefix, const char * R_NULLAB
 	char *res = NULL;
 	if (path) {
 		ut64 t = r_time_now ();
-		res = r_str_newf ("%s/%s.%" PFMT64x "%s", path, prefix, t, ex);
+		const char *separator = r_str_endswith (path, "/")? "": "/";
+		res = r_str_newf ("%s%s%s.%" PFMT64x "%s", path, separator, prefix, t, ex);
 		free (path);
 	}
 	return res;
@@ -1057,10 +1105,11 @@ static inline char *file_fmt_template(const char *fmt) {
 		}
 		r_list_free (splt);
 	}
+	const char *separator = r_str_endswith (path, "/")? "": "/";
 	if (R_STR_ISNOTEMPTY (ex)) {
-		name = r_str_newf ("%s/%s%s.XXXXXX", path, pref, ex);
+		name = r_str_newf ("%s%s%s%s.XXXXXX", path, separator, pref, ex);
 	} else {
-		name = r_str_newf ("%s/%s.XXXXXX", path, pref);
+		name = r_str_newf ("%s%s%s.XXXXXX", path, separator, pref);
 	}
 	free (dup);
 	free (path);
@@ -1072,6 +1121,10 @@ R_API int r_file_mkstemp(const char * R_NULLABLE prefix, char **oname) {
 	int h = -1;
 	if (!prefix) {
 		prefix = "r2";
+	}
+	// same policy as r_sandbox_open: no file creation under the sandbox
+	if (!r_sandbox_check (R_SANDBOX_GRAIN_DISK) || r_sandbox_enable (false)) {
+		return -1;
 	}
 #if R2__WINDOWS__
 	char *path = r_file_tmpdir ();
@@ -1139,7 +1192,8 @@ R_API char *r_file_tmpdir(void) {
 		}
 	} else {
 		tmpdir[len] = 0;
-		DWORD (WINAPI *glpn)(LPCTSTR, LPCTSTR, DWORD) = r_lib_dl_sym (GetModuleHandle (TEXT ("kernel32.dll")), W32_TCALL("GetLongPathName"));
+		// GetModuleHandleA because TEXT() casts instead of converting
+		DWORD (WINAPI *glpn)(LPCTSTR, LPCTSTR, DWORD) = r_lib_dl_sym (GetModuleHandleA ("kernel32.dll"), W32_TCALL("GetLongPathName"));
 		if (glpn) {
 			// Windows XP sometimes returns short path name
 			glpn (tmpdir, tmpdir, MAX_PATH + 1);
@@ -1244,7 +1298,7 @@ static bool dir_recursive(RList *dst, const char *dir) {
 			ret = false;
 			break;
 		}
-		if (r_file_is_directory (path)) {
+		if (r_file_is_directory (path) && !r_file_is_symlink (path)) {
 			if (!dir_recursive (dst, path)) {
 				ret = false;
 				break;
@@ -1270,7 +1324,7 @@ R_API RList *r_file_lsrf(const char *dir) {
 }
 
 R_API bool r_file_rm_rf(const char *dir) {
-	if (r_file_exists (dir)) {
+	if (r_file_exists (dir) || r_file_is_symlink (dir)) {
 		return r_file_rm (dir);
 	}
 	RList *files = r_file_lsrf (dir);

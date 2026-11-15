@@ -125,8 +125,16 @@ extern "C" {
 #define DW_TAG_type_unit                0x41  /* DWARF4 */
 #define DW_TAG_rvalue_reference_type    0x42  /* DWARF4 */
 #define DW_TAG_template_alias           0x43  /* DWARF4 */
+#define DW_TAG_coarray_type             0x44  /* DWARF5 */
+#define DW_TAG_generic_subrange         0x45  /* DWARF5 */
+#define DW_TAG_dynamic_type             0x46  /* DWARF5 */
+#define DW_TAG_atomic_type              0x47  /* DWARF5 */
+#define DW_TAG_call_site                0x48  /* DWARF5 */
+#define DW_TAG_call_site_parameter      0x49  /* DWARF5 */
+#define DW_TAG_skeleton_unit            0x4a  /* DWARF5 */
+#define DW_TAG_immutable_type           0x4b  /* DWARF5 */
 
-#define DW_TAG_LAST                     0x44  // correct ?
+#define DW_TAG_LAST                     0x4c
 /* <_lo_user ; _hi_user> Interval is reserved for vendor extensions */
 #define DW_TAG_lo_user                  0x4080
 #define DW_TAG_hi_user                  0xffff
@@ -478,6 +486,7 @@ extern "C" {
 #define DW_OP_bit_piece                 0x9d
 #define DW_OP_implicit_value            0x9e
 #define DW_OP_stack_value               0x9f
+#define DW_OP_addrx                     0xa1
 
 /* <_lo_user ; _hi_user> Interval is reserved for vendor extensions */
 #define DW_OP_lo_user                   0xe0
@@ -545,6 +554,8 @@ extern "C" {
 #define DW_LANG_C99                     0x000c
 #define DW_LANG_Ada95                   0x000d
 #define DW_LANG_Fortran95               0x000e
+#define DW_LANG_C_plus_plus_03          0x0019
+#define DW_LANG_C_plus_plus_11          0x001a
 #define DW_LANG_PLI                     0x000f
 #define DW_LANG_ObjC                    0x0010
 #define DW_LANG_ObjC_plus_plus          0x0011
@@ -662,6 +673,16 @@ extern "C" {
 #define DW_UT_lo_user                   0x80
 #define DW_UT_hi_user                   0xff
 
+#define DW_LLE_end_of_list              0x00
+#define DW_LLE_base_addressx            0x01
+#define DW_LLE_startx_endx              0x02
+#define DW_LLE_startx_length            0x03
+#define DW_LLE_offset_pair              0x04
+#define DW_LLE_default_location         0x05
+#define DW_LLE_base_address             0x06
+#define DW_LLE_start_end                0x07
+#define DW_LLE_start_length             0x08
+
 #define DW_LNCT_path            0x0001
 #define DW_LNCT_directory_index 0x0002
 #define DW_LNCT_timestamp       0x0003
@@ -750,11 +771,15 @@ typedef enum {
 	DW_AT_KIND_RANGELISTPTR,
 	DW_AT_KIND_REFERENCE,
 	DW_AT_KIND_STRING,
+	// Raw DWARF 5 indexes that could not be resolved in this object.
+	DW_AT_KIND_ADDRESS_INDEX,
+	DW_AT_KIND_STRING_INDEX,
+	DW_AT_KIND_LOCLIST_INDEX, // DW_FORM_loclistx before the unit resolves it
 } RBinDwarfAttrKind;
 
 typedef struct dwarf_attr_kind {
-	ut64 attr_name;
-	ut64 attr_form;
+	ut16 attr_name;
+	ut16 attr_form;
 	RBinDwarfAttrKind kind;
 	/* This is subideal, as dw_form_data can be anything
 	   we could lose information example: encoding signed
@@ -784,7 +809,7 @@ typedef struct {
 	//  segmented addressing, this value represents the size of the offset portion of an address.
 	ut8 address_size;
 	ut8 unit_type; // DWARF 5 addition
-	ut8 dwo_id; // DWARF 5 addition
+	ut64 dwo_id; // DWARF 5 addition
 	ut64 type_sig; // DWARF 5 addition
 	ut64 type_offset; // DWARF 5 addition
 	ut64 header_size; // excluding length field
@@ -795,11 +820,12 @@ typedef struct {
 R_VEC_TYPE(RVecDwarfAttrValue, RBinDwarfAttrValue);
 
 typedef struct {
-	ut64	tag;
-	ut64	abbrev_code;
-	ut64	offset; // important for parsing types
-	bool	has_children; // important for parsing types
-	RVecDwarfAttrValue *attr_values;
+	ut64 offset; // important for parsing types
+	ut32 attr_idx;
+	ut32 abbrev_code;
+	ut16 attr_count;
+	ut16 tag;
+	bool has_children; // important for parsing types
 } RBinDwarfDie;
 
 R_VEC_TYPE(RVecDwarfDie, RBinDwarfDie);
@@ -807,15 +833,65 @@ R_VEC_TYPE(RVecDwarfDie, RBinDwarfDie);
 typedef struct {
 	RBinDwarfCompUnitHdr hdr;
 	ut64 offset;
-  RVecDwarfDie *dies;
+	RVecDwarfDie *dies;
+	RVecDwarfAttrValue *attrs;
 } RBinDwarfCompUnit;
+
+static inline RBinDwarfAttrValue *r_bin_dwarf_die_attr(const RBinDwarfCompUnit *cu, const RBinDwarfDie *die, size_t i) {
+	return die && i < die->attr_count? RVecDwarfAttrValue_at (cu->attrs, die->attr_idx + i): NULL;
+}
+
+#define R_BIN_DWARF_DIE_FOREACH_ATTR(cu, die, it) \
+	for (it = r_bin_dwarf_die_attr (cu, die, 0); it && it < (cu)->attrs->_start + (die)->attr_idx + (die)->attr_count; it++)
+
+static inline RBinDwarfAttrValue *r_bin_dwarf_die_find_attr(const RBinDwarfCompUnit *cu, const RBinDwarfDie *die, ut16 name) {
+	RBinDwarfAttrValue *value;
+	R_BIN_DWARF_DIE_FOREACH_ATTR (cu, die, value) {
+		if (value->attr_name == name) {
+			return value;
+		}
+	}
+	return NULL;
+}
 
 R_VEC_TYPE(RVecDwarfCompUnit, RBinDwarfCompUnit);
 
 typedef struct {
   RVecDwarfCompUnit *comp_units;
-	HtUP/*<ut64 offset, DwarfDie *die>*/ *lookup_table;
 } RBinDwarfDebugInfo;
+
+static inline int r_bin_dwarf_comp_unit_offset_cmp(const RBinDwarfCompUnit *a, const RBinDwarfCompUnit *b) {
+	return (a->offset > b->offset) - (a->offset < b->offset);
+}
+
+static inline int r_bin_dwarf_die_offset_cmp(const RBinDwarfDie *a, const RBinDwarfDie *b) {
+	return (a->offset > b->offset) - (a->offset < b->offset);
+}
+
+// units and their dies are stored in section order, so no index is needed
+static inline RBinDwarfDie *r_bin_dwarf_find_die(const RBinDwarfDebugInfo *info, ut64 offset, R_OUT RBinDwarfCompUnit ** R_NULLABLE unit) {
+	R_RETURN_VAL_IF_FAIL (info && info->comp_units, NULL);
+	RBinDwarfCompUnit unit_key;
+	memset (&unit_key, 0, sizeof (unit_key));
+	unit_key.offset = offset;
+	size_t next = RVecDwarfCompUnit_upper_bound (info->comp_units, &unit_key, r_bin_dwarf_comp_unit_offset_cmp);
+	if (!next) {
+		return NULL;
+	}
+	RBinDwarfCompUnit *cu = RVecDwarfCompUnit_at (info->comp_units, next - 1);
+	RBinDwarfDie die_key;
+	memset (&die_key, 0, sizeof (die_key));
+	die_key.offset = offset;
+	size_t pos = RVecDwarfDie_lower_bound (cu->dies, &die_key, r_bin_dwarf_die_offset_cmp);
+	RBinDwarfDie *die = RVecDwarfDie_at (cu->dies, pos);
+	if (!die || die->offset != offset) {
+		return NULL;
+	}
+	if (unit) {
+		*unit = cu;
+	}
+	return die;
+}
 
 R_VEC_TYPE(RVecDwarfAttrDef, RBinDwarfAttrDef);
 
@@ -888,17 +964,27 @@ typedef struct r_bin_dwarf_loc_list_t {
 
 #define r_bin_dwarf_line_new(o,a,f,l) o->address=a, o->file = strdup (r_str_get (f)), o->line = l, o->column =0,o
 
-R_API void r_bin_dwarf_parse_aranges(RBinFile *bf, int mode);
-R_API RList *r_bin_dwarf_parse_line(RBinFile *bf, int mode);
+R_API R_OWNED char *r_bin_dwarf_print_aranges(RBinFile *bf);
+// Optional line text is owned by the caller.
+R_API RList *r_bin_dwarf_parse_line(RBinFile *bf, int mode, char **text);
+R_API ut64 r_bin_dwarf_line_size(RBinFile *bf, const char **section_name);
 R_API RList *r_bin_dwarf_parse_line_files(RBinFile *bf);
-R_API RVecDwarfAbbrevDecl *r_bin_dwarf_parse_abbrev(RBinFile *bf, int mode);
+R_API RVecDwarfAbbrevDecl *r_bin_dwarf_parse_abbrev(RBinFile *bf);
 R_API bool r_bin_dwarf_parse_comp_dirs(RBinFile *bf, RVecDwarfAbbrevDecl *da);
 R_API RList *r_bin_dwarf_parse_comp_unit_files(RBinFile *bf, RVecDwarfAbbrevDecl *da);
-R_API bool r_bin_dwarf_print_info(RBinFile *bf, RVecDwarfAbbrevDecl *da);
-R_API RBinDwarfDebugInfo *r_bin_dwarf_parse_info(RBinFile *bf, RVecDwarfAbbrevDecl *da, int mode);
+R_API R_OWNED char *r_bin_dwarf_print_abbrev(const RVecDwarfAbbrevDecl *da);
+R_API R_OWNED char *r_bin_dwarf_print_info(RBinFile *bf, RVecDwarfAbbrevDecl *da);
+R_API RBinDwarfDebugInfo *r_bin_dwarf_parse_info(RBinFile *bf, RVecDwarfAbbrevDecl *da);
 R_API HtUP/*<offset, RBinDwarfLocList*>*/  *r_bin_dwarf_parse_loc(RBinFile *bf, int addr_size);
-R_API char *r_bin_dwarf_print_loc(HtUP /*<offset, RBinDwarfLocList*>*/  *loc_table, int addr_size);
-R_API bool r_bin_dwarf_print_loc_stream(RBinFile *bf, int addr_size);
+R_API R_OWNED char *r_bin_dwarf_print_loc(HtUP /*<offset, RBinDwarfLocList*>*/  *loc_table, int addr_size);
+R_API R_OWNED char *r_bin_dwarf_print_loc_stream(RBinFile *bf, int addr_size);
+typedef struct r_bin_dwarf_loclists_t RBinDwarfLocLists;
+typedef bool (*RBinDwarfLocEntryCb)(void *user, ut64 start, ut64 end, const RBinDwarfBlock *expr, bool is_default);
+typedef bool (*RBinDwarfLocListForeach)(RBinDwarfLocLists *lists, const RBinDwarfCompUnit *unit, ut64 offset, RBinDwarfLocEntryCb cb, void *user);
+R_API RBinDwarfLocLists *r_bin_dwarf_loclists_new(RBinFile *bf);
+R_API bool r_bin_dwarf_loclists_foreach(RBinDwarfLocLists *lists, const RBinDwarfCompUnit *unit, ut64 offset, RBinDwarfLocEntryCb cb, void *user);
+R_API void r_bin_dwarf_loclists_free(RBinDwarfLocLists *lists);
+R_API R_OWNED char *r_bin_dwarf_print_loclists_stream(RBinFile *bf);
 R_API void r_bin_dwarf_free_loc(HtUP /*<offset, RBinDwarfLocList*>*/  *loc_table);
 R_API void r_bin_dwarf_free_debug_info(RBinDwarfDebugInfo *inf);
 R_API void r_bin_dwarf_free_debug_abbrev(RVecDwarfAbbrevDecl *da);

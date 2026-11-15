@@ -4,9 +4,10 @@
 
 R_API int r_anal_function_instrcount(RAnalFunction *fcn) {
 	int amount = 0;
-	RListIter *iter;
+	RAnalBlock **iter;
 	RAnalBlock *bb;
-	r_list_foreach (fcn->bbs, iter, bb) {
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		bb = *iter;
 		amount += bb->ninstr;
 	}
 	return amount;
@@ -16,14 +17,15 @@ R_API bool r_anal_function_islineal(RAnalFunction *fcn) {
 	if (r_anal_function_linear_size (fcn) != r_anal_function_realsize (fcn)) {
 		return false;
 	}
-	RListIter *iter;
+	RAnalBlock **iter;
 	RAnalBlock *bb;
 	ut64 at = r_anal_function_min_addr (fcn);
 	bool found;
 	ut64 end = r_anal_function_max_addr (fcn);
 	for (at = fcn->addr; at < end; at ++) {
 		found = false;
-		r_list_foreach (fcn->bbs, iter, bb) {
+		R_VEC_FOREACH (&fcn->bbs, iter) {
+			bb = *iter;
 			if (r_anal_block_contains (bb, at)) {
 				found = true;
 				break;
@@ -123,20 +125,22 @@ R_API const char *r_anal_pin_call(RAnal *a, ut64 addr) {
 }
 
 static bool cb_list(void *user, const char *k, const char *v) {
-	RAnal *a = (RAnal*)user;
+	RStrBuf *sb = (RStrBuf*)user;
 	if (*k == '0') {
 		// bind
-		a->cb_printf ("'@%s'aep %s\n", k, v);
+		r_strbuf_appendf (sb, "'@%s'aep %s\n", k, v);
 	} else {
 		if (r_str_startswith (k, "cmd.")) {
-			a->cb_printf ("'aep %s=%s\n", k + 4, v);
+			r_strbuf_appendf (sb, "'aep %s=%s\n", k + 4, v);
 		} else {
-			a->cb_printf ("'aep %s\n", k);
+			r_strbuf_appendf (sb, "'aep %s\n", k);
 		}
 	}
 	return true;
 }
 
-R_API void r_anal_pin_list(RAnal *a) {
-	sdb_foreach (DB, cb_list, a);
+R_API char *r_anal_pin_list(RAnal *a) {
+	RStrBuf *sb = r_strbuf_new ("");
+	sdb_foreach (DB, cb_list, sb);
+	return r_strbuf_drain (sb);
 }

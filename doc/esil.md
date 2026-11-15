@@ -91,6 +91,49 @@ s:0 z:0 c:0 o:0 p:0
 
 There's also an ESIL expression debugger which can be accessed via the `aev` command
 
+### Trap records and fault addresses (ABI 164)
+
+ESIL keeps the trap type, an optional trap code, and an optional memory address
+separate. `trap_code` is a 32-bit code, not an address. `trap_addr` is a `ut64`
+with an explicit `trap_addr_valid` flag: both zero and `UT64_MAX` are valid fault
+addresses. This representation does not depend on the host pointer width, guest
+register names, endianness, or an architecture's exception registers.
+
+Memory interfaces report the effective address after ESIL's configured address
+mask. A hook that handles an access but cannot complete it can call
+`r_esil_set_fault` and return true to prevent fallback to another memory provider.
+The core stepper still stops when the hook leaves a trap, even if parsing succeeds.
+
+```c
+r_esil_set_fault (esil, R_ANAL_TRAP_READ_ERR, address);
+REsilTrap stopped = r_esil_get_trap (esil);
+// Inspection may use memory hooks and change the VM's trap state.
+r_esil_restore_trap (esil, &stopped);
+```
+
+`r_esil_set_trap (esil, type, code)` clears the optional address. Use it with
+`R_ANAL_TRAP_NONE, 0` to clear the entire record. Starting a nonempty expression,
+setup and reset also clear the record; successful reads or writes do not clear
+an earlier fault in the same expression. Consumers must check `addr_valid`
+before interpreting a snapshot's `addr`. Writers should use these helpers rather
+than assigning the public fields individually. `r_esil_get_trap` returns a value
+snapshot with no allocation or ownership transfer, usable across inspection or
+rollback without a plugin-private copy of the address.
+
+The core preserves this record across expression rollback and synchronizes it to
+the legacy analysis VM after stepping. `ae*` displays `trap-addr` when present;
+step diagnostics and the debugger's reason address/pointer retain all 64 bits.
+`cmd.esil.trap` receives the stopped instruction PC and the fault address when
+valid, otherwise the trap code. Memory faults no longer truncate their address
+into `trap_code`; clients that relied on that behavior must use the new fields.
+Instruction-fetch and instruction-alignment faults also carry their address.
+
+This records a stop. It does not select a guest exception vector, populate an
+architecture's fault registers, deliver an interrupt, or make a multi-access
+instruction's device side effects transactional. Architecture/platform emulators
+remain responsible for those policies. See `test/unit/test_esil.c`,
+`test/unit/test_core_esil.c` and `test/db/esil/faults` for regressions.
+
 ## Syntax
 
 An opcode is translated into a comma separated list of ESIL expressions.
@@ -226,10 +269,58 @@ What to do with them? What about bit arithmetic if use variables instead of regi
 7. ROL  "ROL"
 8. ROR  "ROR"
 9. NEG  "!"
+10. CLZ  "CLZ" (count leading zeros: "w,x,CLZ")
+11. POPCNT "POPCNT" (count set bits: "x,POPCNT")
+
+An operation takes an explicit leading width operand only when its result depends
+on that width. CLZ does: the count for the value 1 is 31 at width 32 and 63 at
+width 64. POPCNT does not, because a caller wanting a narrower count masks the
+value first.
+
+The shifts are total in the count: LSL and LSR push 0 for a count of 64 or
+more. ASR takes the sign of its value from the top bit of the register that
+holds it (bit 7 of `al`, bit 15 of `ax`, bit 31 of `eax`); a literal is 32
+bits wide under `asm.bits=32` and 64 bits wide otherwise. A count of that width
+or more pushes the sign fill, 0 or 0xffffffffffffffff.
 
 # Floating point
 
-_TODO_
+Floating-point arithmetic uses IEEE 754 double bit patterns on the stack.
+`bits,value,F2D` converts a raw floating-point value of the given width to a
+double; `bits,value,D2F` converts a double back to that width. `I2D` and `U2D`
+convert signed and unsigned integers to doubles. `D2I` and `D2U` truncate a
+double to a signed or unsigned integer, returning zero for values outside their
+64-bit range, including NaN and infinities. `value,bits,D2IS` and
+`value,bits,D2US` instead saturate to the signed or unsigned range of the given
+width (1 to 64 bits), with NaN producing zero. `D2IS` sign-extends its result
+to 64 bits.
+
+`value,LOG2` computes the base-2 logarithm and `value,EXP2` computes 2 raised
+to the given power. Both consume one double and push one double. They follow
+the host math library for NaN, infinity, overflow and underflow. For example,
+`8,I2D,LOG2,D2I` yields 3, and `3,I2D,EXP2,D2I` yields 8.
+
+`LOG2P1` computes `log2(1 + value)` and `EXP2M1` computes `2^value - 1`
+without losing small inputs or negative zero. `exponent,value,FSCALE` scales
+a double by `2^trunc(exponent)` without an intermediate power-of-two value.
+NaN exponents produce NaN; infinite exponents follow multiplication by zero
+or infinity. These operations use binary64 precision, as do the other ESIL
+floating-point operations.
+
+Conversions with a register-supplied binary scale can combine these operations.
+For a 32-bit float in `src` and an integer exponent in `shift`, this multiplies
+by `2^shift`, truncates toward zero and stores the integer in `dst`:
+
+```
+32,src,F2D,shift,I2D,EXP2,F*,D2I,dst,=
+```
+
+The reverse conversion divides a signed integer by `2^shift` and stores a
+32-bit float:
+
+```
+32,shift,I2D,EXP2,src,I2D,F/,D2F,dst,=
+```
 
 ## The x86 REP prefix in ESIL
 
@@ -242,6 +333,7 @@ take care to not reuse any of the following:
 	BREAK    - stop evaluating the expression
 	STACK    - dump stack contents to screen
 	CLEAR    - clear stack
+	ROT      - rotate the third stack element to the top: [x,y,z] -> [y,z,x]
 
 
 Usage example:
@@ -351,6 +443,46 @@ expressions to get:
 - condition depends on
 - all regs modified (write)
 - all regs accessed (read)
+
+## RReg vector access
+
+Register sizes, offsets and `packed_size` are measured in bits. Vector storage
+uses low-first 64-bit chunks; bytes within each chunk follow the register
+endianness. A partial final chunk uses only its remaining bytes.
+
+`r_reg_get_pack_checked(reg, item, index, bits, &value)` reads a lane of 1–64
+bits and returns success separately from the value. It leaves the output
+unchanged on failure. `bits=0` uses `packed_size`; invalid widths and indexes
+are rejected. `r_reg_set_pack` uses the same numbering and validation. One-bit
+lanes provide predicate access, and lanes may cross chunk boundaries. The
+legacy `r_reg_get_pack` still returns zero on error.
+
+`r_reg_get_value_bytes` and `r_reg_set_value_bytes` transfer a whole register
+without a fixed width limit. Both require byte-aligned storage and
+an exact buffer length of `item->size / 8`. The bytes retain the arena layout;
+these APIs do not change endianness. Writes preserve neighboring registers,
+read-only registers, and arena snapshots.
+
+`r_reg_get_value_hex` formats the full logical value with a `0x` prefix.
+`r_reg_set_value_hex` accepts an unsigned hexadecimal integer with an optional
+`0x` or `0X` prefix, including odd digit counts. Short values are zero-extended;
+invalid characters and values wider than the register are rejected before any
+bytes change. Both APIs use the same chunk order as checked lane access.
+
+`ar <reg>=<value>` and `dr <reg>=<value>` accept full-width hexadecimal literals
+for wide registers. Arithmetic expressions still use the 64-bit numeric evaluator.
+Debugger writes synchronize the containing arena and restore the local value if
+the backend rejects the write. GDB packets transfer raw target bytes using the
+checked byte APIs, including registers wider than 128 bits.
+
+The fixed-width `utX` type and `r_reg_get_value_big` have been removed.
+`r_debug_reg_get_err` now takes only `(dbg, name, err)` and returns a scalar;
+callers needing wide values should synchronize the arena and use the byte or
+hexadecimal APIs. These API changes increment `R2_ABIVERSION` to 179.
+
+For vectors of at least 128 bits, `r_reg_get_value` returns the low 64 bits and
+`r_reg_set_value` writes those bits while clearing the rest. These RReg APIs
+do not invoke ESIL hooks; emulation must continue through its register callbacks.
 
 # API HOOKS
 

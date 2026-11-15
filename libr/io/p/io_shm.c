@@ -14,7 +14,7 @@
 // make this work across all unixes without adding extra depenencies
 #define USE_SHM_OPEN 0
 
-#if R2__UNIX__ && !defined (__QNX__) && !defined (__HAIKU__)
+#if R2__UNIX__ && !defined (__QNX__) && !defined (__HAIKU__) && !R2_UEFI && !__wasi__
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <sys/mman.h>
@@ -101,6 +101,11 @@ static inline int getshmfd(RIOShm *shm) {
 
 static RIODesc *shm__open(RIO *io, const char *pathname, int rw, int mode) {
 	if (r_str_startswith (pathname, "shm://")) {
+		// shared memory is a host-wide IPC resource
+		if (r_sandbox_enable (false)) {
+			R_LOG_ERROR ("Sandbox prevents opening shared memory");
+			return NULL;
+		}
 		RIOShm *shm = R_NEW0 (RIOShm);
 		if (!shm) {
 			return NULL;
@@ -137,7 +142,7 @@ RIOPlugin r_io_plugin_shm = {
 	.meta = {
 		.name = "shm",
 		.desc = "Shared memory resources plugin",
-		.license = "MIT",
+		.license = "LGPL-3.0-only",
 		.author = "pancake",
 	},
 	.uris = "shm://",

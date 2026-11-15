@@ -293,8 +293,8 @@ static const char* getspr(const char *reg) {
 	return cspr;
 }
 
-static int replace(int argc, const char *argv[], char *newstr) {
-	int i,j,k;
+static char *replace(int argc, const char *argv[]) {
+	int i, j;
 	static struct {
 		const char *op;
 		const char *str;
@@ -364,12 +364,13 @@ static int replace(int argc, const char *argv[], char *newstr) {
 		{ "attn", "attention A", 1},
 		{ "b", "goto A", 1},
 		{ "ba", "goto A", 1},
-		//{ "bc", "if (a ?? b) goto C", 3},
-		//{ "bca", "if (a ?? b) goto C", 3},
+		// only branch-always forms keep the bc spelling (see ppc_cs)
+		{ "bc", "goto C", 3},
+		{ "bca", "goto C", 3},
 		//{ "bcctr", "if (a ?? b) goto ctr", 2},
 		//{ "bcctrl", "if (a ?? b) goto ctr", 2},
-		//{ "bcl", "if (a ?? b) call C", 3},
-		//{ "bcla", "if (a ?? b) call C", 3},
+		{ "bcl", "lr = pc + 4; goto C", 3},
+		{ "bcla", "lr = pc + 4; goto C", 3},
 		//{ "bclr", "if (a ?? b) goto C", 3},
 		//{ "bclrl", "if (a ?? b) call C", 3},
 		{ "bct", "goto ct", 0},
@@ -377,39 +378,40 @@ static int replace(int argc, const char *argv[], char *newstr) {
 		{ "bctrl", "call ctr", 3},
 		{ "bdnz", "if (ctr != 0) goto A", 1},
 		{ "bdnza", "if (ctr != 0) goto A", 1},
-		{ "bdnzf", "if (ctr != 0 && !cond) goto A", 1},
-		{ "bdnzfa", "if (ctr != 0 && !cond) goto A", 1},
-		{ "bdnzfl", "if (ctr != 0 && !cond) call A", 1},
-		{ "bdnzfla", "if (ctr != 0 && !cond) call A", 1},
-		{ "bdnzflrl", "if (ctr != 0 && !cond) call A", 1},
+		{ "bdnzf", "if (ctr != 0 && !A) goto B", 2},
+		{ "bdnzfa", "if (ctr != 0 && !A) goto B", 2},
+		{ "bdnzfl", "if (ctr != 0 && !A) call B", 2},
+		{ "bdnzfla", "if (ctr != 0 && !A) call B", 2},
+		{ "bdnzflr", "if (ctr != 0 && !A) return", 1},
+		{ "bdnzflrl", "if (ctr != 0 && !A) return", 1},
 		{ "bdnzl", "if (ctr != 0) call A", 1},
 		{ "bdnzla", "if (ctr != 0) call A", 1},
-		{ "bdnzlr", "if (ctr != 0) call A", 1},
-		{ "bdnzlrl", "if (ctr != 0) call A", 1},
-		{ "bdnzt", "if (ctr != 0 && cond) goto A", 1},
-		{ "bdnzta", "if (ctr != 0 && cond) goto A", 1},
-		{ "bdnztl", "if (ctr != 0 && cond) call A", 1},
-		{ "bdnztla", "if (ctr != 0 && cond) call A", 1},
-		{ "bdnztlr", "if (ctr != 0 && cond) call A", 1},
-		{ "bdnztlrl", "if (ctr != 0 && cond) call A", 1},
+		{ "bdnzlr", "if (ctr != 0) return", 0},
+		{ "bdnzlrl", "if (ctr != 0) return", 0},
+		{ "bdnzt", "if (ctr != 0 && A) goto B", 2},
+		{ "bdnzta", "if (ctr != 0 && A) goto B", 2},
+		{ "bdnztl", "if (ctr != 0 && A) call B", 2},
+		{ "bdnztla", "if (ctr != 0 && A) call B", 2},
+		{ "bdnztlr", "if (ctr != 0 && A) return", 1},
+		{ "bdnztlrl", "if (ctr != 0 && A) return", 1},
 		{ "bdz", "if (ctr == 0) goto A", 1},
 		{ "bdza", "if (ctr == 0) goto A", 1},
-		{ "bdzf", "if (ctr == 0 && !cond) goto A", 1},
-		{ "bdzfa", "if (ctr == 0 && !cond) goto A", 1},
-		{ "bdzfl", "if (ctr == 0 && !cond) call A", 1},
-		{ "bdzfla", "if (ctr == 0 && !cond) call A", 1},
-		{ "bdzflr", "if (ctr == 0 && !cond) call A", 1},
-		{ "bdzflrl", "if (ctr == 0 && !cond) call A", 1},
+		{ "bdzf", "if (ctr == 0 && !A) goto B", 2},
+		{ "bdzfa", "if (ctr == 0 && !A) goto B", 2},
+		{ "bdzfl", "if (ctr == 0 && !A) call B", 2},
+		{ "bdzfla", "if (ctr == 0 && !A) call B", 2},
+		{ "bdzflr", "if (ctr == 0 && !A) return", 1},
+		{ "bdzflrl", "if (ctr == 0 && !A) return", 1},
 		{ "bdzl", "if (ctr == 0) call A", 1},
 		{ "bdzla", "if (ctr == 0) call A", 1},
-		{ "bdzlr", "if (ctr == 0) call A", 1},
-		{ "bdzlrl", "if (ctr == 0) call A", 1},
-		{ "bdzt", "if (ctr == 0 && cond) goto A", 1},
-		{ "bdzta", "if (ctr == 0 && cond) goto A", 1},
-		{ "bdztl", "if (ctr == 0 && cond) call A", 1},
-		{ "bdztla", "if (ctr == 0 && cond) call A", 1},
-		{ "bdztlr", "if (ctr == 0 && cond) call A", 1},
-		{ "bdztlrl", "if (ctr == 0 && cond) call A", 1},
+		{ "bdzlr", "if (ctr == 0) return", 0},
+		{ "bdzlrl", "if (ctr == 0) return", 0},
+		{ "bdzt", "if (ctr == 0 && A) goto B", 2},
+		{ "bdzta", "if (ctr == 0 && A) goto B", 2},
+		{ "bdztl", "if (ctr == 0 && A) call B", 2},
+		{ "bdztla", "if (ctr == 0 && A) call B", 2},
+		{ "bdztlr", "if (ctr == 0 && A) return", 1},
+		{ "bdztlrl", "if (ctr == 0 && A) return", 1},
 		{ "bf", "if (!cond) goto A", 1},
 		{ "bfa", "if (!cond) goto A", 1},
 		{ "bfctr", "if (!cond) goto ctr", 0},
@@ -721,7 +723,7 @@ static int replace(int argc, const char *argv[], char *newstr) {
 		{ "lfdu", "A = double[C + B]", 3},
 		{ "lfdux", "A = double[C + B]", 3},
 		{ "lfdx", "A = double[C + B]", 3},
-		{ "lfiwax", "A = float[C + B]", },
+		{ "lfiwax", "A = float[C + B]", 3},
 		{ "lfiwzx", "A = float[C + B]", 3},
 		{ "lfs", "A = float[C + B]", 3},
 		{ "lfsu", "A = float[C + B]", 3},
@@ -1461,132 +1463,123 @@ static int replace(int argc, const char *argv[], char *newstr) {
 	};
 
 	char ppc_mask[32] = {0}; // enough to represent max val of 0xffffffffffffffff
+	RStrBuf *sb = r_strbuf_new ("");
 	for (i = 0; ops[i].op; i++) {
 		if (!strcmp (ops[i].op, argv[0])) {
-			if (newstr) {
-				for (j = k = 0; ops[i].str[j] != '\0'; j++, k++) {
-					if (can_replace(ops[i].str, j, ops[i].max_operands)) {
-						if (op_needs_cr0 (argv[0]) && argv[ops[i].max_operands][0] == 0) {
-							char* tmp = (char*) argv[ops[i].max_operands];
-							argv[ops[i].max_operands] = argv[ops[i].max_operands - 1];
-							if (ops[i].max_operands == 3) {
-								argv[2] = argv[1];
-							}
-							tmp[0] = 'c';
-							tmp[1] = 'r';
-							tmp[2] = '0';
-							tmp[3] = '\0';
-							argv[1] = tmp;
+			for (j = 0; ops[i].str[j] != '\0'; j++) {
+				if (can_replace(ops[i].str, j, ops[i].max_operands)) {
+					if (op_needs_cr0 (argv[0]) && argv[ops[i].max_operands][0] == 0) {
+						char* tmp = (char*) argv[ops[i].max_operands];
+						argv[ops[i].max_operands] = argv[ops[i].max_operands - 1];
+						if (ops[i].max_operands == 3) {
+							argv[2] = argv[1];
 						}
-						int letter = ops[i].str[j] - '@';
-						const char *w = argv[letter];
-						// eprintf("%s:%d %s\n", ops[i].op, letter, w);
-						// word rotates duplicate the word into both halves, so a wrapping mask keeps high bits
-						if (letter == 4 && (r_str_startswith (argv[0], "rlwinm")
-								|| r_str_startswith (argv[0], "rlwimi")
-								|| r_str_startswith (argv[0], "rlwnm"))) {
-							w = ppc_mask;
-							//MASK(MB+32, ME+32)
-							ut64 MB = PPC_UT64(argv[4]) + 32;
-							ut64 ME = PPC_UT64(argv[5]) + 32;
-							snprintf (ppc_mask, sizeof (ppc_mask), "0x%"PFMT64x, mask64 (MB, ME));
-						} else if (letter == 4 && (r_str_startswith (argv[0], "rldcl") || r_str_startswith (argv[0], "rldicl"))) {
-							w = ppc_mask;
-							//MASK(MB, 63)
-							ut64 MB = PPC_UT64(argv[4]);
-							snprintf (ppc_mask, sizeof (ppc_mask), "0x%"PFMT64x, mask64 (MB, 63));
-						} else if (letter == 4 && !strcmp (argv[0], "rldic")) {
-							w = ppc_mask;
-							//MASK(MB, 63 - SH)
-							ut64 MB = PPC_UT64(argv[4]);
-							ut64 ME = 63 - PPC_UT64(argv[3]);
-							snprintf (ppc_mask, sizeof (ppc_mask), "0x%"PFMT64x, mask64 (MB, ME));
-						} else if (letter == 4 && (r_str_startswith (argv[0], "rldcr") || r_str_startswith (argv[0], "rldicr"))) {
-							w = ppc_mask;
-							//MASK(0, ME)
-							ut64 ME = PPC_UT64(argv[4]);
-							snprintf (ppc_mask, sizeof (ppc_mask), "0x%"PFMT64x, mask64 (0, ME));
-						} else if (letter == 4 && r_str_startswith (argv[0], "rldimi")) {
-							// first mask (normal)
-							w = ppc_mask;
-							//MASK(MB, 63 - SH)
-							ut64 MB = PPC_UT64(argv[4]);
-							ut64 ME = 63 - PPC_UT64(argv[3]);
-							snprintf (ppc_mask, sizeof (ppc_mask), "0x%"PFMT64x, mask64 (MB, ME));
-						} else if (letter == 5 && r_str_startswith (argv[0], "rldimi")) {
-							// second mask (inverted)
-							w = ppc_mask;
-							//MASK(MB, 63 - SH)
-							ut64 MB = PPC_UT64(argv[4]);
-							ut64 ME = 63 - PPC_UT64(argv[3]);
-							ut64 inverted = ~ (mask64 (MB, ME));
-							snprintf (ppc_mask, sizeof (ppc_mask), "0x%"PFMT64x, inverted);
-						} else if (letter == 5 && r_str_startswith (argv[0], "rlwimi")) {
-							w = ppc_mask;
-							//MASK(MB+32, ME+32) inverted
-							ut64 MB = PPC_UT64(argv[4]) + 32;
-							ut64 ME = PPC_UT64(argv[5]) + 32;
-							snprintf (ppc_mask, sizeof (ppc_mask), "0x%"PFMT64x, ~mask64 (MB, ME));
-						} else if (letter == 1 && op_is_trap (argv[0])) {
-							int to = PPC_UT64 (w);
-							switch(to) {
-								case 4:
-									w = "==";
-									break;
-								case 1:
-								case 8:
-									w = ">";
-									break;
-								case 5:
-								case 12:
-									w = ">=";
-									break;
-								case 2:
-								case 16:
-									w = "<";
-									break;
-								case 6:
-								case 20:
-									w = "<=";
-									break;
-								case 24:
-									w = "!=";
-									break;
-								case 31:
-									// If no parameters t[dw][i] 32, 0, 0 just TRAP
-									w = "==";
-									break;
-								default:
-									w = "?";
-									break;
-							}
-						} else if ((letter == 2 && !strcmp (argv[0], "mfspr")) || (letter == 1 && !strcmp (argv[0], "mtspr"))) {
-							w = getspr (w);
-						}
-						if (w) {
-							strcpy (newstr + k, w);
-							k += strlen (w) - 1;
-						}
-					} else {
-						newstr[k] = ops[i].str[j];
+						tmp[0] = 'c';
+						tmp[1] = 'r';
+						tmp[2] = '0';
+						tmp[3] = '\0';
+						argv[1] = tmp;
 					}
+					int letter = ops[i].str[j] - '@';
+					const char *w = argv[letter];
+					// eprintf("%s:%d %s\n", ops[i].op, letter, w);
+					// word rotates duplicate the word into both halves, so a wrapping mask keeps high bits
+					if (letter == 4 && (r_str_startswith (argv[0], "rlwinm")
+							|| r_str_startswith (argv[0], "rlwimi")
+							|| r_str_startswith (argv[0], "rlwnm"))) {
+						w = ppc_mask;
+						//MASK(MB+32, ME+32)
+						ut64 MB = PPC_UT64(argv[4]) + 32;
+						ut64 ME = PPC_UT64(argv[5]) + 32;
+						snprintf (ppc_mask, sizeof (ppc_mask), "0x%"PFMT64x, mask64 (MB, ME));
+					} else if (letter == 4 && (r_str_startswith (argv[0], "rldcl") || r_str_startswith (argv[0], "rldicl"))) {
+						w = ppc_mask;
+						//MASK(MB, 63)
+						ut64 MB = PPC_UT64(argv[4]);
+						snprintf (ppc_mask, sizeof (ppc_mask), "0x%"PFMT64x, mask64 (MB, 63));
+					} else if (letter == 4 && !strcmp (argv[0], "rldic")) {
+						w = ppc_mask;
+						//MASK(MB, 63 - SH)
+						ut64 MB = PPC_UT64(argv[4]);
+						ut64 ME = 63 - PPC_UT64(argv[3]);
+						snprintf (ppc_mask, sizeof (ppc_mask), "0x%"PFMT64x, mask64 (MB, ME));
+					} else if (letter == 4 && (r_str_startswith (argv[0], "rldcr") || r_str_startswith (argv[0], "rldicr"))) {
+						w = ppc_mask;
+						//MASK(0, ME)
+						ut64 ME = PPC_UT64(argv[4]);
+						snprintf (ppc_mask, sizeof (ppc_mask), "0x%"PFMT64x, mask64 (0, ME));
+					} else if (letter == 4 && r_str_startswith (argv[0], "rldimi")) {
+						// first mask (normal)
+						w = ppc_mask;
+						//MASK(MB, 63 - SH)
+						ut64 MB = PPC_UT64(argv[4]);
+						ut64 ME = 63 - PPC_UT64(argv[3]);
+						snprintf (ppc_mask, sizeof (ppc_mask), "0x%"PFMT64x, mask64 (MB, ME));
+					} else if (letter == 5 && r_str_startswith (argv[0], "rldimi")) {
+						// second mask (inverted)
+						w = ppc_mask;
+						//MASK(MB, 63 - SH)
+						ut64 MB = PPC_UT64(argv[4]);
+						ut64 ME = 63 - PPC_UT64(argv[3]);
+						ut64 inverted = ~ (mask64 (MB, ME));
+						snprintf (ppc_mask, sizeof (ppc_mask), "0x%"PFMT64x, inverted);
+					} else if (letter == 5 && r_str_startswith (argv[0], "rlwimi")) {
+						w = ppc_mask;
+						//MASK(MB+32, ME+32) inverted
+						ut64 MB = PPC_UT64(argv[4]) + 32;
+						ut64 ME = PPC_UT64(argv[5]) + 32;
+						snprintf (ppc_mask, sizeof (ppc_mask), "0x%"PFMT64x, ~mask64 (MB, ME));
+					} else if (letter == 1 && op_is_trap (argv[0])) {
+						int to = PPC_UT64 (w);
+						switch(to) {
+							case 4:
+								w = "==";
+								break;
+							case 1:
+							case 8:
+								w = ">";
+								break;
+							case 5:
+							case 12:
+								w = ">=";
+								break;
+							case 2:
+							case 16:
+								w = "<";
+								break;
+							case 6:
+							case 20:
+								w = "<=";
+								break;
+							case 24:
+								w = "!=";
+								break;
+							case 31:
+								// If no parameters t[dw][i] 32, 0, 0 just TRAP
+								w = "==";
+								break;
+							default:
+								w = "?";
+								break;
+						}
+					} else if ((letter == 2 && !strcmp (argv[0], "mfspr")) || (letter == 1 && !strcmp (argv[0], "mtspr"))) {
+						w = getspr (w);
+					}
+					if (w) {
+						r_strbuf_append (sb, w);
+					}
+				} else {
+					r_strbuf_append_n (sb, ops[i].str + j, 1);
 				}
-				newstr[k]='\0';
 			}
-			return true;
+			return r_strbuf_drain (sb);
 		}
 	}
-
-	/* TODO: this is slow */
-	if (newstr) {
-		newstr[0] = '\0';
-		for (i = 0; i < argc; i++) {
-			strcat (newstr, argv[i]);
-			strcat (newstr, (i == 0 || i == argc - 1) ? " ":", ");
-		}
+	for (i = 0; i < argc; i++) {
+		r_strbuf_append (sb, argv[i]);
+		r_strbuf_append (sb, (i == 0 || i == argc - 1) ? " ":", ");
 	}
-
-	return false;
+	return r_strbuf_drain (sb);
 }
 
 #define WSZ 128
@@ -1597,6 +1590,22 @@ static int replace(int argc, const char *argv[], char *newstr) {
 			p = r_str_replace (p, a, b, 0); \
 		} \
 	} while (0)
+
+static int condition_bit(const char *arg) {
+	int field = 0;
+	if (r_str_startswith (arg, "4*cr") && arg[4] >= '0' && arg[4] <= '7' && arg[5] == '+') {
+		field = arg[4] - '0';
+		arg += 6;
+	}
+	const char *names[] = { "lt", "gt", "eq", "un" };
+	int i;
+	for (i = 0; i < R_ARRAY_SIZE (names); i++) {
+		if (!strcmp (arg, names[i])) {
+			return field * 4 + i;
+		}
+	}
+	return -1;
+}
 
 static char *parse(RAsmPluginSession *aps, const char *data) {
 	int len = strlen (data);
@@ -1621,8 +1630,7 @@ static char *parse(RAsmPluginSession *aps, const char *data) {
 	r_str_replace_char (buf, '(', ',');
 	r_str_replace_char (buf, ')', ' ');
 	r_str_trim (buf);
-	char *str = malloc (strlen (data) + 128);
-	strcpy (str, data);
+	char *str = NULL;
 	if (*buf) {
 		w0[0] = '\0';
 		w1[0] = '\0';
@@ -1639,8 +1647,8 @@ static char *parse(RAsmPluginSession *aps, const char *data) {
 			for (ptr++; *ptr == ' '; ptr++) {
 				//nothing to see here
 			}
-			strncpy (w0, buf, WSZ - 1);
-			strncpy (w1, ptr, WSZ - 1);
+			r_str_ncpy (w0, buf, WSZ);
+			r_str_ncpy (w1, ptr, WSZ);
 
 			optr = ptr;
 			ptr = strchr (ptr, ',');
@@ -1649,8 +1657,8 @@ static char *parse(RAsmPluginSession *aps, const char *data) {
 				for (ptr++; *ptr == ' '; ptr++) {
 					//nothing to see here
 				}
-				strncpy (w1, optr, WSZ - 1);
-				strncpy (w2, ptr, WSZ - 1);
+				r_str_ncpy (w1, optr, WSZ);
+				r_str_ncpy (w2, ptr, WSZ);
 				optr = ptr;
 				ptr = strchr (ptr, ',');
 				if (ptr) {
@@ -1658,8 +1666,8 @@ static char *parse(RAsmPluginSession *aps, const char *data) {
 					for (ptr++; *ptr == ' '; ptr++) {
 						//nothing to see here
 					}
-					strncpy (w2, optr, WSZ - 1);
-					strncpy (w3, ptr, WSZ - 1);
+					r_str_ncpy (w2, optr, WSZ);
+					r_str_ncpy (w3, ptr, WSZ);
 					optr = ptr;
 					// bonus
 					ptr = strchr (ptr, ',');
@@ -1668,8 +1676,8 @@ static char *parse(RAsmPluginSession *aps, const char *data) {
 						for (ptr++; *ptr == ' '; ptr++) {
 							//nothing to see here
 						}
-						strncpy (w3, optr, WSZ - 1);
-						strncpy (w4, ptr, WSZ - 1);
+						r_str_ncpy (w3, optr, WSZ);
+						r_str_ncpy (w4, ptr, WSZ);
 						optr = ptr;
 						// bonus
 						ptr = strchr (ptr, ',');
@@ -1678,14 +1686,33 @@ static char *parse(RAsmPluginSession *aps, const char *data) {
 							for (ptr++; *ptr == ' '; ptr++) {
 								//nothing to see here
 							}
-							strncpy (w4, optr, WSZ - 1);
-							strncpy (w5, ptr, WSZ - 1);
+							r_str_ncpy (w4, optr, WSZ);
+							r_str_ncpy (w5, ptr, WSZ);
 						}
 					}
 				}
 			}
 		} else {
-			strncpy (w0, buf, WSZ - 1);
+			r_str_ncpy (w0, buf, WSZ);
+		}
+		if ((!strcmp (w0, "bt") || !strcmp (w0, "bf")) && *w2) {
+			int bit = condition_bit (w1);
+			if (bit >= 0) {
+				const char *taken[] = { "blt", "bgt", "beq", "bso" };
+				const char *clear[] = { "bge", "ble", "bne", "bns" };
+				r_str_ncpy (w0, w0[1] == 't'? taken[bit % 4]: clear[bit % 4], WSZ);
+				snprintf (w1, WSZ, "cr%d", bit / 4);
+			}
+		}
+		if (!strcmp (w0, "isellt") || !strcmp (w0, "iselgt") || !strcmp (w0, "iseleq")) {
+			snprintf (w4, WSZ, "cr0%s", w0 + 4);
+			r_str_ncpy (w0, "isel", WSZ);
+		} else if (!strcmp (w0, "isel")) {
+			int bit = condition_bit (w4);
+			if (bit >= 0) {
+				const char *names[] = { "lt", "gt", "eq", "so" };
+				snprintf (w4, WSZ, "cr%d%s", bit / 4, names[bit % 4]);
+			}
 		}
 		{
 			const char *wa[] = { w0, w1, w2, w3, w4, w5 };
@@ -1695,9 +1722,8 @@ static char *parse(RAsmPluginSession *aps, const char *data) {
 					nw++;
 				}
 			}
-			replace (nw, wa, str);
 			{
-				char *p = strdup (str);
+				char *p = replace (nw, wa);
 				p = r_str_replace (p, "+ -", "- ", 0);
 				p = r_str_replace (p, " + ]", "]  ", 0);
 				//  p = r_str_replace (p, "if (r0 == r0) trap", "trap            ", 0);
@@ -1717,11 +1743,11 @@ static char *parse(RAsmPluginSession *aps, const char *data) {
 					REPLACE ("%s = %s >>", "%s >>=");
 					REPLACE ("%s = %s <<", "%s <<=");
 				}
-				p = r_str_replace (p, ":", "0000", 0);
-				strcpy (str, p);
-				free (p);
+				str = p;
 			}
 		}
+	} else {
+		str = strdup (data);
 	}
 	free (buf);
 	return str;

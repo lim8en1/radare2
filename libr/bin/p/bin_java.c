@@ -3,8 +3,8 @@
 #define R_LOG_ORIGIN "bin.java"
 
 #include <r_bin.h>
-#include "../../shlr/java/class.h"
-#include "../../shlr/java/code.h"
+#include "../i/private.h"
+#include <r_java/class.h>
 
 static bool add_sdb_bin_obj(const char *key, RBinJavaObj *bin_obj) {
 	char value[SDB_NUM_BUFSZ] = {0};
@@ -59,10 +59,12 @@ static RList *entries(RBinFile *bf) {
 }
 
 static RList *classes(RBinFile *bf) {
+	r_bin_file_add_language (bf, R_BIN_LANG_JAVA);
 	return r_bin_java_get_classes ((RBinJavaObj *) bf->bo->bin_obj);
 }
 
 static bool symbols_vec(RBinFile *bf) {
+	r_bin_file_add_language (bf, R_BIN_LANG_JAVA);
 	r_bin_java_load_symbols ((RBinJavaObj *) bf->bo->bin_obj, &bf->bo->symbols_vec);
 	return true;
 }
@@ -106,7 +108,7 @@ static bool check(RBinFile *bf, RBuffer *b) {
 	return false;
 }
 
-static int retdemangle(const char *str) {
+static RBinLanguage retdemangle(const char *str) {
 	return R_BIN_LANG_JAVA;
 }
 
@@ -150,11 +152,11 @@ static bool sections_vec(RBinFile *bf) {
 
 static const char *get_cc(RBinFile *bf, ut64 vaddr) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->rbin, NULL);
-	RBinSymbol *m = r_bin_get_symbol_at (bf->rbin, vaddr);
+	RBinSymbol *m = r_bin_object_get_symbol_at (bf->bo, vaddr);
 	if (!m || !m->arg_prefix) {
 		return NULL;
 	}
-	const bool instance = !(m->attr & R_BIN_ATTR_STATIC);
+	const bool instance = !(m->attr.flags & R_BIN_ATTR_STATIC);
 	RStrBuf *sb = r_strbuf_new ("dyncc:");
 	if (!sb) {
 		return NULL;

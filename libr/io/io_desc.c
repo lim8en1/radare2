@@ -199,7 +199,7 @@ R_API int r_io_desc_read(RIODesc *desc, ut8 *buf, int len) {
 	if (!(desc->perm & R_PERM_R)) {
 		return -1;
 	}
-	ut64 seek = r_io_desc_seek (desc, 0LL, R_IO_SEEK_CUR);
+	ut64 seek = desc->io && (desc->io->p_cache & 1)? r_io_desc_seek (desc, 0, R_IO_SEEK_CUR): 0;
 	int ret = r_io_plugin_read (desc, buf, len);
 	if ((ret > 0) && desc->io && (desc->io->p_cache & 1)) {
 		ret = r_io_desc_cache_read (desc, seek, buf, ret);
@@ -284,18 +284,15 @@ R_API char *r_io_desc_system(RIODesc *desc, const char *cmd) {
 	return NULL;
 }
 
-R_API bool r_io_desc_is_blockdevice(RIODesc *desc) {
-	if (!desc || !desc->plugin || !desc->plugin->is_blockdevice) {
-		return false;
+R_API RIODescInfo r_io_desc_info(RIODesc *desc) {
+	RIODescInfo di = {0};
+	if (desc && desc->plugin) {
+		if (desc->plugin->getinfo) {
+			di = desc->plugin->getinfo (desc);
+		}
+		di.isdbg |= desc->plugin->isdbg;
 	}
-	return desc->plugin->is_blockdevice (desc);
-}
-
-R_API bool r_io_desc_is_chardevice(RIODesc *desc) {
-	if (!desc || !desc->plugin || !desc->plugin->is_chardevice) {
-		return false;
-	}
-	return desc->plugin->is_chardevice (desc);
+	return di;
 }
 
 R_API bool r_io_desc_exchange(RIO* io, int fd, int fdx) {
@@ -334,13 +331,6 @@ R_API bool r_io_desc_exchange(RIO* io, int fd, int fdx) {
 	return true;
 }
 
-R_API bool r_io_desc_is_dbg(RIODesc *desc) {
-	if (desc && desc->plugin) {
-		return desc->plugin->isdbg;
-	}
-	return false;
-}
-
 R_API int r_io_desc_get_pid(RIODesc *desc) {
 	//-1 and -2 are reserved
 	if (!desc) {
@@ -349,7 +339,7 @@ R_API int r_io_desc_get_pid(RIODesc *desc) {
 	if (!desc->plugin) {
 		return -4;
 	}
-	if (!desc->plugin->isdbg) {
+	if (!r_io_desc_info (desc).isdbg) {
 		return -5;
 	}
 	if (!desc->plugin->getpid) {
@@ -366,7 +356,7 @@ R_API int r_io_desc_get_tid(RIODesc *desc) {
 	if (!desc->plugin) {
 		return -4;
 	}
-	if (!desc->plugin->isdbg) {
+	if (!r_io_desc_info (desc).isdbg) {
 		return -5;
 	}
 	if (!desc->plugin->gettid) {
@@ -376,7 +366,7 @@ R_API int r_io_desc_get_tid(RIODesc *desc) {
 }
 
 R_API bool r_io_desc_get_base(RIODesc *desc, ut64 *base) {
-	if (!base || !desc || !desc->plugin || !desc->plugin->isdbg || !desc->plugin->getbase) {
+	if (!base || !r_io_desc_info (desc).isdbg || !desc->plugin->getbase) {
 		return false;
 	}
 	return desc->plugin->getbase (desc, base);
@@ -401,17 +391,6 @@ R_API bool r_io_desc_extend(RIODesc *desc, ut64 size) {
 		return desc->plugin->extend (desc->io, desc, size);
 	}
 	return 0;
-}
-
-/* lifecycle */
-
-// TODO: move into io.c : r_io_init
-R_IPI bool r_io_desc_init(RIO *io) {
-	R_RETURN_VAL_IF_FAIL (io, false);
-	r_io_desc_fini (io);
-	// TODO: it leaks if called twice
-	// fd is signed
-	return r_id_storage_init (&io->files, 3, 0x80000000);
 }
 
 static bool desc_fini_cb(void *user, void *data, ut32 id) {

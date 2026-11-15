@@ -175,10 +175,10 @@ func.waitid.arg.2=siginfo_t *,infop
 func.waitid.arg.3=int,options
 func.waitid.ret=int
 
-stack_chk_fail=func
-func.stack_chk_fail.args=0
-func.stack_chk_fail.noreturn=true
-func.stack_chk_fail.ret=void
+__stack_chk_fail=func
+func.__stack_chk_fail.args=0
+func.__stack_chk_fail.noreturn=true
+func.__stack_chk_fail.ret=void
 
 acl_free=func
 func.acl_free.args=1
@@ -192,14 +192,3 @@ func.recvfrom.arg.1=void *,buffer
 func.recvfrom.arg.2=size_t,length
 func.recvfrom.arg.3=int,flags
 func.recvfrom.ret=ssize_t
-
-NSString=struct
-struct.NSString=p0,p1,str,len
-struct.NSString.p0=void *,0,0
-struct.NSString.p0.meta=4
-struct.NSString.p1=size_t,0,0
-struct.NSString.p1.meta=4
-struct.NSString.len=int,0,0
-struct.NSString.len.meta=4
-struct.NSString.str=char *,0,0
-struct.NSString.str.meta=4

@@ -125,6 +125,7 @@ struct addr_t {
 	ut64 offset;
 	ut64 addr;
 	ut64 haddr;
+	ut64 hvaddr;
 	int last;
 };
 
@@ -172,6 +173,9 @@ struct MACH0_(obj_t) {
 	int nsegs;
 	int segs_count;
 	struct r_dyld_chained_starts_in_segment **chained_starts;
+	ut64 *fw_chain_starts;
+	ut32 fw_chain_count;
+	ut16 fw_pointer_format;
 	struct dyld_chained_fixups_header fixups_header;
 	ut64 fixups_offset;
 	ut64 fixups_size;
@@ -218,6 +222,8 @@ struct MACH0_(obj_t) {
 	} thread_state;
 	bool libs_loaded;
 	RVecMach0Lib libs_cache;
+	RVecRBinTrycatch trycatch;
+	bool trycatch_loaded;
 	int nlibs;
 	ut64 size;
 	ut64 baddr;
@@ -264,6 +270,7 @@ struct MACH0_(obj_t) {
 	ut32 exports_trie_size;
 	RInterval lastrange;
 	ut64 lastrange_pa;
+	ut64 objc_lists_size; // bytes of all the objc lists walked so far
 };
 
 typedef struct {
@@ -287,12 +294,11 @@ struct MACH0_(obj_t) *MACH0_(mach0_new)(const char *file, struct MACH0_(opts_t) 
 struct MACH0_(obj_t) *MACH0_(new_buf)(RBinFile *bf, RBuffer *buf, struct MACH0_(opts_t) *options);
 void *MACH0_(mach0_free)(struct MACH0_(obj_t) *bin);
 const RVecSection *MACH0_(load_sections)(struct MACH0_(obj_t) *mo);
-RList *MACH0_(get_segments)(RBinFile *bf, struct MACH0_(obj_t) *mo);
 RVecSegment *MACH0_(get_segments_vec)(RBinFile *bf, struct MACH0_(obj_t) *mo);
 const bool MACH0_(load_symbols)(struct MACH0_(obj_t) *mo);
 void MACH0_(pull_symbols)(struct MACH0_(obj_t) *mo, RBinSymbolCallback cb, void *user);
 RVecRBinImport *MACH0_(load_imports)(RBinFile* bf, struct MACH0_(obj_t) *bin);
-const RSkipList *MACH0_(load_relocs)(struct MACH0_(obj_t) *bin);
+const RSkipList *R_UNOWNED MACH0_(load_relocs)(struct MACH0_(obj_t) *bin);
 struct addr_t *MACH0_(get_entrypoint)(struct MACH0_(obj_t) *bin);
 const RVecMach0Lib *MACH0_(load_libs)(struct MACH0_(obj_t) *bin);
 ut64 MACH0_(get_baddr)(struct MACH0_(obj_t) *bin);
@@ -314,5 +320,7 @@ int MACH0_(get_bits_from_hdr)(struct MACH0_(mach_header) *hdr);
 struct MACH0_(mach_header) *MACH0_(get_hdr)(RBuffer *buf);
 char *MACH0_(mach_headerfields)(RBinFile *bf, int mode);
 RList *MACH0_(mach_fields)(RBinFile *bf);
+bool MACH0_(has_fixup_chains)(struct MACH0_(obj_t) *mo);
+bool MACH0_(paddr_to_vaddr)(struct MACH0_(obj_t) *mo, ut64 offset, ut64 *vaddr);
 void MACH0_(iterate_chained_fixups)(struct MACH0_(obj_t) *obj, ut64 limit_start, ut64 limit_end, ut32 event_mask, RFixupCallback callback, void *context);
 #endif

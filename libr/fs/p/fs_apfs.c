@@ -5,6 +5,7 @@
 #include <r_fs.h>
 #include <r_lib.h>
 #include <r_util.h>
+#include <sdb/set.h>
 #include "fs_apfs.h"
 
 
@@ -40,6 +41,7 @@ static void apfs_cleanup_ctx(ApfsFS *ctx) {
 		return;
 	}
 	ht_up_free (ctx->inodes);
+	set_u_free (ctx->visited);
 	free (ctx->nx_sb);
 	free (ctx->vol_sb);
 	free (ctx);
@@ -56,6 +58,7 @@ static bool fs_apfs_mount(RFSRoot *root) {
 		free (ctx);
 		return false;
 	}
+	ctx->visited = set_u_new ();
 	// Scan for container superblock
 	// The NXSB magic is at offset 0x20 within the container superblock (after ApfsObjPhys header)
 	ut64 nx_off = 0;
@@ -303,7 +306,7 @@ static ut64 apfs_resolve_path(ApfsFS *ctx, const char *path) {
 	}
 
 	char *saveptr;
-	char *component = strtok_r (path_copy, "/", &saveptr);
+	char *component = r_str_tok_r (path_copy, "/", &saveptr);
 
 	while (component != NULL) {
 		// Find child inode with this name under current_inode
@@ -317,7 +320,7 @@ static ut64 apfs_resolve_path(ApfsFS *ctx, const char *path) {
 		}
 
 		current_inode = fc.found;
-		component = strtok_r (NULL, "/", &saveptr);
+		component = r_str_tok_r (NULL, "/", &saveptr);
 	}
 
 	free (path_copy);
@@ -401,7 +404,7 @@ static RFSFile *fs_apfs_open(RFSRoot *root, const char *path, bool create) {
 		return NULL;
 	}
 
-	file->ptr = (void *) (size_t)inode_num;
+	file->ptr = cache;
 
 	ut16 mode = apfs_read16 (ctx, (ut8 *)&cache->inode->mode);
 	if (apfs_is_directory (mode)) {
@@ -416,117 +419,74 @@ static RFSFile *fs_apfs_open(RFSRoot *root, const char *path, bool create) {
 	return file;
 }
 
-static bool apfs_read_file_extents(ApfsFS *ctx, ApfsInodeCache *cache, ut8 **data, ut64 *size) {
-	if (!ctx || !cache || !cache->inode || !data || !size) {
-		return false;
-	}
-
-	*size = apfs_inode_get_size (ctx, cache);
-	if (*size == 0) {
-		*data = NULL;
-		return true;
-	}
-
-	*data = calloc (*size, 1);
-	if (!*data) {
-		return false;
-	}
-
+// reads len bytes at addr into the zeroed buf, sparse parts are left as zeros
+static bool apfs_read_file_range(ApfsFS *ctx, ApfsInodeCache *cache, ut64 addr, ut8 *buf, ut64 len) {
 	// Note: APFS file data is accessed via file extent records stored in the catalog B-tree,
 	// not through inode xfields. The xfields contain metadata like file name and data stream info.
-
-	// Check if we have file extent information (primary method)
-	if (cache->extent && cache->extent->phys_block_num > 0) {
-		ut64 phys_block = cache->extent->phys_block_num;
-		ut64 extent_len = cache->extent->length;
-
-		ut64 offset = apfs_block_to_offset (ctx, phys_block);
+	const ApfsFileExtentInfo *extent = cache->extent;
+	if (extent && extent->phys_block_num > 0) {
+		ut64 offset = apfs_block_to_offset (ctx, extent->phys_block_num);
 		if (offset != UT64_MAX) {
-			ut64 to_read = (*size < extent_len) ? *size : extent_len;
-			if (apfs_read_at (ctx, offset, *data, to_read)) {
+			if (addr >= extent->length) {
+				return true;
+			}
+			ut64 at;
+			if (!r_add_overflow_ut64 (offset, addr, &at)
+					&& apfs_read_at (ctx, at, buf, R_MIN (len, extent->length - addr))) {
 				return true;
 			}
 		}
 	}
 
 	// Fallback heuristic for test images: try reading from consecutive blocks
-	ut64 bytes_read = 0;
-	ut64 block_size = ctx->block_size;
-	ut64 start_block = cache->inode->private_id;
-	ut64 blocks_needed = (*size + block_size - 1) / block_size;
+	const ut64 block_size = ctx->block_size;
+	const ut64 start_block = cache->inode->private_id;
+	ut64 done = 0;
+	while (done < len) {
+		const ut64 pos = addr + done;
+		const ut64 block_offset = apfs_block_to_offset (ctx, start_block + pos / block_size);
+		const ut64 chunk = R_MIN (block_size - pos % block_size, len - done);
+		if (block_offset == UT64_MAX || !apfs_read_at (ctx, block_offset + pos % block_size, buf + done, chunk)) {
+			break;
+		}
+		done += chunk;
+	}
+	if (done > 0) {
+		return true;
+	}
+	if (addr >= block_size) {
+		return false;
+	}
 
+	// For test images, the data might be stored inline or at fixed locations
 	ut8 *block_buf = malloc (block_size);
 	if (!block_buf) {
-		free (*data);
-		*data = NULL;
 		return false;
 	}
-
-	ut64 i;
-	for (i = 0; i < blocks_needed && bytes_read < *size; i++) {
-		ut64 block_offset = apfs_block_to_offset (ctx, start_block + i);
-		if (block_offset == UT64_MAX) {
-			break;
+	const ut64 test_offsets[] = {
+		apfs_block_to_offset (ctx, start_block),
+		apfs_block_to_offset (ctx, start_block + 1),
+		apfs_block_to_offset (ctx, start_block + 0x10),
+		apfs_block_to_offset (ctx, 0x100) // Common test location
+	};
+	const ut64 to_read = R_MIN (apfs_inode_get_size (ctx, cache), block_size);
+	bool found = false;
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (test_offsets) && !found; i++) {
+		if (test_offsets[i] == UT64_MAX || !apfs_read_at (ctx, test_offsets[i], block_buf, to_read)) {
+			continue;
 		}
-
-		ut64 to_read = R_MIN (block_size, *size - bytes_read);
-
-		if (apfs_read_at (ctx, block_offset, block_buf, to_read)) {
-			memcpy (*data + bytes_read, block_buf, to_read);
-			bytes_read += to_read;
-		} else {
-			break;
+		// Check if this looks like file data (not all zeros or repeated patterns)
+		ut64 j;
+		for (j = 0; j < to_read && !found; j++) {
+			found = block_buf[j] != 0 && block_buf[j] != 0xFF;
 		}
-	}
-
-	// If we couldn't read any data, try a different approach
-	if (bytes_read == 0) {
-		// For test images, the data might be stored inline or at fixed locations
-		// Try reading from a few common locations
-		ut64 test_offsets[] = {
-			apfs_block_to_offset (ctx, start_block),
-			apfs_block_to_offset (ctx, start_block + 1),
-			apfs_block_to_offset (ctx, start_block + 0x10),
-			apfs_block_to_offset (ctx, 0x100) // Common test location
-		};
-
-		for (i = 0; i < sizeof (test_offsets) / sizeof (test_offsets[0]); i++) {
-			if (test_offsets[i] == UT64_MAX) {
-				continue;
-			}
-
-			ut64 to_read = (*size < block_size)? *size: block_size;
-			if (apfs_read_at (ctx, test_offsets[i], block_buf, to_read)) {
-				// Check if this looks like file data (not all zeros or repeated patterns)
-				bool looks_like_data = false;
-				ut64 j;
-				for (j = 0; j < to_read; j++) {
-					if (block_buf[j] != 0 && block_buf[j] != 0xFF) {
-						looks_like_data = true;
-						break;
-					}
-				}
-
-				if (looks_like_data) {
-					ut64 copy_len = (to_read < *size)? to_read: *size;
-					memcpy (*data, block_buf, copy_len);
-					bytes_read = copy_len;
-					break;
-				}
-			}
+		if (found) {
+			memcpy (buf, block_buf + addr, R_MIN (len, to_read - addr));
 		}
 	}
-
 	free (block_buf);
-
-	if (bytes_read == 0) {
-		free (*data);
-		*data = NULL;
-		*size = 0;
-		return false;
-	}
-
-	return true;
+	return found;
 }
 
 static int fs_apfs_read(RFSFile *file, ut64 addr, int len) {
@@ -537,39 +497,25 @@ static int fs_apfs_read(RFSFile *file, ut64 addr, int len) {
 		return -1;
 	}
 
-	ut64 inode_num = (ut64) (size_t)file->ptr;
-	ApfsInodeCache *cache = apfs_get_inode (ctx, inode_num);
+	ApfsInodeCache *cache = file->ptr;
 	if (!cache || !cache->inode) {
 		return -1;
 	}
 
-	ut8 *file_data = NULL;
-	ut64 file_size = 0;
-
-	// Parse file extents to get the actual file data
-	if (!apfs_read_file_extents (ctx, cache, &file_data, &file_size)) {
-		return -1;
-	}
-
-	// Allocate buffer for the requested range
-	if (addr >= file_size) {
-		free (file_data);
+	const ut64 file_size = apfs_inode_get_size (ctx, cache);
+	if (len <= 0 || addr >= file_size) {
 		return 0;
 	}
-
-	ut64 available = file_size - addr;
-	ut64 read_len = (len < available)? len: available;
-
-	if (read_len > 0) {
-		file->data = malloc (read_len);
-		if (!file->data) {
-			free (file_data);
-			return -1;
-		}
-		memcpy (file->data, file_data + addr, read_len);
+	const ut64 read_len = R_MIN ((ut64)len, file_size - addr);
+	R_FREE (file->data);
+	file->data = calloc (read_len, 1);
+	if (!file->data) {
+		return -1;
 	}
-
-	free (file_data);
+	if (!apfs_read_file_range (ctx, cache, addr, file->data, read_len)) {
+		R_FREE (file->data);
+		return -1;
+	}
 	return read_len;
 }
 
@@ -599,7 +545,7 @@ static void fs_apfs_details(RFSRoot *root, RStrBuf *sb) {
 
 static bool apfs_parse_catalog_record(ApfsFS *ctx, ut8 *key_data, ut16 key_len, ut8 *val_data, ut16 val_len);
 static bool apfs_parse_dir_record(ApfsFS *ctx, ut64 obj_id, ut8 *key_data, ut16 key_len, ut8 *val_data, ut16 val_len);
-static bool apfs_parse_btree_node(ApfsFS *ctx, ut64 block_num, ut64 parent_inode_num);
+static bool apfs_parse_btree_node(ApfsFS *ctx, ut64 block_num, ut64 parent_inode_num, int depth);
 
 static bool apfs_parse_omap_btree(ApfsFS *ctx, ut64 omap_oid) {
 	ut64 omap_paddr;
@@ -620,7 +566,23 @@ static bool apfs_parse_omap_btree(ApfsFS *ctx, ut64 omap_oid) {
 	return true;
 }
 
-static bool apfs_resolve_omap_btree_node(ApfsFS *ctx, ut64 node_oid, ut64 target_oid, ut64 target_xid, ut64 *paddr);
+static bool apfs_resolve_omap_btree_node(ApfsFS *ctx, ut64 node_oid, ut64 target_oid, ut64 target_xid, ut64 *paddr, int depth);
+
+static bool apfs_fixed_value_offset(ut32 block_size, ut32 nkeys, ut32 index, ut32 value_size, bool is_root, ut32 *offset) {
+	ut32 end = block_size;
+	if (is_root) {
+		if (end < APFS_BTREE_FOOTER_SIZE) {
+			return false;
+		}
+		end -= APFS_BTREE_FOOTER_SIZE;
+	}
+	ut32 bytes;
+	if (index >= nkeys || r_mul_overflow (nkeys - index, value_size, &bytes) || bytes > end) {
+		return false;
+	}
+	*offset = end - bytes;
+	return true;
+}
 
 static bool apfs_resolve_omap(ApfsFS *ctx, ut64 oid, ut64 *paddr) {
 	R_LOG_DEBUG ("apfs_resolve_omap: resolving OID %" PFMT64u ", omap_tree_oid=%" PFMT64u, oid, ctx->omap_tree_oid);
@@ -637,12 +599,15 @@ static bool apfs_resolve_omap(ApfsFS *ctx, ut64 oid, ut64 *paddr) {
 		: 0;
 	R_LOG_DEBUG ("apfs_resolve_omap: target_xid=%" PFMT64u, target_xid);
 
-	bool result = apfs_resolve_omap_btree_node (ctx, ctx->omap_tree_oid, oid, target_xid, paddr);
+	bool result = apfs_resolve_omap_btree_node (ctx, ctx->omap_tree_oid, oid, target_xid, paddr, 0);
 	R_LOG_DEBUG ("apfs_resolve_omap: result=%d, paddr=%" PFMT64u, result, *paddr);
 	return result;
 }
 
-static bool apfs_resolve_omap_btree_node(ApfsFS *ctx, ut64 node_oid, ut64 target_oid, ut64 target_xid, ut64 *paddr) {
+static bool apfs_resolve_omap_btree_node(ApfsFS *ctx, ut64 node_oid, ut64 target_oid, ut64 target_xid, ut64 *paddr, int depth) {
+	if (depth > APFS_MAX_BTREE_DEPTH) {
+		return false;
+	}
 	ut64 node_paddr = node_oid; // For the root node, assume direct mapping
 	ut64 offset = apfs_block_to_offset (ctx, node_paddr);
 	if (offset == UT64_MAX) {
@@ -712,14 +677,7 @@ static bool apfs_resolve_omap_btree_node(ApfsFS *ctx, ut64 node_oid, ut64 target
 				// Value is at the end of the block (reversed order)
 				// For root nodes, there's a 40-byte footer
 				ut32 val_offset;
-				if (is_root) {
-					val_offset = ctx->block_size - APFS_BTREE_FOOTER_SIZE - (nkeys - i) * val_size;
-				} else {
-					val_offset = ctx->block_size - (nkeys - i) * val_size;
-				}
-
-				if (val_offset + val_size > ctx->block_size) {
-					R_LOG_DEBUG ("omap leaf fixed: val_offset=%u out of bounds (block_size=%u)", val_offset, ctx->block_size);
+				if (!apfs_fixed_value_offset (ctx->block_size, nkeys, i, val_size, is_root, &val_offset)) {
 					continue;
 				}
 
@@ -787,10 +745,8 @@ static bool apfs_resolve_omap_btree_node(ApfsFS *ctx, ut64 node_oid, ut64 target
 				ut64 key_oid = apfs_read64 (ctx, node_data + key_offset);
 
 				ut32 val_offset;
-				if (is_root) {
-					val_offset = ctx->block_size - APFS_BTREE_FOOTER_SIZE - (nkeys - i) * val_size;
-				} else {
-					val_offset = ctx->block_size - (nkeys - i) * val_size;
+				if (!apfs_fixed_value_offset (ctx->block_size, nkeys, i, val_size, is_root, &val_offset)) {
+					continue;
 				}
 
 				if (key_oid <= target_oid) {
@@ -835,7 +791,7 @@ static bool apfs_resolve_omap_btree_node(ApfsFS *ctx, ut64 node_oid, ut64 target
 		}
 
 		if (child_oid != 0) {
-			found = apfs_resolve_omap_btree_node (ctx, child_oid, target_oid, target_xid, paddr);
+			found = apfs_resolve_omap_btree_node (ctx, child_oid, target_oid, target_xid, paddr, depth + 1);
 		}
 	}
 
@@ -862,7 +818,7 @@ static bool apfs_walk_catalog_btree(ApfsFS *ctx, ut64 root_oid, ut64 parent_inod
 	}
 
 	// Start with root B-tree node
-	return apfs_parse_btree_node (ctx, root_paddr, parent_inode_num);
+	return apfs_parse_btree_node (ctx, root_paddr, parent_inode_num, 0);
 }
 
 static bool apfs_validate_kvloc_bounds(ApfsFS *ctx, ut16 nkeys, size_t kvloc_offset) {
@@ -874,11 +830,16 @@ static bool apfs_validate_kvloc_bounds(ApfsFS *ctx, ut16 nkeys, size_t kvloc_off
 	return nkeys <= max_kvloc_entries;
 }
 
-static bool apfs_parse_btree_node(ApfsFS *ctx, ut64 block_num, ut64 parent_inode_num) {
+static bool apfs_parse_btree_node(ApfsFS *ctx, ut64 block_num, ut64 parent_inode_num, int depth) {
 	ut64 offset = apfs_block_to_offset (ctx, block_num);
-	if (offset == UT64_MAX) {
+	if (offset == UT64_MAX || depth > APFS_MAX_BTREE_DEPTH) {
 		return false;
 	}
+	const ut64 node_id = ctx->delta + offset;
+	if (set_u_contains (ctx->visited, node_id)) {
+		return false;
+	}
+	set_u_add (ctx->visited, node_id);
 
 	ApfsBtreeNodePhys *node = malloc (ctx->block_size);
 	if (!node) {
@@ -985,13 +946,13 @@ static bool apfs_parse_btree_node(ApfsFS *ctx, ut64 block_num, ut64 parent_inode
 			ut16 val_off = apfs_read16 (ctx, (ut8 *)&kvloc_table[i].v.off);
 			ut16 val_len = apfs_read16 (ctx, (ut8 *)&kvloc_table[i].v.len);
 
-			if (val_len >= sizeof (ut64)) {
+			if (val_len >= sizeof (ut64) && val_off <= ctx->block_size && val_len <= ctx->block_size - val_off) {
 				ut8 *val_data = (ut8 *)node + val_off;
 				ut64 child_oid = apfs_read64 (ctx, val_data);
 
 				ut64 child_paddr;
 				if (apfs_resolve_omap (ctx, child_oid, &child_paddr)) {
-					apfs_parse_btree_node (ctx, child_paddr, parent_inode_num);
+					apfs_parse_btree_node (ctx, child_paddr, parent_inode_num, depth + 1);
 				}
 			}
 		}
@@ -1067,8 +1028,14 @@ static bool apfs_parse_btree_node_from_data(ApfsFS *ctx, ut8 *header_data, ut64 
 			if (flags & APFS_BTNODE_ROOT) {
 				// Root nodes have a footer, so subtract footer size
 				// Footer is struct apfs_btree_info which we don't have defined, assume 40 bytes
+				if (val_off > ctx->block_size - APFS_BTREE_FOOTER_SIZE) {
+					continue;
+				}
 				actual_val_off = ctx->block_size - APFS_BTREE_FOOTER_SIZE - val_off;
 			} else {
+				if (val_off > ctx->block_size) {
+					continue;
+				}
 				actual_val_off = ctx->block_size - val_off;
 			}
 
@@ -1106,14 +1073,9 @@ static bool apfs_parse_dir_record(ApfsFS *ctx, ut64 obj_id, ut8 *key_data, ut16 
 		return false;
 	}
 
-	// Debug: print raw key data
-	R_LOG_DEBUG ("DIR_REC key data: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
-		key_data[0], key_data[1], key_data[2], key_data[3], key_data[4], key_data[5], key_data[6], key_data[7],
-		key_data[8], key_data[9], key_data[10], key_data[11], key_data[12], key_data[13], key_data[14], key_data[15]);
-
 	// Try both hashed and unhashed key formats
 	// First try hashed format (name_len_and_hash as 4 bytes)
-	ut32 name_len_and_hash = apfs_read32 (ctx, key_data + 8);
+	ut32 name_len_and_hash = key_len >= 12 ? apfs_read32 (ctx, key_data + 8) : 0;
 	ut16 hashed_name_len = name_len_and_hash & APFS_DREC_LEN_MASK;
 
 	// Then try unhashed format (name_len as 2 bytes)
@@ -1123,7 +1085,7 @@ static bool apfs_parse_dir_record(ApfsFS *ctx, ut64 obj_id, ut8 *key_data, ut16 
 
 	// Calculate expected name start for each format
 	// APFS_DREC_KEY_HEADER_SIZE
-	ut8 *hashed_name = key_data + 12; // After 8-byte header + 4-byte name_len_and_hash
+	ut8 *hashed_name = key_len >= 12 ? key_data + 12 : NULL; // After 8-byte header + 4-byte name_len_and_hash
 	// APFS_DREC_KEY_HASHED_NAME_OFFSET
 	ut8 *unhashed_name = key_data + 10; // After 8-byte header + 2-byte name_len
 
@@ -1311,7 +1273,7 @@ static bool apfs_scan_for_btree_nodes(ApfsFS *ctx) {
 		if (obj_type == APFS_OBJECT_TYPE_BTREE_NODE || obj_type == APFS_OBJECT_TYPE_FSTREE) {
 			R_LOG_DEBUG ("Found B-tree node at block %" PFMT64u " (offset 0x%" PFMT64x ")", block, offset);
 			valid_nodes_found++;
-			if (apfs_parse_btree_node (ctx, block, 0)) {
+			if (apfs_parse_btree_node (ctx, block, 0, 0)) {
 				found_any = true;
 			}
 		} else if (obj_type == APFS_OBJECT_TYPE_BTREE) {
@@ -1353,7 +1315,7 @@ static bool apfs_dir_iter_cb(void *user, const ut64 key, const void *value) {
 	} else {
 		fsf->type = R_FS_FILE_TYPE_SPECIAL;
 	}
-	fsf->ptr = (void *) (size_t)cache->inode_num;
+	fsf->ptr = cache;
 	fsf->time = apfs_read64 (apfs_ctx, (ut8 *)&cache->inode->mod_time) / 1000000000;
 	r_list_append (list, fsf);
 	return true;

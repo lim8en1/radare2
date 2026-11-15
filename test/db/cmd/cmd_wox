@@ -114,6 +114,23 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=wox invalid key size
+FILE=-
+CMDS=<<EOF
+e cfg.bigendian=false
+w helloworld
+wox3+0xabcdef@!10
+wox64+0@!10
+p8 14
+wox2+0xabcd@!10
+p8 14
+EOF
+EXPECT=<<EOF
+68656c6c6f776f726c6400000000
+a5cea1c7a2dca2d9a1cf00000000
+EOF
+RUN
+
 NAME=wox be 8-bit
 FILE=-
 CMDS=<<EOF
@@ -230,5 +247,23 @@ EOF
 EXPECT=<<EOF
 0x00000000  0100 0302 0504 0706 0908 0b0a 0d0c 0f0e  ................
 0x00000010  1110 1312 1514 1716 1918 1b1a 1d1c 1f1e  ................
+EOF
+RUN
+
+NAME=woe word sizes stop at the last whole word of the block
+FILE=malloc://16
+CMDS=<<EOF
+wx ffffffffffffffff
+b 6
+woe 1 0 1 4
+b 3
+woe 0x4142 0 1 2
+b 1
+woe 0x41414141 0 1 8
+b 8
+p8
+EOF
+EXPECT=<<EOF
+42410000ffffffff
 EOF
 RUN

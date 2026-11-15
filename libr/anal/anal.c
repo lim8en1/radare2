@@ -149,11 +149,11 @@ static bool anal_esil_mem_read(void *mem, ut64 addr, ut8 *buf, int len) {
 	if (!r_itv_contain (region.itv, addr + len - 1)) {
 		const int _len = r_itv_end (region.itv) - addr;
 		return anal_esil_mem_read (mem, r_itv_end (region.itv), &buf[_len], len - _len)
-			&& anal->iob.read_at (anal->iob.io, addr, buf, _len);
+			&& anal->iob.read_at (anal->iob.io, addr, buf, _len) == _len;
 	}
 	// do not set esil->trap or esil->trap_code here. esil handles that on it's own
-	// do not invoke esil->cmd_ioer, this is about to get removed from esil. core_esil is supposed to handle this
-	return anal->iob.read_at (anal->iob.io, addr, buf, len);
+	// do not invoke esil cmd_ioer, it does not exist anymore. core_esil is supposed to handle this
+	return anal->iob.read_at (anal->iob.io, addr, buf, len) == len;
 }
 
 static bool anal_esil_mem_write(void *mem, ut64 addr, const ut8 *buf, int len) {
@@ -176,7 +176,7 @@ static bool anal_esil_mem_write(void *mem, ut64 addr, const ut8 *buf, int len) {
 			&& anal->iob.write_at (anal->iob.io, addr, buf, _len);
 	}
 	// do not set esil->trap or esil->trap_code here. esil handles that on it's own
-	// do not invoke esil->cmd_ioer, this is about to get removed from esil. core_esil is supposed to handle this
+	// do not invoke esil cmd_ioer, it does not exist anymore. core_esil is supposed to handle this
 	return anal->iob.write_at (anal->iob.io, addr, buf, len);
 }
 
@@ -187,6 +187,13 @@ static bool anal_esil_set_bits(void *user, int bits) {
 		return true;
 	}
 	return r_anal_set_triplet (anal, NULL, NULL, bits);
+}
+
+// every key write to the convention db lands here, whichever caller made it
+static void cc_changed(Sdb *s, void *user, const char *k, const char *v) {
+	RAnal *anal = user;
+	R_ANAL_PRIV (anal)->cc_generation++;
+	r_anal_cc_cache_reset (anal);
 }
 
 // Take nullable RArchConfig as argument?
@@ -214,7 +221,6 @@ R_API RAnal *r_anal_new(void) {
 	anal->gp = 0LL;
 	anal->sdb = sdb_new0 ();
 	anal->cxxabi = R_ANAL_CPP_ABI_ITANIUM;
-	anal->opt.depth = 32;
 	anal->opt.noncode = false; // do not analyze data by default
 	anal->lock = r_th_lock_new (true);
 	r_anal_backtrace_init (anal);
@@ -232,11 +238,11 @@ R_API RAnal *r_anal_new(void) {
 	anal->sdb_types = sdb_ns (anal->sdb, "types", 1);
 	anal->sdb_fmts = sdb_ns (anal->sdb, "spec", 1);
 	anal->sdb_cc = sdb_ns (anal->sdb, "cc", 1);
+	sdb_hook (anal->sdb_cc, cc_changed, anal);
 	anal->sdb_zigns = sdb_ns (anal->sdb, "zigns", 1);
 	anal->sdb_classes = sdb_ns (anal->sdb, "classes", 1);
 	anal->sdb_classes_attrs = sdb_ns (anal->sdb_classes, "attrs", 1);
 	anal->zign_path = strdup ("");
-	anal->cb_printf = (PrintfCallback) printf;
 	anal->reg = r_reg_new ();
 	REsilOptions esil_opt = r_esil_options (anal->reg, NULL);
 	esil_opt.addrsize = 1;
@@ -284,6 +290,11 @@ R_API void r_anal_plugin_free(RAnalPlugin *p) {
 void __block_free_rb(RBNode *node, void *user);
 
 static void anal_priv_free(RAnal * R_NONNULL a) {
+	r_anal_cc_cache_reset (a);
+	ht_up_free (R_ANAL_PRIV (a)->reg_usage);
+	free (R_ANAL_PRIV (a)->types_libraries);
+	sdb_free (R_ANAL_PRIV (a)->types_index);
+	free (R_ANAL_PRIV (a)->types_subsystem);
 	free (R_ANAL_PRIV (a)->dir_prefix);
 	free (a->priv);
 }
@@ -292,6 +303,8 @@ R_API void r_anal_free(RAnal *a) {
 	if (!a) {
 		return;
 	}
+	// sdb_cc outlives anal when another sdb holds a reference to anal->sdb
+	sdb_unhook (a->sdb_cc, cc_changed);
 	/* TODO: Free anals here */
 	free (a->pincmd);
 	r_list_free (a->fcns);
@@ -300,7 +313,9 @@ R_API void r_anal_free(RAnal *a) {
 	if (a->visited) {
 		r_bitset_free (a->visited);
 	}
+	RVecAnalAddr_fini (&a->tailcalls);
 	r_anal_hint_storage_fini (a);
+	r_anal_xrefs_free (a);
 	r_th_lock_free (a->lock);
 	r_interval_tree_fini (&a->meta);
 	r_unref (a->config);
@@ -315,7 +330,6 @@ R_API void r_anal_free(RAnal *a) {
 	r_anal_pin_fini (a);
 	r_syscall_free (a->syscall);
 	r_unref (a->reg);
-	r_anal_xrefs_free (a);
 	r_list_free (a->threads);
 	r_list_free (a->leaddrs);
 	sdb_free (a->sdb);
@@ -336,7 +350,7 @@ R_API void r_anal_set_user_ptr(RAnal *anal, void *user) {
 R_API bool r_anal_plugin_add(RAnal *anal, RAnalPlugin *foo) {
 	R_RETURN_VAL_IF_FAIL (anal && foo, false);
 	if (foo->init) {
-		foo->init (anal->user);
+		foo->init (anal);
 	}
 	r_list_append (anal->libstore->plugins, foo);
 	return true;
@@ -363,6 +377,7 @@ R_API bool r_anal_use(RAnal *anal, const char *name) {
 			r_anal_set_reg_profile (anal, NULL);
 			if (!old_arch || !new_arch || strcmp (old_arch, new_arch)) {
 				R_ANAL_PRIV (anal)->types_dirty = true;
+				r_anal_types_prepare (anal);
 			}
 			free (old_arch);
 			return true;
@@ -392,7 +407,7 @@ R_DEPRECATE R_API bool r_anal_set_reg_profile(RAnal *anal, const char *p) {
 	}
 	if (R_STR_ISNOTEMPTY (p)) {
 		if (anal->config) {
-			anal->reg->endian = anal->config->endian;
+			r_reg_set_endian (anal->reg, anal->config->endian);
 		}
 		ret = r_reg_set_profile_string (anal->reg, p);
 	}
@@ -432,6 +447,7 @@ R_API bool r_anal_set_os(RAnal *anal, const char *os) {
 	if (res && changed) {
 		// os-dependent register aliases (e.g. arm64 =SN) must follow
 		r_anal_set_reg_profile (anal, NULL);
+		r_anal_types_prepare (anal);
 	}
 	return res;
 }
@@ -444,6 +460,7 @@ R_API bool r_anal_set_bits(RAnal *anal, int bits) {
 	if (bits != obits) {
 		R_ANAL_PRIV (anal)->types_dirty = true;
 		r_anal_set_reg_profile (anal, NULL);
+		r_anal_types_prepare (anal);
 	}
 	return true;
 }
@@ -469,12 +486,14 @@ R_API ut8 *r_anal_mask(RAnal *anal, int size, const ut8 *data, ut64 at) {
 		if (oplen < 1) {
 			break;
 		}
-		if ((op->ptr != UT64_MAX || op->jump != UT64_MAX) && op->nopcode != 0) {
-			memset (ret + idx + op->nopcode, 0, oplen - op->nopcode);
+		// plugins can report the full length of an instruction that does not fit
+		const int len = R_MIN (oplen, size - idx);
+		if ((op->ptr != UT64_MAX || op->jump != UT64_MAX) && op->nopcode > 0 && op->nopcode < len) {
+			memset (ret + idx + op->nopcode, 0, len - op->nopcode);
 		}
 		idx += oplen;
 		at += oplen;
-		R_FREE (op->mnemonic);
+		r_anal_op_fini (op);
 	}
 
 	r_anal_op_free (op);
@@ -531,9 +550,10 @@ R_API void r_anal_purge(RAnal *anal) {
 	sdb_reset (anal->sdb_classes_attrs);
 	r_anal_pin_fini (anal);
 	r_anal_pin_init (anal);
-	sdb_reset (anal->sdb_cc);
+	r_anal_cc_reset (anal);
 	r_list_free (anal->fcns);
 	anal->fcns = r_list_newf ((RListFree)r_anal_function_free);
+	(void)r_anal_xrefs_init (anal);
 	r_anal_purge_imports (anal);
 }
 
@@ -543,30 +563,35 @@ R_API bool r_anal_is_aligned(RAnal *anal, const ut64 addr) {
 	return align <= 1 || !(addr % align);
 }
 
+typedef struct {
+	RAnal *anal;
+	RStrBuf *sb;
+} NoreturnListCtx;
+
 static bool __nonreturn_print_commands(void *p, const char *k, const char *v) {
-	RAnal *anal = (RAnal *)p;
+	NoreturnListCtx *ctx = p;
 	if (!strcmp (v, "func")) {
 		char *query = r_str_newf ("func.%s.noreturn", k);
-		if (sdb_bool_get (anal->sdb_types, query, NULL)) {
-			anal->cb_printf ("tnn %s\n", k);
+		if (sdb_bool_get (ctx->anal->sdb_types, query, NULL)) {
+			r_strbuf_appendf (ctx->sb, "tnn %s\n", k);
 		}
 		free (query);
 	}
 	if (r_str_startswith (k, "addr.")) {
-		anal->cb_printf ("tna 0x%s %s\n", k + 5, v);
+		r_strbuf_appendf (ctx->sb, "tna 0x%s %s\n", k + 5, v);
 	}
 	return true;
 }
 
 static bool __nonreturn_print(void *p, const char *k, const char *v) {
-	RAnal *anal = (RAnal *)p;
+	NoreturnListCtx *ctx = p;
 	if (r_str_startswith (k, "func.") && strstr (k, ".noreturn")) {
 		char *s = strdup (k + 5);
 		char *d = strchr (s, '.');
 		if (d) {
 			*d = 0;
 		}
-		anal->cb_printf ("%s\n", s);
+		r_strbuf_appendf (ctx->sb, "%s\n", s);
 		free (s);
 	}
 	if (r_str_startswith (k, "addr.")) {
@@ -577,24 +602,27 @@ static bool __nonreturn_print(void *p, const char *k, const char *v) {
 		char *ptr = strstr (off, ".noreturn");
 		if (ptr) {
 			*ptr = 0;
-			anal->cb_printf ("0x%s\n", off);
+			r_strbuf_appendf (ctx->sb, "0x%s\n", off);
 		}
 		free (off);
 	}
 	return true;
 }
 
-R_API void r_anal_noreturn_list(RAnal *anal, int mode) {
+R_API char *r_anal_noreturn_list(RAnal *anal, int mode) {
+	R_RETURN_VAL_IF_FAIL (anal, NULL);
+	NoreturnListCtx ctx = { anal, r_strbuf_new ("") };
 	switch (mode) {
 	case 1:
 	case '*':
 	case 'r':
-		sdb_foreach (anal->sdb_types, __nonreturn_print_commands, anal);
+		sdb_foreach (anal->sdb_types, __nonreturn_print_commands, &ctx);
 		break;
 	default:
-		sdb_foreach (anal->sdb_types, __nonreturn_print, anal);
+		sdb_foreach (anal->sdb_types, __nonreturn_print, &ctx);
 		break;
 	}
+	return r_strbuf_drain (ctx.sb);
 }
 
 #define K_NORET_ADDR(x) r_strf ("addr.%"PFMT64x".noreturn", x)
@@ -718,7 +746,7 @@ static bool noreturn_recurse(RAnal *anal, ut64 addr) {
 	if (!addr || addr == UT64_MAX) {
 		return false;
 	}
-	if (!anal->iob.read_at (anal->iob.io, addr, bbuf, sizeof (bbuf))) {
+	if (anal->iob.read_at (anal->iob.io, addr, bbuf, sizeof (bbuf)) != sizeof (bbuf)) {
 		R_LOG_ERROR ("Couldn't read buffer");
 		return false;
 	}
@@ -840,7 +868,11 @@ R_API bool r_anal_is_prelude(RAnal *anal, ut64 addr, const ut8 *data, int len) {
 			return false;
 		}
 		data = owned;
-		(void)anal->iob.read_at (anal->iob.io, addr, (ut8 *) owned, maxis);
+		len = anal->iob.read_at (anal->iob.io, addr, (ut8 *)owned, maxis);
+		if (len < 1) {
+			free (owned);
+			return false;
+		}
 	}
 	RList *l = r_anal_preludes (anal);
 	if (l) {

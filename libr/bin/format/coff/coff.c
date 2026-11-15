@@ -232,7 +232,7 @@ static RBinAddr *r_xcoff_get_entry(RBinCoffObj *obj) {
 	/* Read the actual entrypoint */
 	ut32 entry_vaddr = r_buf_read_be32_at (obj->b, ptr_offset);
 	if (entry_vaddr == UT32_MAX) {
-		R_LOG_WARN ("__start vaddr invalid (vaddr=%#x off=%#x)", ptr_vaddr, ptr_offset);
+		R_LOG_WARN ("__start vaddr invalid (vaddr=%#" PFMT64x " off=%#" PFMT64x ")", ptr_vaddr, ptr_offset);
 		return NULL;
 	}
 
@@ -245,7 +245,7 @@ static RBinAddr *r_xcoff_get_entry(RBinCoffObj *obj) {
 	ut32 text_vaddr = obj->scn_hdrs[sntext - 1].s_vaddr;
 	ut32 text_size = obj->scn_hdrs[sntext - 1].s_size;
 	if (entry_vaddr < text_vaddr || entry_vaddr >= text_vaddr + text_size) {
-		R_LOG_WARN ("*__start OOB (vaddr=%#lx text=%#lx..%#lx)", entry_vaddr, text_vaddr, text_vaddr + text_size);
+		R_LOG_WARN ("*__start OOB (vaddr=%#x text=%#x..%#x)", entry_vaddr, text_vaddr, text_vaddr + text_size);
 		return NULL;
 	}
 
@@ -439,7 +439,7 @@ static bool r_bin_coff_init_scn_hdr(RBinCoffObj *obj) {
 	if (f_magic == COFF_FILE_TI_COFF) {
 		offset += 2;
 	}
-	if (offset > obj->size || offset + size > obj->size) {
+	if (offset > obj->size || size > obj->size - offset || size > SIZE_MAX - sizeof (struct coff_scn_hdr)) {
 		return false;
 	}
 	obj->scn_hdrs = calloc (1, size + sizeof (struct coff_scn_hdr));
@@ -505,7 +505,7 @@ static bool r_bin_xcoff_init_ldsyms(RBinCoffObj *obj) {
 	}
 	ret = r_buf_fread_at (obj->b, offset, (ut8 *)obj->x_ldsyms, "8cIS2c2I", obj->x_ldhdr.l_nsyms);
 	if (ret != size) {
-		R_LOG_DEBUG ("failed to read loader symbol table (%lu, %lu)", ret, size);
+		R_LOG_DEBUG ("failed to read loader symbol table (%d, %" PFMTSZu ")", ret, size);
 		R_FREE (obj->x_ldsyms);
 		return false;
 	}
@@ -613,28 +613,12 @@ static bool r_bin_coff_init_symtable(RBinCoffObj *obj) {
 }
 
 static bool r_bin_coff_init_scn_va(RBinCoffObj *obj) {
-	int f_nscns = obj->type == COFF_TYPE_BIGOBJ? obj->bigobj_hdr.f_nscns: obj->hdr.f_nscns;
-#if 0
-	if (f_nscns < 1) {
-		R_LOG_WARN ("Invalid amount of f_nscns %d", f_nscns);
-		return true;
-	}
-	if (f_nscns > UT16_MAX) {
-		R_LOG_WARN ("Invalid amount of f_nscns %d", f_nscns);
-		return true;
-	}
-	st32 alloc_size;
-	if (r_mul_overflow_st32 (sizeof (struct coff_scn_hdr), f_nscns, &alloc_size)) {
-		R_LOG_WARN ("Dimming f_nscns count because is poluted or too large");
-		f_nscns &= 0xff;
-		return false;
-	}
-#endif
+	ut32 f_nscns = obj->type == COFF_TYPE_BIGOBJ? obj->bigobj_hdr.f_nscns: obj->hdr.f_nscns;
 	obj->scn_va = R_NEWS (ut64, f_nscns);
 	if (!obj->scn_va) {
 		return false;
 	}
-	int i;
+	ut32 i;
 	ut64 va = 0;
 	for (i = 0; i < f_nscns; i++) {
 		ut64 sz = obj->scn_hdrs[i].s_size;

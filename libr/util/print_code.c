@@ -81,6 +81,7 @@ static void print_c_code(RPrint *p, ut64 addr, const ut8 *buf, int len, int ws, 
 	size_t i;
 
 	ws = R_MAX (1, R_MIN (ws, 8));
+	w = R_MAX (1, w);
 	bool be = (p && p->config)? R_ARCH_CONFIG_IS_BIG_ENDIAN (p->config): R_SYS_ENDIAN;
 	int bits = ws * 8;
 	const char *fmtstr = bits_to_c_code_fmtstr (bits);
@@ -253,12 +254,8 @@ R_API void r_print_code(RPrint *p, ut64 addr, const ut8 *buf, int len, char lang
 		}
 	} break;
 	case 'J': { // "pcJ"
-		char *out = malloc (len * 3);
-		r_print_printf (p, "var buffer = new Buffer(\"");
-		out[0] = 0;
-		r_base64_encode (out, buf, len);
-		r_print_printf (p, "%s", out);
-		r_print_printf (p, "\", 'base64');\n");
+		char *out = r_base64_encode_dyn (buf, len);
+		r_print_printf (p, "var buffer = new Buffer(\"%s\", 'base64');\n", r_str_get (out));
 		free (out);
 	} break;
 	case 'n': // "pcn"
@@ -310,7 +307,7 @@ R_API void r_print_code(RPrint *p, ut64 addr, const ut8 *buf, int len, char lang
 		r_print_printf (p, "byte[] ba = {");
 		for (i = 0; !r_print_is_interrupted (p) && i < len; i++) {
 			r_print_cursor (p, i, 1, 1);
-			r_print_printf (p, "%d%s", buf[i], (i + 1 < len)? ",": "");
+			r_print_printf (p, "%d%s", (st8)buf[i], (i + 1 < len)? ",": "");
 			r_print_cursor (p, i, 1, 0);
 		}
 		r_print_printf (p, "};\n");
@@ -491,7 +488,7 @@ R_API char *r_print_code_indent(const char *s) {
 }
 
 static bool is_identifier_char(char c) {
-	return c == '_' || isalnum (c);
+	return c == '_' || isalnum ((ut8)c) || (ut8)c >= 0x80;
 }
 
 #define CCV(x,y) ((cc && cc->x) ? cc->x : (y))
@@ -504,13 +501,26 @@ R_API char *r_print_code_tocolor(const char *o, RConsCodeColors *cc) {
 		"if", "else", "while", "for", "switch", "case", "break",
 		"continue", "return", "goto", "do", "sizeof", "typedef",
 		"struct", "union", "enum", "volatile", "static",
-		"inline", "extern", "NULL", NULL
+		"inline", "extern", "NULL", "null", "true", "false",
+		"class", "public", "private", "protected", "new", "delete",
+		"try", "catch", "throw", "finally", "import", "from", "export",
+		"function", "let", "var", "async", "await", "def", "elif", "in",
+		"is", "not", "and", "or", "None", "True", "False", "lambda",
+		"fn", "pub", "impl", "trait", "match", "mut", "use", "mod",
+		"func", "package", "defer", "go", "range", "select", "chan", NULL
 	};
 
 	static const char *types[] = {
 		"const", "int", "char", "short", "long", "void", "float", "double",
 		"bool", "boolean", "string", "signed", "unsigned",
-		"ut8", "uint8_t", "ut64", "uint64_t", NULL
+		"ut8", "ut64",
+		"int8_t", "int16_t", "int32_t", "int64_t",
+		"uint8_t", "uint16_t", "uint32_t", "uint64_t",
+		"int_least8_t", "int_least16_t", "int_least32_t", "int_least64_t",
+		"uint_least8_t", "uint_least16_t", "uint_least32_t", "uint_least64_t",
+		"int_fast8_t", "int_fast16_t", "int_fast32_t", "int_fast64_t",
+		"uint_fast8_t", "uint_fast16_t", "uint_fast32_t", "uint_fast64_t",
+		"intptr_t", "uintptr_t", "intmax_t", "uintmax_t", NULL
 	};
 
 	static const char *preprocessor[] = {
@@ -526,13 +536,18 @@ R_API char *r_print_code_tocolor(const char *o, RConsCodeColors *cc) {
 	bool in_preproc = false;
 
 	const char *color_string = CCV (string, Color_YELLOW);
-	const char *color_cpp = CCV(cpp, Color_CYAN);
-	const char *color_comment = CCV(cpp, Color_GREEN);
+	const char *color_cpp = CCV (cpp, Color_CYAN);
+	const char *color_comment = CCV (comment, Color_GREEN);
 	const char *color_number = CCV (number, Color_BLUE);
-	const char *color_keyword = CCV(keyword, Color_MAGENTA);
-	const char *color_types = CCV(types, Color_RED);
+	const char *color_keyword = CCV (keyword, Color_MAGENTA);
+	const char *color_types = CCV (types, Color_RED);
 
 	while (*p) {
+		if ((in_string || in_char) && *p == '\\' && p[1]) {
+			r_strbuf_append_n (out, p, 2);
+			p += 2;
+			continue;
+		}
 		if (!in_string && !in_char && !in_comment && *p == '#' && (p == o || *(p - 1) == '\n')) {
 			// Preprocessor
 			in_preproc = true;
@@ -559,12 +574,11 @@ R_API char *r_print_code_tocolor(const char *o, RConsCodeColors *cc) {
 			continue;
 		}
 		if (in_line_comment) {
-			r_strbuf_append_n (out, p, 1);
 			if (*p == '\n') {
 				in_line_comment = false;
 				r_strbuf_append (out, Color_RESET);
 			}
-			p++;
+			r_strbuf_append_n (out, p++, 1);
 			continue;
 		}
 
@@ -609,6 +623,20 @@ R_API char *r_print_code_tocolor(const char *o, RConsCodeColors *cc) {
 		if (in_string || in_char) {
 			r_strbuf_append_n (out, p++, 1);
 			continue;
+		}
+
+		if (p == o || p[-1] == '\n') {
+			const char *label_end = p;
+			while (*label_end && !IS_WHITECHAR (*label_end)) {
+				label_end++;
+			}
+			if (label_end - p > 1 && label_end[-1] == ':') {
+				r_strbuf_append (out, color_cpp);
+				r_strbuf_append_n (out, p, label_end - p);
+				r_strbuf_append (out, Color_RESET);
+				p = label_end;
+				continue;
+			}
 		}
 
 		// Highlight numbers

@@ -16,12 +16,11 @@ USE_PIE := 0
 endif
 
 ifeq ($(USE_PIE),1)
-CFLAGS+=-pie
+LDFLAGS+=-pie
 endif
 CFLAGS:=-I$(LTOP)/include $(CFLAGS)
 
 ifeq (${ANDROID},1)
-CFLAGS+=-lm
 LDFLAGS+=-lm
 else
 ifneq (${OSTYPE},linux)
@@ -74,6 +73,10 @@ LINK+=$(LIBR)/lang/libr_lang.a
 LINK+=$(LIBR)/config/libr_config.a
 LINK+=$(LIBR)/muta/libr_muta.a
 LINK+=$(LIBR)/main/libr_main.a
+# libr_anal and libr_bin members reference the java class parser
+LINK+=$(SHLR)/java/libr_java.a
+# extra libs required by XPS static plugins (e.g. libc++ for r2ghidra)
+LINK+=$(EXTERNAL_LINK)
 else ifeq (${COMPILER},wasm)
 LINK+=$(SHLR)/libr_shlr.a
 LINK+=$(SHLR)/../subprojects/sdb/src/libsdb.a
@@ -135,8 +138,11 @@ endif
 all:: ${BEXE} ${BINS}
 
 ifeq ($(WITH_LIBR),1)
+# libr.a carries every libr symbol, the -lr_* from the deps would link the
+# shared libs next to it and the tool would pay their relocations at startup
+LIBR_LDFLAGS=$(filter-out -lr_%,$(LDFLAGS))
 ${BINS}: ${OBJS}
-	${CC} ${CFLAGS} $@.c ${OBJS} ../../libr/libr.a -o $@ $(LDFLAGS)
+	${CC} ${CFLAGS} $@.c ${OBJS} ../../libr/libr.a -o $@ $(LIBR_LDFLAGS)
 
 ${BEXE}: ${OBJ} ${SHARED_OBJ}
  ifeq ($(COMPILER),wasi)
@@ -146,7 +152,7 @@ ${BEXE}: ${OBJ} ${SHARED_OBJ}
 	${CC} ${CFLAGS} $+ -L.. -o $@ $(LDFLAGS)
   endif
  else
-	${CC} ${CFLAGS} $+ -L.. -o $@ ../../libr/libr.a $(LDFLAGS)
+	${CC} ${CFLAGS} $+ -L.. -o $@ ../../libr/libr.a $(LIBR_LDFLAGS)
  endif
 else
 

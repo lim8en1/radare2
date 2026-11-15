@@ -37,22 +37,14 @@ static void sdb_concat_by_path(Sdb *s, const char *path) {
 	}
 }
 
-static void load_types_from(RAnal *anal, const char *fmt, ...) {
-	R_RETURN_IF_FAIL (anal && fmt);
-	va_list ap;
-	va_start (ap, fmt);
-	char *s = r_str_newvf (fmt, ap);
-	va_end (ap);
-	if (!s) {
-		return;
-	}
-	SdbGperf *gp = r_anal_get_gperf_types (s);
+static void load_types_db(RAnal *anal, Sdb *types, const char *name) {
+	SdbGperf *gp = r_anal_get_gperf_types (name);
 	if (gp) {
 #if HAVE_GPERF
 		Sdb *gd = sdb_new0 ();
 		if (gd) {
 			sdb_open_gperf (gd, gp);
-			sdb_merge (anal->sdb_types, gd);
+			sdb_merge (types, gd);
 			sdb_close (gd);
 			sdb_free (gd);
 		}
@@ -60,17 +52,106 @@ static void load_types_from(RAnal *anal, const char *fmt, ...) {
 	} else {
 		const char *dir_prefix = R_ANAL_PRIV (anal)->dir_prefix;
 		if (R_STR_ISNOTEMPTY (dir_prefix)) {
-			char *dbpath = r_str_newf ("%s/%s/%s.sdb", dir_prefix, R2_SDB_FCNSIGN, s);
+			char *dbpath = r_str_newf ("%s/%s/%s.sdb", dir_prefix, R2_SDB_FCNSIGN, name);
 			if (dbpath && r_file_exists (dbpath)) {
-				sdb_concat_by_path (anal->sdb_types, dbpath);
+				sdb_concat_by_path (types, dbpath);
 			}
 			free (dbpath);
 		}
 	}
-	free (s);
 }
 
-R_IPI void r_anal_types_ensure_loaded(RAnal *anal) {
+static void load_types_from(RAnal *anal, const char *fmt, ...) {
+	R_RETURN_IF_FAIL (anal && fmt);
+	va_list ap;
+	va_start (ap, fmt);
+	char *name = r_str_newvf (fmt, ap);
+	va_end (ap);
+	if (name) {
+		load_types_db (anal, anal->sdb_types, name);
+	}
+	free (name);
+}
+
+static void load_type_bundle(RAnal *anal, const char *names, Sdb *loaded) {
+	if (R_STR_ISEMPTY (names)) {
+		return;
+	}
+	RAnalPriv *priv = R_ANAL_PRIV (anal);
+	RList *pending = r_str_split_duplist (names, ",", true);
+	while (!r_list_empty (pending)) {
+		char *name = r_list_first (pending);
+		if (!r_str_startswith (name, "types-") || !name[6] ||
+				strspn (name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != strlen (name)) {
+			R_LOG_WARN ("Invalid type database name '%s'", name);
+			free (r_list_pop_head (pending));
+			continue;
+		}
+		ut64 state = sdb_num_get (loaded, name, NULL);
+		if (state == 2) {
+			free (r_list_pop_head (pending));
+			continue;
+		}
+		if (state == 1) {
+			load_types_from (anal, "%s", name);
+			load_types_from (anal, "%s-%d", name, anal->config->bits);
+			sdb_num_set (loaded, name, 2, 0);
+			free (r_list_pop_head (pending));
+			continue;
+		}
+		// Keep the parent queued until its dependencies finish loading.
+		if (!sdb_num_set (loaded, name, 1, 0)) {
+			break;
+		}
+		const char *depends = sdb_const_getf (priv->types_index, NULL, "depends.%s", name);
+		if (R_STR_ISEMPTY (depends)) {
+			continue;
+		}
+		RList *dependencies = r_str_split_duplist (depends, ",", true);
+		char *dependency;
+		while (dependencies && (dependency = r_list_pop (dependencies))) {
+			if (sdb_num_get (loaded, dependency, NULL) || !r_list_prepend (pending, dependency)) {
+				free (dependency);
+			}
+		}
+		r_list_free (dependencies);
+	}
+	r_list_free (pending);
+}
+
+static Sdb *get_type_index(RAnal *anal) {
+	RAnalPriv *priv = R_ANAL_PRIV (anal);
+	if (!priv->types_index) {
+		priv->types_index = sdb_new0 ();
+		if (!priv->types_index) {
+			return NULL;
+		}
+		load_types_db (anal, priv->types_index, "types-index");
+	}
+	return priv->types_index;
+}
+
+static void load_indexed_types(RAnal *anal, const char *os) {
+	RAnalPriv *priv = R_ANAL_PRIV (anal);
+	if (!get_type_index (anal)) {
+		return;
+	}
+	Sdb *loaded = sdb_new0 ();
+	if (!loaded) {
+		return;
+	}
+	load_type_bundle (anal, priv->types_libraries, loaded);
+	load_type_bundle (anal, sdb_const_getf (priv->types_index, NULL, "os.%s", os), loaded);
+	if (priv->types_subsystem) {
+		load_type_bundle (anal, sdb_const_getf (priv->types_index, NULL, "subsystem.%s", priv->types_subsystem), loaded);
+	}
+	sdb_free (loaded);
+}
+
+// Load the type databases the current arch, os and bits select, once. The
+// configuration setters call this when they change what is selected, so a
+// reader never loads; a standalone RAnal user calls it after configuring.
+R_API void r_anal_types_prepare(RAnal *anal) {
 	R_RETURN_IF_FAIL (anal && anal->config && anal->sdb_types);
 	RAnalPriv *priv = R_ANAL_PRIV (anal);
 	const char *arch = anal->config->arch;
@@ -93,12 +174,7 @@ R_IPI void r_anal_types_ensure_loaded(RAnal *anal) {
 	load_types_from (anal, "types");
 	load_types_from (anal, "types-%s", arch);
 	load_types_from (anal, "types-%s", os);
-	if (!strcmp (os, "ios") || !strcmp (os, "macos")) {
-		load_types_from (anal, "types-darwin");
-	}
-	if (!strcmp (os, "android")) {
-		load_types_from (anal, "types-jni");
-	}
+	load_indexed_types (anal, os);
 	load_types_from (anal, "types-%d", bits);
 	load_types_from (anal, "types-%s-%d", os, bits);
 	load_types_from (anal, "types-%s-%d", arch, bits);
@@ -106,14 +182,31 @@ R_IPI void r_anal_types_ensure_loaded(RAnal *anal) {
 	load_types_from (anal, "types-%s-%s-%d", arch, os, bits);
 	priv->types_dirty = false;
 	priv->types_loaded_bits = bits;
+	r_anal_types_bump_dirty_epoch (anal);
 }
 
 R_API void r_anal_types_reload(RAnal *anal, const char *dir_prefix, const char *os, const char *subsystem) {
 	R_RETURN_IF_FAIL (anal && anal->config && anal->sdb_types);
 	RAnalPriv *priv = R_ANAL_PRIV (anal);
-	if (R_STR_ISNOTEMPTY (dir_prefix)) {
+	if (R_STR_ISNOTEMPTY (dir_prefix) && (!priv->dir_prefix || strcmp (priv->dir_prefix, dir_prefix))) {
+		char *copy = strdup (dir_prefix);
+		if (!copy) {
+			return;
+		}
 		free (priv->dir_prefix);
-		priv->dir_prefix = strdup (dir_prefix);
+		priv->dir_prefix = copy;
+		sdb_free (priv->types_index);
+		priv->types_index = NULL;
+		priv->types_dirty = true;
+	}
+	if (strcmp (priv->types_subsystem? priv->types_subsystem: "", subsystem? subsystem: "")) {
+		char *copy = subsystem? strdup (subsystem): NULL;
+		if (subsystem && !copy) {
+			return;
+		}
+		free (priv->types_subsystem);
+		priv->types_subsystem = copy;
+		priv->types_dirty = true;
 	}
 	const char *arch = anal->config->arch;
 	const int bits = anal->config->bits;
@@ -134,15 +227,7 @@ R_API void r_anal_types_reload(RAnal *anal, const char *dir_prefix, const char *
 	load_types_from (anal, "types");
 	load_types_from (anal, "types-%s", arch);
 	load_types_from (anal, "types-%s", os);
-	if (!strcmp (os, "ios") || !strcmp (os, "macos")) {
-		load_types_from (anal, "types-darwin");
-	}
-	if (subsystem && !strcmp (subsystem, "xnu")) {
-		load_types_from (anal, "types-iokit");
-	}
-	if (!strcmp (os, "android")) {
-		load_types_from (anal, "types-jni");
-	}
+	load_indexed_types (anal, os);
 	load_types_from (anal, "types-%d", bits);
 	load_types_from (anal, "types-%s-%d", os, bits);
 	load_types_from (anal, "types-%s-%d", arch, bits);
@@ -150,44 +235,69 @@ R_API void r_anal_types_reload(RAnal *anal, const char *dir_prefix, const char *
 	load_types_from (anal, "types-%s-%s-%d", arch, os, bits);
 	priv->types_dirty = false;
 	priv->types_loaded_bits = bits;
+	r_anal_types_bump_dirty_epoch (anal);
 }
 
 R_API void r_anal_types_load_sdb(RAnal *anal, const char *name) {
 	R_RETURN_IF_FAIL (anal && name);
-	load_types_from (anal, "%s", name);
+	if (r_str_startswith (name, "types-") && get_type_index (anal)) {
+		Sdb *loaded = sdb_new0 ();
+		if (loaded) {
+			load_type_bundle (anal, name, loaded);
+			sdb_free (loaded);
+		}
+	} else {
+		load_types_from (anal, "%s", name);
+	}
+	r_anal_types_bump_dirty_epoch (anal);
+}
+
+// Measure pointer elements using the current target word size.
+R_API ut64 r_anal_type_bitsize(RAnal *anal, const char *type) {
+	R_RETURN_VAL_IF_FAIL (anal && anal->config && type, 0);
+	// resolve first: "typedef char *string" is a pointer with no star in its name
+	char *resolved = r_type_resolve_typedef (anal->sdb_types, type);
+	const char *effective = resolved? resolved: type;
+	char *array_element = NULL;
+	const char *array = strchr (effective, '[');
+	if (array && !strchr (effective, '*')) {
+		char *base = r_str_ndup (effective, array - effective);
+		if (base) {
+			r_str_trim (base);
+			array_element = r_type_resolve_typedef (anal->sdb_types, base);
+			free (base);
+		}
+		if (array_element) {
+			effective = array_element;
+		}
+	}
+	ut64 bits = r_type_get_bitsize (anal->sdb_types, type);
+	if (bits && strchr (effective, '*')) {
+		const ut64 pointer_bits = r_type_get_bitsize (anal->sdb_types, "void *");
+		if (r_mul_overflow (bits / pointer_bits, (ut64)anal->config->bits, &bits)) {
+			bits = 0;
+		}
+	}
+	free (array_element);
+	free (resolved);
+	return bits;
 }
 
 R_API void r_anal_remove_parsed_type(RAnal *anal, const char *name) {
 	R_RETURN_IF_FAIL (anal && name);
 	Sdb *TDB = anal->sdb_types;
-	SdbKv *kv;
-	SdbListIter *iter;
-	const char *type = sdb_const_get (TDB, name, 0);
-	if (!type) {
+	if (!sdb_const_get (TDB, name, 0)) {
 		return;
 	}
-
-	// Create a subkey before the call to r_type_del (which leaves the type string invalid)
-	char *subkey = r_str_newf ("%s.%s.", type, name);
+	// r_type_del drops the subkeys of the type, sweeping the whole database for them was quadratic
 	r_type_del (TDB, name);
-
-	// TODO: This loop should be optimized
-	SdbList *l = sdb_foreach_list (TDB, true);
-	size_t subkey_len = strlen (subkey);
-	ls_foreach (l, iter, kv) {
-		const char *key = sdbkv_key (kv);
-		if (!strncmp (key, subkey, subkey_len)) {
-			r_type_del (TDB, key);
-		}
-	}
-	ls_free (l);
-	free (subkey);
+	r_anal_types_bump_dirty_epoch (anal);
 }
 
 // RENAME TO r_anal_types_save(); // parses the string and imports the types
 R_API void r_anal_save_parsed_type(RAnal *anal, const char *parsed) {
 	R_RETURN_IF_FAIL (anal && parsed);
-	r_anal_types_ensure_loaded (anal);
+	r_anal_types_prepare (anal);
 
 	// First, if any parsed types exist, let's remove them.
 	char *type = strdup (parsed);
@@ -210,12 +320,20 @@ R_API void r_anal_save_parsed_type(RAnal *anal, const char *parsed) {
 
 	// Now add the type to sdb.
 	sdb_query_lines (anal->sdb_types, parsed);
+	r_anal_types_bump_dirty_epoch (anal);
 }
 
 R_API bool r_anal_import_c_decls(RAnal *anal, const char *decls, char **errmsg) {
 	R_RETURN_VAL_IF_FAIL (anal && decls, false);
 	if (errmsg) {
 		*errmsg = NULL;
+	}
+	// the declarations come from debug info, they must not drive the preprocessor
+	if (strchr (decls, '#')) {
+		if (errmsg) {
+			*errmsg = strdup ("Preprocessor directives are not allowed");
+		}
+		return false;
 	}
 	char *error_msg = NULL;
 	char *out = r_anal_cparse (anal, decls, &error_msg);
@@ -258,6 +376,8 @@ static RAnalBaseType *get_enum_type(RAnal *anal, const char *sname) {
 	if (!base_type) {
 		return NULL;
 	}
+	const ut64 recorded = sdb_num_getf (anal->sdb_types, NULL, "type.%s.size", sname);
+	base_type->size = recorded? recorded: 32;
 
 	char *members = get_type_data (anal->sdb_types, "enum", sname);
 	if (!members) {
@@ -357,6 +477,7 @@ static RAnalBaseType *get_composite_type(RAnal *anal, const char *sname, RAnalBa
 		sdb_aforeach_next (cur);
 	}
 	free (sdb_members);
+	base_type->size = sdb_num_getf (anal->sdb_types, NULL, "type.%s.size", sname);
 
 	return base_type;
 
@@ -403,8 +524,14 @@ static RAnalBaseType *get_atomic_type(RAnal *anal, const char *sname) {
 R_API RAnalBaseType *r_anal_get_base_type(RAnal *anal, const char *name) {
 	R_RETURN_VAL_IF_FAIL (anal && name, NULL);
 
-	char *sname = r_str_sanitize_sdb_key (name);
+	// a base type is saved under its C spelling; composites and typedefs still under the sanitized one
+	char *sname = strdup (name);
 	const char *type = sdb_const_get (anal->sdb_types, sname, NULL);
+	if (!type) {
+		free (sname);
+		sname = r_str_sanitize_sdb_key (name);
+		type = sdb_const_get (anal->sdb_types, sname, NULL);
+	}
 	if (!type) {
 		free (sname);
 		return NULL;
@@ -430,43 +557,6 @@ R_API RAnalBaseType *r_anal_get_base_type(RAnal *anal, const char *name) {
 	}
 
 	return base_type;
-}
-
-R_API RList *r_anal_types_baselist(RAnal *anal) {
-	R_RETURN_VAL_IF_FAIL (anal, NULL);
-	RList *types = r_list_newf ((RListFree)r_anal_base_type_free);
-	if (!types) {
-		return NULL;
-	}
-
-	SdbList *keys = sdb_foreach_list (anal->sdb_types, true);
-	if (!keys) {
-		return types;
-	}
-
-	SdbKv *kv;
-	SdbListIter *iter;
-	ls_foreach (keys, iter, kv) {
-		const char *name = sdbkv_key (kv);
-		const char *kind = sdbkv_value (kv);
-		if (R_STR_ISEMPTY (name) || R_STR_ISEMPTY (kind)) {
-			continue;
-		}
-		if (strchr (name, '.')) {
-			continue;
-		}
-		if (strcmp (kind, "struct") && strcmp (kind, "union")
-			&& strcmp (kind, "enum") && strcmp (kind, "typedef")
-			&& strcmp (kind, "type")) {
-			continue;
-		}
-		RAnalBaseType *base_type = r_anal_get_base_type (anal, name);
-		if (base_type) {
-			r_list_append (types, base_type);
-		}
-	}
-	ls_free (keys);
-	return types;
 }
 
 // canonical serialization of a struct/union member value: "type,offset,arraycount"
@@ -553,6 +643,12 @@ static void save_composite(const RAnal *anal, const RAnalBaseType *type) {
 	}
 	// name=struct
 	sdb_set (db, sname, kind, 0);
+	// a DWARF definition carries its width; a C one is measured by walking the members
+	if (type->size) {
+		sdb_num_setf (db, type->size, 0, "type.%s.size", sname);
+	} else {
+		sdb_unsetf (db, 0, "type.%s.size", sname);
+	}
 
 	RStrBuf *arglist = r_strbuf_new ("");
 
@@ -560,19 +656,68 @@ static void save_composite(const RAnal *anal, const RAnalBaseType *type) {
 	RAnalTypeMember *member;
 	R_VEC_FOREACH (members, member) {
 		// struct.name.param=type,offset,arraycount
+		// The member list has to name members by the same key that addresses
+		// them, so it stores the sanitized form. Listing the raw name instead
+		// makes every member whose name needs sanitizing unreadable: the reader
+		// would look up a key that was never written, and the stale-member
+		// cleanup above would fail to unset the key that was.
 		char *member_sname = r_str_sanitize_sdb_key (member->name);
+		if (!member_sname) {
+			break;
+		}
 		r_strf_var (k, KSZ, "%s.%s.%s", kind, sname, member_sname);
 		sdb_set_owned (db, k,
 			member_value_kv (member->type, member->offset, member->count), 0);
-		free (member_sname);
 
-		r_strbuf_appendf (arglist, (i++ == 0) ? "%s" : ",%s", member->name);
+		r_strbuf_appendf (arglist, (i++ == 0) ? "%s" : ",%s", member_sname);
+		free (member_sname);
 	}
 	// struct.name=param1,param2,paramN
 	sdb_set_owned (db, key, r_strbuf_drain (arglist), 0);
 
 	free (key);
 	free (sname);
+}
+
+R_API ut64 r_anal_types_dirty_epoch(const RAnal *anal) {
+	R_RETURN_VAL_IF_FAIL (anal, 0);
+	return anal->type_dirty_epoch;
+}
+
+R_API ut64 r_anal_types_bump_dirty_epoch(RAnal *anal) {
+	R_RETURN_VAL_IF_FAIL (anal, 0);
+	anal->type_dirty_epoch++;
+	if (!anal->type_dirty_epoch) {
+		anal->type_dirty_epoch++;
+	}
+	return anal->type_dirty_epoch;
+}
+
+R_API bool r_anal_types_set_link(RAnal *anal, const char *type, ut64 addr) {
+	R_RETURN_VAL_IF_FAIL (anal && anal->sdb_types && R_STR_ISNOTEMPTY (type), false);
+	if (r_type_set_link (anal->sdb_types, type, addr) <= 0) {
+		return false;
+	}
+	r_anal_types_bump_dirty_epoch (anal);
+	return true;
+}
+
+R_API bool r_anal_types_set_link_offset(RAnal *anal, const char *type, ut64 addr) {
+	R_RETURN_VAL_IF_FAIL (anal && anal->sdb_types && R_STR_ISNOTEMPTY (type), false);
+	if (r_type_link_offset (anal->sdb_types, type, addr) <= 0) {
+		return false;
+	}
+	r_anal_types_bump_dirty_epoch (anal);
+	return true;
+}
+
+R_API bool r_anal_types_unlink(RAnal *anal, ut64 addr) {
+	R_RETURN_VAL_IF_FAIL (anal && anal->sdb_types, false);
+	if (r_type_unlink (anal->sdb_types, addr) <= 0) {
+		return false;
+	}
+	r_anal_types_bump_dirty_epoch (anal);
+	return true;
 }
 
 static void save_enum(const RAnal *anal, const RAnalBaseType *type) {
@@ -593,18 +738,28 @@ static void save_enum(const RAnal *anal, const RAnalBaseType *type) {
 	*/
 	char *sname = r_str_sanitize_sdb_key (type->name);
 	sdb_set (anal->sdb_types, sname, "enum", 0);
+	if (type->size) {
+		sdb_num_setf (anal->sdb_types, type->size, 0, "type.%s.size", sname);
+	}
 
 	RStrBuf *arglist = r_strbuf_new ("");
 	int i = 0;
 	RAnalEnumCase *cas;
 	R_VEC_FOREACH (&type->enum_data.cases, cas) {
 		// enum.name.arg1=type,offset,???
+		// As with struct members, the case list has to name cases by the key
+		// that addresses them. get_enum_type looks each list entry up as
+		// enum.<name>.<entry>, so listing the raw name makes an enum with a
+		// sanitized case name unreadable in its entirety.
 		char *case_sname = r_str_sanitize_sdb_key (cas->name);
+		if (!case_sname) {
+			break;
+		}
 		r_strf_var (param_val, KSZ, "0x%" PFMT32x, cas->val);
 		sdb_setf (anal->sdb_types, param_val, 0, "enum.%s.%s", sname, case_sname);
 		sdb_setf (anal->sdb_types, case_sname, 0, "enum.%s.0x%" PFMT32x, sname, cas->val);
+		r_strbuf_appendf (arglist, (i++ == 0) ? "%s" : ",%s", case_sname);
 		free (case_sname);
-		r_strbuf_appendf (arglist, (i++ == 0) ? "%s" : ",%s", cas->name);
 	}
 	// enum.name=arg1,arg2,argN
 	char *key = r_str_newf ("enum.%s", sname);
@@ -612,6 +767,14 @@ static void save_enum(const RAnal *anal, const RAnalBaseType *type) {
 	free (key);
 
 	free (sname);
+}
+
+// a base type's key is the C spelling typedefs and members refer to it by; only what sdb cannot key is refused
+static char *atomic_type_key(const char *name) {
+	if (R_STR_ISEMPTY (name) || strpbrk (name, "=,\n")) {
+		return NULL;
+	}
+	return strdup (name);
 }
 
 static void save_atomic_type(const RAnal *anal, const RAnalBaseType *type) {
@@ -625,7 +788,10 @@ static void save_atomic_type(const RAnal *anal, const RAnalBaseType *type) {
 		type.char=c
 		type.char.size=8
 	*/
-	char *sname = r_str_sanitize_sdb_key (type->name);
+	char *sname = atomic_type_key (type->name);
+	if (!sname) {
+		return;
+	}
 	sdb_set (anal->sdb_types, sname, "type", 0);
 #if 0
 	sdb_num_set (anal->sdb_types, r_strf ("type.%s.size", sname), type->size, 0);
@@ -726,4 +892,5 @@ R_API void r_anal_save_base_type(const RAnal *anal, const RAnalBaseType *type) {
 	default:
 		break;
 	}
+	r_anal_types_bump_dirty_epoch ((RAnal *)anal);
 }

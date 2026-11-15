@@ -57,7 +57,7 @@ static RCoreHelpMessage help_msg_c = {
 	"ccd", " [at]", "compares in two disasm columns of block size",
 	"ccdf", " [at]", "compares function disasm with the other function",
 	"ccdd", " [at]", "compares decompiler output (e cmd.pdc=pdg|pdd)",
-	"cd", " [dir]", "chdir",
+	"cd", " [dir]", "chdir (relative dirs are also looked up in CDPATH)",
 	// "cc", " [offset]", "code bindiff current block against offset"
 	// "cD", " [file]", "like above, but using radiff -b",
 	"cf", " [file]", "compare contents of file at current seek",
@@ -123,35 +123,31 @@ R_API R_UNOWNED RCoreCmpWatcher *r_core_cmpwatch_get(RCore *core, ut64 addr) {
 R_API bool r_core_cmpwatch_add(RCore *core, ut64 addr, int size, const char *cmd) {
 	R_RETURN_VAL_IF_FAIL (core && size > 0, false);
 
-	bool found = false;
+	// Take the snapshot before touching the list, so a failed read leaves
+	// an existing watcher (still owned by core->watchers) untouched
+	ut8 *ndata = malloc (size);
+	if (!ndata) {
+		return false;
+	}
+	if (r_io_nread_at (core->io, addr, ndata, size) != size) {
+		free (ndata);
+		return false;
+	}
+
 	RCoreCmpWatcher *cmpw = r_core_cmpwatch_get (core, addr);
 	if (!cmpw) {
 		cmpw = R_NEW0 (RCoreCmpWatcher);
 		cmpw->addr = addr;
+		r_list_append (core->watchers, cmpw);
 	} else {
+		// Don't append a duplicate, just replace its contents
 		R_FREE (cmpw->odata);
-		R_FREE (cmpw->ndata);
-		R_FREE (cmpw->cmd);
-		found = true;
+		free (cmpw->ndata);
+		free (cmpw->cmd);
 	}
 	cmpw->size = size;
 	cmpw->cmd = cmd? strdup (cmd): NULL;
-	cmpw->odata = NULL;
-	cmpw->ndata = malloc (size);
-	if (!cmpw->ndata) {
-		r_core_cmpwatch_free (cmpw);
-		return false;
-	}
-
-	if (r_io_nread_at (core->io, addr, cmpw->ndata, size) != size) {
-		r_core_cmpwatch_free (cmpw);
-		return false;
-	}
-
-	// Don't append a duplicate
-	if (!found) {
-		r_list_append (core->watchers, cmpw);
-	}
+	cmpw->ndata = ndata;
 	return true;
 }
 
@@ -435,12 +431,18 @@ static int radare_compare_unified(RCore *core, ut64 of, ut64 od, int len) {
 	return true;
 }
 
-static int radare_compare(RCore *core, const ut8 *f, const ut8 *d, int len, int mode) {
+// compare d with len bytes at the current address, which can be more than the block
+static int radare_compare(RCore *core, const ut8 *d, int len, int mode) {
 	int i, eq = 0;
 	PJ *pj = NULL;
 	if (len < 1) {
 		return 0;
 	}
+	ut8 *f = malloc (len);
+	if (!f) {
+		return 0;
+	}
+	r_io_read_at (core->io, core->addr, f, len);
 	if (mode == 'j') {
 		pj = r_core_pj_new (core);
 		pj_o (pj);
@@ -486,7 +488,9 @@ static int radare_compare(RCore *core, const ut8 *f, const ut8 *d, int len, int 
 		pj_end (pj); // End array
 		pj_end (pj); // End object
 		r_cons_println (core->cons, pj_string (pj));
+		pj_free (pj);
 	}
+	free (f);
 	return len - eq;
 }
 
@@ -695,12 +699,8 @@ static int cmd_cmp_disasm(RCore *core, const char *input, int mode) {
 
 			// show output
 			bool iseq = !strcmp (opa, opb); // op.mnemonic, op2.mnemonic);
-			memset (colpad, ' ', sizeof (colpad));
-			{
-				int pos = strlen (opa); // op.mnemonic);
-				pos = (pos > cols)? 0: cols - pos;
-				colpad[pos] = 0;
-			}
+			// hex.cols is unbounded, the padding must not exceed colpad
+			r_str_pad (colpad, sizeof (colpad), ' ', cols - (int)strlen (opa));
 			if (hascolor) {
 				r_cons_print (core->cons, iseq? pal->graph_true: pal->graph_false);
 			}
@@ -1114,11 +1114,19 @@ static void _core_cmp_info(RCore *core, const char *input) {
 }
 
 static void cmd_curl(RCore *core, const char *arg) {
+#if !R2_NETWORK
+	R_LOG_ERROR ("Network support disabled at build time");
+	return;
+#endif
+#if !__wasi__
 	if (r_sys_getenv_asbool ("R2_CURL")) {
 		char *earg = r_str_escape_sh (arg);
 		r_sys_cmdf ("curl \"%s\"", earg);
 		free (earg);
 	} else {
+#else
+	{
+#endif
 		char *postdata = NULL;
 		arg = r_str_trim_head_ro (arg);
 		if (r_str_startswith (arg, "-D")) {
@@ -1263,6 +1271,36 @@ static void core_cmd_cg(RCore *core, const char *input) {
 	r_cons_global (core->cons);
 }
 
+// Like a POSIX shell, look up a relative directory in each CDPATH entry
+// (an empty entry is the current directory), unless it starts with . or ..
+// Not used in the sandbox, where it would reveal which directories exist
+static char *cdpath_find(const char *dir) {
+	if (r_sandbox_enable (false) || r_file_is_abspath (dir) || !strcmp (dir, ".") || !strcmp (dir, "..")
+			|| r_str_startswith (dir, "./") || r_str_startswith (dir, "../")) {
+		return NULL;
+	}
+	char *cdpath = r_sys_getenv ("CDPATH");
+	if (R_STR_ISEMPTY (cdpath)) {
+		free (cdpath);
+		return NULL;
+	}
+	char *found = NULL;
+	RList *entries = r_str_split_list (cdpath, R_SYS_ENVSEP, 0);
+	RListIter *iter;
+	char *entry;
+	r_list_foreach (entries, iter, entry) {
+		char *path = *entry? r_file_new (entry, dir, NULL): strdup (dir);
+		if (r_file_is_directory (path)) {
+			found = path;
+			break;
+		}
+		free (path);
+	}
+	r_list_free (entries);
+	free (cdpath);
+	return found;
+}
+
 static int cmd_cmp(void *data, const char *input) {
 	int ret = 0, i, mode = 0;
 	RCore *core = (RCore *)data;
@@ -1345,13 +1383,13 @@ static int cmd_cmp(void *data, const char *input) {
 			r_cons_cmd_help_match (core->cons, help_msg_c, "c*", 0, true);
 			goto cleanup;
 		}
-		val = radare_compare (core, block, (ut8 *) input + 2,
+		val = radare_compare (core, (ut8 *) input + 2,
 			strlen (input + 2) + 1, '*');
 		break;
 	case ' ': { // "c"
 		char *str = strdup (input + 1);
 		int len = r_str_unescape (str);
-		val = radare_compare (core, block, (ut8 *) str, len, 0);
+		val = radare_compare (core, (ut8 *) str, len, 0);
 		free (str);
 		break;
 	}
@@ -1359,7 +1397,7 @@ static int cmd_cmp(void *data, const char *input) {
 		if (input[1] == ' ') {
 			char *str = strdup (input + 2);
 			int len = r_str_unescape (str);
-			val = radare_compare (core, block, (ut8 *) str, len, 'j');
+			val = radare_compare (core, (ut8 *) str, len, 'j');
 			free (str);
 		} else {
 			r_cons_cmd_help_match (core->cons, help_msg_c, "cj", 0, true);
@@ -1391,7 +1429,16 @@ static int cmd_cmp(void *data, const char *input) {
 			free (filled);
 			goto cleanup;
 		}
-		ret = r_hex_bin2str (block, strlen (input) / 2, (char *) buf);
+		ut8 *cur = malloc (strlen (input) / 2 + 1);
+		if (!cur) {
+			free (buf);
+			free (filled);
+			goto cleanup;
+		}
+		// '.' wildcards take the current bytes, which can go past the block
+		r_io_read_at (core->io, addr, cur, strlen (input) / 2);
+		ret = r_hex_bin2str (cur, strlen (input) / 2, (char *) buf);
+		free (cur);
 		for (i = 0; i < ret * 2; i++) {
 			if (filled[i] == '.') {
 				filled[i] = buf[i];
@@ -1402,7 +1449,7 @@ static int cmd_cmp(void *data, const char *input) {
 		if (ret < 1) {
 			R_LOG_ERROR ("Cannot parse hexpair");
 		} else {
-			val = radare_compare (core, block, buf, ret, mode);
+			val = radare_compare (core, buf, ret, mode);
 		}
 		free (buf);
 		free (filled);
@@ -1414,7 +1461,7 @@ static int cmd_cmp(void *data, const char *input) {
 					    input + 1), buf, bs)) {
 				R_LOG_ERROR ("Cannot read hexdump");
 			} else {
-				val = radare_compare (core, block, buf, bs, mode);
+				val = radare_compare (core, buf, bs, mode);
 			}
 			free (buf);
 		}
@@ -1434,7 +1481,7 @@ static int cmd_cmp(void *data, const char *input) {
 			if (fread (buf, 1, bs, fd) < 1) {
 				R_LOG_ERROR ("Cannot read file %s", input + 2);
 			} else {
-				val = radare_compare (core, block, buf, bs, 0);
+				val = radare_compare (core, buf, bs, 0);
 			}
 			free (buf);
 		}
@@ -1472,11 +1519,20 @@ static int cmd_cmp(void *data, const char *input) {
 					R_LOG_ERROR ("Cannot find home");
 				}
 			} else {
+				char *found = cdpath_find (input + 1);
 				free (oldcwd);
 				oldcwd = r_sys_getdir ();
-				if (r_sandbox_chdir (input + 1) == -1) {
+				if (r_sandbox_chdir (found? found: input + 1) == -1) {
 					R_LOG_ERROR ("Cannot chdir to %s", input + 1);
+				} else if (found && strcmp (found, input + 1)) {
+					// shells print the new directory when a CDPATH entry picked it
+					char *cwd = r_sys_getdir ();
+					if (cwd) {
+						r_cons_println (core->cons, cwd);
+						free (cwd);
+					}
 				}
+				free (found);
 			}
 		} else {
 			char *home = r_sys_getenv (R_SYS_HOME);
@@ -1512,13 +1568,13 @@ static int cmd_cmp(void *data, const char *input) {
 			}
 		} else if (width == '2') {
 			r_write_ble16 (&cmp_val.v16, r_num_math (core->num, arg), be);
-			val = radare_compare (core, block, (ut8 *) &cmp_val.v16, sizeof (wordcmp.v16), mode);
+			val = radare_compare (core, (ut8 *) &cmp_val.v16, sizeof (wordcmp.v16), mode);
 		} else if (width == '4') {
 			r_write_ble32 (&cmp_val.v32, r_num_math (core->num, arg), be);
-			val = radare_compare (core, block, (ut8 *) &cmp_val.v32, sizeof (wordcmp.v32), mode);
+			val = radare_compare (core, (ut8 *) &cmp_val.v32, sizeof (wordcmp.v32), mode);
 		} else if (width == '8') {
 			r_write_ble64 (&cmp_val.v64, r_num_math (core->num, arg), be);
-			val = radare_compare (core, block, (ut8 *) &cmp_val.v64, sizeof (wordcmp.v64), mode);
+			val = radare_compare (core, (ut8 *) &cmp_val.v64, sizeof (wordcmp.v64), mode);
 		}
 		break;
 	}

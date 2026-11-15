@@ -1,6 +1,14 @@
+# merged: hang-on-aa/-aac fix (#15004)
 NAME=ao 10~bytes
 FILE=bins/pe/15004.file
-CMDS=ao 10~bytes
+CMDS=<<EOF
+ao 10~bytes
+?e --
+e anal.vars.stackname=true
+aa
+e asm.var=false
+pdb
+EOF
 EXPECT=<<EOF
 bytes: e8d8170000
 bytes: 8d642444
@@ -12,6 +20,11 @@ bytes: 8d81c6140e8f
 bytes: 50
 bytes: 891c24
 bytes: 9c
+--
+/ 337: entry0 (int32_t arg_0h, int32_t arg_4h, int32_t arg_18h, int32_t arg_1ch, int32_t arg_28h, int32_t arg_2ch, int32_t arg_30h, int32_t arg_44h, int32_t arg_50h, int32_t arg_78h, int32_t arg_7ch, int32_t arg_80h, int32_t arg_84h, int32_t arg_c8h);
+|           0x006453a1      e8d8170000     call fcn.00646b7e
+|           0x006453a6      8d642444       lea esp, [arg_44h]
+|       ,=< 0x006453aa      0f85a6300000   jne 0x648456
 EOF
 RUN
 
@@ -84,22 +97,6 @@ afvR @ 0
 EOF
 EXPECT=<<EOF
       arg1  0x0
-EOF
-RUN
-
-NAME=hang-on-aa/-aac fix (#15004)
-FILE=bins/pe/15004.file
-CMDS=<<EOF
-e anal.vars.stackname=true
-aa
-e asm.var=false
-pdb
-EOF
-EXPECT=<<EOF
-/ 337: entry0 (int32_t arg_ch, int32_t arg_1dh, int32_t arg_31h, int32_t arg_0h, int32_t arg_4h, int32_t arg_18h, int32_t arg_1ch, int32_t arg_28h, int32_t arg_2ch, int32_t arg_30h, int32_t arg_44h, int32_t arg_50h, int32_t arg_78h, int32_t arg_7ch, int32_t arg_80h, int32_t arg_84h, int32_t arg_c8h);
-|           0x006453a1      e8d8170000     call fcn.00646b7e
-|           0x006453a6      8d642444       lea esp, [arg_44h]
-|       ,=< 0x006453aa      0f85a6300000   jne 0x648456
 EOF
 RUN
 
@@ -261,7 +258,6 @@ RUN
 
 NAME=lab1B
 FILE=bins/elf/lab1B
-BROKEN=1
 CMDS=<<EOF
 s 0x08048a8b
 af
@@ -274,9 +270,8 @@ EXPECT=<<EOF
 0x08048a91 0x08048aa0 00:0000 15
 0x08048bd5 0x08048be4 00:0000 15
 
-/ (fcn) fcn.08048a8b 36
-|   fcn.08048a8b ();
-|           ; var int var_ch @ ebp-0xc
+/ 36: fcn.08048a8b ();
+| afv: vars(1:sp[0xc..0xc])
 |       ,=< 0x08048a8b      0f8744010000   ja 0x8048bd5
 |       |   0x08048a91      8b45f4         mov eax, dword [var_ch]
 |       |   0x08048a94      c1e002         shl eax, 2
@@ -284,7 +279,7 @@ EXPECT=<<EOF
 |       |   0x08048a9c      8b00           mov eax, dword [eax]
 |       |   0x08048a9e      ffe0           jmp eax
 ..
-| ||||||`-> 0x08048bd5      e856fcffff     call sym.imp.rand           ; int rand(void)
+| ||||||`-> 0x08048bd5      e856fcffff     call sym.imp.rand
 | ||||||    0x08048bda      890424         mov dword [esp], eax
 | ||||||    0x08048bdd      e8d5fdffff     call sym.decrypt
 | ``````--> 0x08048be2      c9             leave
@@ -552,7 +547,7 @@ pd 4~printf
 EOF
 EXPECT=<<EOF
   0x00402ae8      call dword [sym.imp.msvcrt.dll_printf] ; 0x402d48 ; esp=0x177ff8 ; [0x00177ff8:4] = 0x402aee ; eip=0x2d08 reloc.msvcrt.dll_printf
-                    ; int printf("  - RT_MANIFEST resource located\n", -1)
+                    ; int printf("  - RT_MANIFEST resource located\n")
 EOF
 RUN
 
@@ -610,7 +605,6 @@ NAME=afb twice
 FILE=bins/pe/bcc1.ex
 CMDS=<<EOF
 e anal.recont=true
-e anal.depth=100
 e anal.hasnext=true
 af @ 0x40dfd0
 af;afb;afb @ 0x40dfd0
@@ -751,6 +745,7 @@ RUN
 NAME=mac-ls switch count
 FILE=bins/mach0/mac-ls
 CMDS=<<EOF
+e anal.vars=false
 aaa
 f~?switch
 EOF
@@ -759,26 +754,22 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: mac-ls switch count2
 NAME=mac-ls main switch
 FILE=bins/mach0/mac-ls
 CMDS=<<EOF
+e anal.vars=false
 s main;af
 f~switch
+f~?case
+?e --
+aaa
 f~?case
 EOF
 EXPECT=<<EOF
 0x1000011b5 1 switch.0x1000011b5
 73
-EOF
-RUN
-
-NAME=mac-ls switch count2
-FILE=bins/mach0/mac-ls
-CMDS=<<EOF
-aaa
-f~?case
-EOF
-EXPECT=<<EOF
+--
 91
 EOF
 RUN
@@ -1075,6 +1066,7 @@ RUN
 NAME=ls_amd64 all switches
 FILE=bins/jmptbl/ls_amd64
 CMDS=<<EOF
+e anal.vars=false
 aaa
 CC. @@ switch
 EOF
@@ -1176,7 +1168,7 @@ EXPECT=<<EOF
 0x004010a5 1 case.0x40100e.8
 0x004010a5 1 case.0x40100e.10
 0x004010a5 1 case.default.0x40100e
-0x0040be7e 1 case.default.0x40be85
+0x0040be6d 1 case.default.0x40be85
 0x0040bed4 1 case.0x40beb5.0
 0x0040bed4 1 case.0x40be85.0
 0x0040bedc 1 case.0x40beb5.1
@@ -1221,7 +1213,7 @@ EXPECT=<<EOF
 0x004010ae 1 case.0x40100e.8
 0x004010ae 1 case.0x40100e.10
 0x004010ae 1 case.default.0x40100e
-0x0040286e 1 case.default.0x402875
+0x0040285d 1 case.default.0x402875
 0x004028c4 1 case.0x4028a5.0
 0x004028c4 1 case.0x402875.0
 0x004028cc 1 case.0x4028a5.1
@@ -1513,10 +1505,8 @@ imul eax, dword [var_8h]
 EOF
 RUN
 
-# variable substitution doesnt yet work on zydis
 NAME=imul var sub zydis
 REQUIRE=zydis
-BROKEN=1
 FILE=bins/elf/ioli/crackme0x02
 CMDS=<<EOF
 e asm.arch = x86.zydis
@@ -1562,21 +1552,18 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# merged: resolve reloc symbols 2
 NAME=resolve reloc symbols 1
 FILE=bins/elf/libc.so.6
 CMDS=<<EOF
 s 0x0003a4af
 pd 1
+?e --
+ir~0x[4]
 EOF
 EXPECT=<<EOF
             0x0003a4af      ff15f33a1800   call qword [reloc.free]     ; [0x1bdfa8:8]=0
-EOF
-RUN
-
-NAME=resolve reloc symbols 2
-FILE=bins/elf/libc.so.6
-CMDS=ir~0x[4]
-EXPECT=<<EOF
+--
 0x001bf3c0
 _res
 0x00023a90
@@ -2975,14 +2962,30 @@ EOF
 RUN
 
 NAME=long basic blocks
+REQUIRE=cs5
 FILE=bins/elf/analysis/movfuscator
-BROKEN=1
 CMDS=<<EOF
 af
-afb
+afb~?
+afi~size
 EOF
 EXPECT=<<EOF
-0x0804827c 0x0804c2fc 00:0000 16512
+12
+size: 16512
+EOF
+RUN
+
+NAME=long basic blocks (cs6)
+REQUIRE=cs6
+FILE=bins/elf/analysis/movfuscator
+CMDS=<<EOF
+af
+afb~?
+afi~size
+EOF
+EXPECT=<<EOF
+12
+size: 16510
 EOF
 RUN
 
@@ -3875,5 +3878,62 @@ a:callargs-q 0x19
 EOF
 EXPECT=<<EOF
 int fixedslots("AA", "BB")
+EOF
+RUN
+
+NAME=x86 bp alias survives a 32 to 16 bits switch inside a function
+FILE=malloc://32
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 5531c031c031c090 @ 0
+wx 89e58b460266c3 @ 8
+ahb 16 @ 8
+af @ 0
+afv
+EOF
+EXPECT=<<EOF
+var int16_t var_2h @ bp+0x2
+EOF
+RUN
+
+NAME=x86_32 intel rotate memory destination is read and written
+ARGS=-a x86 -b 32 -e asm.syntax=intel
+FILE=malloc://16
+CMDS=<<EOF
+wx d303;aoj~{[0].opex.operands[0].rw}
+wx d10b;aoj~{[0].opex.operands[0].rw}
+wx c10b05;aoj~{[0].opex.operands[0].rw}
+wx d203;aoj~{[0].opex.operands[0].rw}
+wx 66c11b05;aoj~{[0].opex.operands[0].rw}
+wx ff33;aoj~{[0].opex.operands[0].rw}
+EOF
+EXPECT=<<EOF
+3
+3
+3
+3
+3
+1
+EOF
+RUN
+
+NAME=x86_32 att rotate memory destination is read and written
+ARGS=-a x86 -b 32 -e asm.syntax=att
+FILE=malloc://16
+CMDS=<<EOF
+wx d303;aoj~{[0].opex.operands[0].rw}
+wx d10b;aoj~{[0].opex.operands[0].rw}
+wx c10b05;aoj~{[0].opex.operands[0].rw}
+wx d203;aoj~{[0].opex.operands[0].rw}
+wx 66c11b05;aoj~{[0].opex.operands[0].rw}
+wx ff33;aoj~{[0].opex.operands[0].rw}
+EOF
+EXPECT=<<EOF
+3
+3
+3
+3
+3
+1
 EOF
 RUN

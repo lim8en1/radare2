@@ -1,4 +1,4 @@
-/* radare - LGPL - Copyright 2021-2024 - junchao82@qq.com;zhaojunchao@loongson.cn love lanhy*/
+/* radare - GPL - Copyright 2021-2026 - junchao82@qq.com;zhaojunchao@loongson.cn love lanhy*/
 
 #include <r_arch.h>
 #include "../../include/disas-asm.h"
@@ -1044,18 +1044,17 @@ static int analop_esil(RArchSession *as, RAnalOp *op, ut32 opcode) {
 	case LA_INS_MOD_W:
 		r_strbuf_appendf (&op->esil, ES_SX32(ES_W("%s")","ES_W("%s")",%%")",%s,=", LA_RJ(), LA_RK(), LA_RD());
 		break;
-		/* FIXME rk only bits 0~4 are used*/
 	case LA_INS_SLL_W:
-		r_strbuf_appendf (&op->esil, ES_SX32("%s,"ES_W("%s")",<<")",%s,=", LA_RK(), LA_RJ(), LA_RD());
+		r_strbuf_appendf (&op->esil, ES_SX32("0x1f,%s,&,"ES_W("%s")",<<")",%s,=", LA_RK(), LA_RJ(), LA_RD());
 		break;
 	case LA_INS_SRL_W:
-		r_strbuf_appendf (&op->esil,ES_SX32("%s,"ES_W("%s")",>>")",%s,=", LA_RK(), LA_RJ(), LA_RD());
+		r_strbuf_appendf (&op->esil,ES_SX32("0x1f,%s,&,"ES_W("%s")",>>")",%s,=", LA_RK(), LA_RJ(), LA_RD());
 		break;
 	case LA_INS_SRA_W:
-		r_strbuf_appendf (&op->esil,ES_SX32("%s,"ES_W("%s")",ASR")",%s,=", LA_RK(), LA_RJ(), LA_RD());
+		r_strbuf_appendf (&op->esil,ES_SX32("0x1f,%s,&,"ES_SX32("%s")",ASR")",%s,=", LA_RK(), LA_RJ(), LA_RD());
 		break;
 	case LA_INS_ROTR_W:
-		r_strbuf_appendf (&op->esil,ES_SX32("%s,"ES_W("%s")",ROR")",%s,=", LA_RK(), LA_RJ(), LA_RD());
+		r_strbuf_appendf (&op->esil,ES_SX32(ES_W("0x1f,%s,&,32,-,"ES_W("%s")",<<,0x1f,%s,&,"ES_W("%s")",>>,|"))",%s,=", LA_RK(), LA_RJ(), LA_RK(), LA_RJ(), LA_RD());
 		break;
 	case LA_INS_SLLI_W:
 		r_strbuf_appendf (&op->esil,ES_SX32("%d,"ES_W("%s")",<<")",%s,=", I_I5(opcode), LA_RJ(), LA_RD());
@@ -1064,10 +1063,10 @@ static int analop_esil(RArchSession *as, RAnalOp *op, ut32 opcode) {
 		r_strbuf_appendf (&op->esil,ES_SX32("%d,"ES_W("%s")",>>")",%s,=", I_I5(opcode), LA_RJ(), LA_RD());
 		break;
 	case LA_INS_SRAI_W:
-		r_strbuf_appendf (&op->esil,ES_SX32("%d,"ES_W("%s")",ASR")",%s,=", I_I5(opcode), LA_RJ(), LA_RD());
+		r_strbuf_appendf (&op->esil,ES_SX32("%d,"ES_SX32("%s")",ASR")",%s,=", I_I5(opcode), LA_RJ(), LA_RD());
 		break;
 	case LA_INS_ROTRI_W:
-		r_strbuf_appendf (&op->esil,ES_SX32("%d,"ES_W("%s")",ROR")",%s,=", I_I5(opcode), LA_RJ(), LA_RD());
+		r_strbuf_appendf (&op->esil,ES_SX32(ES_W("%d,"ES_W("%s")",<<,%d,"ES_W("%s")",>>,|"))",%s,=", 32 - I_I5 (opcode), LA_RJ(), I_I5(opcode), LA_RJ(), LA_RD());
 		break;
 	case LA_INS_ALSL_WU:
 	case LA_INS_ALSL_W:
@@ -1419,6 +1418,7 @@ static char *regs(RArchSession* as) {
 	"=PC	pc\n"
 	"=SP	sp\n"
 	"=BP	fp\n"
+	"=RA	ra\n"
 	"=SN	v0\n"
 	"=A0	a0\n"
 	"=A1	a1\n"
@@ -1500,7 +1500,7 @@ const RArchPlugin r_arch_plugin_loongarch_gnu = {
 		.name = "loongarch",
 		.author = "junchao82,zhaojunchao",
 		.desc = "Loongson / loongarch / mips-like architecture",
-		.license = "LGPL-3.0-only",
+		.license = "GPL-3.0-only",
 	},
 	.arch = "loongarch",
 	.bits = 64,

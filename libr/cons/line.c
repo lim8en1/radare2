@@ -23,6 +23,8 @@ R_API RLine *r_line_new(RCons *cons) {
 R_API void r_line_free(RLine *line) {
 	if (line) {
 		free (line->state.prompt);
+		free (line->state.contents);
+		free (line->clipboard);
 		r_list_free (line->kill_ring);
 		r_line_hist_free (line);
 		r_line_completion_clear (&line->completion);
@@ -78,7 +80,7 @@ R_API void r_line_completion_set(RLineCompletion *completion, int argc, const ch
 	r_line_completion_clear (completion);
 	if (argc > completion->args_limit) {
 		argc = completion->args_limit;
-		R_LOG_DEBUG ("Maximum completion capacity reached, increase scr.maxtab (%d %d)",
+		R_LOG_DEBUG ("Maximum completion capacity reached, increase scr.maxtab (%d %" PFMTSZu ")",
 				argc, completion->args_limit);
 	}
 	size_t count = R_MIN (argc, completion->args_limit);

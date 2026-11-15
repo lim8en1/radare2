@@ -1,3 +1,21 @@
+NAME=rahash2 standalone ignores an inherited console pointer
+FILE=-
+CMDS=<<EOF
+env R2CONS=1
+!rahash2 -q -a md5 -s abc
+rahash2 -q -a md5 -s abc
+!rahash2 -q -a md5 -s abc
+?e after
+EOF
+EXPECT=<<EOF
+900150983cd24fb0d6963f7d28e17f72
+900150983cd24fb0d6963f7d28e17f72
+900150983cd24fb0d6963f7d28e17f72
+after
+EOF
+EXPECT_ERR=
+RUN
+
 NAME=rahash2 -a entropy
 FILE=-
 CMDS=!rahash2 -a entropy bins/elf/analysis/hello-linux-x86_64
@@ -6,11 +24,41 @@ bins/elf/analysis/hello-linux-x86_64: 0x00000000-0x00001a35 entropy: 3.27819072
 EOF
 RUN
 
+NAME=rahash2 entropy output modes
+FILE=-
+CMDS=<<EOF
+!rahash2 -qq -a entropy bins/elf/analysis/hello-linux-x86_64
+!rahash2 -j -a entropy bins/elf/analysis/hello-linux-x86_64
+!rahash2 -r -a entropy bins/elf/analysis/hello-linux-x86_64
+!rahash2 -j -a md5,entropy -s 123456789
+!rahash2 -J -a md5,entropy -s 123456789
+EOF
+EXPECT=<<EOF
+3.27819072
+[{"name":"entropy","hash":"3.27819072"}]
+bins/elf/analysis/hello-linux-x86_64: CC file entropy:3.27819072
+[{"name":"md5","hash":"25f9e794323b453885f5181f1b624d0b"},{"name":"entropy","hash":"3.16992500"}]
+{"md5":"25f9e794323b453885f5181f1b624d0b","entropy":"3.16992500"}
+EOF
+RUN
+
 NAME=rahash2 -a ssdeep
 FILE=-
 CMDS=!rahash2 -a ssdeep bins/elf/analysis/hello-linux-x86_64
 EXPECT=<<EOF
-bins/elf/analysis/hello-linux-x86_64: 0x00000000-0x00001a35 ssdeep: 96:aPsZ7JSRX4hHmfSz/XWwZpxI9LGr5lar87cZGbbgb:aPeJiam6zWQpxKLElZE
+bins/elf/analysis/hello-linux-x86_64: 0x00000000-0x00001a35 ssdeep: 96:Gy7im/6GjuA9fuF/lsSULxe2RELk3MgmEof7EEa4BIUdoBU:GyXfk/lsSU8LkaEofDOeom
+EOF
+RUN
+
+NAME=rahash2 -a ssdeep small input
+FILE=-
+CMDS=<<EOF
+!rahash2 -a ssdeep -s 123456789
+!rahash2 -j -a md5,ssdeep -s 123456789
+EOF
+EXPECT=<<EOF
+0x00000000-0x00000008 ssdeep: 3:OWS:OWS
+[{"name":"md5","hash":"25f9e794323b453885f5181f1b624d0b"},{"name":"ssdeep","hash":"3:OWS:OWS"}]
 EOF
 RUN
 
@@ -425,6 +473,33 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=rahash2 empty file
+FILE=-
+CMDS=<<EOF
+!rahash2 -a md5,sha256,xxhash,ssdeep /dev/null
+!rahash2 -qa md5 -t 0 /dev/null
+EOF
+EXPECT=<<EOF
+/dev/null: 0x00000000-0x00000000 md5: d41d8cd98f00b204e9800998ecf8427e
+/dev/null: 0x00000000-0x00000000 sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+/dev/null: 0x00000000-0x00000000 xxhash: 055dcc02
+/dev/null: 0x00000000-0x00000000 ssdeep: 3::
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid file size
+EOF
+RUN
+
+NAME=rahash2 empty stdin
+FILE=-
+CMDS=!rahash2 -a md5 - < /dev/null
+EXPECT=<<EOF
+-: 0x00000000-0x00000000 md5: d41d8cd98f00b204e9800998ecf8427e
+EOF
+EXPECT_ERR=<<EOF
+EOF
+RUN
+
 NAME=rahash2 -c with correct expected hash
 FILE=-
 CMDS=!rahash2 -a md5 -s "admin" -c 21232f297a57a5a743894a0e4a801fc3
@@ -818,6 +893,26 @@ CMDS=!rahash2 -E base91 -s "hello world" | rahash2 -D base91 -s -
 EXPECT=hello world
 RUN
 
+NAME=rahash2 -E bech32
+FILE=-
+CMDS=!rahash2 -E bech32 -S s:bc -x "00010203040506070809"
+EXPECT=bc1qpzry9x8gfaur95s
+RUN
+
+NAME=rahash2 -D bech32
+FILE=-
+CMDS=!rahash2 -D bech32 -s bc1qpzry9x8gfaur95s | rax2 -S
+EXPECT=<<EOF
+00010203040506070809
+EOF
+RUN
+
+NAME=rahash2 -D bech32 with a long hrp
+FILE=-
+CMDS=!rahash2 -D bech32 -s aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1qqqqqq
+EXPECT=
+RUN
+
 NAME=rahash2 -E rc2
 FILE=-
 CMDS=!rahash2 -E rc2 -S key -s "helloworld123456" | rax2 -S 
@@ -1034,6 +1129,21 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=rahash2 -E sm4-ecb pads a partial block
+FILE=-
+CMDS=!rahash2 -E sm4-ecb -S "0123456789abcdeffedcba9876543210" -x "0123456789abcdeffedcba987654321000" | rax2 -S
+EXPECT=<<EOF
+681edf34d206965e86b3e94f536e42462677f46b09c122cc975533105bd4a22a
+EOF
+RUN
+
+NAME=rahash2 -D sm4-ecb rejects a partial block
+FILE=-
+CMDS=!rahash2 -D sm4-ecb -S "0123456789abcdeffedcba9876543210" -x "681edf34d206965e86b3e94f536e424600" | rax2 -S
+EXPECT=<<EOF
+EOF
+RUN
+
 NAME=rahash2 -a fletcher8 -s hello-world
 FILE=-
 CMDS=!rahash2 -a fletcher8 -s hello-world
@@ -1062,7 +1172,7 @@ NAME=rahash2 -a fletcher64 -s hello-world
 FILE=-
 CMDS=!rahash2 -a fletcher64 -s hello-world
 EXPECT=<<EOF
-0x00000000-0x0000000a fletcher64: 49ff47dc88f79724
+0x00000000-0x0000000a fletcher64: 49ff47dc8af79724
 EOF
 RUN
 
@@ -1093,6 +1203,41 @@ ERROR: Cannot open empty path
 EOF
 RUN
 
+NAME=rahash2 -f -t every file
+FILE=-
+CMDS=!rahash2 -a md5 -f 0 -t 3 bins/elf/analysis/hello-linux-x86_64 bins/elf/analysis/hello-linux-x86_64
+EXPECT=<<EOF
+bins/elf/analysis/hello-linux-x86_64: 0x00000000-0x00000003 md5: d1531b1622de54fe3a0187c3344600e9
+bins/elf/analysis/hello-linux-x86_64: 0x00000000-0x00000003 md5: d1531b1622de54fe3a0187c3344600e9
+EOF
+RUN
+
+NAME=rahash2 -t past the end of the file
+FILE=-
+CMDS=!rahash2 -a md5 -f 0x10 -t 0x100000 bins/elf/analysis/hello-linux-x86_64
+EXPECT=<<EOF
+bins/elf/analysis/hello-linux-x86_64: 0x00000010-0x00001a35 md5: 2f4f88b1d8e6ea41c8b4c5c2544c3fd8
+EOF
+RUN
+
+NAME=rahash2 -B -f -t ends the last block at -t
+FILE=-
+CMDS=!rahash2 -a md5 -B -b 4 -f 0x10 -t 0x19 bins/elf/analysis/hello-linux-x86_64
+EXPECT=<<EOF
+0x00000010-0x00000013 md5: d4b0a4b122e47cd9e7b3581a6a28290c
+0x00000014-0x00000017 md5: 4352d88a78aa39750bf70cd6f27bcaa5
+0x00000018-0x00000019 md5: 0ba4067c95d8d92744702afdd1697107
+EOF
+RUN
+
+NAME=rahash2 -b -f -t hashes the exact range
+FILE=-
+CMDS=!rahash2 -a md5 -b 4 -f 0x10 -t 0x19 bins/elf/analysis/hello-linux-x86_64
+EXPECT=<<EOF
+bins/elf/analysis/hello-linux-x86_64: 0x00000010-0x00000019 md5: b2751074461e5fbd1f65e5fd7b6af994
+EOF
+RUN
+
 NAME=rahash2 -j file
 FILE=-
 CMDS=!rahash2 -j -a md4,md5 bins/elf/analysis/hello-linux-x86_64
@@ -1105,7 +1250,19 @@ NAME=rahash2 -j file ssdeep
 FILE=-
 CMDS=!rahash2 -j -a ssdeep bins/elf/analysis/hello-linux-x86_64
 EXPECT=<<EOF
-[{"name":"ssdeep","hash":"96:aPsZ7JSRX4hHmfSz/XWwZpxI9LGr5lar87cZGbbgb:aPeJiam6zWQpxKLElZE"}]
+[{"name":"ssdeep","hash":"96:Gy7im/6GjuA9fuF/lsSULxe2RELk3MgmEof7EEa4BIUdoBU:GyXfk/lsSU8LkaEofDOeom"}]
+EOF
+RUN
+
+NAME=rahash2 -J file
+FILE=-
+CMDS=<<EOF
+!rahash2 -J -a md4,md5 bins/elf/analysis/hello-linux-x86_64
+!rahash2 -jj -a md5 bins/elf/analysis/hello-linux-x86_64
+EOF
+EXPECT=<<EOF
+{"md5":"c957bd5bd6204470256bc15248ccafd4","md4":"d4d61472a12d59be3a85e07ff9065658"}
+{"md5":"c957bd5bd6204470256bc15248ccafd4"}
 EOF
 RUN
 

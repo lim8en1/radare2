@@ -20,8 +20,8 @@ R_API void r_io_init(RIO* io) {
 	R_RETURN_IF_FAIL (io);
 	io->addrbytes = 1;
 	io->overlay = true;
-	io->cb_printf = printf;
-	r_io_desc_init (io);
+	r_io_desc_fini (io);
+	r_id_storage_init (&io->files, 3, 0x80000000);
 	r_io_bank_init (io);
 	r_io_map_init (io);
 	r_io_cache_init (io);
@@ -149,7 +149,7 @@ R_API void r_io_close_all(RIO* io) {
 	R_RETURN_IF_FAIL (io);
 	r_io_desc_fini (io);
 	r_io_map_fini (io);
-	r_io_desc_init (io);
+	r_id_storage_init (&io->files, 3, 0x80000000);
 	r_io_map_init (io);
 	r_io_cache_reset (io);
 	r_io_plugins_reset (io);
@@ -157,11 +157,10 @@ R_API void r_io_close_all(RIO* io) {
 
 R_API int r_io_pread_at(RIO* io, ut64 paddr, ut8* buf, int len) {
 	R_RETURN_VAL_IF_FAIL (io && buf && len >= 0, -1);
+	// most callers ignore short and failed reads, so never leave the buffer unfilled
+	memset (buf, io->ff? io->Oxff: 0, len);
 	if (!io->desc) {
 		return -1;
-	}
-	if (io->ff) {
-		memset (buf, io->Oxff, len);
 	}
 	// XXX io->desc is wrong because it assumes the current desc which shouldnt exist
 	return r_io_desc_read_at (io->desc, paddr, buf, len);
@@ -263,28 +262,76 @@ R_API bool r_io_read_at(RIO *io, ut64 addr, ut8 *buf, int len) {
 	return internal_r_io_read_at (io, addr, buf, len);
 }
 
-// For both virtual and physical mode, returns the number of bytes of read
-// prefix.
-// Returns -1 on error.
-R_API int r_io_nread_at(RIO *io, ut64 addr, ut8 *buf, int len) {
+static int internal_r_io_nread_at(RIO *io, ut64 addr, ut8 *buf, int len) {
 	int ret;
-	R_RETURN_VAL_IF_FAIL (io && buf && len >= 0, -1);
-	if (len == 0) {
-		return 0;
-	}
 	if (io->va) {
 		if (io->ff) {
 			memset (buf, io->Oxff, len);
 		}
 		r_io_bank_drain (io, io->bank);
-		ret = r_io_bank_read_from_submap_at (io, io->bank, addr, buf, len);
+		ret = 0;
+		while (ret < len) {
+			const int n = r_io_bank_read_from_submap_at (io, io->bank,
+				addr + ret, buf + ret, len - ret);
+			if (n < 0) {
+				return ret > 0? ret: n;
+			}
+			if (!n) {
+				break;
+			}
+			ret += n;
+		}
 	} else {
 		ret = r_io_pread_at (io, addr, buf, len);
 	}
-	if (ret > 0 && io->cache.mode & R_PERM_R) {
-		(void)r_io_cache_read_at (io, addr, buf, len);
+	if (io->cache.mode & R_PERM_R) {
+		int total = R_MAX (ret, 0);
+		const int cached = r_io_cache_nread_at (io, addr, buf, len);
+		total = R_MAX (total, cached);
+		while (total < len) {
+			const int next = r_io_cache_nread_at (io, addr + total, buf + total, len - total);
+			if (next < 1) {
+				break;
+			}
+			total += next;
+		}
+		if (total > 0) {
+			ret = total;
+		}
 	}
 	return ret;
+}
+
+// For both virtual and physical mode, returns the number of bytes of the
+// contiguous read prefix. Returns -1 on error before any byte was read.
+R_API int r_io_nread_at(RIO *io, ut64 addr, ut8 *buf, int len) {
+	R_RETURN_VAL_IF_FAIL (io && buf && len >= 0, -1);
+	if (!len) {
+		return 0;
+	}
+	int total = 0;
+	while (total < len) {
+		ut64 at = addr + total;
+		int chunk = len - total;
+		if (io->mask) {
+			at &= io->mask;
+			const ut64 mask_left = io->mask - at + 1;
+			if (mask_left < chunk) {
+				chunk = mask_left;
+			}
+		} else if (at > UT64_MAX - (chunk - 1)) {
+			chunk = UT64_MAX - at + 1;
+		}
+		const int n = internal_r_io_nread_at (io, at, buf + total, chunk);
+		if (n < 0) {
+			return total > 0? total: n;
+		}
+		total += n;
+		if (n != chunk) {
+			break;
+		}
+	}
+	return total;
 }
 
 R_API bool r_io_write_at(RIO* io, ut64 addr, const ut8* buf, int len) {
@@ -339,14 +386,6 @@ R_API bool r_io_write(RIO* io, ut8* buf, int len) {
 // TODO: rethink this, maybe not needed
 R_API ut64 r_io_size(RIO* io) {
 	return io? r_io_desc_size (io->desc): 0LL;
-}
-
-R_API bool r_io_is_listener(RIO* io) {
-	R_RETURN_VAL_IF_FAIL (io, false);
-	if (io->desc && io->desc->plugin && io->desc->plugin->listener) {
-		return io->desc->plugin->listener (io->desc);
-	}
-	return false;
 }
 
 R_API char *r_io_system(RIO* io, const char* cmd) {
@@ -464,13 +503,14 @@ R_API void r_io_bind(RIO *io, RIOBind *bnd) {
 	bnd->init = true;
 	bnd->desc_use = r_io_use_fd;
 	bnd->desc_get = r_io_desc_get;
+	bnd->desc_info = r_io_desc_info;
 	bnd->desc_size = r_io_desc_size;
 	bnd->p2v = r_io_p2v;
 	bnd->v2p = r_io_v2p;
 	bnd->open = r_io_open_nomap;
 	bnd->open_at = r_io_open_at;
 	bnd->close = r_io_fd_close;
-	bnd->read_at = r_io_read_at;
+	bnd->read_at = r_io_nread_at;
 	bnd->write_at = r_io_write_at;
 	bnd->overlay_write_at = r_io_vwrite_to_overlay_at;
 	bnd->system = r_io_system;
@@ -483,7 +523,6 @@ R_API void r_io_bind(RIO *io, RIOBind *bnd) {
 	bnd->fd_write = r_io_fd_write;
 	bnd->fd_read_at = r_io_fd_read_at;
 	bnd->fd_write_at = r_io_fd_write_at;
-	bnd->fd_is_dbg = r_io_fd_is_dbg;
 	bnd->fd_get_name = r_io_fd_get_name;
 	bnd->fd_get_map = r_io_map_get_by_fd;
 	bnd->fd_remap = r_io_map_remap_fd;
@@ -682,7 +721,7 @@ R_API void r_io_fini(RIO* io) {
 	r_list_free (io->undo.w_list);
 	R_FREE (io->runprofile);
 	r_event_free (io->event);
-#if USE_PTRACE_WRAP
+#if HAVE_PTRACE && USE_PTRACE_WRAP
 	if (io->ptrace_wrap) {
 		ptrace_wrap_instance_stop (io->ptrace_wrap);
 		R_FREE (io->ptrace_wrap);

@@ -18,8 +18,8 @@ static int can_replace(const char *str, int idx, int max_operands) {
 	return true;
 }
 
-static int replace(int argc, const char *argv[], char *newstr) {
-	int i,j,k;
+static char *replace(int argc, const char *argv[]) {
+	int i, j;
 	struct {
 		const char *op;
 		const char *str;
@@ -88,37 +88,29 @@ static int replace(int argc, const char *argv[], char *newstr) {
 		{ "xori",  "1 = 2 ^ 3", 3},
 		{ NULL }
 	};
-
+	RStrBuf *sb = r_strbuf_new ("");
 	for (i = 0; ops[i].op; i++) {
 		if (!strcmp (ops[i].op, argv[0])) {
-			if (newstr) {
-				for (j = k = 0; ops[i].str[j] != '\0'; j++, k++) {
-					if (can_replace (ops[i].str, j, ops[i].max_operands)) {
-						const char *w = argv[ ops[i].str[j]-'0' ];
-						if (w) {
-							strcpy (newstr + k, w);
-							k += strlen (w) - 1;
-						}
-					} else {
-						newstr[k] = ops[i].str[j];
+			const char *str = ops[i].str;
+			for (j = 0; str[j]; j++) {
+				if (can_replace (str, j, ops[i].max_operands)) {
+					const char *w = argv[str[j] - '0'];
+					if (w) {
+						r_strbuf_append (sb, w);
 					}
+				} else {
+					r_strbuf_append_n (sb, str + j, 1);
 				}
-				newstr[k] = '\0';
 			}
-			return true;
+			return r_strbuf_drain (sb);
 		}
 	}
 
-	/* TODO: this is slow */
-	if (newstr) {
-		newstr[0] = '\0';
-		for (i = 0; i < argc; i++) {
-			strcat (newstr, argv[i]);
-			strcat (newstr, (i == 0 || i== argc - 1)?" ":", ");
-		}
+	for (i = 0; i < argc; i++) {
+		r_strbuf_append (sb, argv[i]);
+		r_strbuf_append (sb, (i == 0 || i == argc - 1)? " ": ", ");
 	}
-
-	return false;
+	return r_strbuf_drain (sb);
 }
 
 #define REPLACE(x,y) do { \
@@ -168,8 +160,8 @@ static char *parse(RAsmPluginSession *aps, const char *data) {
 			for (ptr++; *ptr == ' '; ptr++) {
 				;
 			}
-			strncpy (w0, buf, WSZ - 1);
-			strncpy (w1, ptr, WSZ - 1);
+			r_str_ncpy (w0, buf, WSZ);
+			r_str_ncpy (w1, ptr, WSZ);
 
 			optr=ptr;
 			ptr = strchr (ptr, ',');
@@ -178,8 +170,8 @@ static char *parse(RAsmPluginSession *aps, const char *data) {
 				for (ptr++; *ptr == ' '; ptr++) {
 					;
 				}
-				strncpy (w1, optr, WSZ - 1);
-				strncpy (w2, ptr, WSZ - 1);
+				r_str_ncpy (w1, optr, WSZ);
+				r_str_ncpy (w2, ptr, WSZ);
 				optr = ptr;
 				ptr = strchr (ptr, ',');
 				if (ptr) {
@@ -187,8 +179,8 @@ static char *parse(RAsmPluginSession *aps, const char *data) {
 					for (ptr++; *ptr == ' '; ptr++) {
 						;
 					}
-					strncpy (w2, optr, WSZ - 1);
-					strncpy (w3, ptr, WSZ - 1);
+					r_str_ncpy (w2, optr, WSZ);
+					r_str_ncpy (w3, ptr, WSZ);
 					optr=ptr;
 // bonus
 					ptr = strchr (ptr, ',');
@@ -197,13 +189,13 @@ static char *parse(RAsmPluginSession *aps, const char *data) {
 						for (ptr++; *ptr == ' '; ptr++) {
 							;
 						}
-						strncpy (w3, optr, WSZ - 1);
-						strncpy (w4, ptr, WSZ - 1);
+						r_str_ncpy (w3, optr, WSZ);
+						r_str_ncpy (w4, ptr, WSZ);
 					}
 				}
 			}
 		} else {
-			strncpy (w0, buf, WSZ - 1);
+			r_str_ncpy (w0, buf, WSZ);
 		}
 		{
 			const char *wa[] = { w0, w1, w2, w3, w4 };
@@ -213,11 +205,8 @@ static char *parse(RAsmPluginSession *aps, const char *data) {
 					nw++;
 				}
 			}
-			str = malloc (strlen (data) + 128);
-			strcpy (str, data);
-			replace (nw, wa, str);
 			{
-				char *p = strdup (str);
+				char *p = replace (nw, wa);
 				p = r_str_replace (p, "+ -", "- ", 0);
 				p = r_str_replace (p, " + ]", " + 0]", 0);
 
@@ -237,9 +226,7 @@ static char *parse(RAsmPluginSession *aps, const char *data) {
 					REPLACE ("%s = %s >>", "%s >>=");
 					REPLACE ("%s = %s <<", "%s <<=");
 				}
-				p = r_str_replace (p, ":", "0000", 0);
-				strcpy (str, p);
-				free (p);
+				str = p;
 			}
 		}
 	}
@@ -276,16 +263,9 @@ static char *subvar(RAsmPluginSession *aps, RAnalFunction *f, ut64 addr, int opl
 			if (!reg) {
 				reg = anal->reg->alias[R_REG_ALIAS_SP];
 			}
-			char *tmpf;
 			//TODO: honor asm pseudo
-			if (R_ABS (delta) < 10) {
-				tmpf = "%d(%s)";
-			} else if (delta > 0) {
-				tmpf = "0x%x(%s)";
-			} else {
-				tmpf = "-0x%x(%s)";
-			}
-			oldstr = r_str_newf (tmpf, R_ABS (delta), reg);
+			const ut64 adelta = R_ABS (delta);
+			oldstr = r_str_newf ((adelta < 10)? "%s%" PFMT64u "(%s)": "%s0x%" PFMT64x "(%s)", delta < 0? "-": "", adelta, reg);
 			if (ucase) {
 				char *comma = strchr (oldstr, ',');
 				if (comma) {
@@ -306,7 +286,6 @@ static char *subvar(RAsmPluginSession *aps, RAnalFunction *f, ut64 addr, int opl
 			free (oldstr);
 		}
 		r_list_foreach (bpargs, iter, var) {
-			char *tmpf = NULL;
 			st64 delta = p->get_ptr_at
 				? p->get_ptr_at (f, var->delta, addr)
 				: ST64_MAX;
@@ -322,14 +301,8 @@ static char *subvar(RAsmPluginSession *aps, RAnalFunction *f, ut64 addr, int opl
 			if (!reg) {
 				reg = anal->reg->alias[R_REG_ALIAS_BP];
 			}
-			if (R_ABS (delta) < 10) {
-				tmpf = "%d(%s)";
-			} else if (delta > 0) {
-				tmpf = "0x%x(%s)";
-			} else {
-				tmpf = "-0x%x(%s)";
-			}
-			oldstr = r_str_newf (tmpf, R_ABS (delta), reg);
+			const ut64 adelta = R_ABS (delta);
+			oldstr = r_str_newf ((adelta < 10)? "%s%" PFMT64u "(%s)": "%s0x%" PFMT64x "(%s)", delta < 0? "-": "", adelta, reg);
 			if (ucase) {
 				char *comma = strchr (oldstr, ',');
 				if (comma) {

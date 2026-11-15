@@ -13,6 +13,7 @@
 
 static RCoreHelpMessage help_msg_prj = {
 	"Usage:", "prj [action] [file]", "Manage project files",
+	"prj list", "", "list all projects",
 	"prj save", " [file]", "save current state into a project file",
 	"prj info", " [file]", "show information about the project file",
 	"prj load", " [file]", "merge project information into the current session",
@@ -52,13 +53,15 @@ static RCmdResult prj_open(RCmdContext *ctx, const char *file) {
 		R_LOG_ERROR ("Cannot find project file: %s", file);
 		return (RCmdResult) { .status = 1 };
 	}
-	if (r_config_get_b (core->config, "scr.interactive")
+	// nothing to discard when the session is the project file being opened
+	RBinFile *bf = r_bin_cur (core->bin);
+	RBinPlugin *plugin = r_bin_file_cur_plugin (bf);
+	const bool reopen = plugin && !strcmp (plugin->meta.name, "prj") && bf->file && !strcmp (bf->file, file);
+	if (!reopen && r_config_get_b (core->config, "scr.interactive")
 			&& !r_cons_yesno (ctx->cons, 'n', "Opening a project discards the current session (files, flags, anal, config). Continue? (y/N)")) {
 		R_LOG_INFO ("Aborted");
 		return (RCmdResult) { .status = 1 };
 	}
-	r_core_cmd0 (core, "o--");
-	r_config_set (core->config, "prj.name", "");
 	return prj_load (ctx, file, R_CORE_NEWPRJ_MODE_LOAD | R_CORE_NEWPRJ_MODE_CMD | R_CORE_NEWPRJ_MODE_RIO);
 }
 
@@ -83,9 +86,9 @@ static RCmdResult prj_invalid(RCmdContext *ctx) {
 }
 
 static RCmdResult prj_callback(RCmdContext *ctx) {
-	const size_t argc = RVecRStrs_length (&ctx->args);
+	const size_t argc = r_cmdctx_argc (ctx);
 	RStrs *args = R_VEC_START_ITER (&ctx->args);
-	const bool help = (!argc && (r_strs_empty (ctx->subcmd) || r_cmd_ctx_help (ctx)))
+	const bool help = (!argc && (r_strs_empty (ctx->subcmd) || r_cmdctx_help (ctx)))
 		|| (argc == 1 && r_strs_equals_str (args[0], "?"));
 	if (help) {
 		prj_help (ctx);
@@ -93,6 +96,9 @@ static RCmdResult prj_callback(RCmdContext *ctx) {
 	}
 	if (argc == 1 && prj_action_help (ctx, args[0])) {
 		return (RCmdResult) { 0 };
+	}
+	if (argc == 1 && r_strs_equals_str (args[0], "list")) {
+		return (RCmdResult) { .status = r_core_project_list (ctx->user, 0) };
 	}
 	if (argc != 2) {
 		return prj_invalid (ctx);
@@ -119,26 +125,6 @@ static RCmdResult prj_callback(RCmdContext *ctx) {
 	return prj_invalid (ctx);
 }
 
-static bool plugin_init(RCorePluginSession *cps) {
-	RCore *core = cps->core;
-	if (!core) {
-		return true;
-	}
-	RCmd *cmd = core->rcmd;
-	if (!r_cmd_register (cmd, "prj", prj_callback, NULL)) {
-		return false;
-	}
-	cps->data = cmd;
-	return true;
-}
-
-static bool plugin_fini(RCorePluginSession *cps) {
-	if (cps->data) {
-		r_cmd_unregister (cps->data, "prj");
-	}
-	return true;
-}
-
 RCorePlugin r_core_plugin_prj = {
 	.meta = {
 		.name = "prj",
@@ -146,8 +132,8 @@ RCorePlugin r_core_plugin_prj = {
 		.author = "pancake",
 		.license = "MIT",
 	},
-	.init = plugin_init,
-	.fini = plugin_fini,
+	.command = "prj",
+	.call_ctx = prj_callback,
 };
 
 #ifndef R2_PLUGIN_INCORE

@@ -37,6 +37,8 @@
 #define R_INOUT /* parameter is read and written */
 #define R_OWNED /* pointer ownership is transferred */
 #define R_UNOWNED /* pointer ownership is not transferred, it must not be freed by the caller */
+#define R_TRANSIENT /* borrowed pointer valid only until the next call that mutates its owner */
+#define R_NOALIAS /* argument must not point into storage modified by the call */
 #include "r_types_null.h"
 
 /* should not be used in new code and should/will be removed in the future */
@@ -180,13 +182,13 @@
 #endif
 
 #undef HAVE_PTY
-#if EMSCRIPTEN || __wasi__ || defined(__serenity__)
+#if EMSCRIPTEN || __wasi__ || defined(__serenity__) || defined(__miknix__)
 #define HAVE_PTY 0
 #else
 #define HAVE_PTY R2__UNIX__ && LIBC_HAVE_FORK && !__sun
 #endif
 
-#if defined(EMSCRIPTEN) || defined(__wasi__) || defined(__linux__) || defined(__APPLE__) || defined(__GNU__) || defined(__ANDROID__) || defined(__QNX__) || defined(__sun) || defined(__HAIKU__) || defined(__serenity__) || defined(__vinix__) || defined(_AIX)
+#if defined(EMSCRIPTEN) || defined(__wasi__) || defined(__linux__) || defined(__APPLE__) || defined(__GNU__) || defined(__ANDROID__) || defined(__QNX__) || defined(__sun) || defined(__HAIKU__) || defined(__serenity__) || defined(__vinix__) || defined(__miknix__) || defined(_AIX)
   #define R2__BSD__ 0
   #define R2__UNIX__ 1
 #endif
@@ -367,10 +369,24 @@ static inline void * R_NONNULL r_new(size_t s) {
 	return malloc (s);
 }
 
+static inline void *r_new_array(size_t count, size_t size) {
+	if (size && count > SIZE_MAX / size) {
+		return NULL;
+	}
+	return malloc (count * size);
+}
+
+static inline void *r_array_resize(void *ptr, size_t count, size_t size) {
+	if (size && count > SIZE_MAX / size) {
+		return NULL;
+	}
+	return realloc (ptr, count * size);
+}
+
 #define BITS2BYTES(x) (((x)/8)+(((x)%8)?1:0))
 #define ZERO_FILL(x) memset (&x, 0, sizeof (x))
 #define R_NEWS0(x,y) (x*)calloc(y, sizeof (x))
-#define R_NEWS(x,y) (x*)malloc(sizeof (x)*(y))
+#define R_NEWS(x,y) (x*)r_new_array((y), sizeof (x))
 #define R_NEW0(x) (x*)r_new0(sizeof (x))
 #define R_NEW(x) (x*)r_new(sizeof (x))
 #define R_NEWCOPY(x,y) (x*)r_new_copy(sizeof (x), y)
@@ -447,18 +463,25 @@ static inline void *r_new_copy(int size, void *data) {
 
 #if R2__WINDOWS__
 #if __MINGW32__
+// inttypes.h matches the printf format checker and runtime selected by mingw
 #define PFMT64x PRIx64
+#define PFMT64d PRId64
+#define PFMT64u PRIu64
+#define PFMT64o PRIo64
 #else
 #define PFMT64x "I64x"
-#endif
 #define PFMT64d "I64d"
 #define PFMT64u "I64u"
 #define PFMT64o "I64o"
+#endif
 #define PFMTSZx "Ix"
 #define PFMTSZd "Id"
 #define PFMTSZu "Iu"
 #define PFMTSZo "Io"
 #define LDBLFMT "f"
+// must always match LDBLFMT, passing a long double to a "%f" vararg reads the
+// wrong number of bytes off the stack and corrupts every following argument
+#define R_LDBL double
 #define HHXFMT  "x"
 #else
 #define PFMT64x PRIx64
@@ -471,8 +494,10 @@ static inline void *r_new_copy(int size, void *data) {
 #define PFMTSZo "zo"
 #if R2_NO_LONG_DOUBLE
 #define LDBLFMT "f"
+#define R_LDBL double
 #else
 #define LDBLFMT "Lf"
+#define R_LDBL long double
 #endif
 #define HHXFMT  "hhx"
 #endif

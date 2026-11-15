@@ -1,4 +1,4 @@
-/* radare - LGPL - Copyright 2011-2026 - pancake, Roc Valles, condret, killabyte */
+/* radare - GPL - Copyright 2011-2026 - pancake, Roc Valles, condret, killabyte */
 
 #if 0
 http://www.atmel.com/images/atmel-0856-avr-instruction-set-manual.pdf
@@ -25,7 +25,7 @@ typedef struct _cpu_const_tag {
 
 typedef struct _cpu_model_tag {
 	const char *const model;
-	int pc;
+	int pc; // bits of the program counter, which counts 16-bit words
 	char *inherit;
 	struct _cpu_model_tag *inherit_cpu_p;
 	CPU_CONST *consts[10];
@@ -56,7 +56,8 @@ static OPCODE_DESC *avr_op_analyze(RArchSession *as, RAnalOp *op, ut64 addr, con
 		consts\
 	}
 #define MASK(bits)       ((bits) == 32 ? 0xffffffff : (~((~((ut32)0)) << (bits))))
-#define CPU_PC_MASK(cpu) MASK ((cpu)->pc)
+// jump targets are byte addresses, one bit wider than the word counter
+#define CPU_PC_MASK(cpu) MASK ((cpu)->pc + 1)
 #define CPU_PC_SIZE(cpu) cpu ? ((((cpu)->pc) >> 3) + ((((cpu)->pc) & 0x07) ? 1 : 0)) : 0
 
 #define INST_CALL(OPCODE_NAME) _inst__##OPCODE_NAME (as, op, buf, len, fail, cpu)
@@ -152,12 +153,12 @@ CPU_MODEL cpu_models[] = {
 	},
 	{
 		.model = "ATmega88",
-		.pc = 8,
+		.pc = 12,
 		.inherit = "ATmega8"
 	},
 	{
 		.model = "ATmega8",
-		.pc = 13,
+		.pc = 12,
 		.consts = {
 			cpu_reg_common,
 			cpu_memsize_common,
@@ -1835,7 +1836,7 @@ static bool avr_custom_spm_page_erase(REsil *esil) {
 	ut64 page_size_bits = const_get_value (const_by_name (cpu, CPU_CONST_PARAM, "page_size"));
 
 	// align base address to page_size_bits
-	addr &= ~(MASK (page_size_bits));
+	addr &= ~(ut64)MASK (page_size_bits);
 
 	// perform erase
 	// eprintf ("SPM_PAGE_ERASE %ld bytes @ 0x%08" PFMT64x ".\n", page_size, addr);
@@ -2373,7 +2374,7 @@ const RArchPlugin r_arch_plugin_avr = {
 		.name = "avr",
 		.author = "pancake,rvalles,condret,killabyte",
 		.desc = "Alf and Vegard RISC processor",
-		.license = "LGPL-3.0-only",
+		.license = "GPL-3.0-only",
 	},
 	.arch = "avr",
 	.info = info,

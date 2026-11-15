@@ -1,6 +1,7 @@
 /* radare - LGPL - Copyright 2019-2025 - GustavoLCR */
 
 #include "ne.h"
+#include "../../i/private.h"
 
 static bool ne_header_at(RBuffer *buf, ut64 offset) {
 	ut64 bufsz = r_buf_size (buf);
@@ -92,21 +93,20 @@ static char *__func_name_from_ord(const char *module, ut16 ordinal) {
 	char *lower_module = strdup (module);
 	r_str_case (lower_module, false);
 	char *pfx = r_sys_prefix (NULL);
-	char *path = r_str_newf (R_JOIN_4_PATHS ("%s", R2_SDB_FORMAT, "dll", "%s.sdb"), pfx, lower_module);
+	char *sdbdir = r_file_new (pfx, R2_SDB_FORMAT, "dll", NULL);
+	Sdb *sdb = open_ordinalsdb (sdbdir, lower_module);
+	free (sdbdir);
 	free (pfx);
 	free (lower_module);
 	char *name = NULL;
-	if (r_file_exists (path)) {
-		Sdb *sdb = sdb_new (NULL, path, 0);
+	if (sdb) {
 		const char *value = sdb_const_getf (sdb, NULL, "%d", ordinal);
 		name = value? strdup (value): NULL;
-		sdb_close (sdb);
-		free (sdb);
+		sdb_free (sdb);
 	}
 	if (!name) {
 		name = r_str_newf ("%d", ordinal);
 	}
-	free (path);
 	return name;
 }
 
@@ -448,7 +448,7 @@ RList *r_bin_ne_get_entrypoints(r_bin_ne_obj_t *bin) {
 	return entries;
 }
 
-RList *r_bin_ne_get_relocs(r_bin_ne_obj_t *bin, RVecRBinSymbol *symbols, RVecRBinSection *sections) {
+RVecRBinReloc *r_bin_ne_get_relocs(r_bin_ne_obj_t *bin, RVecRBinSymbol *symbols, RVecRBinSection *sections) {
 	if (!bin || !bin->ne_header || !sections || RVecRBinSection_empty (sections)) {
 		return NULL;
 	}
@@ -456,6 +456,8 @@ RList *r_bin_ne_get_relocs(r_bin_ne_obj_t *bin, RVecRBinSymbol *symbols, RVecRBi
 		return NULL;
 	}
 	ut64 bufsz = r_buf_size (bin->buf);
+	// every fixup patches its own file offset, so a file cannot hold more relocs than bytes
+	const ut64 max_relocs = bufsz;
 	RList *entries = r_bin_ne_get_entrypoints (bin);
 	if (!entries) {
 		return NULL;
@@ -468,7 +470,7 @@ RList *r_bin_ne_get_relocs(r_bin_ne_obj_t *bin, RVecRBinSymbol *symbols, RVecRBi
 	}
 	r_buf_fread_at (bin->buf, (ut64)bin->ne_header->ModRefTable + bin->header_offset, (ut8 *)modref, "s", bin->ne_header->ModRefs);
 
-	RList *relocs = r_list_newf ((RListFree)r_bin_reloc_free);
+	RVecRBinReloc *relocs = RVecRBinReloc_new ();
 	if (!relocs) {
 		free (modref);
 		r_list_free (entries);
@@ -489,16 +491,25 @@ RList *r_bin_ne_get_relocs(r_bin_ne_obj_t *bin, RVecRBinSymbol *symbols, RVecRBi
 			continue;
 		}
 		off += 2;
-		// size_t buf_size = r_buf_size (bin->buf);
+		// a patch site belongs to one chain, so the items of a segment share it
+		RBitset *visited = r_bitset_new ();
 		while (off < start + length * sizeof (NE_image_reloc_item)) {
-			// && off + sizeof (NE_image_reloc_item) < buf_size)
+			if (RVecRBinReloc_length (relocs) >= max_relocs) {
+				R_LOG_WARN ("More NE relocations than bytes in the file, ignoring the rest");
+				r_bitset_free (visited);
+				goto beach;
+			}
 			NE_image_reloc_item rel = {0};
 			if (r_buf_fread_at (bin->buf, off, (ut8 *)&rel, "2c3s", 1) < 1) {
-				free (modref); return NULL;
+				r_bitset_free (visited);
+				free (modref);
+				r_list_free (entries);
+				RVecRBinReloc_free (relocs);
+				return NULL;
 			}
-			RBinReloc *reloc = R_NEW0 (RBinReloc);
+			RBinReloc *reloc = RVecRBinReloc_emplace_back (relocs);
 			if (!reloc) {
-				free (modref); return NULL;
+				break;
 			}
 			reloc->paddr = seg->paddr + rel.offset;
 			reloc->ntype = rel.type;
@@ -522,10 +533,6 @@ RList *r_bin_ne_get_relocs(r_bin_ne_obj_t *bin, RVecRBinSymbol *symbols, RVecRBi
 			ut64 offset;
 			if (rel.flags & (IMPORTED_ORD | IMPORTED_NAME)) {
 				RBinImport *imp = R_NEW0 (RBinImport);
-				if (!imp) {
-					free (reloc);
-					break;
-				}
 				char *name = NULL;
 				if (rel.index > bin->ne_header->ModRefs) {
 					name = r_str_newf ("UnknownModule%d_%x", rel.index, off); // ????
@@ -576,39 +583,40 @@ RList *r_bin_ne_get_relocs(r_bin_ne_obj_t *bin, RVecRBinSymbol *symbols, RVecRBi
 
 			if (rel.flags & ADDITIVE) {
 				reloc->additive = 1;
-				r_list_append (relocs, reloc);
-			} else {
-				RBitset *visited = r_bitset_new ();
-				r_list_append (relocs, reloc);
-				if (r_bitset_set (visited, rel.offset)) {
-					while (reloc->paddr <= bufsz && bufsz - reloc->paddr >= sizeof (ut16)) {
-						offset = r_buf_read_le16_at (bin->buf, reloc->paddr);
-						if (offset == UT16_MAX || !r_bitset_set (visited, offset)) {
-							break;
-						}
-						if (seg->paddr > bufsz || offset > bufsz - seg->paddr) {
-							break;
-						}
-						ut64 next_paddr = seg->paddr + offset;
-						if (bufsz - next_paddr < sizeof (ut16)) {
-							break;
-						}
-						RBinReloc *next = R_NEW0 (RBinReloc);
-						*next = *reloc;
-						if (next->import) {
-							next->import = r_bin_import_clone (next->import);
-						}
-						next->paddr = next_paddr;
-						r_list_append (relocs, next);
-						reloc = next;
+			} else if (r_bitset_set (visited, rel.offset)) {
+				while (reloc->paddr <= bufsz && bufsz - reloc->paddr >= sizeof (ut16)) {
+					offset = r_buf_read_le16_at (bin->buf, reloc->paddr);
+					if (offset == UT16_MAX || !r_bitset_set (visited, offset)) {
+						break;
 					}
+					if (seg->paddr > bufsz || offset > bufsz - seg->paddr) {
+						break;
+					}
+					ut64 next_paddr = seg->paddr + offset;
+					if (bufsz - next_paddr < sizeof (ut16) || RVecRBinReloc_length (relocs) >= max_relocs) {
+						break;
+					}
+					// emplace may realloc: re-fetch the previous reloc by index
+					const size_t prev = RVecRBinReloc_length (relocs) - 1;
+					RBinReloc *next = RVecRBinReloc_emplace_back (relocs);
+					if (!next) {
+						break;
+					}
+					reloc = RVecRBinReloc_at (relocs, prev);
+					*next = *reloc;
+					if (next->import) {
+						next->import = r_bin_import_clone (next->import);
+					}
+					next->paddr = next_paddr;
+					reloc = next;
 				}
-				r_bitset_free (visited);
 			}
 
 			off += sizeof (NE_image_reloc_item);
 		}
+		r_bitset_free (visited);
 	}
+beach:
 	free (modref);
 	r_list_free (entries);
 	return relocs;

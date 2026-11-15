@@ -37,19 +37,19 @@ R_API void r_cons_visual_write(RCons *cons, char *buffer) {
 	bool break_lines = cons->break_lines;
 	const char *endptr;
 	char *nl, *ptr = buffer, *pptr;
-	char *white = NULL;
-	int white_len = 0;
 
 	if (cons->null) {
 		return;
 	}
-	if (cols > 0) {
-		white = r_str_pad (NULL, 0, ' ', cols);
-		if (white) {
-			white_len = cols;
-		}
+	if (cols < 1 || lines < 1) {
+		return;
 	}
+	RStrBuf output;
+	r_strbuf_init (&output);
 	while ((nl = strchr (ptr, '\n'))) {
+		if (lines <= 0) {
+			break;
+		}
 		int len = ((int)(size_t)(nl - ptr)) + 1;
 		int lines_needed = 0;
 		bool line_wraps = false;
@@ -61,7 +61,7 @@ R_API void r_cons_visual_write(RCons *cons, char *buffer) {
 		plen = ptr > buffer ? len : len - 1;
 
 		if (break_lines) {
-			lines_needed = alen / cols + (alen % cols == 0 ? 0 : 1);
+			lines_needed = R_MAX (1, alen / cols + (alen % cols == 0 ? 0 : 1));
 			line_wraps = lines_needed > 1;
 		} else {
 			line_wraps = alen > cols;
@@ -74,23 +74,31 @@ R_API void r_cons_visual_write(RCons *cons, char *buffer) {
 			len = endptr - ptr;
 			plen = ptr > buffer ? len : len - 1;
 			if (lines > 0) {
-				__cons_write (cons, pptr, plen);
+				if (!r_strbuf_append_n (&output, pptr, plen)) {
+					goto beach;
+				}
 				if (len != olen) {
-					__cons_write (cons, R_CONS_CLEAR_FROM_CURSOR_TO_END Color_RESET, -1);
+					if (!r_strbuf_append (&output, R_CONS_CLEAR_FROM_CURSOR_TO_END Color_RESET)) {
+						goto beach;
+					}
 				}
 			}
 		} else {
 			if (lines > 0 && cols > 0) {
 				int w = cols - (alen % cols == 0 ? cols : alen % cols);
-				__cons_write (cons, pptr, plen);
-				if (!line_wraps && cons->blankline && w > 0 && white) {
-					__cons_write (cons, white, R_MIN (w, white_len));
+				if (!r_strbuf_append_n (&output, pptr, plen)) {
+					goto beach;
+				}
+				if (!line_wraps && cons->blankline && w > 0 && !r_strbuf_pad (&output, ' ', w)) {
+					goto beach;
 				}
 			}
 			// TRICK to empty columns.. maybe buggy in w32
 			if (r_mem_mem ((const ut8*)ptr, len, (const ut8*)"\x1b[0;0H", 6)) {
 				lines = cons->rows;
-				__cons_write (cons, pptr, plen);
+				if (!r_strbuf_append_n (&output, pptr, plen)) {
+					goto beach;
+				}
 			}
 		}
 		if (break_lines) {
@@ -101,12 +109,16 @@ R_API void r_cons_visual_write(RCons *cons, char *buffer) {
 		ptr = nl + 1;
 	}
 	/* fill the rest of screen */
-	if (white && lines > 0) {
+	if (lines > 0) {
 		while (--lines >= 0) {
-			__cons_write (cons, white, R_MIN (cols, white_len));
+			if (!r_strbuf_pad (&output, ' ', cols)) {
+				goto beach;
+			}
 		}
 	}
-	free (white);
+	__cons_write (cons, r_strbuf_get (&output), r_strbuf_length (&output));
+beach:
+	r_strbuf_fini (&output);
 }
 
 R_API void r_cons_visual_flush(RCons *cons) {
@@ -142,6 +154,7 @@ R_API const char *r_cons_visual_readln(RCons *cons, const char *prompt, const ch
 	r_cons_set_raw (cons, false);
 	r_line_set_prompt (cons->line, prompt);
 	const char *res = r_line_readline (cons);
+	R_FREE (cons->line->state.contents);
 	r_cons_set_raw (cons, true);
 	r_cons_show_cursor (cons, false);
 	return res;

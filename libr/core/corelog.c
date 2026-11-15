@@ -93,6 +93,9 @@ R_API void r_core_log_free(RCoreLog *log) {
 
 R_API bool r_core_log_run(RCore *core, const char *_buf, RCoreLogCallback cb_runline) {
 	char *obuf = strdup (_buf);
+	if (!obuf) {
+		return false;
+	}
 	char *buf = obuf;
 	while (buf) {
 		char *nl = strchr (buf, '\n');
@@ -132,7 +135,9 @@ R_API void r_core_log_add(RCore *core, const char *msg) {
 	if (!core || !core->log) {
 		return;
 	}
-	r_strpool_append (core->log->sp, msg);
+	if (r_strpool_append (core->log->sp, msg) < 0) {
+		return;
+	}
 	core->log->last++;
 	if (R_STR_ISNOTEMPTY (core->cmdlog)) {
 		if (core->in_log_process) {

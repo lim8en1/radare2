@@ -16,6 +16,7 @@ extern "C" {
 #endif
 #define R_CRITICAL_ENABLED @R_CRITICAL_ENABLED@
 #define DEBUGGER @DEBUGGER@
+#define R2_NETWORK @R2_NETWORK@
 #ifdef __wasi__
 #define WANT_ZIP 0
 #else
@@ -29,6 +30,8 @@ extern "C" {
 #endif
 #define HAVE_EXPLICIT_BZERO @HAVE_EXPLICIT_BZERO@
 #define HAVE_EXPLICIT_MEMSET @HAVE_EXPLICIT_MEMSET@
+#define HAVE_MEMMEM @HAVE_MEMMEM@
+#define HAVE_POLL @HAVE_POLL@
 #define HAVE_CLOCK_NANOSLEEP @HAVE_CLOCK_NANOSLEEP@
 #define HAVE_SIGACTION @HAVE_SIGACTION@
 #define WANT_THREADS @WANT_THREADS@
@@ -45,7 +48,9 @@ extern "C" {
 #endif
 
 #define R_BUILDSYSTEM "@R2_BUILDSYSTEM@"
-#if @USE_CS4@ == 1
+#if !WANT_CAPSTONE
+#define R2_CSVERSION 0
+#elif @USE_CS4@ == 1
 #define R2_CSVERSION 4
 #elif @USE_CSNEXT@ == 1
 #define R2_CSVERSION 6

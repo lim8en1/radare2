@@ -59,6 +59,26 @@ mov r0, 3
 EOF
 RUN
 
+NAME=rasm2 -x hex dwords
+FILE=-
+CMDS=<<EOF
+!rasm2 -a arm -b32 -x "mov r0, 3"
+!rasm2 -a arm -b32 -e -x "mov r0, 3"
+!rasm2 -a x86 -b 64 -x "mov eax, 1"
+!rasm2 -a x86 -b 64 -x nop
+!rasm2 -a x86 -b 64 -x ".hex 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041"
+EOF
+EXPECT=<<EOF
+0xe3a00003
+0xe3a00003
+0x000001b8 0x00000000
+0x00000090
+0x03020100 0x07060504 0x0b0a0908 0x0f0e0d0c 0x13121110 0x17161514 0x1b1a1918 0x1f1e1d1c
+0x23222120 0x27262524 0x2b2a2928 0x2f2e2d2c 0x33323130 0x37363534 0x3b3a3938 0x3f3e3d3c
+0x00004140
+EOF
+RUN
+
 NAME=1: rasm2
 FILE=-
 CMDS=!rasm2 -a arm -b32 "mov r0, 3"
@@ -84,23 +104,22 @@ EOF
 RUN
 
 NAME=rasm2 arm/thumb branch errors
-BROKEN=1 # Only on Windows
 FILE=-
 CMDS=<<EOF
-!rasm2 -a arm -b 16 'b.n 8'
-!rasm2 -a arm -b 16 'b.w 8'
-!rasm2 -a arm -b 16 'bl 8'
-!rasm2 -a arm -b 16 'blx 8'
-!rasm2 -a arm -b 16 'b.n 9'
-!rasm2 -a arm -b 16 'b.w 9'
-!rasm2 -a arm -b 16 'bl 9'
-!rasm2 -a arm -b 16 'blx 9'
-!rasm2 -a arm -b 16 'b.w 0x1000000'
-!rasm2 -a arm -b 16 'bl 0x1000000'
-!rasm2 -a arm -b 16 'blx 0x1000000'
-!rasm2 -a arm -b 16 'b.w 0x1000004'
-!rasm2 -a arm -b 16 'bl 0x1000004'
-!rasm2 -a arm -b 16 'blx 0x1000004'
+!rasm2 -a arm -b 16 "b.n 8"
+!rasm2 -a arm -b 16 "b.w 8"
+!rasm2 -a arm -b 16 "bl 8"
+!rasm2 -a arm -b 16 "blx 8"
+!rasm2 -a arm -b 16 "b.n 9"
+!rasm2 -a arm -b 16 "b.w 9"
+!rasm2 -a arm -b 16 "bl 9"
+!rasm2 -a arm -b 16 "blx 9"
+!rasm2 -a arm -b 16 "b.w 0x1000000"
+!rasm2 -a arm -b 16 "bl 0x1000000"
+!rasm2 -a arm -b 16 "blx 0x1000000"
+!rasm2 -a arm -b 16 "b.w 0x1000004"
+!rasm2 -a arm -b 16 "bl 0x1000004"
+!rasm2 -a arm -b 16 "blx 0x1000004"
 EOF
 EXPECT=<<EOF
 02e0
@@ -149,49 +168,44 @@ RUN
 
 NAME=rasm2 #1167 3
 FILE=-
-BROKEN=1
 REQUIRE=gas linux x86
-CMDS=!rasm2 -S att -a x86.as -b 64 "test %rbx, %rax"
+CMDS=!rasm2 -S att -a any.as -c x86 -b 64 "test %rbx, %rax"
 EXPECT=<<EOF
 4885d8
 EOF
 RUN
 
-NAME=rasm2 -S att -a x86.as -b 64 movq %rdx, %rax
-BROKEN=1
+NAME=rasm2 -S att -a any.as -c x86 -b 64 movq %rdx, %rax
 FILE=-
 REQUIRE=gas linux x86
-CMDS=!rasm2 -S att -a x86.as -b 64 "movq %rdx, %rax"
+CMDS=!rasm2 -S att -a any.as -c x86 -b 64 "movq %rdx, %rax"
 EXPECT=<<EOF
 4889d0
 EOF
 RUN
 
 NAME=rasm2 #1167 4
-BROKEN=1
 FILE=-
 REQUIRE=gas linux x86
-CMDS=!rasm2 -s intel -a x86.as -b 64 "test rax, rbx"
+CMDS=!rasm2 -S intel -a any.as -c x86 -b 64 "test rax, rbx"
 EXPECT=<<EOF
 4885d8
 EOF
 RUN
 
 NAME=rasm2 #1167 5
-BROKEN=1
 FILE=-
 REQUIRE=gas linux x86
-CMDS=!rasm2 -S att -a x86.as -b 64 "add \$33, %rbx"
+CMDS=!rasm2 -S att -a any.as -c x86 -b 64 "add \$33, %rbx"
 EXPECT=<<EOF
 4883c321
 EOF
 RUN
 
 NAME=rasm2 #1167 6
-BROKEN=1
 FILE=-
 REQUIRE=gas linux x86
-CMDS=!rasm2 -s intel -a x86.as -b 64 "add rbx, 33"
+CMDS=!rasm2 -S intel -a any.as -c x86 -b 64 "add rbx, 33"
 EXPECT=<<EOF
 4883c321
 EOF
@@ -238,12 +252,40 @@ ERROR: Cannot assemble 'mov eax, hello' at line 1
 EOF
 RUN
 
+NAME=rasm2 arm32 rejects invalid push/pop, cps and mov operands
+FILE=-
+CMDS=<<EOF
+!rasm2 -a arm -b 32 "push {r0, r1}, r2"
+!rasm2 -a arm -b 32 "pop {r0}, lsl"
+!rasm2 -a arm -b 32 "cps {r0}"
+!rasm2 -a arm -b 32 "cpseq 19"
+!rasm2 -a arm -b 32 "mov foo, r1"
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+ERROR: Cannot assemble 'push {r0, r1}, r2' at line 1
+ERROR: Cannot assemble 'pop {r0}, lsl' at line 1
+ERROR: Cannot assemble 'cps {r0}' at line 1
+ERROR: Cannot assemble 'cpseq 19' at line 1
+ERROR: Cannot assemble 'mov foo, r1' at line 1
+EOF
+RUN
+
 NAME=rasm2 x86_32 overlarge operand
 FILE=-
 CMDS=!rasm2 -a x86 -b 32 "mov eax, 0x1122334455"
 EXPECT=
 EXPECT_ERR=<<EOF
 ERROR: Cannot assemble 'mov eax, 0x1122334455' at line 1
+EOF
+RUN
+
+NAME=rasm2 arm32 compare immediate with no rotated 8 bit encoding
+FILE=-
+CMDS=!rasm2 -a arm -b 32 "tst r0, 0x101"
+EXPECT=
+EXPECT_ERR=<<EOF
+ERROR: Cannot assemble 'tst r0, 0x101' at line 1
 EOF
 RUN
 
@@ -424,21 +466,89 @@ RUN
 
 NAME=rasm2  SPP include directive
 FILE=-
-CMDS=!rasm2 -a x86 -b 32 -p -f bins/other/rasm2/asm/include.asm
+CMDS=!rasm2 -a x86 -b 32 -p -I . -f bins/other/rasm2/asm/include.asm
 EXPECT=<<EOF
-9083e803bb00000000cd80c3
+9083e80341bb00000000cd80c3
 EOF
 RUN
 
-NAME=rasm2  SPP nested conditionals
+NAME=rasm2 SPP includes relative to source directory
+FILE=--
+CMDS=<<EOF
+rasm2 -p -f scripts/rasm2/include.asm
+rasm2 -p -I scripts/rasm2/extra -f scripts/rasm2/include.asm
+cd scripts/rasm2
+rasm2 -p -f include.asm
+cd ../..
+rasm2 -p -f scripts/rasm2/include.asm
+EOF
+EXPECT=<<EOF
+111133
+111133
+111133
+111133
+EOF
+RUN
+
+NAME=rasm2 SPP include search directories
+FILE=--
+CMDS=<<EOF
+rasm2 -p -I scripts/rasm2/extra -I "scripts/rasm2/other includes" -f scripts/rasm2/search.asm
+rasm2 -p -I "scripts/rasm2/other includes" -I scripts/rasm2/extra -f scripts/rasm2/search.asm
+rasm2 -p -I scripts/rasm2/missing -I scripts/rasm2/extra -f scripts/rasm2/search.asm
+rasm2 -p -Iscripts/rasm2/extra '.include extra.asm'
+EOF
+EXPECT=<<EOF
+114433
+115533
+114433
+44
+EOF
+RUN
+
+NAME=rasm2 SPP absolute paths and standard input
+FILE=--
+CMDS=<<EOF
+rasm2 -p -f `pwd`/scripts/rasm2/include.asm
+rasm2 -p -I scripts/rasm2/extra ".include `pwd`/scripts/rasm2/local.asm"
+!rasm2 -p -I scripts/rasm2 -I scripts/rasm2/extra -f - < scripts/rasm2/search.asm
+cd scripts/rasm2/extra
+rasm2 -p -f ../include.asm
+EOF
+EXPECT=<<EOF
+111133
+11
+114433
+111133
+EOF
+RUN
+
+NAME=rasm2 SPP restores include environment
+FILE=--
+CMDS=<<EOF
+env SPP_INCDIR=scripts/rasm2/extra
+rasm2 -p -f scripts/rasm2/include.asm
+env SPP_INCDIR
+rasm2 -p -I "scripts/rasm2/other includes" '.include extra.asm'
+env SPP_INCDIR
+rasm2 -p '.include extra.asm'
+EOF
+EXPECT=<<EOF
+111133
+scripts/rasm2/extra
+55
+scripts/rasm2/extra
+44
+EOF
+RUN
+
+NAME=rasm2 SPP error stops assembly after nested conditionals
 FILE=-
 CMDS=!rasm2 -a x86 -b 32 -p -f bins/other/rasm2/asm/nest.asm
-EXPECT=<<EOF
-83c10283e90583c301b90200000090
-EOF
+EXPECT=
 EXPECT_ERR=<<EOF
-WARNING: WARN (line=1)
-ERROR: ERR (line=1)
+WARNING: WARN (line=17)
+ERROR: ERR (line=24)
 EOF
 RUN
 
@@ -458,11 +568,12 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=rasm2 bswap x64 #8095 (with single quotes)
-BROKEN=1 # Only on Windows
+NAME=rasm2 bswap x64 #8095 (quoted instruction sequence)
 FILE=-
-CMDS=!rasm2 -a x86 -b 64 'bswap rax;bswap rbx;bswap rcx;bswap rdx'
-EXPECT=480fc8480fcb480fc9480fca
+CMDS=!rasm2 -a x86 -b 64 "bswap rax;bswap rbx;bswap rcx;bswap rdx"
+EXPECT=<<EOF
+480fc8480fcb480fc9480fca
+EOF
 RUN
 
 NAME=rasm2 mov eax, [eax * 2 + 8]
@@ -507,6 +618,22 @@ FILE=-
 CMDS=!rasm2 -a x86 -b 64 -E 0x55
 EXPECT=<<EOF
 rbp,8,rsp,-,=[8],8,rsp,-=
+EOF
+RUN
+
+NAME=rasm2 -E with hex starting with a letter
+FILE=-
+CMDS=<<EOF
+!rasm2 -a x86 -b 64 -E c3
+!rasm2 -a x86 -b 64 -E -d c3
+!rasm2 -a x86 -b 64 -E 'push rbp'
+!rasm2 -a x86 -b 32 -E aaa
+EOF
+EXPECT=<<EOF
+rsp,[8],rip,=,8,rsp,+=
+rsp,[8],rip,=,8,rsp,+=
+rbp,8,rsp,-,=[8],8,rsp,-=
+0,cf,:=,0,af,:=,9,al,>,?{,10,al,-=,1,ah,+=,1,cf,:=,1,af,:=,}
 EOF
 RUN
 
@@ -649,10 +776,9 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=rasm2 -a ppc.as -b 64 "std r31, -8(r1)"
+NAME=rasm2 -a ppc -b 64 "std r31, -8(r1)"
 FILE=-
-BROKEN=1
-CMDS=!rasm2 -a ppc.as -b 64 "std r31, -8(r1)"
+CMDS=!rasm2 -a ppc -b 64 "std r31, -8(r1)"
 EXPECT=<<EOF
 f8ffe1fb
 EOF
@@ -666,10 +792,9 @@ std r31, -8(r1)
 EOF
 RUN
 
-NAME=rasm2 -a ppc.as -b 32 -e "mr r10, r4"
+NAME=rasm2 -a ppc -b 32 -e "mr r10, r4"
 FILE=-
-BROKEN=1
-CMDS=!rasm2 -a ppc.as -b 32 -e "mr r10, r4"
+CMDS=!rasm2 -a ppc -b 32 -e "mr r10, r4"
 EXPECT=<<EOF
 7c8a2378
 EOF
@@ -703,37 +828,33 @@ ERROR: Cannot assemble 'ld r3, 0(r1)' at line 1
 EOF
 RUN
 
-NAME=rasm2 -a arm.as -b 16 "wfe"
+NAME=rasm2 -a arm -b 16 "wfe"
 FILE=-
-BROKEN=1
-CMDS=!rasm2 -a arm.as -b 16 "wfe"
+CMDS=!rasm2 -a arm -b 16 "wfe"
 EXPECT=<<EOF
 20bf
 EOF
 RUN
 
-NAME=rasm2 -a arm.as -b 32 "add fp, sp, 0"
+NAME=rasm2 -a arm -b 32 "add fp, sp, 0"
 FILE=-
-BROKEN=1
-CMDS=!rasm2 -a arm.as -b 32 "add fp, sp, 0"
+CMDS=!rasm2 -a arm -b 32 "add fp, sp, 0"
 EXPECT=<<EOF
 00b08de2
 EOF
 RUN
 
-NAME=rasm2 -a arm.as -b 32 -e "ldr fp, [sp], 4"
+NAME=rasm2 -a arm -b 32 -e "ldr fp, [sp], 4"
 FILE=-
-BROKEN=1
-CMDS=!rasm2 -a arm.as -b 32 -e "ldr fp, [sp], 4"
+CMDS=!rasm2 -a arm -b 32 -e "ldr fp, [sp], 4"
 EXPECT=<<EOF
 e49db004
 EOF
 RUN
 
-NAME=rasm2 -a arm.as -b 64 "sub sp, sp, 16"
+NAME=rasm2 -a arm -b 64 "sub sp, sp, 16"
 FILE=-
-BROKEN=1
-CMDS=!rasm2 -a arm.as -b 64 "sub sp, sp, 16"
+CMDS=!rasm2 -a arm -b 64 "sub sp, sp, 16"
 EXPECT=<<EOF
 ff4300d1
 EOF
@@ -803,6 +924,23 @@ CMDS=!rasm2 ".db 33"
 EXPECT=<<EOF
 21
 EOF
+RUN
+
+NAME=rasm2 comma-separated byte expressions
+FILE=-
+CMDS=<<EOF
+!rasm2 ".byte 1 + 2, 3"
+!rasm2 ".db (1 + 2) * 3, 4"
+!rasm2 ".int8 1 << 4, (0xf0 >> 4) | 0x80"
+!rasm2 "base:; .byte end - base, end - base + 1; end:; .byte 0"
+EOF
+EXPECT=<<EOF
+0303
+0904
+108f
+020300
+EOF
+EXPECT_ERR=
 RUN
 
 NAME=rasm2 .word directive
@@ -885,6 +1023,64 @@ f0debc9a78563412
 EOF
 RUN
 
+NAME=rasm2 wider integer directives emit every comma-separated value
+FILE=-
+CMDS=<<EOF
+!rasm2 ".dw 0x1234, 0x5678"
+!rasm2 -e ".dw 0x1234, 0x5678"
+!rasm2 ".dd 1, 2"
+!rasm2 ".dq 1, -1"
+!rasm2 ".int16 -1, 5"
+!rasm2 ".uint8 1, 255"
+!rasm2 ".uint16 1 + 2, (1 + 2) * 3"
+!rasm2 -a z80 -b 8 ".uint16 a, b; a:; b:"
+EOF
+EXPECT=<<EOF
+34127856
+12345678
+0100000002000000
+0100000000000000ffffffffffffffff
+ffff0500
+01ff
+03000900
+04000400
+EOF
+RUN
+
+NAME=rasm2 wider integer list past 64 bytes keeps label offset
+FILE=-
+CMDS=<<EOF
+!rasm2 -a z80 -b 8 ".dq 0,0,0,0,0,0,0,0,0; end:; .dw end"
+!rasm2 -e ".dw 0x1234, 0x5678, 0x123"
+EOF
+EXPECT=<<EOF
+0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004800
+123456780123
+EOF
+RUN
+
+NAME=rasm2 wider integer directives reject bad lists
+FILE=-
+CMDS=<<EOF
+!rasm2 ".dw 1 2"
+!rasm2 ".dw 1,"
+!rasm2 ".dw 0x7fff, 0x8000"
+!rasm2 ".uint16 1, 0x10000"
+EOF
+EXPECT=<<EOF
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid number in .intN:  ')' expected
+ERROR: Cannot assemble '.dw 1 2' at line 1
+ERROR: Missing expression in .intN
+ERROR: Cannot assemble '.dw 1,' at line 1
+ERROR: int16 value 32768 out of range (-32768 to 32767)
+ERROR: Cannot assemble '.dw 0x7fff, 0x8000' at line 1
+ERROR: uint16 out of range
+ERROR: Cannot assemble '.uint16 1, 0x10000' at line 1
+EOF
+RUN
+
 NAME=rasm2 .fill directive
 FILE=-
 CMDS=!rasm2 ".fill 5"
@@ -909,6 +1105,146 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=rasm2 .org without fill preserves PC-only behavior
+FILE=-
+CMDS=<<EOF
+!rasm2 -a z80 -b 8 ".byte 1; .org 8; here:; jp here"
+!rasm2 -a z80 -b 8 ".byte 1; .org 0; here:; jp here"
+EOF
+EXPECT=<<EOF
+01c30800
+01c30000
+EOF
+RUN
+
+NAME=rasm2 .org padding keeps vector labels and forward branches
+FILE=-
+CMDS=!rasm2 -a z80 -b 8 "jp reset; .org 8, 0xff; reset:; jr next; .org 0x10, 0xff; next:; ret"
+EXPECT=<<EOF
+c30800ffffffffff1806ffffffffffffc9
+EOF
+RUN
+
+NAME=rasm2 .org padding honors the initial PC
+FILE=-
+CMDS=<<EOF
+!rasm2 -a z80 -b 8 -s 0x100 "jp reset; .org 0x108, 0xff; reset:; ret"
+!rasm2 -a z80 -b 8 ".org 0x100; jp reset; .org 0x108, 0xff; reset:; ret"
+EOF
+EXPECT=<<EOF
+c30801ffffffffffc9
+c30801ffffffffffc9
+EOF
+RUN
+
+NAME=rasm2 .org padding zero gap and zero fill
+FILE=-
+CMDS=!rasm2 -a z80 -b 8 ".byte 1; .org 1, 0xff; .byte 2; .org 4, 0"
+EXPECT=<<EOF
+01020000
+EOF
+RUN
+
+NAME=rasm2 .org padding rejects backwards targets
+FILE=-
+CMDS=!rasm2 -a z80 -b 8 ".byte 1; .org 0, 0xff"
+EXPECT=<<EOF
+EOF
+EXPECT_ERR=<<EOF
+ERROR: .org with fill cannot move backwards
+ERROR: Cannot assemble '.org 0, 0xff' at line 2
+EOF
+RUN
+
+NAME=rasm2 .align pads output and keeps labels in sync
+FILE=-
+CMDS=<<EOF
+!rasm2 -a z80 -b 8 ".byte 1; .align 8; x:; .uint16 x"
+!rasm2 -a z80 -b 8 ".align 8; x:; .byte x"
+!rasm2 -a z80 -b 8 "jp next; .align 16, 0xff; next:; ret"
+EOF
+EXPECT=<<EOF
+01000000000000000800
+00
+c31000ffffffffffffffffffffffffffc9
+EOF
+RUN
+
+NAME=rasm2 .align applies once and honors the initial PC
+FILE=-
+CMDS=<<EOF
+!rasm2 -a z80 -b 8 ".byte 1; .align 4, 0xff; .byte 2; .align 4; .byte 3; y:; .byte y"
+!rasm2 -a z80 -b 8 -s 0x101 ".align 4, 0xff; x:; .uint16 x"
+!rasm2 -a z80 -b 8 ".byte 1; .align 3, 0xff; .byte 2; .align 0; .align 1; .byte 3"
+EOF
+EXPECT=<<EOF
+01ffffff020000000309
+ffffff0401
+01ffff0203
+EOF
+RUN
+
+NAME=rasm2 .fillvalue sets the default padding byte
+FILE=-
+CMDS=<<EOF
+!rasm2 -a z80 -b 8 ".fillvalue 0xcc; .byte 1; .align 4; .align 8, 0x90; .fill 2; .fill 1, 2, 0x1122"
+!rasm2 -a z80 -b 8 ".fillvalue 0xcc; .fill 2, 2; .org 6; .fillvalue 0; .align 8"
+!rasm2 -a z80 -b 8 ".byte 1; .align 4"
+EOF
+EXPECT=<<EOF
+01cccccc90909090cccc2211
+cccccccc0000
+01000000
+EOF
+RUN
+
+NAME=rasm2 alignment and fillvalue accept tabs
+FILE=-
+CMDS=<<EOF
+!rasm2 -a z80 -b 8 ".byte 1; .align	4, 0xcc; .byte 2"
+!rasm2 -a z80 -b 8 ".fillvalue	0x7f; .byte 1; .align	4; .fill 2,2"
+EOF
+EXPECT=<<EOF
+01cccccc02
+017f7f7f7f7f7f7f
+EOF
+RUN
+
+NAME=rasm2 assembly PC overflow rejected
+FILE=-
+CMDS=<<EOF
+!rasm2 -a z80 -b 8 -s 0xffffffffffffffff ".align 2"
+!rasm2 -a z80 -b 8 -s 0xffffffffffffffff ".fill 2"
+!rasm2 -a z80 -b 8 -s 0xffffffffffffffff ".byte 1"
+EOF
+EXPECT=<<EOF
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Assembled PC overflow at line 1
+ERROR: Assembled PC overflow at line 1
+ERROR: Assembled PC overflow at line 1
+EOF
+RUN
+
+NAME=rasm2 .align and .fillvalue reject invalid operands
+FILE=-
+CMDS=<<EOF
+!rasm2 -a z80 -b 8 ".align 4, 256"
+!rasm2 -a z80 -b 8 ".align 4, 1, 2"
+!rasm2 -a z80 -b 8 ".fillvalue 0x100"
+EOF
+EXPECT=<<EOF
+EOF
+EXPECT_ERR=<<EOF
+ERROR: .align fill must be a byte (0-255)
+ERROR: Cannot assemble '.align 4, 256' at line 1
+ERROR: Invalid usage of .align boundary[,fill]
+ERROR: Cannot assemble '.align 4, 1, 2' at line 1
+ERROR: .fillvalue fill must be a byte (0-255)
+ERROR: Cannot assemble '.fillvalue 0x100' at line 1
+EOF
+RUN
+
 NAME=rasm2 .db out of range
 FILE=-
 CMDS=!rasm2 ".db 256"
@@ -916,6 +1252,7 @@ EXPECT=<<EOF
 EOF
 EXPECT_ERR=<<EOF
 ERROR: byte value 256 out of range (0-255)
+ERROR: Cannot assemble '.db 256' at line 1
 EOF
 RUN
 
@@ -965,6 +1302,45 @@ CMDS=!rasm2 -a x86 -b 64 ".cfloat -1 8 23 127 0 0;.float 3.14"
 EXPECT=
 EXPECT_ERR=<<EOF
 ERROR: Invalid .cfloat field sizes
+ERROR: Cannot assemble '.cfloat -1 8 23 127 0 0' at line 1
+EOF
+RUN
+
+NAME=rasm2 .cfloat valid profiles
+FILE=-
+CMDS=<<EOF
+!rasm2 -a x86 -b 64 ".cfloat 1 8 23 127 0 0;.float 3.14"
+!rasm2 -a x86 -b 64 ".cfloat 1 11 52 1023 0 0;.float 3.14"
+!rasm2 -a x86 -b 64 ".cfloat 1 15 64 16383 0 1;.float 3.14"
+!rasm2 -a x86 -b 64 ".cfloat 1 10 5 15 0 0;.float 3.14"
+!rasm2 -a x86 -b 64 ".cfloat 1 8 7 127 0 0;.float 3.14"
+!rasm2 -a x86 -b 64 -e ".cfloat 1 8 23 127 0 0;.float 3.14"
+!rasm2 -a x86 -b 64 -e ".cfloat 1 11 52 1023 0 0;.float 3.14"
+!rasm2 -a x86 -b 64 -e ".cfloat 1 8 7 127 0 0;.float 3.14"
+EOF
+EXPECT=<<EOF
+c3f54840
+1f85eb51b81e0940
+00f8285c8fc2f5c80040
+1202
+4940
+4048f5c3
+40091eb851eb851f
+4049
+EOF
+RUN
+
+NAME=rasm2 .cfloat rejects truncated argument list
+FILE=-
+CMDS=!rasm2 -a x86 -b 64 ".cfloat 1 8 23 127 0;.float 3.14"
+EXPECT=
+EXPECT_ERR=<<EOF
+ERROR: The .cfloat directive expects 6 arguments: (sign_bits, exp_bits, mant_bits, bias, big_endian, explicit_leading_bit)
+INFO: Example (float): .cfloat 1 8 23 127 0 0
+INFO: Example (double): .cfloat 1 11 52 1023 0 0
+INFO: Example (bf16): .cfloat 1 8 7 127 0 0
+INFO: Example (x86-80): .cfloat 1 15 64 16383 0 1
+ERROR: Cannot assemble '.cfloat 1 8 23 127 0' at line 1
 EOF
 RUN
 
@@ -1030,5 +1406,157 @@ FILE=-
 CMDS=!rasm2 -a arm -b 64 -F arm.pseudo -d 800000b4
 EXPECT=<<EOF
 if (!x0) goto 0x10
+EOF
+RUN
+
+NAME=rasm2 ignores a stale R2CONS
+FILE=-
+ENV=R2CONS=4416884320
+CMDS=!rasm2 -a x86 -b 32 -d 90
+EXPECT=<<EOF
+nop
+EOF
+RUN
+
+NAME=rasm2 block comments do not leave holes or misplace labels
+FILE=--
+CMDS=<<EOF
+rasm2 -a x86 -b 64 'nop;/* c */;nop'
+rasm2 -a x86 -b 64 'movabs rax, 0x1122334455667788;/**/;/**/;/**/;nop'
+rasm2 -a x86 -b 64 'a:;nop;/**/;jmp a'
+EOF
+EXPECT=<<EOF
+9090
+48b8887766554433221190
+90ebfd
+EOF
+RUN
+
+NAME=rasm2 block comments spanning statements
+FILE=--
+CMDS=<<EOF
+rasm2 -a x86 -b 64 'nop;/* a ;b */;nop'
+rasm2 -a x86 -b 64 'nop;/* a ;b; c */;int3'
+EOF
+EXPECT=<<EOF
+9090
+90cc
+EOF
+RUN
+
+NAME=rasm2 avr reject i/o addresses that do not fit
+FILE=-
+CMDS=<<EOF
+!rasm2 -a avr "out 64, r1"
+!rasm2 -a avr "in r1, 64"
+!rasm2 -a avr "sbi 32, 1"
+!rasm2 -a avr "out 0x100000001, r1"
+!rasm2 -a avr "sbi 0x10000000c, 5"
+!rasm2 -a avr "out 18446744073709551616, r1"
+!rasm2 -a avr "out 1junk, r1"
+!rasm2 -a avr "out 0x, r1"
+!rasm2 -a avr "sbi spl, 1"
+!rasm2 -a avr "cbi sph, 1"
+!rasm2 -a avr "sbic sreg, 1"
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+ERROR: Cannot assemble 'out 64, r1' at line 1
+ERROR: Cannot assemble 'in r1, 64' at line 1
+ERROR: Cannot assemble 'sbi 32, 1' at line 1
+ERROR: Cannot assemble 'out 0x100000001, r1' at line 1
+ERROR: Cannot assemble 'sbi 0x10000000c, 5' at line 1
+ERROR: Cannot assemble 'out 18446744073709551616, r1' at line 1
+ERROR: Cannot assemble 'out 1junk, r1' at line 1
+ERROR: Cannot assemble 'out 0x, r1' at line 1
+ERROR: Cannot assemble 'sbi spl, 1' at line 1
+ERROR: Cannot assemble 'cbi sph, 1' at line 1
+ERROR: Cannot assemble 'sbic sreg, 1' at line 1
+EOF
+RUN
+
+NAME=rasm2 arm32 reject unencodable and out of range immediates
+FILE=-
+CMDS=<<EOF
+!rasm2 -a arm -b 32 "eor r0, r0, 0x101"
+!rasm2 -a arm -b 32 "add r0, r1, 0x100000000"
+!rasm2 -a arm -b 32 "mov r0, 0x100000000"
+!rasm2 -a arm -b 32 "cmp r3, 0x100000000"
+!rasm2 -a arm -b 32 "add r0, r1, -2147483649"
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+ERROR: Cannot assemble 'eor r0, r0, 0x101' at line 1
+ERROR: Cannot assemble 'add r0, r1, 0x100000000' at line 1
+ERROR: Cannot assemble 'mov r0, 0x100000000' at line 1
+ERROR: Cannot assemble 'cmp r3, 0x100000000' at line 1
+ERROR: Cannot assemble 'add r0, r1, -2147483649' at line 1
+EOF
+RUN
+
+NAME=rasm2 mips branches to labels before and after them
+FILE=--
+CMDS=<<EOF
+rasm2 -a mips -b 32 'rep:;beq t0, zero, rep;bne t0, zero, rep'
+rasm2 -a mips -b 32 'beq t0, zero, end;nop;end:;nop'
+EOF
+EXPECT=<<EOF
+ffff0810feff0814
+010008100000000000000000
+EOF
+RUN
+
+NAME=rasm2 mips reject branch targets that do not fit
+FILE=--
+CMDS=<<EOF
+rasm2 -a mips -b 32 'beq t0, zero, 0x102'
+rasm2 -a mips -b 32 -s 0x100 'b 0x40000'
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+ERROR: Cannot assemble 'beq t0, zero, 0x102' at line 1
+ERROR: Cannot assemble 'b 0x40000' at line 1
+EOF
+RUN
+
+NAME=rasm2 SPP recursive directives and include-local paths
+FILE=--
+CMDS=<<EOF
+rasm2 -p -f scripts/rasm2/nested/main.asm
+rasm2 -p -I scripts/rasm2/nested/child -f scripts/rasm2/nested/main.asm
+rasm2 -p -a arm -b 32 -f scripts/rasm2/nested/immediate.asm
+EOF
+EXPECT=<<EOF
+0102030405
+0102030405
+0100a0e30110a0e301
+EOF
+RUN
+
+NAME=rasm2 SPP cyclic includes fail without partial output
+FILE=--
+CMDS=rasm2 -p -f scripts/rasm2/nested/cycle.asm
+EXPECT=
+EXPECT_ERR=<<EOF
+Include nesting limit exceeded
+EOF
+RUN
+
+NAME=rasm2 SPP restores source lines across includes
+FILE=--
+CMDS=rasm2 -p -I scripts/rasm2/nested ".include diagnostics.asm"
+EXPECT=
+EXPECT_ERR=<<EOF
+WARNING: child (line=3)
+WARNING: parent (line=2)
+ERROR: parent (line=3)
+EOF
+RUN
+
+NAME=rasm2 charset selection is inherited by includes
+FILE=--
+CMDS=rasm2 -p -f scripts/rasm2/charset.asm
+EXPECT=<<EOF
+c88593939600e69699938400c1c200414200
 EOF
 RUN

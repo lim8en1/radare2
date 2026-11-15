@@ -1,4 +1,4 @@
-/* radare - LGPL - Copyright 2002-2025 - pancake, condret, unlogic */
+/* radare - GPL - Copyright 2002-2026 - pancake, condret, unlogic */
 /* Inspired in work from Bas Wijnen <wijnen@debian.org>, Jan Wilmans <jw@dds.nl> */
 
 #undef R_LOG_ORIGIN
@@ -7,6 +7,14 @@
 #include <r_arch.h>
 #include "z80asm.h"
 #include "z80dis.h"
+#include "esil.inc.c"
+
+// R2R test/db/esil/z80
+
+// relative branches wrap within the 64K address space the code runs in
+static ut64 z80_rel_target(ut64 addr, int ilen, ut8 rel) {
+	return (addr & ~0xffffULL) | ((addr + ilen + (st8)rel) & 0xffff);
+}
 
 static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	const ut64 addr = op->addr;
@@ -26,7 +34,7 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	op->type = R_ANAL_OP_TYPE_UNK;
 
 	if (mask & R_ARCH_OP_MASK_DISASM) {
-		op->mnemonic = z80dis (data, len);
+		op->mnemonic = z80dis (data, len, addr);
 	}
 	// Decode operation type and operands based on opcode
 	switch (data[0]) {
@@ -147,6 +155,12 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 			op->refptr = 2;
 			op->ptr = data[2] | data[3] << 8;
 			break;
+		case 0xcb: // ddcb/fdcb d op
+			op->type = z80_cb_type (data[3]);
+			break;
+		case 0xe9: // jp (ix); jp (iy)
+			op->type = R_ANAL_OP_TYPE_UJMP;
+			break;
 		}
 		break;
 	case 0x05:
@@ -191,12 +205,12 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 
 	case 0x10: // djnz
 		op->type = R_ANAL_OP_TYPE_CJMP;
-		op->jump = addr + (st8)data[1] + ilen;
+		op->jump = z80_rel_target (addr, ilen, data[1]);
 		op->fail = addr + ilen;
 		break;
 	case 0x18: // jr xx
 		op->type = R_ANAL_OP_TYPE_JMP;
-		op->jump = addr + (st8)data[1] + ilen;
+		op->jump = z80_rel_target (addr, ilen, data[1]);
 		break;
 	// jr cond, xx
 	case 0x20:
@@ -204,7 +218,7 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	case 0x30:
 	case 0x38:
 		op->type = R_ANAL_OP_TYPE_CJMP;
-		op->jump = addr + ((len > 1)? (st8)data[1]: 0) + ilen;
+		op->jump = z80_rel_target (addr, ilen, data[1]);
 		op->fail = addr + ilen;
 		break;
 	// conditional jumps
@@ -283,54 +297,16 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		op->stackptr = 2;
 		op->jump = data[1] | data[2] << 8;
 		break;
-	case 0xcb: // the same as for gameboy
-		switch (data[1] / 8) {
-		case 0:
-		case 2:
-		case 4:
-		case 6: // swap
-			op->type = R_ANAL_OP_TYPE_ROL;
-			break;
-		case 1:
-		case 3:
-		case 5:
-		case 7:
-			op->type = R_ANAL_OP_TYPE_ROR;
-			break;
-		case 8:
-		case 9:
-		case 10:
-		case 11:
-		case 12:
-		case 13:
-		case 14:
-		case 15:
-			op->type = R_ANAL_OP_TYPE_AND;
-			break; // bit
-		case 16:
-		case 17:
-		case 18:
-		case 19:
-		case 20:
-		case 21:
-		case 22:
-		case 23:
-			op->type = R_ANAL_OP_TYPE_XOR;
-			break; // set
-		case 24:
-		case 25:
-		case 26:
-		case 27:
-		case 28:
-		case 29:
-		case 30:
-		case 31:
-			op->type = R_ANAL_OP_TYPE_MOV;
-			break; // res
-		}
+	case 0xcb:
+		op->type = z80_cb_type (data[1]);
 		break;
 	}
-	return ilen;
+	if (mask & R_ARCH_OP_MASK_ESIL) {
+		if (!z80_esil (op, data, R_MIN (len, 4))) {
+			return false;
+		}
+	}
+	return op->size <= len;
 }
 
 static char *regs(RArchSession *as) {
@@ -352,10 +328,10 @@ static char *regs(RArchSession *as) {
 		"gpr	af	.16	6	0\n"
 		"gpr	f	.8	6	0\n"
 		"gpr	a	.8	7	0\n"
-		"gpr	Z	.1	.55	0\n"
-		"gpr	N	.1	.54	0\n"
-		"gpr	H	.1	.53	0\n"
-		"gpr	C	.1	.52	0\n"
+		"gpr	Z	.1	.54	0\n"
+		"gpr	N	.1	.49	0\n"
+		"gpr	H	.1	.52	0\n"
+		"gpr	C	.1	.48	0\n"
 
 		"gpr	bc	.16	8	0\n"
 		"gpr	c	.8	8	0\n"
@@ -372,7 +348,32 @@ static char *regs(RArchSession *as) {
 		"gpr	mbcrom	.16	14	0\n"
 		"gpr	mbcram	.16	16	0\n"
 
-		"gpr	ime	.1	18	0\n";
+		"gpr	iff1	.8	18	0\n"
+		"gpr	iff2	.8	19	0\n"
+		"gpr	S	.1	.55	0\n"
+		"gpr	P	.1	.50	0\n"
+		"gpr	ix	.16	20	0\n"
+		"gpr	ixl	.8	20	0\n"
+		"gpr	ixh	.8	21	0\n"
+		"gpr	iy	.16	22	0\n"
+		"gpr	iyl	.8	22	0\n"
+		"gpr	iyh	.8	23	0\n"
+		"gpr	af2	.16	24	0\n"
+		"gpr	bc2	.16	26	0\n"
+		"gpr	de2	.16	28	0\n"
+		"gpr	hl2	.16	30	0\n"
+		"gpr	i	.8	32	0\n"
+		"gpr	r	.8	33	0\n"
+		"gpr	im	.8	34	0\n"
+		"gpr	ei	.8	35	0\n"
+		"gpr	halted	.8	36	0\n"
+		"gpr	t0	.64	40	0\n"
+		"gpr	t1	.64	48	0\n"
+		"gpr	t2	.64	56	0\n"
+		"gpr	t3	.64	64	0\n"
+		"gpr	t4	.64	72	0\n"
+		"gpr	t5	.64	80	0\n"
+		"gpr	t6	.64	88	0\n";
 	return strdup (p);
 }
 
@@ -383,7 +384,7 @@ static int archinfo(RArchSession *as, ut32 q) {
 	case R_ARCH_INFO_CODE_ALIGN:
 		return 0;
 	case R_ARCH_INFO_MAXOP_SIZE:
-		return 3;
+		return 4;
 	case R_ARCH_INFO_INVOP_SIZE:
 		return 1;
 	case R_ARCH_INFO_MINOP_SIZE:
@@ -396,8 +397,10 @@ static bool encode(RArchSession *s, RAnalOp *op, ut32 mask) {
 	R_RETURN_VAL_IF_FAIL (s->data, false);
 
 	PluginData *pd = s->data;
-	ut8 data[32] = { 0 };
-	const int len = z80asm (pd, data, op->mnemonic);
+	pd->addr = op->addr;
+	pd->sizing = mask & R_ARCH_ENCODE_MASK_SIZING;
+	ut8 data[64] = { 0 }; // r_anal_op_set_bytes keeps 64 bytes
+	const int len = z80asm (pd, data, sizeof (data), op->mnemonic);
 	if (len > 0) {
 		r_anal_op_set_bytes (op, op->addr, data, len);
 		return true;
@@ -426,7 +429,7 @@ const RArchPlugin r_arch_plugin_z80 = {
 		.name = "z80",
 		.author = "pancake,condret,unlogic,Bas Wijnen,Jan Wilmans",
 		.desc = "Zilog Z80 microprocessor",
-		.license = "LGPL-3.0-only",
+		.license = "GPL-3.0-only",
 	},
 	.arch = "z80",
 	.bits = R_SYS_BITS_PACK (16),

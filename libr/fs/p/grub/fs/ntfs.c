@@ -37,7 +37,7 @@ fixup(struct grub_ntfs_data *data, char *buf, int len, char *magic) {
 	char *pu;
 	grub_uint16_t us;
 
-	if (memcmp (buf, magic, 4)) {
+	if (len < 1 || memcmp (buf, magic, 4)) {
 		return grub_error (GRUB_ERR_BAD_FS, "%s label not found", magic);
 	}
 
@@ -45,7 +45,12 @@ fixup(struct grub_ntfs_data *data, char *buf, int len, char *magic) {
 	if (ss *(int)data->blocksize != len * GRUB_DISK_SECTOR_SIZE) {
 		return grub_error (GRUB_ERR_BAD_FS, "size not match", ss *(int)data->blocksize, len * GRUB_DISK_SECTOR_SIZE);
 	}
-	pu = buf + u16at (buf, 4);
+	// the update sequence number and its ss fixup values must be inside the record
+	const int usa = u16at (buf, 4);
+	if (usa + 2 * (ss + 1) > len * GRUB_DISK_SECTOR_SIZE) {
+		return grub_error (GRUB_ERR_BAD_FS, "fixup array outside of the record");
+	}
+	pu = buf + usa;
 	us = u16at (pu, 0);
 	buf -= 2;
 	while (ss > 0) {
@@ -81,8 +86,21 @@ free_attr(struct grub_ntfs_attr *at) {
 	grub_free (at->sbuf);
 }
 
+// the attribute header and its resident value must be inside [pa, end)
+static bool attr_fits(const char *pa, const char *end) {
+	if (pa >= end || end - pa < 0x18) {
+		return false;
+	}
+	const grub_uint32_t alen = u32at (pa, 4);
+	if (alen < 0x18 || alen > end - pa) {
+		return false;
+	}
+	return pa[8] || (grub_uint64_t)u16at (pa, 0x14) + u32at (pa, 0x10) <= alen;
+}
+
 static char *
 find_attr(struct grub_ntfs_attr *at, unsigned char attr) {
+	const grub_size_t mft_bytes = at->mft->data->mft_size << BLK_SHR;
 	if (at->flags & AF_ALST) {
 retry:
 		while (at->attr_nxt < at->attr_end) {
@@ -107,7 +125,10 @@ retry:
 				}
 
 				new_pos = &at->emft_buf[u16at (at->emft_buf, 0x14)];
-				while ((unsigned char)*new_pos != 0xFF) {
+				while (new_pos < at->emft_buf + mft_bytes && (unsigned char)*new_pos != 0xFF) {
+					if (!attr_fits (new_pos, at->emft_buf + mft_bytes)) {
+						break;
+					}
 					if (((unsigned char)*new_pos ==
 						(unsigned char)*at->attr_cur) &&
 						(u16at (new_pos, 0xE) == u16at (at->attr_cur, 0x18))) {
@@ -124,7 +145,11 @@ retry:
 		return NULL;
 	}
 	at->attr_cur = at->attr_nxt;
-	while ((unsigned char)*at->attr_cur != 0xFF) {
+	while (at->attr_cur < at->mft->buf + mft_bytes && (unsigned char)*at->attr_cur != 0xFF) {
+		if (!attr_fits (at->attr_cur, at->mft->buf + mft_bytes)) {
+			grub_error (GRUB_ERR_BAD_FS, "attribute outside of the MFT record");
+			return NULL;
+		}
 		at->attr_nxt += u16at (at->attr_cur, 4);
 		if ((unsigned char)*at->attr_cur == AT_ATTRIBUTE_LIST) {
 			at->attr_end = at->attr_cur;
@@ -145,8 +170,15 @@ retry:
 		pa = at->attr_end;
 		if (pa[8]) {
 			int n;
-
-			n = ((u32at (pa, 0x30) + GRUB_DISK_SECTOR_SIZE - 1) &(~ (GRUB_DISK_SECTOR_SIZE - 1)));
+			grub_uint64_t real_size = u32at (pa, 0x30);
+			grub_uint64_t n64 = (real_size + GRUB_DISK_SECTOR_SIZE - 1) &
+				~(grub_uint64_t) (GRUB_DISK_SECTOR_SIZE - 1);
+			if (n64 > 16 * 1024 * 1024) {
+				grub_error (GRUB_ERR_BAD_FS,
+					"non-resident attribute list too large");
+				return NULL;
+			}
+			n = (int) n64;
 			at->attr_cur = at->attr_end;
 			at->edat_buf = grub_malloc (n);
 			if (!at->edat_buf) {
@@ -158,7 +190,7 @@ retry:
 				return NULL;
 			}
 			at->attr_nxt = at->edat_buf;
-			at->attr_end = at->edat_buf + u32at (pa, 0x30);
+			at->attr_end = at->edat_buf + real_size;
 		} else {
 			at->attr_nxt = at->attr_end + u16at (pa, 0x14);
 			at->attr_end = at->attr_end + u32at (pa, 4);
@@ -325,7 +357,7 @@ read_data(struct grub_ntfs_attr *at, char *pa, char *dest, grub_disk_addr_t ofs,
 		if (ofs + len > u32at (pa, 0x10)) {
 			return grub_error (GRUB_ERR_BAD_FS, "read out of range");
 		}
-		pa += u32at (pa, 0x14) + ofs;
+		pa += u16at (pa, 0x14) + ofs;
 		if (dest) {
 			grub_memcpy (dest, pa, len);
 		}
@@ -594,8 +626,14 @@ list_file(struct grub_ntfs_file *diro, char *pos, int(*hook)(const char *filenam
 					return 0;
 				}
 
-				type =
-					(u32at (pos, 0x48) & ATTR_DIRECTORY)? GRUB_FSHELP_DIR: GRUB_FSHELP_REG;
+				grub_uint32_t attributes = u32at (pos, 0x48);
+				if (attributes & ATTR_DIRECTORY) {
+					type = GRUB_FSHELP_DIR;
+				} else if (attributes & ATTR_INDEX_VIEW) {
+					type = GRUB_FSHELP_SPECIAL;
+				} else {
+					type = GRUB_FSHELP_REG;
+				}
 
 				fdiro = grub_zalloc (sizeof (struct grub_ntfs_file));
 				if (!fdiro) {
@@ -872,6 +910,7 @@ iterate(const char *filename,
 	struct grub_dirhook_info info;
 	grub_memset (&info, 0, sizeof (info));
 	info.dir = ((filetype & GRUB_FSHELP_TYPE_MASK) == GRUB_FSHELP_DIR);
+	info.special = ((filetype & GRUB_FSHELP_TYPE_MASK) == GRUB_FSHELP_SPECIAL);
 	grub_free (node);
 	return c->hook (filename, &info, c->closure);
 }

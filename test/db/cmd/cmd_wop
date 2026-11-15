@@ -67,6 +67,39 @@ helloworld
 EOF
 RUN
 
+NAME=woE woD rc2 ciphertext with zero byte
+FILE=-
+CMDS=<<EOF
+b 8
+w hello12x
+woE rc2 s:key
+p8
+woD rc2 s:key
+ps
+EOF
+EXPECT=<<EOF
+9817008391bebea2
+hello12x
+EOF
+RUN
+
+NAME=woE woD rc2 unaligned length
+FILE=-
+CMDS=<<EOF
+b 12
+w helloworld12
+woE rc2 s:key
+b 16
+p8
+woD rc2 s:key
+ps
+EOF
+EXPECT=<<EOF
+a9c85c7650456d8f4e2af6454d95ac39
+helloworld12
+EOF
+RUN
+
 NAME=woE woD sm4
 FILE=-
 CMDS=<<EOF
@@ -80,6 +113,17 @@ EOF
 EXPECT=<<EOF
 72eba3039947e17092e922d7cda38ea072eba3039947e17092e922d7cda38ea0
 0000000000000000000000000000000000000000000000000000000000000000
+EOF
+RUN
+
+NAME=poE sm4 partial block
+FILE=-
+CMDS=<<EOF
+poE sm4-ecb 0123456789abcdeffedcba9876543210 @!24
+poD sm4-ecb 0123456789abcdeffedcba9876543210 @!24
+EOF
+EXPECT=<<EOF
+2677f46b09c122cc975533105bd4a22a2677f46b09c122cc975533105bd4a22a
 EOF
 RUN
 

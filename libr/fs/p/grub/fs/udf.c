@@ -365,11 +365,21 @@ grub_udf_get_block(struct grub_udf_data *data,
 	return (U32 (data->pds[data->pms[part_ref]->type1.part_num].start) + U32 (block));
 }
 
+// the allocation descriptors or embedded data, which follow the extended attributes in the one block kept in the node
+static char *grub_udf_alloc_descs(grub_fshelp_node_t node, grub_uint32_t *len) {
+	const bool is_fe = U16 (node->fe.tag.tag_ident) == GRUB_UDF_TAG_IDENT_FE;
+	char *ext_attr = is_fe? (char *)node->fe.ext_attr: (char *)node->efe.ext_attr;
+	const grub_uint32_t room = is_fe? sizeof (node->fe.ext_attr): sizeof (node->efe.ext_attr);
+	const grub_uint32_t ea_len = U32 (is_fe? node->fe.ext_attr_length: node->efe.ext_attr_length);
+	*len = U32 (is_fe? node->fe.alloc_descs_length: node->efe.alloc_descs_length);
+	return (ea_len > room || *len > room - ea_len)? NULL: ext_attr + ea_len;
+}
+
 static grub_err_t
 grub_udf_read_icb(struct grub_udf_data *data,
 	struct grub_udf_long_ad *icb,
 	struct grub_fshelp_node *node) {
-	grub_uint32_t block;
+	grub_uint32_t block, len;
 
 	block = grub_udf_get_block (data,
 		icb->block.part_ref,
@@ -387,6 +397,9 @@ grub_udf_read_icb(struct grub_udf_data *data,
 		(U16 (node->fe.tag.tag_ident) != GRUB_UDF_TAG_IDENT_EFE)) {
 		return grub_error (GRUB_ERR_BAD_FS, "invalid fe/efe descriptor");
 	}
+	if (!grub_udf_alloc_descs (node, &len)) {
+		return grub_error (GRUB_ERR_BAD_FS, "invalid fe/efe descriptor lengths");
+	}
 
 	node->part_ref = icb->block.part_ref;
 	node->data = data;
@@ -395,16 +408,11 @@ grub_udf_read_icb(struct grub_udf_data *data,
 
 static grub_disk_addr_t
 grub_udf_read_block(grub_fshelp_node_t node, grub_disk_addr_t fileblock) {
-	char *ptr;
-	int len;
+	grub_uint32_t len;
 	grub_disk_addr_t filebytes;
-
-	if (U16 (node->fe.tag.tag_ident) == GRUB_UDF_TAG_IDENT_FE) {
-		ptr = (char *)&node->fe.ext_attr[0] + U32 (node->fe.ext_attr_length);
-		len = U32 (node->fe.alloc_descs_length);
-	} else {
-		ptr = (char *)&node->efe.ext_attr[0] + U32 (node->efe.ext_attr_length);
-		len = U32 (node->efe.alloc_descs_length);
+	char *ptr = grub_udf_alloc_descs (node, &len);
+	if (!ptr) {
+		return 0;
 	}
 
 	if ((U16 (node->fe.icbtag.flags) & GRUB_UDF_ICBTAG_FLAG_AD_MASK) == GRUB_UDF_ICBTAG_FLAG_AD_SHORT) {
@@ -454,12 +462,14 @@ grub_udf_read_file(grub_fshelp_node_t node,
 	switch (U16 (node->fe.icbtag.flags) & GRUB_UDF_ICBTAG_FLAG_AD_MASK) {
 	case GRUB_UDF_ICBTAG_FLAG_AD_IN_ICB:
 		{
-			char *ptr;
-
-			ptr = ((U16 (node->fe.tag.tag_ident) == GRUB_UDF_TAG_IDENT_FE)? ((char *)&node->fe.ext_attr[0] + U32 (node->fe.ext_attr_length)): ((char *)&node->efe.ext_attr[0] + U32 (node->efe.ext_attr_length)));
-
+			// the embedded data is alloc_descs_length bytes, whatever file_size says
+			grub_uint32_t size;
+			char *ptr = grub_udf_alloc_descs (node, &size);
+			if (!ptr || pos < 0 || (grub_uint32_t)pos > size) {
+				return -1;
+			}
+			len = R_MIN (len, size - pos);
 			grub_memcpy (buf, ptr + pos, len);
-
 			return len;
 		}
 
@@ -674,6 +684,7 @@ grub_udf_iterate_dir(grub_fshelp_node_t dir,
 		}
 
 		if (grub_udf_read_icb (dir->data, &dirent.icb, child)) {
+			grub_free (child);
 			return 0;
 		}
 
@@ -685,20 +696,16 @@ grub_udf_iterate_dir(grub_fshelp_node_t dir,
 			}
 		} else {
 			enum grub_fshelp_filetype type;
-#ifndef _MSC_VER
-			grub_uint8_t raw[dirent.file_ident_length];
-			grub_uint16_t utf16[dirent.file_ident_length - 1];
-			grub_uint8_t filename[dirent.file_ident_length * 2];
-#else
-			grub_uint8_t *raw = grub_malloc (dirent.file_ident_length);
-			grub_uint16_t *utf16 = grub_malloc (dirent.file_ident_length - 1);
-			grub_uint8_t *filename = grub_malloc (dirent.file_ident_length * 2);
-#endif
+			/* The name length is 8 bit, an UTF-16 unit takes up to 3 UTF-8 bytes.  */
+			grub_uint8_t raw[256] = {0};
+			grub_uint16_t utf16[255];
+			grub_uint8_t filename[255 * 3 + 1];
 			grub_size_t utf16len = 0;
 
 			type = ((dirent.characteristics & GRUB_UDF_FID_CHAR_DIRECTORY)? (GRUB_FSHELP_DIR): (GRUB_FSHELP_REG));
 
 			if ((grub_udf_read_file (dir, 0, 0, 0, offset, dirent.file_ident_length, (char *)raw)) != dirent.file_ident_length) {
+				grub_free (child);
 				return 0;
 			}
 
@@ -716,19 +723,21 @@ grub_udf_iterate_dir(grub_fshelp_node_t dir,
 					utf16[i] = (raw[2 * i + 1] << 8) | raw[2 * i + 2];
 				}
 			}
-			if (raw[0] == 8 || raw[0] == 16) {
+			if (dirent.file_ident_length && (raw[0] == 8 || raw[0] == 16)) {
 				*grub_utf16_to_utf8 (filename, utf16, utf16len) = '\0';
 
 				if (hook ((char *)filename, type, child, closure)) {
 					return 1;
 				}
+			} else {
+				/* The hook owns the nodes it gets, free the ones it never sees.  */
+				grub_free (child);
 			}
 		}
 
 		/* Align to dword boundary.  */
 		offset = (offset + dirent.file_ident_length + 3) &(~3);
 	}
-	grub_free (child);
 	return 0;
 }
 

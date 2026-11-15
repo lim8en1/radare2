@@ -1,6 +1,7 @@
 /* radare - LGPL - Copyright 2009-2026 - pancake */
 
 #if R_INCLUDE_BEGIN
+static void __clean_lines_cache(RCore *core);
 
 static void __core_cmd_search_backward_prelude(RCore *core, bool doseek, bool forward);
 
@@ -113,7 +114,13 @@ static void __init_seek_line(RCore *core) {
 	r_config_bump (core->config, "lines.to");
 	const ut64 from = r_config_get_i (core->config, "lines.from");
 	const char *to_str = r_config_get (core->config, "lines.to");
-	const ut64 to = r_num_math (core->num, (to_str && *to_str) ? to_str : "$s");
+	const char *err = NULL;
+	const ut64 to = r_num_math_err (core->num, (to_str && *to_str) ? to_str : "$s", &err);
+	if (err) {
+		R_LOG_ERROR ("Invalid lines.to value '%s' (%s)", to_str, err);
+		__clean_lines_cache (core);
+		return;
+	}
 	if (r_core_lines_initcache (core, from, to) == -1) {
 		R_LOG_ERROR ("lines.from and lines.to are not defined");
 	}
@@ -146,13 +153,16 @@ static void __seek_line_absolute(RCore *core, int numline) {
 }
 
 static void __seek_line_relative(RCore *core, int numlines) {
-	int curr = r_util_lines_getline (core->print->lines_cache, core->print->lines_cache_sz, core->addr);
-	if (numlines > 0 && curr + numlines >= core->print->lines_cache_sz - 1) {
-		R_LOG_ERROR ("Line must be < %d", core->print->lines_cache_sz - 1);
-	} else if (numlines < 0 && curr + numlines < 1) {
-		R_LOG_ERROR ("Line must be > 1");
+	RPrint *p = core->print;
+	if (!p->lines_cache || p->lines_cache_sz < 1) {
+		R_LOG_ERROR ("No lines cache, check lines.from and lines.to");
+		return;
+	}
+	const st64 numline = (st64)r_util_lines_getline (p->lines_cache, p->lines_cache_sz, core->addr) + numlines;
+	if (numline < 1 || numline > p->lines_cache_sz - 1) {
+		R_LOG_ERROR ("Line must be between 1 and %d", p->lines_cache_sz - 1);
 	} else {
-		r_core_seek (core, core->print->lines_cache[curr + numlines - 1], true);
+		r_core_seek (core, p->lines_cache[numline - 1], true);
 	}
 }
 
@@ -306,11 +316,11 @@ static int cmd_seek_opcode_backward(RCore *core, int numinstr) {
 			val = bufsize;
 			addr = (bufsize >= addr)? 0: addr - bufsize;
 		} else {
-			RArchSession *as = r_ref (core->anal->arch->session);
-			if (!as) {
+			if (!core->anal->arch->session) {
 				R_LOG_DEBUG ("Cannot find arch session");
 				return 0;
 			}
+			RArchSession *as = r_ref (core->anal->arch->session);
 			ut8 *buf = malloc (bufsize);
 			if (!buf) {
 				return 0;
@@ -371,11 +381,11 @@ static int cmd_seek_opcode_forward(RCore *core, int numinstr) {
 		}
 		addr += bufsize;
 	} else  {
-		RArchSession *as = r_ref (core->anal->arch->session);
-		if (!as) {
+		if (!core->anal->arch->session) {
 			R_LOG_DEBUG ("Cannot find arch session");
 			return 0;
 		}
+		RArchSession *as = r_ref (core->anal->arch->session);
 		ut8 *buf = malloc (bufsize);
 		if (!buf) {
 			return 0;
@@ -413,11 +423,11 @@ static int cmd_seek_opcode_forward(RCore *core, int numinstr) {
 
 static RFlagItem *find_adjacent_function_flag(RCore *core, bool next) {
 	RFlagItem *target = NULL;
-	RList *flags = r_flag_all_list (core->flags, false);
+	RVecFlagItemPtr *flags = r_flag_all_list (core->flags, false);
 	if (flags) {
-		RListIter *iter;
+		RFlagItem **iter;
 		RFlagItem *flag;
-		r_list_foreach (flags, iter, flag) {
+		r_flag_item_vec_foreach (flags, iter, flag) {
 			if (r_str_startswith (flag->name, "fcn.")) {
 				if (next) {
 					if (flag->addr > core->addr && (!target || flag->addr < target->addr)) {
@@ -430,7 +440,7 @@ static RFlagItem *find_adjacent_function_flag(RCore *core, bool next) {
 				}
 			}
 		}
-		r_list_free (flags);
+		RVecFlagItemPtr_free (flags);
 	}
 	return target;
 }
@@ -440,10 +450,11 @@ static void cmd_sf(RCore *core, const char *input) {
 	const char *sp = strchr (input, ' ');
 	RAnalFunction *fcn = NULL;
 	if (sp) {
-		ut64 naddr = r_num_math (core->num, sp + 1);
-		// TODO: check for rnum errors and break early
-		fcn = r_anal_get_fcn_in (core->anal, naddr, 0);
-		// TODO: check if function doesnt exist maybe?
+		const char *err = NULL;
+		ut64 naddr = r_num_math_err (core->num, sp + 1, &err);
+		if (!err) {
+			fcn = r_anal_get_fcn_in (core->anal, naddr, 0);
+		}
 	}
 	switch (input[1]) {
 	case '\0': // "sf"
@@ -453,10 +464,14 @@ static void cmd_sf(RCore *core, const char *input) {
 			R_LOG_ERROR ("Cannot find function here");
 		}
 		break;
-	case 'x': // "sf0"
+	case '0': // "sf0"
 		if (input[2] == 'x') {
-			ut64 naddr = r_num_math (core->num, input + 1);
-			// TODO: check for rnum errors and break early
+			const char *err = NULL;
+			ut64 naddr = r_num_math_err (core->num, input + 1, &err);
+			if (err) {
+				R_LOG_ERROR ("Cannot seek to unknown address '%s' (%s)", input + 1, err);
+				return;
+			}
 			fcn = r_anal_get_fcn_in (core->anal, naddr, 0);
 			if (fcn) {
 				r_core_seek (core, fcn->addr, true);
@@ -469,8 +484,12 @@ static void cmd_sf(RCore *core, const char *input) {
 		break;
 	case ' ': // "sf "
 		if (input[2] == '0') {
-			ut64 naddr = r_num_math (core->num, input + 2);
-			// TODO: check for rnum errors and break early
+			const char *err = NULL;
+			ut64 naddr = r_num_math_err (core->num, input + 2, &err);
+			if (err) {
+				R_LOG_ERROR ("Cannot seek to unknown address '%s' (%s)", input + 2, err);
+				return;
+			}
 			fcn = r_anal_get_fcn_in (core->anal, naddr, 0);
 		} else {
 			fcn = r_anal_get_function_byname (core->anal, input + 2);
@@ -582,7 +601,14 @@ static void cmd_seek_opcode(RCore *core, const char *input) {
 	if (!strcmp (input, "-")) {
 		input = "-1";
 	}
-	int n = r_num_math (core->num, input);
+	const char *err = NULL;
+	int n = r_num_math_err (core->num, input, &err);
+	if (err && *input) {
+		const char *clean_input = r_str_trim_head_ro (input);
+		R_LOG_ERROR ("Cannot seek to unknown opcode '%s' (%s)", clean_input, err);
+		r_core_return_value (core, R_CMD_RC_FAILURE);
+		return;
+	}
 	if (n == 0) {
 		n = 1;
 	}
@@ -601,18 +627,41 @@ static int cmd_seek(void *data, const char *input) {
 		r_cons_printf (core->cons, "0x%"PFMT64x "\n", core->addr);
 		return 0;
 	}
-	char *ptr;
-	if ((ptr = strstr (input, "+."))) {
-		char *dup = strdup (input);
-		dup[ptr - input] = '\x00';
-		off = r_num_math (core->num, dup + 1);
+	const char *ptr = strstr (input, "+.");
+	if (ptr) {
+		char *dup = r_str_ndup (input, ptr - input);
+		const char *err = NULL;
+		off = r_num_math_err (core->num, dup + 1, &err);
+		if (err) {
+			R_LOG_ERROR ("Cannot seek to unknown address '%s' (%s)", dup + 1, err);
+			r_core_return_value (core, R_CMD_RC_FAILURE);
+			free (dup);
+			return 0;
+		}
 		core->addr = off;
 		free (dup);
 	}
 	const char *inputnum = strchr (input, ' ');
 	if (!r_str_startswith (input, "ort")) { // hack to handle Invalid Argument for sort
-		const char *u_num = inputnum? inputnum + 1: input + 1;
-		off = r_num_math (core->num, u_num);
+		const char *u_num;
+		if (inputnum) {
+			u_num = inputnum + 1;
+		} else if (input[0] == '+' || input[0] == '-' || input[0] == '*' || input[0] == '/' || input[0] == 'b') {
+			u_num = input + 1;
+		} else {
+			u_num = input;
+		}
+		const char *err = NULL;
+		off = r_num_math_err (core->num, u_num, &err);
+		if (err && (*input == ' ' || *input == '+' || *input == '-' || *input == 'b' || (*input >= '0' && *input <= '9'))) {
+			if (strchr (u_num, '?') != NULL) {
+				off = 0; // Fall through for help queries like s+?
+			} else {
+				R_LOG_ERROR ("Cannot seek to unknown address '%s' (%s)", u_num, err);
+				r_core_return_value (core, R_CMD_RC_FAILURE);
+				return 0;
+			}
+		}
 		if (*u_num == '-') {
 			off = -(st64)off;
 		}
@@ -739,18 +788,10 @@ static int cmd_seek(void *data, const char *input) {
 	case '9': // "s9"
 	case ' ': // "s "
 	{
-		const char *trimin = r_str_trim_head_ro (input);
-		ut64 addr = r_num_math (core->num, trimin);
-		if (core->num->nc.errors) { // TODO expose an api for this char *r_num_failed();
-			if (core->cons->context->is_interactive) {
-				R_LOG_ERROR ("Cannot seek to unknown address '%s'", trimin);
-			}
-			break;
-		}
 		if (!silent) {
 			r_io_sundo_push (core->io, core->addr, r_print_get_cursor (core->print));
 		}
-		r_core_seek (core, addr, true);
+		r_core_seek (core, off, true);
 		r_core_block_read (core);
 	}
 	break;
@@ -781,7 +822,7 @@ static int cmd_seek(void *data, const char *input) {
 		case 'r':
 		case '/':
 		case 'x':
-			r_config_set_i (core->config, "search.from", core->addr + 1);
+			r_config_set_i (core->config, "search.from", core->addr? core->addr + 1: 0);
 			r_config_set_i (core->config, "search.maxhits", 1);
 			r_core_cmdf (core, "s+1; %s; s-1; s %s%d_0; f-%s%d_0",
 				input, pfx, kwidx, pfx, kwidx);
@@ -814,63 +855,9 @@ static int cmd_seek(void *data, const char *input) {
 		break;
 	case 'j':  // "sj"
 		{
-			RList /*<ut64 *>*/ *addrs = r_list_newf (free);
-			RList /*<char *>*/ *names = r_list_newf (free);
-			RList *list = r_io_sundo_list (core->io, '!');
-			ut64 lsz = 0;
-			ut64 i;
-			RListIter *iter;
-			RIOUndos *undo;
-			if (list) {
-				r_list_foreach (list, iter, undo) {
-					char *name = NULL;
-
-					RFlagItem *f = r_flag_get_at (core->flags, undo->off, true);
-					if (f) {
-						if (f->addr != undo->off) {
-							name = r_str_newf ("%s+%d", f->name,
-									(int)(undo->off - f->addr));
-						} else {
-							name = strdup (f->name);
-						}
-					}
-					if (!name) {
-						name = strdup ("");
-					}
-					ut64 *val = malloc (sizeof (ut64));
-					if (!val) {
-						free (name);
-						break;
-					}
-					*val = undo->off;
-					r_list_append (addrs, val);
-					r_list_append (names, strdup (name));
-					lsz++;
-					free (name);
-				}
-				r_list_free (list);
-			}
-			PJ *pj = r_core_pj_new (core);
-			pj_a (pj);
-			for (i = 0; i < lsz; i++) {
-				ut64 *addr = r_list_get_n (addrs, i);
-				const char *name = r_list_get_n (names, i);
-				pj_o (pj);
-				pj_kn (pj, "offset", *addr);
-				if (name && *name) {
-					pj_ks (pj, "name", name);
-				}
-				if (core->io->undo.undos == i) {
-					pj_kb (pj, "current", true);
-				}
-				pj_end (pj);
-			}
-			pj_end (pj);
-			char *s = pj_drain (pj);
-			r_cons_printf (core->cons, "%s\n", s);
-			free (s);
-			r_list_free (addrs);
-			r_list_free (names);
+			char *res = r_io_sundo_list (core->io, 'j');
+			r_cons_printf (core->cons, "%s\n", res? res: "[]");
+			free (res);
 		}
 		break;
 	case '*': // "s*"
@@ -883,36 +870,10 @@ static int cmd_seek(void *data, const char *input) {
 			} else if (input[1] == '*') {
 				mode = 'r';
 			}
-			RList *list = r_io_sundo_list (core->io, mode);
-			if (list) {
-				RListIter *iter;
-				RIOUndos *undo;
-				r_list_foreach (list, iter, undo) {
-					char *name = NULL;
-
-					RFlagItem *f = r_flag_get_at (core->flags, undo->off, true);
-					if (f) {
-						if (f->addr != undo->off) {
-							name = r_str_newf ("%s + %d\n", f->name,
-									(int)(undo->off - f->addr));
-						} else {
-							name = strdup (f->name);
-						}
-					}
-					if (mode) {
-						r_cons_printf (core->cons, "0x%"PFMT64x" %s\n", undo->off, r_str_get (name));
-					} else {
-						if (!name) {
-							name = r_str_newf ("0x%"PFMT64x, undo->off);
-						}
-						r_cons_printf (core->cons, "%s%s", name, iter->n? " > ":"");
-					}
-					free (name);
-				}
-				r_list_free (list);
-				if (!mode) {
-					r_cons_newline (core->cons);
-				}
+			char *res = r_io_sundo_list (core->io, mode);
+			if (res) {
+				r_cons_printf (core->cons, "%s", res);
+				free (res);
 			}
 		}
 		break;
@@ -1018,7 +979,15 @@ static int cmd_seek(void *data, const char *input) {
 				cmd = strdup (input);
 				p = strchr (cmd + 2, ' ');
 				if (p) {
-					off = r_num_math (core->num, p + 1);
+					const char *err = NULL;
+					off = r_num_math_err (core->num, p + 1, &err);
+					if (err) {
+						const char *clean_input = r_str_trim_head_ro (p + 1);
+						R_LOG_ERROR ("Cannot evaluate block size '%s' (%s)", clean_input, err);
+						r_core_return_value (core, R_CMD_RC_FAILURE);
+						free (cmd);
+						return 0;
+					}
 					*p = '\0';
 				}
 				cmd[0] = 's';
@@ -1063,6 +1032,7 @@ static int cmd_seek(void *data, const char *input) {
 			break;
 		case '?':
 			r_cons_cmd_help_match (core->cons, help_msg_s, "so", 0, false);
+			break;
 		case ' ':
 		case '\0':
 		case '+':
@@ -1130,7 +1100,17 @@ static int cmd_seek(void *data, const char *input) {
 		break;
 	case 'l': // "sl"
 	{
-		int sl_arg = r_num_math (core->num, input + 1);
+		int sl_arg = 0;
+		if (input[1] == ' ' || input[1] == '+' || input[1] == '-') {
+			const char *err = NULL;
+			sl_arg = r_num_math_err (core->num, input + 1, &err);
+			if (err) {
+				const char *clean_input = r_str_trim_head_ro (input + 1);
+				R_LOG_ERROR ("Cannot evaluate line '%s' (%s)", clean_input, err);
+				r_core_return_value (core, R_CMD_RC_FAILURE);
+				break;
+			}
+		}
 		switch (input[1]) {
 		case 'e': // "sleep"
 			{

@@ -10,6 +10,10 @@ R_IPI int pager_prev_match(int from, RList **mla);
 R_IPI bool pager_all_matches(const char *s, RRegex *rx, RList **mla, int *lines, int lcount);
 R_IPI int *pager_splitlines(char *s, int *lines_count);
 R_IPI void pal_clone(RConsContext *ctx);
+R_IPI void cons_buffer_set(RConsContext *ctx, R_OWNED char * R_NULLABLE s);
+
+typedef struct r_cons_canvas_attrs_t RConsCanvasAttrs;
+R_IPI void canvas_attrs_set(RConsCanvasAttrs *a, ut64 loc, const char *style);
 
 static inline void __cons_write_ll(RCons *cons, const char *buf, int len) {
 #if R2__WINDOWS__
@@ -30,17 +34,14 @@ static inline void __cons_write_ll(RCons *cons, const char *buf, int len) {
 #endif
 }
 
-static inline void __cons_write(RCons *cons, const char *obuf, int olen) {
+static inline void __cons_write(RCons *cons, const char *obuf, size_t olen) {
 	const size_t bucket = 64 * 1024;
 	size_t i;
-	if (olen < 0) {
-		olen = strlen (obuf);
-	}
-	for (i = 0; (i + bucket) < olen; i += bucket) {
-		__cons_write_ll (cons, obuf + i, bucket);
+	for (i = 0; olen - i > bucket; i += bucket) {
+		__cons_write_ll (cons, obuf + i, (int)bucket);
 	}
 	if (i < olen) {
-		__cons_write_ll (cons, obuf + i, olen - i);
+		__cons_write_ll (cons, obuf + i, (int)(olen - i));
 	}
 }
 

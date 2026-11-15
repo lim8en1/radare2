@@ -39,6 +39,9 @@ typedef struct {
 	bool jsonbases; // -j
 	bool forcebase; // -b
 	bool quiet; // -q
+	int swapbytes;
+	int pack; // -p 1, -P -1
+	int packbits;
 } RaxActions;
 
 typedef struct {
@@ -48,15 +51,72 @@ typedef struct {
 
 static bool rax(RNum *num, char *str, int len, int last, RaxActions *flags, RaxMode *mode, PJ **pj);
 
+static int rax2_pack(RaxActions *flags) {
+	const int bits = flags->packbits;
+	if (!bits) {
+		R_LOG_ERROR ("Packing with -p or -P requires the unit size in bits");
+		return 1;
+	}
+	const int unit = r_mem_bits_unit (bits);
+	const bool be = flags->swapendian;
+	int len = 0;
+	ut8 *buf = (ut8 *)r_stdin_slurp (&len);
+	if (!buf || len < 0) {
+		free (buf);
+		return 1;
+	}
+	ut64 count, outlen;
+	if (flags->pack > 0) {
+		if (len % unit) {
+			R_LOG_ERROR ("Input size is not a multiple of %d bytes", unit);
+			free (buf);
+			return 1;
+		}
+		count = len / unit;
+		outlen = (count * bits + 7) / 8;
+	} else {
+		count = ((ut64)len * 8) / bits;
+		outlen = count * unit;
+	}
+	ut8 *out = malloc (R_MAX (outlen, 1));
+	if (!out) {
+		free (buf);
+		return 1;
+	}
+	int rc = 0;
+	if (flags->pack > 0) {
+		if (!r_mem_pack_bits (out, buf, count, bits, be)) {
+			R_LOG_ERROR ("Input has values wider than %d bits", bits);
+			rc = 1;
+		}
+	} else {
+		r_mem_unpack_bits (out, buf, count, bits, be);
+	}
+	if (!rc) {
+		fwrite (out, outlen, 1, stdout);
+		fflush (stdout);
+	}
+	free (out);
+	free (buf);
+	return rc;
+}
+
 static int use_stdin(RNum *num, RaxActions *flags, RaxMode *mode, PJ **pj) {
 	R_RETURN_VAL_IF_FAIL (num && flags, -1);
+	if (flags->pack) {
+		return rax2_pack (flags);
+	}
+	if (flags->hexstr2raw && flags->swapendian && !flags->swapbytes) {
+		R_LOG_ERROR ("Endian swap with -s requires -b <8|16|32|64>");
+		return 1;
+	}
 	int rc = 0;
 	if (flags->slurphex) {
 		char buf[1] = { 0 };
 		if (!rax (num, buf, 1, 0, flags, mode, pj)) {
 			rc = 1;
 		}
-	} else if (flags->raw2hexstr) {
+	} else if (flags->raw2hexstr || (flags->hexstr2raw && flags->swapendian)) {
 		int len = 0;
 		char *buf = r_stdin_slurp (&len);
 		if (buf) {
@@ -96,7 +156,7 @@ static bool format_output(RNum *num, char mode, const char *s, RaxMode m, RaxAct
 	const char *errstr = NULL;
 	ut64 n = r_num_math_err (num, s, &errstr);
 	if (errstr) {
-		R_LOG_ERROR (errstr);
+		R_LOG_ERROR ("%s", errstr);
 		return false;
 	}
 	char strbits[65];
@@ -121,7 +181,7 @@ static bool format_output(RNum *num, char mode, const char *s, RaxMode m, RaxAct
 		{
 			int n2 = (int)n;
 			float *f = (float *)&n2;
-			printf ("%ff\n", *f);
+			printf ("%.9gf\n", *f);
 		}
 		break;
 	case 'V':
@@ -203,7 +263,8 @@ static int help(void) {
 		"  raw        ->  hex              ;  rax2 -S < /binfile\n"
 		"  hex        ->  raw              ;  rax2 -s 414141\n"
 		"  -a         show ascii table     ;  rax2 -a\n"
-		"  -b <base>  output in <base>     ;  rax2 -b 10 0x46\n"
+		"  -b <base>  output in <base>; with -s, word size in bits\n"
+		"             rax2 -esb 32 < in.hex > out.raw\n"
 		"  -c         output in C string   ;  rax2 -c 0x1234 # \\x34\\x12\\x00\\x00\n"
 		"  -C         dump as C byte array ;  rax2 -C < bytes\n"
 		"  -d         force integer        ;  rax2 -d 3 -> 3 instead of 0x3\n"
@@ -220,6 +281,9 @@ static int help(void) {
 		"  -K         randomart            ;  rax2 -K 0x34 1020304050\n"
 		"  -n         newline              ;  append newline to output (for -E/-D/-r/..)\n"
 		"  -o         octalstr -> raw      ;  rax2 -o \\162 \\62 # r2\n"
+		"  -p <bits>  pack units to bits   ;  rax2 -p 12 < words.bin > packed.bin\n"
+		"  -P <bits>  unpack bits to units ;  rax2 -P 12 < packed.bin > words.bin\n"
+		"             little endian by default, -e for big endian streams and units\n"
 		"  -q         quiet mode           ;  rax2 -qC < /etc/hosts # be quiet\n"
 		"  -r         r2 style output      ;  rax2 -r 0x1234 # same as r2 -c '? 0x1234'\n"
 		"  -s         hexstr -> raw        ;  rax2 -s 43 4a 50\n"
@@ -249,6 +313,56 @@ static bool invalid_length(RaxActions flags) {
 	return true;
 }
 
+static bool rax_numbers(RNum *num, char *str, char out_mode, RaxActions *flags, RaxMode *mode) {
+	char *p;
+	r_str_trim (str);
+	const char *digits = (*str == '-')? str + 1: str;
+	if (digits[0] == '0' && (tolower ((ut8)digits[1]) == 'x')) {
+		out_mode = (flags->keepbase)? '0': 'I';
+	} else if (r_str_startswith (str, "b")) {
+		out_mode = 'B';
+		str++;
+	} else if (r_str_startswith (str, "t")) {
+		out_mode = 'T';
+		str++;
+	} else if (r_str_startswith (str, "Fx")) {
+		out_mode = 'F';
+		*str = '0';
+	} else if (r_str_startswith (str, "Bx")) {
+		out_mode = 'B';
+		*str = '0';
+	} else if (r_str_startswith (str, "Gx")) {
+		out_mode = 'G';
+		*str = '0';
+	} else if (r_str_startswith (str, "Tx")) {
+		out_mode = 'T';
+		*str = '0';
+	} else if (r_str_startswith (str, "Ox")) {
+		out_mode = 'O';
+		*str = '0';
+	} else if (r_str_endswith (str, "d")) {
+		out_mode = 'I';
+		str[strlen (str) - 1] = 'b';
+		// TODO: Move print into format_output
+	} else if (r_str_endswith (str, "f")) {
+		out_mode = 'l';
+	} else if (r_str_endswith (str, "g")) {
+		out_mode = 'g';
+	} else if (r_str_endswith (str, "dt")) {
+		out_mode = 'I';
+		str[strlen (str) - 2] = 't';
+		str[strlen (str) - 1] = '\0';
+	}
+	while ((p = strchr (str, ' '))) {
+		*p = 0;
+		if (!format_output (num, out_mode, str, *mode, *flags)) {
+			return false;
+		}
+		str = p + 1;
+	}
+	return *str? format_output (num, out_mode, str, *mode, *flags): true;
+}
+
 static bool rax(RNum *num, char *str, int len, int last, RaxActions *flags, RaxMode *mode, PJ **pj) {
 	const char *errstr = NULL;
 	ut8 *buf;
@@ -263,7 +377,7 @@ static bool rax(RNum *num, char *str, int len, int last, RaxActions *flags, RaxM
 	}
 
 	bool usedflags = false;
-	if (*str == '-') {
+	if (*str == '-' && !isdigit ((ut8)str[1])) {
 		while (str[1] && str[1] != ' ') {
 			switch (str[1]) {
 			case 'n': flags->newline = true; break;
@@ -272,6 +386,8 @@ static bool rax(RNum *num, char *str, int len, int last, RaxActions *flags, RaxM
 			case 'e': flags->swapendian = !flags->swapendian; break;
 			case 'S': flags->raw2hexstr = !flags->raw2hexstr; break;
 			case 'Z': flags->binstr2raw = !flags->binstr2raw; break;
+			case 'p': flags->pack = 1; break;
+			case 'P': flags->pack = -1; break;
 			case 'H': flags->hashstr = !flags->hashstr; break;
 			case 'k': flags->keepbase = !flags->keepbase; break;
 			case 'f': flags->floating = !flags->floating; break;
@@ -294,19 +410,9 @@ static bool rax(RNum *num, char *str, int len, int last, RaxActions *flags, RaxM
 			case 'i': flags->ipaddr2num = !flags->ipaddr2num; break;
 			case 'j': flags->jsonbases = !flags->jsonbases; break;
 			case 'b': flags->forcebase = !flags->forcebase; break;
-			case 'v': return r_main_version_print ("rax2", 0);
+			case 'v': return r_main_version_print (NULL, "rax2", 0);
 			case '\0': return !use_stdin (num, flags, mode, pj);
 			default:
-				/* not as complete as for positive numbers */
-				out_mode = !flags->keepbase? '0': 'I';
-				if (str[1] >= '0' && str[1] <= '9') {
-					if (str[2] == 'x') {
-						out_mode = 'I';
-					} else if (r_str_endswith (str, "f")) {
-						out_mode = 'l';
-					}
-					return format_output (num, out_mode, str, *mode, *flags);
-				}
 				help_usage ();
 				return help ();
 			}
@@ -329,12 +435,46 @@ static bool rax(RNum *num, char *str, int len, int last, RaxActions *flags, RaxM
 	}
 
 dotherax:
+	if (flags->hexstr2raw && flags->forcebase) {
+		ut64 bits = r_num_math_err (num, str, &errstr);
+		flags->forcebase = false;
+		if (errstr || (bits != 8 && bits != 16 && bits != 32 && bits != 64)) {
+			R_LOG_ERROR ("Invalid word size, expected 8, 16, 32, or 64 bits");
+			return false;
+		}
+		flags->swapbytes = bits / 8;
+		return last? !use_stdin (num, flags, mode, pj): true;
+	}
+	if (flags->pack && !flags->packbits) {
+		ut64 bits = r_num_math_err (num, str, &errstr);
+		if (errstr || bits < 1 || bits > 64) {
+			R_LOG_ERROR ("Invalid unit size, expected 1 to 64 bits");
+			return false;
+		}
+		flags->packbits = bits;
+		return last? !use_stdin (num, flags, mode, pj): true;
+	}
 	if (flags->hexstr2raw) { // -s
 		int n = ((strlen (str)) >> 1) + 1;
 		buf = calloc (1, n);
 		if (buf) {
 			n = r_hex_str2bin (str, (ut8 *)buf);
 			if (n > 0) {
+				if (flags->swapendian) {
+					if (!flags->swapbytes) {
+						R_LOG_ERROR ("Endian swap with -s requires -b <8|16|32|64>");
+						free (buf);
+						return false;
+					}
+					if (n % flags->swapbytes) {
+						R_LOG_ERROR ("Input size is not a multiple of the word size");
+						free (buf);
+						return false;
+					}
+					for (i = 0; i < n; i += flags->swapbytes) {
+						r_mem_swapendian (buf + i, buf + i, flags->swapbytes);
+					}
+				}
 				fwrite (buf, n, 1, stdout);
 			}
 			rax2_newline (*flags);
@@ -385,7 +525,8 @@ dotherax:
 	if (flags->randomart) { // -K
 		int n = ((strlen (str)) >> 1) + 1;
 		char *s = NULL;
-		buf = (ut8 *)calloc (1, n);
+		// *m below reads a ut32 seed, so keep room for it on short inputs
+		buf = (ut8 *)calloc (1, R_MAX (n, (int)sizeof (ut32)));
 		if (!buf) {
 			return false;
 		}
@@ -394,7 +535,7 @@ dotherax:
 		if (n < 1 || r_str_startswith (str, "0x")) {
 			ut64 q = r_num_math_err (num, str, &errstr);
 			if (errstr) {
-				R_LOG_ERROR (errstr);
+				R_LOG_ERROR ("%s", errstr);
 				free (buf);
 				return false;
 			}
@@ -410,7 +551,7 @@ dotherax:
 	if (flags->binarynum) { // -x
 		ut64 n = r_num_math_err (num, str, &errstr);
 		if (errstr) {
-			R_LOG_ERROR (errstr);
+			R_LOG_ERROR ("%s", errstr);
 			return false;
 		}
 		if (n >> 32) {
@@ -448,23 +589,23 @@ dotherax:
 	} else if (flags->signedword) { // -w
 		ut64 n = r_num_math_err (num, str, &errstr);
 		if (errstr) {
-			R_LOG_ERROR (errstr);
+			R_LOG_ERROR ("%s", errstr);
 			return false;
 		}
-		if (n >> 31) {
-			// is >32bit
-			n = (st64) (st32)n;
-		} else if (n >> 14) {
-			n = (st64) (st16)n;
-		} else if (n >> 7) {
+		// read the value as signed in the smallest width that holds it
+		if (n <= UT8_MAX) {
 			n = (st64) (st8)n;
+		} else if (n <= UT16_MAX) {
+			n = (st64) (st16)n;
+		} else if (n <= UT32_MAX) {
+			n = (st64) (st32)n;
 		}
 		printf ("%" PFMT64d "\n", n);
 		return true;
 	} else if (flags->binaryraw) { // -c
 		ut64 n = r_num_math_err (num, str, &errstr);
 		if (errstr) {
-			R_LOG_ERROR (errstr);
+			R_LOG_ERROR ("%s", errstr);
 			return false;
 		}
 		if (n >> 32) {
@@ -498,7 +639,7 @@ dotherax:
 		char buf[8] = { 0 };
 		r_num_units (buf, sizeof (buf), r_num_math_err (NULL, str, &errstr));
 		if (errstr) {
-			R_LOG_ERROR (errstr);
+			R_LOG_ERROR ("%s", errstr);
 			return false;
 		}
 		printf ("%s\n", buf);
@@ -517,14 +658,14 @@ dotherax:
 		}
 		ut32 n = r_num_math_err (num, ts, &errstr);
 		if (errstr) {
-			R_LOG_ERROR (errstr);
+			R_LOG_ERROR ("%s", errstr);
 			return false;
 		}
 		RPrint *p = r_print_new ();
 		if (gmt) {
 			p->datezone = r_num_math_err (num, gmt, &errstr);
 			if (errstr) {
-				R_LOG_ERROR (errstr);
+				R_LOG_ERROR ("%s", errstr);
 				return false;
 			}
 		}
@@ -544,7 +685,7 @@ dotherax:
 		return true;
 	} else if (flags->b64decode) { // -D
 		int n = strlen (str);
-		ut8 *out = calloc (1, (n / 4 * 3) + 1);
+		ut8 *out = calloc (1, ((n / 4) + 1) * 3 + 1);
 		if (out) {
 			n = r_base64_decode (out, str, n, false);
 			if (n > 0) {
@@ -579,7 +720,7 @@ dotherax:
 		const char *errstr = NULL;
 		ut64 n = r_num_math_err (num, str, &errstr);
 		if (errstr) {
-			R_LOG_ERROR (errstr);
+			R_LOG_ERROR ("%s", errstr);
 			return false;
 		}
 		if (num->dbz) { // XXX should be done in errstr already
@@ -592,8 +733,7 @@ dotherax:
 		memcpy (&d, &n, sizeof (d));
 
 		/* decimal, hexa, octal */
-		s = n >> 16 << 12;
-		a = n & 0x0fff;
+		r_num_segaddr (n, 0, 4, &s, &a);
 		r_num_units (unit, sizeof (unit), n);
 		if (n >> 32) {
 			printf ("int64   %" PFMT64d "\n", (st64)n);
@@ -639,7 +779,7 @@ dotherax:
 		const char *errstr = NULL;
 		ut64 n = r_num_math_err (num, str, &errstr);
 		if (errstr) {
-			R_LOG_ERROR (errstr);
+			R_LOG_ERROR ("%s", errstr);
 			return false;
 		}
 		if (num->dbz) { // XXX should be done in errstr already
@@ -661,8 +801,7 @@ dotherax:
 		pj_ks (*pj, "octal", r_strf ("0%" PFMT64o, n));
 
 		/* decimal, hexa, octal */
-		s = n >> 16 << 12;
-		a = n & 0x0fff;
+		r_num_segaddr (n, 0, 4, &s, &a);
 		r_num_units (unit, sizeof (unit), n);
 
 		pj_ks (*pj, "unit", unit);
@@ -750,7 +889,7 @@ dotherax:
 			const char *errstr = NULL;
 			ut32 ip32 = (ut32)r_num_math_err (NULL, str, &errstr);
 			if (errstr) {
-				R_LOG_ERROR (errstr);
+				R_LOG_ERROR ("%s", errstr);
 				return false;
 			}
 			ut8 ip[4] = { ip32 & 0xff, (ip32 >> 8) & 0xff, (ip32 >> 16) & 0xff, ip32 >> 24 };
@@ -770,51 +909,14 @@ dotherax:
 		return true;
 	}
 	// no flags passed
-
-	if (str[0] == '0' && (tolower ((ut8)str[1]) == 'x')) {
-		out_mode = (flags->keepbase)? '0': 'I';
-	} else if (r_str_startswith (str, "b")) {
-		out_mode = 'B';
-		str++;
-	} else if (r_str_startswith (str, "t")) {
-		out_mode = 'T';
-		str++;
-	} else if (r_str_startswith (str, "Fx")) {
-		out_mode = 'F';
-		*str = '0';
-	} else if (r_str_startswith (str, "Bx")) {
-		out_mode = 'B';
-		*str = '0';
-	} else if (r_str_startswith (str, "Gx")) {
-		out_mode = 'G';
-		*str = '0';
-	} else if (r_str_startswith (str, "Tx")) {
-		out_mode = 'T';
-		*str = '0';
-	} else if (r_str_startswith (str, "Ox")) {
-		out_mode = 'O';
-		*str = '0';
-	} else if (r_str_endswith (str, "d")) {
-		out_mode = 'I';
-		str[strlen (str) - 1] = 'b';
-		// TODO: Move print into format_output
-	} else if (r_str_endswith (str, "f")) {
-		out_mode = 'l';
-	} else if (r_str_endswith (str, "g")) {
-		out_mode = 'g';
-	} else if (r_str_endswith (str, "dt")) {
-		out_mode = 'I';
-		str[strlen (str) - 2] = 't';
-		str[strlen (str) - 1] = '\0';
-	}
-	while ((p = strchr (str, ' '))) {
+	while ((p = strchr (str, '\n'))) {
 		*p = 0;
-		if (!format_output (num, out_mode, str, *mode, *flags)) {
+		if (!rax_numbers (num, str, out_mode, flags, mode)) {
 			return false;
 		}
 		str = p + 1;
 	}
-	return *str? format_output (num, out_mode, str, *mode, *flags): true;
+	return rax_numbers (num, str, out_mode, flags, mode);
 }
 
 R_API int r_main_rax2(int argc, const char **argv) {

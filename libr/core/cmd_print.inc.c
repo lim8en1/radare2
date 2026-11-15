@@ -43,12 +43,12 @@ static RCoreHelpMessage help_msg_psp = {
 	"psp2", "", "same as psp, but taking 2 byte for length",
 	"psp4", "", "same as psp, but using 4 byte dword (honoring cfg.bigendian) for length",
 	"pspj", "", "print pascal string in JSON",
-	"pspw", "", "print zero-terminated 16bit wide string, taking length in bytes defined by the first byte (pspw1)",
+	"pspw", "", "print zero-terminated 16bit wide string (length in first byte)",
 	"pspw1", "", "same as pspw",
 	"pspw2", "", "same as pspw, but taking 2 byte for length",
 	"pspw4", "", "same as pspW, but using 4 byte dword (honoring cfg.bigendian) for length",
 	"pspwj", "", "print pascal 16bit wide string in JSON",
-	"pspW", "", "print zero-terminated 32bit wide string, taking length in bytes defined by the first byte (pspW1)",
+	"pspW", "", "print zero-terminated 32bit wide string (length in first byte)",
 	"pspW1", "", "same as pspW",
 	"pspW2", "", "same as pspW, but taking 2 byte for length",
 	"pspW4", "", "same as pspW, but using 4 byte dword (honoring cfg.bigendian) for length",
@@ -72,8 +72,9 @@ static RCoreHelpMessage help_msg_p8 = {
 };
 
 static RCoreHelpMessage help_msg_pm = {
-	"Usage: pm", "[file|directory]", "Set libmagic reference file or directory (see /m?)",
+	"Usage: pm[d]", " [file|directory|len]", "Print magic data or render Markdown",
 	"pm", " [file|directory]", "set libmagic reference (see /m?)",
+	"pmd", " [len]", "render Markdown at current address (default: block size; pmd $s for whole file)",
 	"e", " dir.magic", "defaults to " R_JOIN_2_PATHS (R2_PREFIX, R2_SDB_MAGIC),
 	NULL
 };
@@ -81,7 +82,7 @@ static RCoreHelpMessage help_msg_pm = {
 static RCoreHelpMessage help_msg_pp = {
 	"Usage: pp[0|1|2|4|8|a|d|f|n] [len]", "", "print patterns",
 	"pp0", " [len]", "print buffer filled with zeros",
-	"pp1", " [len]", "print incremental byte pattern (honors lower bits of current address and block size)",
+	"pp1", " [len]", "incremental byte pattern (honors addr low bits, bsize)",
 	"pp2", " [len]", "print incremental word pattern",
 	"pp4", " [len]", "print incremental dword pattern",
 	"pp8", " [len]", "print incremental qword pattern",
@@ -149,9 +150,10 @@ static RCoreHelpMessage help_msg_pF = {
 };
 
 static RCoreHelpMessage help_msg_pri = {
-	"Usage: pri", "[n1sg]", "print raw images",
+	"Usage: pri", "[n1234rsg]", "print raw images (source row width in pixels: hex.cols)",
 	"prin", "t [msg]", "print a message",
-	"pri1", "", "1 bitmap image",
+	"pri1", " [len]", "packed 1bpp bitmap as ASCII (hex.cols pixels, hex.stride bytes; 0=tight)",
+	"pri1u", " [len]", "packed 1bpp bitmap as Unicode half blocks",
 	"pri2", " [len]", "8x8 2bpp-tiles",
 	"pri3", " [file]", "print 3D stereogram image of current block",
 	"pris", "", "sixel image",
@@ -210,6 +212,7 @@ static RCoreHelpMessage help_msg_p = {
 	"pK", " [len]", "print key in randomart whole-screen mosaic",
 	"pl", "[?][format] [arg]", "print list of data (pl Ffvc)",
 	"pm", "[?] [magic]", "print libmagic data (see pm? and /m?)",
+	"pmd", " [len]", "render N bytes as Markdown (default: block size)",
 	"po", "[?] hex", "print operation applied to block (see po?)",
 	"pp", "[?][sz] [len]", "print patterns, (see pp?)",
 	"pq", "[?][is] [len]", "print QR code with the first Nbytes",
@@ -220,7 +223,7 @@ static RCoreHelpMessage help_msg_p = {
 	"pv", "[?][ejh] [mode]", "show value of given size (1, 2, 4, 8)",
 	"pwd", "", "display current working directory",
 	"px", "[?][owq] [len]", "hexdump of N bytes (o=octal, w=32bit, q=64bit)",
-	"py", "([-:file]) [expr]", "print clipboard (yp) run python script (py:file) oneliner `py print(1)` or stdin slurp `py-`",
+	"py", "([-:file]) [expr]", "print clipboard (yp) or run python (py:file, py-)",
 	"pz", "[?] [len]", "print zoom view (see pz?)",
 	"pkill", " [process-name]", "kill all processes with the given name",
 	"pushd", " [dir]", "cd to dir and push current directory to stack",
@@ -314,7 +317,7 @@ static RCoreHelpMessage help_msg_pd = {
 	"pD", " N", "disassemble N bytes",
 	"pd", " -N", "disassemble N instructions backwards",
 	"pd", " N", "disassemble N instructions",
-	"pd:", "[cmd]", "run pseudo-decompiler plugin command (pdg is now pd:g, ..)",
+	"pd:", "[cmd]", "run a decompiler plugin (pd:c pseudo, pd:g r2ghidra, ..)",
 	"pd--", " N", "context disassembly of N instructions",
 	"pda", "", "disassemble all possible opcodes (byte per byte)",
 	"pdaj", "", "disassemble all possible opcodes (byte per byte) in JSON",
@@ -405,6 +408,7 @@ static RCoreHelpMessage help_msg_pf = {
 	"pf", "??", "help on format characters",
 	"pf", "???", "show usage examples",
 	"pf* ", "fmt_name|fmt", "show data using (named) format as r2 flag create commands",
+	"pf*.", "fmt_name.field_name=33", "show the r2 command that sets the field",
 	"pf.", "", "list all format definitions",
 	"pf.", "fmt_name", "show data using named format",
 	"pf.", "fmt_name.field_name", "show specific data field using named format",
@@ -475,7 +479,7 @@ static RCoreHelpMessage help_detail2_pf = {
 	"pf", " B (BitFldType)arg_name`", "bitfield type",
 	"pf", " E (EnumType)arg_name`", "enum type",
 	"pf", " *z*i*w nb name blob", "print the pointers with given labels",
-	"pf", " iwq foo bar troll", "print the iwq format with foo, bar, troll as the respective names for the fields",
+	"pf", " iwq foo bar troll", "iwq format with foo, bar, troll as fields",
 	"pf", " 0iwq foo bar troll", "same as above, but considered as a union (all fields at offset 0)",
 	"pf.", "obj xxdz prev next size name", "define the obj format as xxdz",
 	"pf", " obj=xxdz prev next size name", "same as above",
@@ -602,7 +606,7 @@ static RCoreHelpMessage help_msg_pt = {
 };
 
 static RCoreHelpMessage help_msg_pv = {
-	"Usage: pv[1248z][udj]", "", "Print value(s) given size and endian (u for unsigned, d for signed decimal, j for json)",
+	"Usage: pv[1248z][udj]", "", "Print value(s) of given size and endian",
 	"pv", "", "print bytes based on asm.bits",
 	"pv1", "[udj]", "print 1 byte in memory",
 	"pv2", "[udj]", "print 2 bytes in memory",
@@ -638,7 +642,7 @@ static RCoreHelpMessage help_msg_px = {
 	"pxq", "", "show hexadecimal quad-words dump (64bit)",
 	"pxQ", "[q]", "same as above, but one per line",
 	"pxr", "[1248][qj]", "show hexword references (q=quiet, j=json)",
-	"pxs", "", "show hexadecimal in sparse mode",
+	"pxs", "", "show hexadecimal in sparse mode (see hex.gaplines)",
 	"pxt", "[*.] [origin]", "show delta pointer table in r2 commands",
 	"pxu", "[?1248]", "unsigned integer dump (1 byte, 2 and 4)",
 	"pxw", "", "show hexadecimal words dump (32bit)",
@@ -1323,8 +1327,8 @@ static void findMethodBounds(RVecRBinSymbol *methods, ut64 *min, ut64 *max) {
 			if (sym->vaddr < at_min) {
 				at_min = sym->vaddr;
 			}
-			if (sym->vaddr + sym->size > at_max) {
-				at_max = sym->vaddr + sym->size;
+			if (sym->vaddr + sym->attr.size > at_max) {
+				at_max = sym->vaddr + sym->attr.size;
 			}
 		}
 	}
@@ -1480,6 +1484,13 @@ static char get_string_type(const ut8 *buf, ut64 len) {
 			if (!rc) {
 				needle++;
 				break;
+			}
+			if (!r) {
+				/* The classification describes the string at the start of
+				 * the buffer, so its NUL terminator ends the scan. Walking
+				 * on would reclassify the trailing zero padding as a wide
+				 * string and hide an ordinary ascii string. */
+				return str_type;
 			}
 			needle += rc;
 		}
@@ -1955,16 +1966,19 @@ static void cmd_print_fromage(RCore *core, const char *input, const ut8 *data, i
 		if (is_json) {
 			if (s) {
 				free (s);
+				s = pj_drain (pj);
+			} else {
+				pj_free (pj);
 			}
-			s = pj_drain (pj);
-			r_cons_println (core->cons, s);
-		} else if (s) {
-			r_cons_print (core->cons, s);
-		} else {
-			R_LOG_ERROR ("Malformed object: did you supply enough data? try to change the block size (see b?)");
 		}
 		if (s) {
+			r_cons_print (core->cons, s);
+			if (is_json) {
+				r_cons_newline (core->cons);
+			}
 			free (s);
+		} else {
+			R_LOG_ERROR ("Malformed object: did you supply enough data? try to change the block size (see b?)");
 		}
 		break;
 	}
@@ -2192,13 +2206,9 @@ static int whatbpos(const char *arg) {
 static void pfb(RCore *core, const char *arg, int mode) {
 	const char *fmt = r_str_trim_head_ro (arg);
 	int n = 0;
-	char *names = strchr (fmt, ' ');
+	const char *names = strchr (fmt, ' ');
 	const bool be = r_config_get_b (core->config, "cfg.bigendian");
-	RList *lnames = NULL;
-	if (names) {
-		names = strdup (names + 1);
-		lnames = r_str_split_list (names, " ", 0);
-	}
+	RList *lnames = names? r_str_split_duplist (names + 1, " ", true): NULL;
 	unsigned int i = 0;
 	int bpos = 0;
 	ut64 v = 0;
@@ -2345,18 +2355,23 @@ static void pfb(RCore *core, const char *arg, int mode) {
 			bool v = read_val (bm, i, 1, false);
 			r_cons_printf (core->cons, "%d", v? 1: 0);
 			if (v) {
-				if (be) {
-					bv |= (1 << i);
-				} else {
-					bv |= (1 << (bpos - i - 1));
+				int bit = be? i: bpos - i - 1;
+				if (bit < 64) {
+					bv |= 1ULL << bit;
 				}
 			}
 		}
 		r_cons_printf (core->cons, "     0x%08" PFMT64x "\n", bv);
 		RLart *la;
 		RListIter *iter;
-		char firstline[1024] = { 0 };
-		memset (firstline, ' ', sizeof (firstline) - 1);
+		// one column per bit, the connector of the last field sits at most at bpos
+		char *firstline = r_str_pad (NULL, 0, ' ', bpos + 2);
+		if (!firstline) {
+			r_bitmap_free (bm);
+			lart_free (lart);
+			r_list_free (lnames);
+			return;
+		}
 		int padsz = 0;
 		r_list_foreach (lart, iter, la) {
 			if (la->skip) {
@@ -2402,6 +2417,7 @@ static void pfb(RCore *core, const char *arg, int mode) {
 			free (pad2);
 			free (v);
 		}
+		free (firstline);
 	}
 	r_bitmap_free (bm);
 	lart_free (lart);
@@ -2671,7 +2687,13 @@ static void cmd_print_format(RCore *core, const char *_input, const ut8 *block, 
 			SdbKv *kv;
 			SdbList *sdbls = sdb_foreach_list (core->print->formats, true);
 			ls_foreach (sdbls, iter, kv) {
-				r_cons_printf (core->cons, "pf.%s %s\n", sdbkv_key (kv), sdbkv_value (kv));
+				const char *key = sdbkv_key (kv);
+				const char *value = sdbkv_value (kv);
+				if (!strpbrk (value, "\r\n")) {
+					char *name = r_name_check (key)? NULL: r_name_filter_dup (key);
+					r_cons_printf (core->cons, "'pf.%s %s\n", name? name: key, value);
+					free (name);
+				}
 			}
 			/* delete a format */
 		} else if (input[1] && input[2] == '-') { // "pf-"
@@ -2740,11 +2762,14 @@ static void cmd_print_format(RCore *core, const char *_input, const ut8 *block, 
 			int bufsize = core->blocksize;
 			char *fmt = sdb_get (core->print->formats, name, NULL);
 			if (fmt) {
+				int struct_size = r_print_format_struct_size (core->print, fmt, mode, 0);
+				free (fmt);
+				if (struct_size < 0) {
+					goto err_name;
+				}
 				// TODO: what is +10 magic number?
 				// Backtracks to commit e5e23c237755cdeb13ba15938c93ada590e453db / issue #2808
-				int struct_size = r_print_format_struct_size (core->print, fmt, mode, 0) + 10;
-				bufsize = R_MAX (bufsize, struct_size);
-				free (fmt);
+				bufsize = R_MAX (bufsize, struct_size + 10);
 			}
 			ut8 *buf = r_core_readblock (core, bufsize);
 			if (!buf) {
@@ -2757,9 +2782,8 @@ static void cmd_print_format(RCore *core, const char *_input, const ut8 *block, 
 				if (eq) { // Write mode (pf.field=value)
 					*eq++ = 0;
 					r_str_trim_tail (name);
-					mode = R_PRINT_MUSTSET;
+					mode = (mode == R_PRINT_SEEFLAGS)? R_PRINT_MUSTSET | R_PRINT_SETCMD: R_PRINT_MUSTSET;
 					r_print_format (core->print, core->addr, buf, bufsize, name, mode, eq, dot);
-					r_io_write_at (core->io, core->addr, buf, bufsize);
 				} else {
 					r_print_format (core->print, core->addr, buf, bufsize, name, mode, NULL, dot);
 				}
@@ -2775,6 +2799,9 @@ err_name:
 		ut8 *buf = NULL;
 		const char *fmt = r_str_trim_head_ro (input + 1);
 		int struct_sz = r_print_format_struct_size (core->print, fmt, mode, 0);
+		if (struct_sz < 0) {
+			goto err_buf;
+		}
 		int size = R_MAX (core->blocksize, struct_sz);
 		if (size < 1) {
 			goto err_buf;
@@ -2969,15 +2996,15 @@ static void annotated_hexdump(RCore *core, const char *str, int len) {
 					r_cons_printf (core->cons, "/fcn.%s\n", fcn->name);
 				}
 			}
-			const RList *list = r_flag_get_list (core->flags, addr + j);
-			RListIter *iter;
+			const RVecFlagItemPtr *list = r_flag_get_vec (core->flags, addr + j);
+			RFlagItem **iter;
 			RFlagItem *fi;
 			ut64 flagsize = 0;
 			ut64 flagaddr = 0;
 			bool found = false;
 			char *flagname = NULL;
 			ut64 at = addr + j;
-			if (r_list_empty (list)) {
+			if (!list || RVecFlagItemPtr_empty (list)) {
 				// get flag fnear and check for size
 				RFlagItem *fnear = r_flag_get_at (core->flags, at, true);
 				if (fnear) {
@@ -2999,7 +3026,7 @@ static void annotated_hexdump(RCore *core, const char *str, int len) {
 					}
 				}
 			} else {
-				r_list_foreach (list, iter, fi) {
+				r_flag_item_vec_foreach (list, iter, fi) {
 					flagsize = R_MAX (flagsize, fi->size);
 					const char *fi_color = r_flag_item_set_color (core->flags, fi, NULL);
 					if (fi_color) {
@@ -3237,7 +3264,7 @@ cleanup:
 #undef append_both
 
 R_API void r_core_print_examine(RCore *core, const char *str) {
-	char cmd[128], *p;
+	char cmd[128];
 	ut64 addr = core->addr;
 	int size = core->anal->config->bits / 4;
 	int count = atoi (str);
@@ -3264,9 +3291,9 @@ R_API void r_core_print_examine(RCore *core, const char *str) {
 	case 'w': size = 4; break;
 	case 'g': size = 8; break;
 	}
-	if ((p = strchr (str, ' '))) {
-		*p++ = 0;
-		addr = r_num_math (core->num, p);
+	const char *p = strchr (str, ' ');
+	if (p) {
+		addr = r_num_math (core->num, p + 1);
 	}
 	switch (*str) {
 	case '?':
@@ -3360,7 +3387,7 @@ static int printzoomcallback(void *cbarg, int mode, ut64 addr, ut8 *bufz, ut64 s
 			RAnalFunction *fcn = r_anal_get_fcn_in (core->anal, addr, 0);
 			int value = 0;
 			if (fcn) {
-				value = r_list_length (fcn->bbs);
+				value = (int)RVecAnalBlockPtr_length (&fcn->bbs);
 			}
 			return value;
 		}
@@ -4267,8 +4294,9 @@ static void disasm_strings(RCore *core, const char *input, RAnalFunction *fcn) {
 				bool label = false;
 				/* show labels, basic blocks and (conditional) branches */
 				RAnalBlock *bb;
-				RListIter *iter;
-				r_list_foreach (fcn->bbs, iter, bb) {
+				RAnalBlock **iter;
+				R_VEC_FOREACH (&fcn->bbs, iter) {
+					bb = *iter;
 					if (addr == bb->jump) {
 						if (show_offset) {
 							r_cons_printf (core->cons, "%s0x%08" PFMT64x ":\n", use_color? Color_YELLOW: "", addr);
@@ -4281,7 +4309,8 @@ static void disasm_strings(RCore *core, const char *input, RAnalFunction *fcn) {
 					r_cons_printf (core->cons, "%s0x%08" PFMT64x ":\n", use_color? Color_YELLOW: "", addr);
 				}
 				if (strstr (line, "=<")) {
-					r_list_foreach (fcn->bbs, iter, bb) {
+					R_VEC_FOREACH (&fcn->bbs, iter) {
+						bb = *iter;
 						if (addr >= bb->addr && addr < bb->addr + bb->size) {
 							const char *op;
 							if (use_color) {
@@ -4396,7 +4425,7 @@ static char *cmd_print_hash_incremental(RCore *core, const char *algo, ut64 addr
 	}
 	// Check if the algorithm is a hash type that supports incremental processing
 	if (!r_muta_algo_supports (core->muta, algo, R_MUTA_TYPE_HASH)) {
-		R_LOG_ERROR ("Unknown hash '%s', use Lh to list the hash plugins");
+		R_LOG_ERROR ("Unknown hash '%s', use Lh to list the hash plugins", algo);
 		return NULL;
 	}
 	RMutaSession *ms = r_muta_use (core->muta, algo);
@@ -4770,18 +4799,20 @@ static void cmd_print_pv(RCore *core, const char *input, bool useBytes) {
 			size = strlen (byteorder);
 		}
 		int length = size;
-		char *space = strchr (byteorder, ' ');
+		const char *space = strchr (byteorder, ' ');
 		if (space) {
 			length = atoi (space + 1);
 		}
 		int i = 0;
-		if (length + size > 0xfffff) {
-			R_LOG_ERROR ("Too large");
+		if (size < 1 || length < 0 || length + size > 0xfffff) {
+			R_LOG_ERROR ("Invalid size");
 			break;
 		}
-		ut8 *data = calloc (length + size, 1);
+		// convert reads up to 4 bytes regardless of the step size
+		const int datalen = length + R_MAX (size, 4);
+		ut8 *data = calloc (datalen, 1);
 		if (data) {
-			(void)r_io_read_at (core->io, core->addr, data, length + size);
+			(void)r_io_read_at (core->io, core->addr, data, datalen);
 			while (i < length) {
 				ut32 n = convert (data + i, byteorder);
 				r_cons_printf (core->cons, "0x%08" PFMT64x "  %d (0x%08x)\n", core->addr + i, n, n);
@@ -5269,7 +5300,7 @@ static ut8 *compute_bar_blocks(RCore *core, int mode, RList *ranges, ut64 from, 
 				if (mode == 'a') {
 					RAnalFunction *fcn = r_anal_get_fcn_in (core->anal, off + j, 0);
 					if (fcn) {
-						ptr[i] = r_list_length (fcn->bbs);
+						ptr[i] = (int)RVecAnalBlockPtr_length (&fcn->bbs);
 					}
 					continue;
 				}
@@ -5313,7 +5344,7 @@ static ut8 *compute_bar_blocks(RCore *core, int mode, RList *ranges, ut64 from, 
 					k++;
 				}
 			}
-			ptr[i] = (blocksize > 0) ? 256 * k / blocksize : 0;
+			ptr[i] = (blocksize > 0) ? R_MIN (255, 256 * (ut64)k / blocksize) : 0;
 			break;
 		case 'f':
 		case 'F':
@@ -5322,7 +5353,7 @@ static ut8 *compute_bar_blocks(RCore *core, int mode, RList *ranges, ut64 from, 
 					k++;
 				}
 			}
-			ptr[i] = (blocksize > 0) ? 256 * k / blocksize : 0;
+			ptr[i] = (blocksize > 0) ? R_MIN (255, 256 * (ut64)k / blocksize) : 0;
 			break;
 		case 'p':
 			for (j = 0; j < blocksize; j++) {
@@ -5330,7 +5361,7 @@ static ut8 *compute_bar_blocks(RCore *core, int mode, RList *ranges, ut64 from, 
 					k++;
 				}
 			}
-			ptr[i] = (blocksize > 0) ? 256 * k / blocksize : 0;
+			ptr[i] = (blocksize > 0) ? R_MIN (255, 256 * (ut64)k / blocksize) : 0;
 			break;
 		case 'd':
 			{
@@ -5358,7 +5389,7 @@ static ut8 *compute_bar_blocks(RCore *core, int mode, RList *ranges, ut64 from, 
 					slen = 0;
 				}
 			}
-			ptr[i] = (blocksize > 0) ? 256 * k / blocksize : 0;
+			ptr[i] = (blocksize > 0) ? R_MIN (255, 256 * (ut64)k / blocksize) : 0;
 			break;
 		case 'e':
 			ptr[i] = (ut8) (255 * cmd_print_entropy (core, buf, blocksize));
@@ -5423,7 +5454,7 @@ static void cmd_print_bars(RCore *core, const char *input) {
 	int submode = 0; // q, j, ...
 
 	if (input[0]) {
-		char *spc = strchr (input, ' ');
+		const char *spc = strchr (input, ' ');
 		if (spc) {
 			ut64 v = r_num_math (core->num, spc + 1);
 			if (v < 1 || v > (ut64)ST32_MAX) {
@@ -5537,6 +5568,9 @@ static void cmd_print_bars(RCore *core, const char *input) {
 			short *word = (short *)core->block;
 			int i, words = core->blocksize / 2;
 			int step = r_num_math (core->num, input + 2);
+			if (step < 0) {
+				step = 0;
+			}
 			ut64 oldword = 0;
 			for (i = 0; i < words; i++) {
 				ut64 word64 = word[i] + ST16_MAX;
@@ -5611,6 +5645,31 @@ static void cmd_print_bars(RCore *core, const char *input) {
 		}
 		int i;
 		switch (submode) {
+		case 'E':
+			{
+				// The Shannon estimate over n bytes is biased low by
+				// ~255/(2*n*ln2) bits (~23/n normalized), so ideal random
+				// data scores ~1-23/n at blocksize n; blocks under 256
+				// bytes are mostly-unique and score near 1.0. Flag blocks
+				// above 93% of that random-data expectation.
+				double erand = (blocksize < 256) ? 0.97 : 1.0 - (23.0 / (double)blocksize);
+				double threshold = 0.93 * erand;
+				r_cons_printf (core->cons, "DECIMAL        HEXADECIMAL   ENTROPY\n");
+				r_cons_printf (core->cons, "--------------------------------------------------------------------------------\n");
+				bool in_high_entropy = false;
+				for (i = 0; i < nblocks; i++) {
+					ut64 off = from + (blocksize * i);
+					double ent = (double)ptr[i] / 255.0;
+					if (!in_high_entropy && ent > threshold) {
+						r_cons_printf (core->cons, "%-13" PFMT64d " 0x%-11" PFMT64x " Rising entropy edge (%f)\n", off, off, ent);
+						in_high_entropy = true;
+					} else if (in_high_entropy && ent < threshold) {
+						r_cons_printf (core->cons, "%-13" PFMT64d " 0x%-11" PFMT64x " Falling entropy edge (%f)\n", off, off, ent);
+						in_high_entropy = false;
+					}
+				}
+			}
+			break;
 		case 'j':
 			{
 				PJ *pj = r_core_pj_new (core);
@@ -5653,16 +5712,6 @@ static void cmd_print_bars(RCore *core, const char *input) {
 beach:
 	r_list_free (list);
 	free (ptr);
-}
-
-static int bbcmp(RAnalBlock *a, RAnalBlock *b) {
-	if (a->addr < b->addr) {
-		return -1;
-	}
-	if (a->addr > b->addr) {
-		return 1;
-	}
-	return 0;
 }
 
 /* TODO: integrate this into r_anal */
@@ -5746,7 +5795,7 @@ static void cmd_pp(RCore *core, const char *_input) {
 	const char *arg = r_str_nextword (input, ' ');
 	size_t i, j;
 	st64 len = arg? r_num_math (core->num, arg): core->blocksize;
-	if (len < 1) {
+	if (len < 1 || len > core->blocksize_max) {
 		R_LOG_ERROR ("Invalid length");
 		free (input);
 		return;
@@ -6062,7 +6111,7 @@ static void disasm_recursive(RCore *core, ut64 addr, int count, char type_print)
 }
 
 static void func_walk_blocks(RCore *core, RAnalFunction *f, char input, char type_print, bool fromHere) {
-	RListIter *iter;
+	RAnalBlock **iter;
 	RAnalBlock *b = NULL;
 	const char *orig_bb_middle = r_config_get (core->config, "asm.bbmiddle");
 	r_config_set_i (core->config, "asm.bbmiddle", false);
@@ -6071,15 +6120,15 @@ static void func_walk_blocks(RCore *core, RAnalFunction *f, char input, char typ
 
 	// XXX: hack must be reviewed/fixed in code analysis
 	if (!b) {
-		if (r_list_length (f->bbs) >= 1) {
+		if ((int)RVecAnalBlockPtr_length (&f->bbs) >= 1) {
 			ut32 fcn_size = r_anal_function_realsize (f);
-			b = r_list_last (f->bbs);
+			b = *RVecAnalBlockPtr_last (&f->bbs);
 			if (b->size > fcn_size) {
 				b->size = fcn_size;
 			}
 		}
 	}
-	r_list_sort (f->bbs, (RListComparator)bbcmp);
+	r_anal_function_sort_blocks (f);
 	if (input == 'j' && b) { // "pdrj"
 		pj = r_core_pj_new (core);
 		if (!pj) {
@@ -6088,7 +6137,8 @@ static void func_walk_blocks(RCore *core, RAnalFunction *f, char input, char typ
 		pj_o (pj);
 		pj_ks (pj, "name", f->name);
 		pj_ka (pj, "bbs");
-		r_list_foreach (f->bbs, iter, b) {
+		R_VEC_FOREACH (&f->bbs, iter) {
+			b = *iter;
 			pj_o (pj);
 			pj_kn (pj, "addr", b->addr);
 			pj_ka (pj, "ops");
@@ -6122,7 +6172,8 @@ static void func_walk_blocks(RCore *core, RAnalFunction *f, char input, char typ
 			saved_arena = r_reg_arena_peek (core->anal->reg, &saved_arena_size);
 		}
 		r_config_set_i (core->config, "asm.lines.jmp", 0);
-		r_list_foreach (f->bbs, iter, b) {
+		R_VEC_FOREACH (&f->bbs, iter) {
+			b = *iter;
 			pr_bb (core, f, b, emu, saved_gp, saved_arena, saved_arena_size, type_print, fromHere);
 		}
 		if (emu) {
@@ -6252,7 +6303,7 @@ static char *__op_refs(RCore *core, RAnalOp *op, int n) {
 static void r_core_disasm_table(RCore *core, int l, const char *input) {
 	int i;
 	RTable *t = r_core_table_new (core, "disasm");
-	char *arg = strchr (input, ' ');
+	const char *arg = strchr (input, ' ');
 	if (arg) {
 		input = arg + 1;
 	}
@@ -6422,7 +6473,8 @@ static void cmd_pxr(RCore *core, int len, int mode, int wordsize, const char *ar
 
 #define USE_PREAD 0
 static ut8 *R_NULLABLE decode_text(RCore *core, ut64 offset, size_t len, bool zeroend) {
-	ut8 *out = calloc (len, 10);
+	// out[len] is always written, so len 0 still needs a byte for it
+	ut8 *out = calloc (len + 1, 10);
 	if (!out) {
 		return NULL;
 	}
@@ -6570,10 +6622,11 @@ static bool cmd_pi(RCore *core, const char *input, int len, int l, ut8 *block) {
 			}
 			ut64 orig = core->addr;
 			RAnalBlock *bb;
-			RListIter *iter;
+			RAnalBlock **iter;
 			RAnalFunction *fcn = r_anal_get_fcn_in (core->anal, orig, 0);
 			if (fcn) {
-				r_list_foreach (fcn->bbs, iter, bb) {
+				R_VEC_FOREACH (&fcn->bbs, iter) {
+					bb = *iter;
 					r_core_seek (core, orig, true);
 					r_core_disasm_pdi (core, bb->ninstr, 0, 'e');
 				}
@@ -6643,7 +6696,7 @@ static bool cmd_pi(RCore *core, const char *input, int len, int l, ut8 *block) {
 				R_VEC_FOREACH (refs, refi) {
 					if (pj) {
 						RAnalFunction *f = r_anal_get_fcn_in (core->anal, refi->addr, R_ANAL_FCN_TYPE_FCN | R_ANAL_FCN_TYPE_SYM);
-						char *dst = r_str_newf ((f? f->name: "0x%08" PFMT64x), refi->addr);
+						char *dst = f? strdup (f->name): r_str_newf ("0x%08" PFMT64x, refi->addr);
 						char *dst2 = NULL;
 						RAnalOp *op = r_core_anal_op (core, refi->addr, R_ARCH_OP_MASK_BASIC);
 						RBinReloc *rel = r_core_getreloc (core, refi->addr, op->size);
@@ -6857,25 +6910,41 @@ static void cmd_print_pxb(RCore *core, const ut8 *data, int len, const char *inp
 }
 #undef P
 
-static void bitimage(RCore *core, const ut8 *data, const int data_size) {
+static void bitimage(RCore *core, const ut8 *data, size_t data_size, bool unicode) {
 	if (!data || data_size < 1) {
 		return;
 	}
-	int stride = r_config_get_i (core->config, "hex.stride");
-	if (stride < 1) {
-		stride = 16;
+	const int cols = r_config_get_i (core->config, "hex.cols");
+	if (cols < 1) {
+		return;
+	}
+	const size_t row_bytes = ((size_t)cols + 7) / 8;
+	if (data_size < row_bytes) {
+		return;
+	}
+	size_t stride = r_config_get_i (core->config, "hex.stride");
+	if (!stride) {
+		stride = row_bytes;
+	} else if (stride < row_bytes) {
+		R_LOG_ERROR ("hex.stride must fit hex.cols pixels");
+		return;
 	}
 	RStrBuf *sb = r_strbuf_new ("");
-	int y;
-	for (y = 0; y < 8; y++) {
-		const size_t pos = y * stride;
-		if (pos >= (size_t)data_size) {
-			break;
-		}
-		const ut8 byte = data[pos];
+	const size_t rows = 1 + (data_size - row_bytes) / stride;
+	size_t y;
+	for (y = 0; y < rows; y += unicode? 2: 1) {
 		int x;
-		for (x = 7; x >= 0; x--) {
-			r_strbuf_append (sb, (byte & (1 << x))? "##": "--");
+		for (x = 0; x < cols; x++) {
+			const ut8 mask = 0x80 >> (x & 7);
+			unsigned pixel = !!(data[y * stride + x / 8] & mask);
+			if (unicode) {
+				if (y + 1 < rows && (data[(y + 1) * stride + x / 8] & mask)) {
+					pixel |= 2;
+				}
+				r_strbuf_append (sb, (const char *[]) {" ", "▀", "▄", "█"}[pixel]);
+			} else {
+				r_strbuf_append (sb, pixel? "##": "  ");
+			}
 		}
 		r_strbuf_append (sb, "\n");
 	}
@@ -6883,14 +6952,22 @@ static void bitimage(RCore *core, const ut8 *data, const int data_size) {
 	r_strbuf_free (sb);
 }
 
+static void cmd_pri_image(RCore *core, const ut8 *buf, size_t bsz, int cols, int mode, int components) {
+	char *s = r_cons_image (buf, bsz, cols, mode, components);
+	if (s) {
+		r_cons_print (core->cons, s);
+	}
+	free (s);
+}
+
 static void cmd_pri(RCore *core, const char *input, int l) {
 	int cols = r_config_get_i (core->config, "hex.cols");
 	bool has_color = r_config_get_i (core->config, "scr.color") > 0;
-	ut8 *buf = r_core_readblock (core, 0);
+	size_t bsz = core->blocksize;
+	ut8 *buf = r_core_readblock (core, bsz);
 	if (!buf) {
 		return;
 	}
-	const int data_size = core->blocksize;
 	switch (input[2]) {
 	case '?':
 		r_cons_cmd_help (core->cons, help_msg_pri);
@@ -6899,7 +6976,11 @@ static void cmd_pri(RCore *core, const char *input, int l) {
 		cmd_printmsg (core, input + 4);
 		break;
 	case '1':
-		bitimage (core, buf, data_size);
+		if (input[3] == '?' || (input[3] == 'u' && input[4] == '?')) {
+			r_cons_cmd_help_match (core->cons, help_msg_pri, "pri1", 0, true);
+		} else {
+			bitimage (core, buf, R_MIN (bsz, (size_t)l), input[3] == 'u');
+		}
 		break;
 	case '2': // "pri2"
 		if (l) {
@@ -6942,17 +7023,17 @@ static void cmd_pri(RCore *core, const char *input, int l) {
 		}
 		break;
 	case 'g': // gresycale
-		r_cons_image (buf, core->blocksize, cols, 'g', 3);
+		cmd_pri_image (core, buf, bsz, cols, 'g', 3);
 		break;
 	case 's': // sixel
-		r_cons_image (buf, core->blocksize, cols, 's', 3);
+		cmd_pri_image (core, buf, bsz, cols, 's', 3);
 		break;
 	case '4':
-		r_cons_image (buf, core->blocksize, cols, 'r', 4);
+		cmd_pri_image (core, buf, bsz, cols, 'r', 4);
 		break;
 	case 'r':
 	default:
-		r_cons_image (buf, core->blocksize, cols, has_color? 'r': 'a', 3);
+		cmd_pri_image (core, buf, bsz, cols, has_color? 'r': 'a', 3);
 		break;
 	}
 	free (buf);
@@ -7366,7 +7447,13 @@ static int cmd_pd(RCore *core, const char *input, int len, int l, ut8 *block) {
 		} else if (!input[2]) {
 			r_core_cmd0 (core, "pd:?");
 		} else {
-			R_LOG_ERROR ("Unknown subcommand");
+			// "d:g" is the base key of pd:g, pd:gj and pd:g?
+			const char *fallback_cmd = sdb_const_getf (core->sdb, NULL, "fallbackcmd.p%.3s", input);
+			if (fallback_cmd && r_str_startswith (fallback_cmd, "?e ")) {
+				r_core_cmd0 (core, fallback_cmd);
+			} else {
+				R_LOG_ERROR ("Unknown subcommand");
+			}
 		}
 		return 0;
 	case ',': // "pd,"
@@ -7577,7 +7664,7 @@ static int cmd_pd(RCore *core, const char *input, int len, int l, ut8 *block) {
 			if (!f) {
 				f = r_anal_get_fcn_in (core->anal, core->addr, 0);
 			}
-			RListIter *locs_it = NULL;
+			RAnalBlock **locs_it;
 			if (f) {
 				if (input[2] == 'r') { // "pdfr"
 					r_core_cmd0 (core, "pdr");
@@ -7596,8 +7683,9 @@ static int cmd_pd(RCore *core, const char *input, int len, int l, ut8 *block) {
 					pj_kn (pj, "addr", f->addr);
 					pj_k (pj, "ops");
 					pj_a (pj);
-					r_list_sort (f->bbs, bb_cmpaddr);
-					r_list_foreach (f->bbs, locs_it, b) {
+					r_anal_function_sort_blocks (f);
+					R_VEC_FOREACH (&f->bbs, locs_it) {
+						b = *locs_it;
 						ut8 *buf = malloc (b->size);
 						if (buf) {
 							r_io_read_at (core->io, b->addr, buf, b->size);
@@ -7747,10 +7835,10 @@ static int cmd_pd(RCore *core, const char *input, int len, int l, ut8 *block) {
 			if (block1) {
 				if (*input == 'D') { // pD
 					free (block1);
-					if (! (block1 = malloc (bs1))) {
+					if (! (block1 = malloc (l))) {
 						goto beach;
 					}
-					r_io_read_at (core->io, addr - l, block1, bs1);
+					r_io_read_at (core->io, addr - l, block1, l);
 					int dislen = r_core_print_disasm (core, addr - l, block1, l, l, 0, NULL, true, formatted_json, NULL, NULL);
 					r_core_return_value (core, dislen);
 				} else { // pd
@@ -7812,7 +7900,7 @@ static int cmd_pd(RCore *core, const char *input, int len, int l, ut8 *block) {
 						NULL);
 					r_core_return_value (core, dislen);
 				} else {
-					R_LOG_ERROR ("Cannot allocate %" PFMT64d " byte(s)", addrbytes * l);
+					R_LOG_ERROR ("Cannot allocate %" PFMTSZu " byte(s)", addrbytes * l);
 				}
 			} else {
 				ut8 *buf = core->block;
@@ -8031,6 +8119,44 @@ static void cmd_pxc(RCore *core, const char *input, int l, int len) {
 	core->print->use_comments = ocomments;
 }
 
+static int cmd_print_md(RCore *core, const char *input) {
+	if (*input == '?') {
+		r_cons_cmd_help_match (core->cons, help_msg_pm, "pmd", 0, true);
+		return 0;
+	}
+	input = r_str_trim_head_ro (input);
+	const char *error = NULL;
+	ut64 length = *input? r_num_math_err (core->num, input, &error): core->blocksize;
+	size_t size;
+	if (error || length > ST32_MAX || r_add_overflow_size_t ((size_t)length, 1, &size)) {
+		R_LOG_ERROR ("Invalid Markdown length");
+		return 1;
+	}
+	if (!length) {
+		return 0;
+	}
+	char *markdown = malloc (size);
+	if (!markdown) {
+		R_LOG_ERROR ("Cannot allocate Markdown buffer");
+		return 1;
+	}
+	int nread = r_io_nread_at (core->io, core->addr, (ut8 *)markdown, (int)length);
+	if (nread < 0) {
+		R_LOG_ERROR ("Cannot read Markdown at 0x%08"PFMT64x, core->addr);
+		free (markdown);
+		return 1;
+	}
+	markdown[nread] = 0;
+	char *text = r_core_md2txt (core, markdown, false);
+	free (markdown);
+	if (!text) {
+		return 1;
+	}
+	r_cons_print (core->cons, text);
+	free (text);
+	return 0;
+}
+
 static int cmd_print(void *data, const char *input) {
 	RCore *core = (RCore *)data;
 	st64 l;
@@ -8042,6 +8168,10 @@ static int cmd_print(void *data, const char *input) {
 	ut64 tmpseek = UT64_MAX;
 	i = l = len = ret = 0;
 	n = off = from = to = at = ate = piece = 0;
+
+	if (input[0] == 'm' && input[1] == 'd') { // "pmd"
+		return cmd_print_md (core, input + 2);
+	}
 
 	/* !strncmp (input, "du", 2) */
 	if (input[0] == 'd' && input[1] == 'u') { // "pdu"
@@ -8108,14 +8238,13 @@ static int cmd_print(void *data, const char *input) {
 				input[0] != 'I' && input[0] != 'o' && input[0] != 'h') {
 				if (l < 0) {
 					off = core->addr + l;
-					len = l = -l;
+					l = -l;
 					tmpseek = core->addr;
-				} else {
-					len = l;
-					if (l > core->blocksize) {
-						if (!r_core_block_size (core, l)) {
-							goto beach;
-						}
+				}
+				len = l;
+				if (l > core->blocksize) {
+					if (!r_core_block_size (core, l)) {
+						goto beach;
 					}
 				}
 			} else {
@@ -8123,7 +8252,14 @@ static int cmd_print(void *data, const char *input) {
 			}
 		}
 	}
-	if (len < 0) {
+	/* pf, pm and pa don't take a length and never read the block, so don't size an allocation from their argument */
+	if (input[0] && strchr ("fma", input[0])) {
+		len = core->blocksize;
+	} else if (len < 0) {
+		if (len == ST32_MIN) {
+			R_LOG_ERROR ("Invalid print length");
+			goto beach;
+		}
 		len = -len;
 	}
 	if (len > core->blocksize) {
@@ -8566,13 +8702,12 @@ static int cmd_print(void *data, const char *input) {
 				int h, w = r_cons_get_size (core->cons, &h);
 				int colwidth = r_config_get_i (core->config, "hex.cols") * 2;
 				core->print->width = (colwidth == 32)? w: colwidth; // w;
-				int bs = core->blocksize;
-				if (len == bs) {
-					len = (h * w) / 3;
-					r_core_block_size (core, len);
+				const int n = (len == core->blocksize)? (h * w) / 3: len;
+				ut8 *buf = r_core_readblock (core, n);
+				if (buf) {
+					r_print_string (core->print, core->addr, buf, n, R_PRINT_STRING_WRAP);
+					free (buf);
 				}
-				r_print_string (core->print, core->addr, block, len, R_PRINT_STRING_WRAP);
-				r_core_block_size (core, bs);
 			}
 			break;
 		case '+': // "ps+"
@@ -9352,7 +9487,7 @@ static int cmd_print(void *data, const char *input) {
 				} else {
 					len = r_str_nlen ((const char *)block, len);
 					int olen;
-					ut8 *out = r_base64_decode_dyn ((const char *)block, len, &olen);
+					ut8 *out = r_base64_decode_dyn ((const char *)block, len, &olen, false);
 					if (out && olen > 0) {
 						r_cons_println (core->cons, (const char *)out);
 					} else {
@@ -9363,8 +9498,20 @@ static int cmd_print(void *data, const char *input) {
 				break;
 			default: {
 				len = len > core->blocksize? core->blocksize: len;
+				// only decode the leading base64 run, otherwise the tolerant
+				// decoder harvests alphabet bytes from trailing binary garbage
+				int blen = 0;
+				while (blen < len) {
+					const ut8 c = block[blen];
+					if (!(IS_UPPER (c) || IS_LOWER (c) || (c >= '0' && c <= '9')
+							|| c == '+' || c == '/' || c == '-' || c == '_'
+							|| c == '=' || IS_WHITECHAR (c))) {
+						break;
+					}
+					blen++;
+				}
 				int olen;
-				ut8 *out = r_base64_decode_dyn ((const char *)block, len, &olen);
+				ut8 *out = r_base64_decode_dyn ((const char *)block, blen, &olen, false);
 				if (out && olen > 0) {
 					r_cons_println (core->cons, (const char *)out);
 				} else {
@@ -9452,7 +9599,7 @@ static int cmd_print(void *data, const char *input) {
 					if (rad) {
 						r_cons_printf (core->cons, "wx+ ");
 					}
-					print_bytes (core, block + i, R_MIN (cols, len - cols), "%02x", 0);
+					print_bytes (core, block + i, R_MIN (cols, len - i), "%02x", 0);
 				}
 			} else if (input[1] == 'd') { // "p8d"
 				int i;

@@ -236,7 +236,7 @@ static bool sections_vec(RBinFile *bf) {
 		}
 		tmp[sizeof (tmp) - 1] = 0;
 		RBinSection *item = RVecRBinSection_emplace_back (&bf->bo->sections_vec);
-		item->name = r_str_newf ("%s.%i", tmp, i);
+		item->name = r_str_newf ("%s.%i", r_str_is_printable (tmp)? tmp: "", i);
 		item->paddr = sect[i].offset;
 		item->vaddr = sect[i].vaddr;
 		item->size = sect[i].size;
@@ -398,7 +398,7 @@ static bool symbols_vec(RBinFile *bf) {
 			sym->name = r_bin_name_new_from (r_str_newf ("kt.%s", kt_name[thunk_index - 1]));
 			sym->vaddr = (h->kernel_thunk_addr ^ obj->kt_key) + (4 * i);
 			sym->paddr = sym->vaddr - h->base;
-			sym->size = 4;
+			sym->attr.size = 4;
 			sym->ordinal = i;
 		}
 	}

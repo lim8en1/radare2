@@ -7,7 +7,7 @@
 
 #if R2__WINDOWS__
 #include "io_r2k_windows.h"
-#elif defined (__linux__) && !defined (__GNU__)
+#elif defined (__linux__) && !defined (__GNU__) && !R2_UEFI
 #include "io_r2k_linux.h"
 struct io_r2k_linux r2k_struct; // TODO: move this into desc->data
 #else
@@ -18,7 +18,7 @@ int r2k__write(RIO *io, RIODesc *fd, const ut8 *buf, int count) {
 #if R2__WINDOWS__
 	//eprintf("writing to: 0x%"PFMT64x" len: %x\n",io->off, count);
 	return WriteKernelMemory (io->off, buf, count);
-#elif defined (__linux__) && !defined (__GNU__)
+#elif defined (__linux__) && !defined (__GNU__) && !R2_UEFI
 	switch (r2k_struct.beid) {
 	case 0:
 		return WriteMemory (io, fd, IOCTL_WRITE_KERNEL_MEMORY, r2k_struct.pid, io->off, buf, count);
@@ -39,7 +39,7 @@ int r2k__write(RIO *io, RIODesc *fd, const ut8 *buf, int count) {
 static int r2k__read(RIO *io, RIODesc *fd, ut8 *buf, int count) {
 #if R2__WINDOWS__
 	return ReadKernelMemory (io->off, buf, count);
-#elif defined (__linux__) && !defined (__GNU__)
+#elif defined (__linux__) && !defined (__GNU__) && !R2_UEFI
 	switch (r2k_struct.beid) {
 	case 0:
 		return ReadMemory (io, fd, IOCTL_READ_KERNEL_MEMORY, r2k_struct.pid, io->off, buf, count);
@@ -65,7 +65,7 @@ static bool r2k__close(RIODesc *fd) {
 		CloseHandle (gHandleDriver);
 		StartStopService (TEXT ("r2k"),TRUE);
 	}
-#elif defined (__linux__) && !defined (__GNU__)
+#elif defined (__linux__) && !defined (__GNU__) && !R2_UEFI
 	if (fd) {
 		close ((int)(size_t)fd->data);
 	}
@@ -90,11 +90,11 @@ static char *r2k__system(RIO *io, RIODesc *fd, const char *cmd) {
 	}
 	if (r_str_startswith (cmd, "mod")) {
 #if R2__WINDOWS__
-		GetSystemModules (io);
+		return r2k_windows_GetSystemModules (io);
 #endif
 	} else {
-#if defined (__linux__) && !defined (__GNU__)
-		(void)run_ioctl_command (io, fd, cmd);
+#if defined (__linux__) && !defined (__GNU__) && !R2_UEFI
+		return run_ioctl_command (io, fd, cmd);
 #else
 		R_LOG_WARN ("Try with: ':mod' or '.:mod'");
 #endif
@@ -104,6 +104,11 @@ static char *r2k__system(RIO *io, RIODesc *fd, const char *cmd) {
 
 static RIODesc *r2k__open(RIO *io, const char *pathname, int rw, int mode) {
 	if (r_str_startswith (pathname, "r2k://")) {
+		// the ioctl driver reads and writes kernel memory
+		if (r_sandbox_enable (false)) {
+			R_LOG_ERROR ("Sandbox prevents opening the r2k driver");
+			return NULL;
+		}
 		rw |= R_PERM_WX;
 #if R2__WINDOWS__
 		RIOW32 *w32 = R_NEW0 (RIOW32);
@@ -114,7 +119,7 @@ static RIODesc *r2k__open(RIO *io, const char *pathname, int rw, int mode) {
 		}
 		//return r_io_desc_new (&r_io_plugin_r2k, -1, pathname, rw, mode, w32);
 		return r_io_desc_new (io, &r_io_plugin_r2k, pathname, rw, mode, w32);
-#elif defined (__linux__) && !defined (__GNU__)
+#elif defined (__linux__) && !defined (__GNU__) && !R2_UEFI
 		int fd = open ("/dev/r2k", O_RDONLY);
 		if (fd == -1) {
 			R_LOG_ERROR ("r2k__open: Error in opening /dev/r2k");

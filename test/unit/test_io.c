@@ -1,5 +1,61 @@
 #include <r_io.h>
+#include <r_util.h>
 #include "minunit.h"
+
+bool test_r_io_ar_member_uri(void) {
+	const char archive[] =
+		"!<arch>\n"
+		"//              " "0           " "0     " "0     " "100644  " "13        " "`\n"
+		"malloc://16/\n\n"
+		"/0              " "0           " "0     " "0     " "100644  " "8         " "`\n"
+		"ARCHIVE!"
+		"normal.o/       " "0           " "0     " "0     " "100644  " "8         " "`\n"
+		"NORMAL!!";
+	char *filename = r_file_temp ("r2-ar-member-uri");
+	mu_assert_notnull (filename, "create temporary archive path");
+	mu_assert_true (r_file_dump (filename, (const ut8 *)archive, sizeof (archive) - 1, false), "write archive with a URI member name");
+	const char *schemes[] = { "ar", "lib", "arall", "liball" };
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (schemes); i++) {
+		RIO *io = r_io_new ();
+		bool many = i >= 2;
+		char *uri = r_str_newf ("%s://%s%s", schemes[i], filename, many? "": "//malloc://16");
+		RList *descs;
+		if (many) {
+			descs = r_io_open_many (io, uri, R_PERM_R, 0);
+		} else {
+			descs = r_list_new ();
+			RIODesc *desc = r_io_open_nomap (io, uri, R_PERM_R, 0);
+			mu_assert_notnull (desc, "open individual archive member");
+			r_list_append (descs, desc);
+		}
+		mu_assert_notnull (descs, "open archive members");
+		mu_assert_eq (r_list_length (descs), many? 2: 1, "all requested members are opened");
+		RListIter *iter;
+		RIODesc *desc;
+		int member = 0;
+		r_list_foreach (descs, iter, desc) {
+			char *expected = r_str_newf ("%s://%s//%s", i % 2? "lib": "ar", filename, member? "normal.o": "malloc://16");
+			mu_assert_streq (desc->uri, expected, "member URI stays qualified by its archive");
+			mu_assert_streq (desc->name, expected, "member name is safe to reopen as a URI");
+			RIODesc *reopened = r_io_open_nomap (io, desc->name, R_PERM_R, 0);
+			mu_assert_notnull (reopened, "reopen archive member by descriptor name");
+			mu_assert_ptreq (reopened->plugin, desc->plugin, "reopening must use the archive plugin");
+			ut8 buf[8];
+			mu_assert_eq (r_io_desc_size (reopened), sizeof (buf), "reopened size is the member size");
+			mu_assert_eq (r_io_fd_read_at (io, reopened->fd, 0, buf, sizeof (buf)), sizeof (buf), "read reopened member");
+			mu_assert_memeq (buf, (const ut8 *)(member? "NORMAL!!": "ARCHIVE!"), sizeof (buf), "read member bytes rather than another URI");
+			free (expected);
+			member++;
+		}
+		r_list_free (descs);
+		r_io_free (io);
+		free (uri);
+	}
+	r_file_rm (filename);
+	free (filename);
+	mu_end;
+}
 
 bool test_r_io_cache(void) {
 #if 0
@@ -63,6 +119,116 @@ bool test_r_io_cache(void) {
 	mu_end;
 #endif
 	return true;
+}
+
+bool test_r_io_nread_at(void) {
+	char *filename = r_file_temp ("r2-io-nread");
+	mu_assert_notnull (filename, "temporary filename should be created");
+	mu_assert_true (r_file_dump (filename, (const ut8 *)"abc", 3, false), "physical contents should be written");
+	char *uri = r_str_newf ("file://%s", filename);
+	RIO *io = r_io_new ();
+	RIODesc *desc = r_io_open (io, uri, R_PERM_R, 0);
+	mu_assert_notnull (desc, "physical IO should open");
+	ut8 buf[6] = { 0 };
+	mu_assert_eq (r_io_nread_at (io, 0, buf, 4), 3, "physical short read should return its byte count");
+	mu_assert_memeq (buf, (const ut8 *)"abc", 3, "physical short read contents");
+	RIOBind bind = { 0 };
+	r_io_bind (io, &bind);
+	mu_assert_eq (bind.read_at (io, 0, buf, 4), 3, "RIOBind should expose the byte count");
+	io->cache.mode |= R_PERM_R;
+	mu_assert_true (r_io_cache_write_at (io, 3, (const ut8 *)"def", 3), "adjacent cache write should succeed");
+	mu_assert_eq (r_io_nread_at (io, 0, buf, sizeof (buf)), 6, "cached data should extend a physical read prefix");
+	mu_assert_memeq (buf, (const ut8 *)"abcdef", sizeof (buf), "physical and cached data should be combined");
+	mu_assert_true (r_io_cache_write_at (io, 8, (const ut8 *)"cache", 5), "cache write should succeed");
+	mu_assert_eq (r_io_nread_at (io, 8, buf, sizeof (buf)), 5, "cached data should form a read prefix past the descriptor");
+	mu_assert_memeq (buf, (const ut8 *)"cache", 5, "cached data should be returned");
+	r_io_free (io);
+	free (uri);
+	r_file_rm (filename);
+	free (filename);
+
+	io = r_io_new ();
+	io->va = true;
+	io->ff = true;
+	io->Oxff = 0xff;
+	int fd0 = r_io_fd_open (io, "malloc://2", R_PERM_RW, 0);
+	int fd1 = r_io_fd_open (io, "malloc://2", R_PERM_RW, 0);
+	mu_assert_neq (fd0, -1, "first virtual IO should open");
+	mu_assert_neq (fd1, -1, "second virtual IO should open");
+	mu_assert_notnull (r_io_map_add (io, fd0, R_PERM_R, 0, 0, 2), "first adjacent map should be added");
+	mu_assert_notnull (r_io_map_add (io, fd1, R_PERM_R, 0, 2, 2), "second adjacent map should be added");
+	mu_assert_eq (r_io_fd_write_at (io, fd0, 0, (const ut8 *)"ab", 2), 2, "first virtual contents should be written");
+	mu_assert_eq (r_io_fd_write_at (io, fd1, 0, (const ut8 *)"cd", 2), 2, "second virtual contents should be written");
+	memset (buf, 0, sizeof (buf));
+	mu_assert_eq (r_io_nread_at (io, 0, buf, 4), 4, "adjacent maps should form one read prefix");
+	mu_assert_memeq (buf, (const ut8 *)"abcd", 4, "adjacent map contents");
+	r_io_map_remap (io, r_io_map_get_at (io, 2)->id, 4);
+	memset (buf, 0, sizeof (buf));
+	mu_assert_eq (r_io_nread_at (io, 0, buf, sizeof (buf)), 2, "a virtual hole should stop the read prefix");
+	mu_assert_memeq (buf, (const ut8 *)"ab\xff\xff\xff\xff", sizeof (buf), "io.ff should only fill the unread tail");
+	r_io_free (io);
+
+	io = r_io_new ();
+	desc = r_io_open (io, "malloc://4", R_PERM_RW, 0);
+	mu_assert_notnull (desc, "masked physical IO should open");
+	mu_assert_eq (r_io_fd_write_at (io, desc->fd, 0, (const ut8 *)"abcd", 4), 4, "masked contents should be written");
+	io->mask = 3;
+	memset (buf, 0, sizeof (buf));
+	mu_assert_eq (r_io_nread_at (io, 2, buf, 4), 4, "masked reads should wrap and preserve their count");
+	mu_assert_memeq (buf, (const ut8 *)"cdab", 4, "masked read contents");
+	r_io_free (io);
+	mu_end;
+}
+
+bool test_r_io_fd_seek_read(void) {
+	char *filename = r_file_temp ("r2-io-seek");
+	mu_assert_true (r_file_dump (filename, (const ut8 *)"abcdefgh", 8, false), "file contents should be written");
+	char *uri = r_str_newf ("file://%s", filename);
+	RIO *io = r_io_new ();
+	RIODesc *desc = r_io_open (io, uri, R_PERM_RW, 0);
+	mu_assert_notnull (desc, "file should open");
+	ut8 buf[4] = { 0 };
+	mu_assert_eq (r_io_fd_seek (io, desc->fd, 2, R_IO_SEEK_SET), 2, "SEEK_SET should move to the offset");
+	mu_assert_eq (r_io_fd_seek (io, desc->fd, 3, R_IO_SEEK_CUR), 5, "SEEK_CUR should add to the last position");
+	mu_assert_eq (r_io_fd_read (io, desc->fd, buf, 2), 2, "read should return its byte count");
+	mu_assert_memeq (buf, (const ut8 *)"fg", 2, "read should start at the tracked position");
+	mu_assert_eq (r_io_fd_seek (io, desc->fd, 0, R_IO_SEEK_CUR), 7, "read should advance the position");
+	mu_assert_eq (r_io_fd_seek (io, desc->fd, 0, R_IO_SEEK_END), 8, "SEEK_END should report the size");
+	mu_assert_eq (r_io_fd_read_at (io, desc->fd, 1, buf, 2), 2, "positional read should return its byte count");
+	mu_assert_memeq (buf, (const ut8 *)"bc", 2, "positional read should ignore the previous position");
+#if R2__UNIX__ && !__wasi__
+	mu_assert_eq (r_io_fd_seek (io, desc->fd, 0x8000000000000000ULL, R_IO_SEEK_SET), UT64_MAX, "a seek past the largest file offset should fail");
+	mu_assert_eq (r_io_fd_seek (io, desc->fd, 1, R_IO_SEEK_CUR), 4, "a refused seek should keep the position");
+	mu_assert_eq (r_io_fd_seek (io, desc->fd, 16, R_IO_SEEK_SET), 16, "a seek past the end should reach the kernel");
+	mu_assert_eq (r_io_fd_seek (io, desc->fd, 2, R_IO_SEEK_SET), 2, "a seek back inside the file should not need the kernel");
+	mu_assert_eq (r_io_fd_seek (io, desc->fd, 100, R_IO_SEEK_CUR), 102, "a relative seek past the end should start from the tracked position");
+	mu_assert_eq (r_io_fd_write_at (io, desc->fd, 5, (const ut8 *)"XY", 2), 2, "write should return its byte count");
+	mu_assert_eq (r_io_fd_read_at (io, desc->fd, 4, buf, 4), 4, "read after write should return its byte count");
+	mu_assert_memeq (buf, (const ut8 *)"eXYh", 4, "write should land at its position");
+#endif
+	r_io_free (io);
+	free (uri);
+	r_file_rm (filename);
+	free (filename);
+#if __linux__
+	io = r_io_new ();
+	desc = r_io_open (io, "file:///dev/ptmx", R_PERM_R, 0);
+	if (desc) {
+		mu_assert_eq (r_io_fd_seek (io, desc->fd, 0, R_IO_SEEK_SET), UT64_MAX, "a terminal should refuse to seek");
+	}
+	r_io_free (io);
+	io = r_io_new ();
+	desc = r_io_open (io, "file:///dev/zero", R_PERM_R, 0);
+	mu_assert_notnull (desc, "a character device should open");
+	memset (buf, 0xff, sizeof (buf));
+	mu_assert_eq (r_io_fd_read_at (io, desc->fd, 0, buf, 4), 4, "a character device should read through lseek");
+	mu_assert_memeq (buf, (const ut8 *)"\0\0\0\0", 4, "a character device read should return its bytes");
+	desc = r_io_open (io, "file:///dev/null", R_PERM_RW, 0);
+	mu_assert_notnull (desc, "a character device should open for writing");
+	mu_assert_eq (r_io_fd_write_at (io, desc->fd, 0, (const ut8 *)"XY", 2), 2, "a character device should write through lseek");
+	r_io_free (io);
+#endif
+	mu_end;
 }
 
 bool test_r_io_mapsplit (void) {
@@ -277,8 +443,51 @@ bool test_r_io_priority2(void) {
 	mu_end;
 }
 
+bool test_seek_history_mapped(void) {
+	RIO *io = r_io_new ();
+	r_io_undo_enable (io, true, false);
+	RIODesc *desc = r_io_open_at (io, "malloc://256", R_PERM_RW, 0, 0x1000);
+	mu_assert_notnull (desc, "open mapped IO");
+	RIOMap *map = r_io_map_get_at (io, 0x1000);
+	mu_assert_notnull (map, "find map");
+	map->delta = 0x20;
+	int va;
+	for (va = 0; va <= 1; va++) {
+		io->va = va;
+		r_io_sundo_reset (io);
+		r_io_sundo_push (io, 0x1010, 0);
+		r_io_seek (io, 0x1020, R_IO_SEEK_SET);
+		RIOUndos *undo = r_io_sundo (io, io->off);
+		mu_assert_notnull (undo, "undo mapped seek");
+		mu_assert_eq (io->off, 0x1010, "undo preserves seek address space");
+		undo = r_io_sundo_redo (io);
+		mu_assert_notnull (undo, "redo mapped seek");
+		mu_assert_eq (io->off, 0x1020, "redo preserves seek address space");
+	}
+	r_io_free (io);
+	mu_end;
+}
+
+bool test_r_io_overlay(void) {
+	RIO *io = r_io_new ();
+	io->va = io->overlay = true;
+	RIODesc *desc = r_io_open_at (io, "malloc://4", R_PERM_RW, 0, 0);
+	ut32 v = 0;
+	r_io_vwrite_to_overlay_at (io, 0x1, (const ut8 *)&v, 2);
+	v = 0x90909090;
+	r_io_write_at (io, 0x0, (const ut8 *)&v, 4);
+	r_io_desc_read_at (desc, 0x0, (ut8 *)&v, 4);
+	mu_assert_eq (v, 0x90000090, "io overlay should block writes to file");
+	r_io_free (io);
+	mu_end;
+}
+
 int all_tests(void) {
+	mu_run_test (test_r_io_ar_member_uri);
+	mu_run_test (test_seek_history_mapped);
 	mu_run_test(test_r_io_cache);
+	mu_run_test(test_r_io_nread_at);
+	mu_run_test(test_r_io_fd_seek_read);
 	mu_run_test(test_r_io_mapsplit);
 	mu_run_test(test_r_io_mapsplit2);
 	mu_run_test(test_r_io_mapsplit3);
@@ -286,6 +495,7 @@ int all_tests(void) {
 	mu_run_test(test_r_io_desc_exchange);
 	//mu_run_test(test_r_io_priority);
 	// mu_run_test(test_r_io_priority2);
+	mu_run_test(test_r_io_overlay);
 	mu_run_test(test_va_malloc_zero);
 	return tests_passed != tests_run;
 }

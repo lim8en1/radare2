@@ -18,7 +18,9 @@
 #define DBG_SET_EPILOGUE_BEGIN    0x08
 #define DBG_SET_FILE              0x09
 #define DBG_FIRST_SPECIAL         0x0A
-#define DEX_PROTO_STACK_PARAMS    64
+// methods take at most 255 argument registers
+#define DEX_PROTO_MAX_PARAMS      255
+#define DEX_PROTO_MAX_SIGLEN      (64 * 1024)
 
 #define DBG_LINE_BASE             -4
 #define DBG_LINE_RANGE            15
@@ -105,7 +107,7 @@ static ut64 get_method_attr(ut64 MA) {
 
 static ut64 method_addr(RBinFile *bf, int idx) {
 	RBinDexObj *dex = bf->bo->bin_obj;
-	return sdb_num_getf (dex->mdb, NULL, "method.%d", idx);
+	return ht_uu_find (dex->method_addrs, idx, NULL);
 }
 
 static ut64 dex_field_offset(RBinDexObj *bin, int fid) {
@@ -309,32 +311,22 @@ static const char *dex_get_proto(RBinDexObj *bin, int proto_id) {
 	}
 	// size of the list, in 16 bit entries
 	ut32 list_size = r_read_le32 (params_buf);
+	if (list_size > DEX_PROTO_MAX_PARAMS) {
+		R_LOG_DEBUG ("proto %d declares %u params", proto_id, list_size);
+		return NULL;
+	}
 	ut64 params_data = params_off + sizeof (params_buf);
 	ut64 typeidx_bufsize = (ut64)list_size * sizeof (ut16);
 	if (typeidx_bufsize > bin->size - params_data) {
 		R_LOG_DEBUG ("truncated typeidx buffer from %"PFMT64u" to %"PFMT64u,
-			params_data + typeidx_bufsize, bin->size);
+			params_data + typeidx_bufsize, (ut64)bin->size);
 		return NULL;
 	}
-	ut8 stack_typeidx_buf[DEX_PROTO_STACK_PARAMS * sizeof (ut16)];
-	ut8 *heap_typeidx_buf = NULL;
-	ut8 *typeidx_buf = stack_typeidx_buf;
-	if (typeidx_bufsize > sizeof (stack_typeidx_buf)) {
-		heap_typeidx_buf = malloc (typeidx_bufsize);
-		if (!heap_typeidx_buf) {
-			return NULL;
-		}
-		typeidx_buf = heap_typeidx_buf;
-	}
+	ut8 typeidx_buf[DEX_PROTO_MAX_PARAMS * sizeof (ut16)];
 	if (typeidx_bufsize > 0 && r_buf_read_at (bin->b, params_data, typeidx_buf, typeidx_bufsize) != typeidx_bufsize) {
-		free (heap_typeidx_buf);
 		return NULL;
 	}
 	RStrBuf *sig = r_strbuf_new ("(");
-	if (!sig) {
-		free (heap_typeidx_buf);
-		return NULL;
-	}
 	ut32 i;
 	for (i = 0; i < list_size; i++) {
 		ut16 type_idx = r_read_le16 (typeidx_buf + (i * sizeof (ut16)));
@@ -345,8 +337,11 @@ static const char *dex_get_proto(RBinDexObj *bin, int proto_id) {
 			const char *buff = getstr (bin, type_desc_id);
 			r_strbuf_append (sig, r_str_get_fail (buff, "?;"));
 		}
+		if (r_strbuf_length (sig) > DEX_PROTO_MAX_SIGLEN) {
+			r_strbuf_append (sig, "...");
+			break;
+		}
 	}
-	free (heap_typeidx_buf);
 	r_strbuf_appendf (sig, ")%s", return_type);
 	cp[proto_id] = r_strbuf_drain (sig);
 	return cp[proto_id];
@@ -434,7 +429,7 @@ out_error:
 // https://github.com/pxb1988/dex2jar/blob/2.x/dex-reader/src/main/java/com/googlecode/d2j/reader/DexFileReader.java#L1023
 static void dex_parse_debug_item(RBinFile *bf, RBinDexClass *c, int MI, int MA, int paddr, int ins_size, int insns_size, const char *class_name, int regsz, int debug_info_off, bool add_addrline) {
 	RBinDexObj *dex = bf->bo->bin_obj;
-	RBuffer *b = bf->buf;
+	RBuffer *b = dex->b;
 	RStrBuf *sb = dex->sb;
 	if (debug_info_off >= r_buf_size (b)) {
 		return;
@@ -778,9 +773,23 @@ static Sdb *get_sdb(RBinFile *bf) {
 	return bin->kv;
 }
 
+static bool checksum_mismatch(RBinDexObj *dex) {
+	if (r_buf_size (dex->b) - 12 > ST32_MAX) {
+		return false;
+	}
+	ut64 size = 0;
+	const ut8 *data = r_buf_data (dex->b, &size);
+	return data && size > 12 && dex->header.checksum != __adler32 (data + 12, size - 12);
+}
+
 static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
-	bf->bo->bin_obj = r_bin_dex_new_buf (buf, bf->rbin->options.verbose);
-	return bf->bo->bin_obj != NULL;
+	RBinDexObj *dex = r_bin_dex_new_buf (buf, bf->rbin->options.verbose);
+	bf->bo->bin_obj = dex;
+	if (dex && checksum_mismatch (dex)) {
+		eprintf ("# adler32 checksum doesn't match. Type this to fix it:\n");
+		eprintf ("wx `ph sha1 $s-32 @32` @12 ; wx `ph adler32 $s-12 @12` @8\n");
+	}
+	return dex != NULL;
 }
 
 static bool check(RBinFile *bf, RBuffer *buf) {
@@ -846,19 +855,6 @@ static RBinInfo *info(RBinFile *bf) {
 	h = &ret->sum[2];
 	h->type = 0;
 	r_buf_read_at (bf->buf, 8, h->buf, 4);
-	// this is slow but computed once, so we can use r_buf_data or just do r_buf_read()
-	// not sure if we want to expose the computed checksum everytime we open the file
-	// also the checksum is computed by other methods in RBin, so maybe good to generalize
-	{
-		ut32 fc = r_buf_read_le32_at (bf->buf, 8);
-		ut64 tmpsz;
-		const ut8 *tmp = r_buf_data (bf->buf, &tmpsz);
-		ut32 cc = __adler32 (tmp + 12, tmpsz - 12);
-		if (fc != cc) {
-			eprintf ("# adler32 checksum doesn't match. Type this to fix it:\n");
-			eprintf ("wx `ph sha1 $s-32 @32` @12 ; wx `ph adler32 $s-12 @12` @8\n");
-		}
-	}
 	ret->arch = strdup ("dalvik");
 	ret->lang = "dalvik";
 	ret->bits = 32;
@@ -1105,7 +1101,7 @@ static ut64 peek_uleb(RBuffer *b, bool *err, size_t *nn) {
 
 static void parse_dex_class_fields(RBinFile *bf, RBinDexClass *c, RBinClass *cls, int *sym_count, ut64 fields_count, bool is_sfield) {
 	RBinDexObj *dex = bf->bo->bin_obj;
-	RBuffer *b = bf->buf;
+	RBuffer *b = dex->b;
 	RStrBuf *sb = dex->sb;
 	const ut64 fields_offset = dex->header.fields_offset;
 	ut64 lastIndex = 0;
@@ -1114,7 +1110,8 @@ static void parse_dex_class_fields(RBinFile *bf, RBinDexClass *c, RBinClass *cls
 	DexField field;
 	size_t i, skip = 0;
 
-	for (i = 0; i < fields_count; i++) {
+	for (i = 0; i < fields_count && dex->members_left > 0; i++) {
+		dex->members_left--;
 		bool err = false;
 		ut64 fieldIndex = peek_uleb (b, &err, &skip);
 		ut64 accessFlags = peek_uleb (b, &err, &skip);
@@ -1143,14 +1140,14 @@ static void parse_dex_class_fields(RBinFile *bf, RBinDexClass *c, RBinClass *cls
 		const char *ftype = is_sfield ? "sfield": "ifield";
 		char *s = r_str_newf ("%s.%s_%s:%s", cls_name, ftype, fieldName, type_str);
 		sym.name = r_bin_name_new (s);
-		sym.type = is_sfield? "STATIC": "FIELD";
+		sym.type = "FIELD";
 		s = r_str_replace (s, "method.", "", 0);
 		r_str_replace_char (s, ';', 0);
 		r_bin_name_filtered (sym.name, s);
 		free (s);
 		sym.paddr = total;
 		sym.vaddr = sym.paddr; //  + baddr;
-		sym.lang = R_BIN_LANG_JAVA;
+		sym.attr.lang = R_BIN_LANG_JAVA;
 		sym.ordinal = (*sym_count)++;
 
 		if (sb) {
@@ -1167,7 +1164,7 @@ static void parse_dex_class_fields(RBinFile *bf, RBinDexClass *c, RBinClass *cls
 		RBinField *field = RVecRBinField_emplace_back (&cls->fields);
 		field->vaddr = field->paddr = sym.paddr;
 		field->name = r_bin_name_clone (sym.name);
-		field->attr = get_method_attr (accessFlags);
+		field->attr.flags = get_method_attr (accessFlags);
 		lastIndex = fieldIndex;
 	}
 }
@@ -1175,19 +1172,16 @@ static void parse_dex_class_fields(RBinFile *bf, RBinDexClass *c, RBinClass *cls
 // TODO: refactor this method
 static void parse_dex_class_method(RBinFile *bf, RBinDexClass *c, RBinClass *cls, int *sym_count, ut64 DM, int *methods, bool is_direct) {
 	RBinDexObj *dex = bf->bo->bin_obj;
-	RBuffer *b = bf->buf;
+	RBuffer *b = dex->b;
 	RStrBuf *sb = dex->sb;
 	const bool bin_dbginfo = bf->rbin->want_dbginfo;
 	const bool dump_dbginfo = bin_dbginfo && sb;
 	ut64 omi = 0;
-	bool catchAll;
 	ut16 regsz = 0, ins_size = 0, outs_size = 0, tries_size = 0;
-	ut16 start_addr, insn_count = 0;
+	ut16 insn_count = 0;
+	ut32 start_addr;
 	ut32 debug_info_off = 0, insns_size = 0;
 
-	if (!dex->trycatch_list) {
-		dex->trycatch_list = r_list_newf ((RListFree)r_bin_trycatch_free);
-	}
 	size_t skip = 0;
 	const ut64 bufsz = r_buf_size (b);
 	ut64 encoded_method_addr;
@@ -1195,7 +1189,8 @@ static void parse_dex_class_method(RBinFile *bf, RBinDexClass *c, RBinClass *cls
 	ut64 MI, MA, MC;
 	const char *cls_name = r_bin_name_tostring (cls->name);
 	ut64 i;
-	for (i = 0; i < DM; i++) {
+	for (i = 0; i < DM && dex->members_left > 0; i++) {
+		dex->members_left--;
 		err = false;
 		skip = 0;
 		// Needed because theres another rbufseek call inside this loop. must be fixed
@@ -1229,15 +1224,14 @@ static void parse_dex_class_method(RBinFile *bf, RBinDexClass *c, RBinClass *cls
 			continue;
 		}
 		const char *signature = dex_method_signature (dex, MI);
-		char *flag_name = r_str_newf ("%s.method.%s%s", cls_name, method_name, signature);
+		char *flag_name = r_str_newf ("%s.method.%s%s", cls_name, method_name, r_str_get (signature));
 		if (!flag_name || !*flag_name) {
 			R_FREE (flag_name);
 			continue;
 		}
 		// TODO: check size
 		// ut64 prolog_size = 2 + 2 + 2 + 2 + 4 + 4;
-		ut64 v2, handler_type, handler_addr;
-		int t = 0;
+		ut64 t = 0;
 		if (MC > 0) {
 			if (MC + 16 >= dex->size || MC + 16 < MC) {
 				R_FREE (flag_name);
@@ -1275,7 +1269,7 @@ static void parse_dex_class_method(RBinFile *bf, RBinDexClass *c, RBinClass *cls
 			char* accessStr = createAccessFlagStr (MA, kAccessForMethod);
 			pf ("    #%" PFMT64d "              : (in %s;)\n", i, cls_name);
 			pf ("      name          : '%s'\n", method_name);
-			pf ("      type          : '%s'\n", signature);
+			pf ("      type          : '%s'\n", r_str_get (signature));
 			pf ("      access        : 0x%04x (%s)\n", (ut32)MA, accessStr);
 			free (accessStr);
 		}
@@ -1296,7 +1290,8 @@ static void parse_dex_class_method(RBinFile *bf, RBinDexClass *c, RBinClass *cls
 			if (tries_size > 0) {
 				int j, m = 0;
 				ut64 offorig = r_buf_tell (b);
-				for (j = 0; j < tries_size; j++) {
+				for (j = 0; j < tries_size && dex->trycatch_budget > 0; j++) {
+					dex->trycatch_budget--; // a catch-all only try adds a region too
 					ut64 offset = MC + t + j * 8;
 					if (offset >= dex->size || offset < MC) {
 						break;
@@ -1308,17 +1303,16 @@ static void parse_dex_class_method(RBinFile *bf, RBinDexClass *c, RBinClass *cls
 					insn_count = r_buf_read_le16_at (b, offset + 4);
 					ut64 handler_off = r_buf_read_le16_at (b, offset + 6);
 					ut64 method_offset = MC + 16;
-					ut64 try_from = (start_addr * 2) + method_offset;
-					ut64 try_to = (start_addr * 2) + (insn_count * 2) + method_offset + 2;
-					ut64 try_catch = try_to + handler_off - 1;
+					ut64 try_from = ((ut64)start_addr * 2) + method_offset;
+					ut64 try_to = try_from + (insn_count * 2);
+					bool valid_range = start_addr <= insns_size && insn_count <= insns_size - start_addr;
 					if (sb) {
 						pf ("        0x%04x - 0x%04x\n", start_addr, (start_addr + insn_count));
 					}
-					RBinTrycatch *tc = r_bin_trycatch_new (method_offset, try_from, try_to, try_catch, 0);
-					r_list_append (dex->trycatch_list, tc);
 
-					int off = MC + t + tries_size * 8 + handler_off;
-					if (off >= dex->size || off < tries_size) {
+					ut64 handlers_base = MC + t + ((ut64)tries_size * 8);
+					ut64 off = handlers_base + handler_off;
+					if (handlers_base < MC || off < handlers_base || off >= dex->size) {
 						break;
 					}
 					st64 size;
@@ -1329,24 +1323,41 @@ static void parse_dex_class_method(RBinFile *bf, RBinDexClass *c, RBinClass *cls
 					if (r <= 0) {
 						break;
 					}
-					if (size <= 0) {
-						catchAll = true;
+					bool catch_all = size <= 0;
+					if (catch_all) {
 						size = -size;
-					} else {
-						catchAll = false;
 					}
 
-					for (m = 0; m < size; m++) {
+					for (m = 0; m < size && dex->trycatch_budget > 0; m++) {
+						dex->trycatch_budget--;
+						ut64 handler_type;
 						r = r_buf_uleb128 (b, &handler_type);
 						if (r <= 0) {
 							break;
 						}
+						ut64 handler_addr;
 						r = r_buf_uleb128 (b, &handler_addr);
 						if (r <= 0) {
 							break;
 						}
+						if (valid_range && handler_addr < insns_size) {
+							ut64 handler = method_offset + (handler_addr * 2);
+							RBinTrycatch *tc = r_bin_trycatch_add (&dex->trycatch,
+								method_offset, try_from, try_to, handler, 0);
+							if (tc) {
+								tc->kind = R_BIN_TRYCATCH_CATCH;
+								tc->type_filter = handler_type;
+								if (handler_type < dex->header.types_size) {
+									const char *tn = getstr (dex, dex->types[handler_type].descriptor_id);
+									if (tn) {
+										tc->type = strdup (tn);
+										dex->trycatch_budget -= R_MIN (dex->trycatch_budget, strlen (tn));
+									}
+								}
+							}
+						}
 						if (sb) {
-							if (handler_type > 0 && handler_type < dex->header.types_size) {
+							if (handler_type < dex->header.types_size) {
 								const char *s = getstr (dex, dex->types[handler_type].descriptor_id);
 								pf ("          %s -> 0x%04"PFMT64x"\n", s, handler_addr);
 							} else {
@@ -1354,13 +1365,26 @@ static void parse_dex_class_method(RBinFile *bf, RBinDexClass *c, RBinClass *cls
 							}
 						}
 					}
-					if (catchAll) {
-						r = r_buf_uleb128 (b, &v2);
+					if (!dex->trycatch_budget) {
+						break;
+					}
+					if (catch_all) {
+						ut64 handler_addr;
+						r = r_buf_uleb128 (b, &handler_addr);
 						if (r <= 0) {
 							break;
 						}
+						if (valid_range && handler_addr < insns_size) {
+							ut64 handler = method_offset + (handler_addr * 2);
+							RBinTrycatch *tc = r_bin_trycatch_add (&dex->trycatch,
+								method_offset, try_from, try_to, handler, 0);
+							if (tc) {
+								tc->kind = R_BIN_TRYCATCH_CATCH;
+								tc->catch_all = true;
+							}
+						}
 						if (sb) {
-							pf ("          <any> -> 0x%04"PFMT64x"\n", v2);
+							pf ("          <any> -> 0x%04"PFMT64x"\n", handler_addr);
 						}
 					}
 				}
@@ -1392,9 +1416,9 @@ static void parse_dex_class_method(RBinFile *bf, RBinDexClass *c, RBinClass *cls
 			}
 			sym->vaddr = sym->paddr;
 			// sym->vaddr += bf->bo->baddr;
-			sym->lang = R_BIN_LANG_JAVA;
+			sym->attr.lang = R_BIN_LANG_JAVA;
 			sym->bind = ((MA & 1) == 1) ? R_BIN_BIND_GLOBAL_STR : R_BIN_BIND_LOCAL_STR;
-			sym->attr = get_method_attr (MA);
+			sym->attr.flags = get_method_attr (MA);
 			sym->ordinal = (*sym_count)++;
 			if (MC > 0) {
 				if (bufsz < MC || bufsz < MC + 16) {
@@ -1410,8 +1434,9 @@ static void parse_dex_class_method(RBinFile *bf, RBinDexClass *c, RBinClass *cls
 				// TODO: prolog_size
 				sym->paddr = MC + prolog_size;// + 0x10;
 				sym->vaddr = sym->paddr; //  + baddr;
+				sym->hsize = prolog_size;
 				//if (is_direct) {
-				sym->size = insns_size * 2;
+				sym->attr.size = insns_size * 2;
 				//}
 				//eprintf("%s (0x%x-0x%x) size=%d\nregsz=%d\ninsns_size=%d\nouts_size=%d\ntries_size=%d\ninsns_size=%d\n", flag_name, sym->vaddr, sym->vaddr+sym->size, prolog_size, regsz, ins_size, outs_size, tries_size, insns_size);
 				RVecRBinSymbol_push_back (&dex->symbols_vec, sym);
@@ -1424,15 +1449,12 @@ static void parse_dex_class_method(RBinFile *bf, RBinDexClass *c, RBinClass *cls
 				if (dex->code_from == UT64_MAX || dex->code_from > sym->paddr) {
 					dex->code_from = sym->paddr;
 				}
-				ut64 code_end = sym->paddr + sym->size;
+				ut64 code_end = sym->paddr + sym->attr.size;
 				if (code_end > sym->paddr && dex->code_to < code_end) {
 					dex->code_to = code_end;
 				}
 
-				if (!dex->mdb) {
-					dex->mdb = sdb_new0 ();
-				}
-				sdb_num_setf (dex->mdb, sym->paddr, 0, "method.%"PFMT64u, MI);
+				ht_uu_update (dex->method_addrs, MI, sym->paddr);
 				// -----------------
 				// WORK IN PROGRESS
 				// -----------------
@@ -1447,10 +1469,10 @@ static void parse_dex_class_method(RBinFile *bf, RBinDexClass *c, RBinClass *cls
 				}
 #endif
 			} else {
-				sym->size = 0;
+				sym->attr.size = 0;
 				RVecRBinSymbol_push_back (&dex->symbols_vec, sym);
 				sym = RVecRBinSymbol_last (&dex->symbols_vec);
-				sym->lang = R_BIN_LANG_JAVA;
+				sym->attr.lang = R_BIN_LANG_JAVA;
 				RBinSymbol *method = RVecRBinSymbol_emplace_back (&cls->methods);
 				r_bin_symbol_copy (method, sym);
 				method->paddr = method->vaddr;
@@ -1477,14 +1499,14 @@ static void parse_class(RBinFile *bf, RBinDexClass *c, int class_index, int *met
 	R_RETURN_IF_FAIL (bf && bf->bo && c);
 
 	RBinDexObj *dex = bf->bo->bin_obj;
-	RBuffer *b = bf->buf;
+	RBuffer *b = dex->b;
 	const DexHeader *hdr = &dex->header;
 	RStrBuf *sb = dex->sb;
 	const bool names_only = class_names_only (bf);
 	int z;
 	RBinClass clz = {0};
 	RBinClass *cls = &clz;
-	cls->lang = R_BIN_LANG_JAVA;
+	cls->attr.lang = R_BIN_LANG_JAVA;
 	cls->origin = R_BIN_CLASS_ORIGIN_BIN;
 	char *cls_name = dex_class_name (dex, c);
 	if (!cls_name) {
@@ -1644,6 +1666,11 @@ static bool dex_loadcode(RBinFile *bf) {
 		RVecRBinSymbol_reserve (&dex->symbols_vec, want);
 	}
 
+	dex->trycatch_loaded = true;
+	// try items can share a handler list and methods can share a code item, so bound the whole expansion
+	dex->trycatch_budget = dex->size;
+	// encoded members take 2+ bytes, so class_defs sharing class data cannot list more than size/2
+	dex->members_left = dex->size / 2;
 	if (dex->classes) {
 		if (!names_only) {
 			ut64 amount = sizeof (int) * dex->header.method_size;
@@ -1659,6 +1686,12 @@ static bool dex_loadcode(RBinFile *bf) {
 				pf ("Class #%u            -\n", (unsigned int)i);
 			}
 			parse_class (bf, c, i, methods, &sym_count);
+		}
+		if (!dex->trycatch_budget) {
+			R_LOG_WARN ("Too many catch handlers, ignoring the remaining ones");
+		}
+		if (!dex->members_left) {
+			R_LOG_WARN ("Class data lists more members than the file can hold, ignoring the rest");
 		}
 	}
 	if (methods) {
@@ -1714,7 +1747,7 @@ static bool dex_loadcode(RBinFile *bf) {
 			const char *signature = dex_method_signature (dex, i);
 			if (!R_STR_ISEMPTY (method_name)) {
 				RBinImport imp = {0};
-				char *s = r_str_newf ("%s.method.%s%s", class_name, method_name, signature);
+				char *s = r_str_newf ("%s.method.%s%s", class_name, method_name, r_str_get (signature));
 				imp.name = r_bin_name_new (s);
 				free (s);
 				imp.type = "FUNC";
@@ -1730,9 +1763,9 @@ static bool dex_loadcode(RBinFile *bf) {
 				sym.paddr = dex->header.method_offset + (sizeof (struct dex_method_t) * i);
 				sym.vaddr = sym.paddr;
 				sym.ordinal = sym_count++;
-				sym.lang = R_BIN_LANG_JAVA;
+				sym.attr.lang = R_BIN_LANG_JAVA;
 				RVecRBinSymbol_push_back (&dex->symbols_vec, &sym);
-				sdb_num_setf (dex->mdb, sym.paddr, 0, "method.%"PFMT64u, (ut64)i);
+				ht_uu_update (dex->method_addrs, i, sym.paddr);
 			}
 			free (class_name);
 		}
@@ -1759,17 +1792,19 @@ static bool imports_vec(RBinFile *bf) {
 	return false;
 }
 
-static RList *trycatch(RBinFile *bf) {
+static RVecRBinTrycatch *trycatch(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
 	RBinDexObj *bin = (RBinDexObj*) bf->bo->bin_obj;
-	if (!bin->trycatch_list) {
+	if (!bin->trycatch_loaded) {
 		dex_loadcode (bf);
 	}
-	return bin->trycatch_list;
+	RVecRBinTrycatch_shrink_to_fit (&bin->trycatch);
+	return &bin->trycatch;
 }
 
 static bool symbols_vec(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, false);
+	r_bin_file_add_language (bf, R_BIN_LANG_JAVA);
 	RBinDexObj *bin = (RBinDexObj*) bf->bo->bin_obj;
 	if (!RVecRBinSymbol_empty (&bf->bo->symbols_vec)) {
 		return true;
@@ -1799,11 +1834,12 @@ static void dex_skip_class_fields(RBuffer *b, ut64 fields_count, bool *err) {
 
 static void dex_parse_class_method_addrline(RBinFile *bf, RBinDexClass *c, ut64 methods_count, const char *class_name) {
 	RBinDexObj *dex = bf->bo->bin_obj;
-	RBuffer *b = bf->buf;
+	RBuffer *b = dex->b;
 	const ut64 bufsz = r_buf_size (b);
 	ut64 omi = 0;
 	ut64 i;
-	for (i = 0; i < methods_count; i++) {
+	for (i = 0; i < methods_count && dex->members_left > 0; i++) {
+		dex->members_left--;
 		bool err = false;
 		size_t skip = 0;
 		ut64 MI = peek_uleb (b, &err, &skip);
@@ -1855,7 +1891,7 @@ static void dex_parse_class_method_addrline(RBinFile *bf, RBinDexClass *c, ut64 
 
 static void dex_parse_class_addrline(RBinFile *bf, RBinDexClass *c) {
 	RBinDexObj *dex = bf->bo->bin_obj;
-	RBuffer *b = bf->buf;
+	RBuffer *b = dex->b;
 	const DexHeader *hdr = &dex->header;
 	if (!c->class_data_offset) {
 		return;
@@ -1902,23 +1938,25 @@ static void dex_load_addrline(RBinFile *bf) {
 	if (!dex->classes) {
 		return;
 	}
+	dex->members_left = dex->size / 2;
 	ut32 i;
 	for (i = 0; i < dex->header.class_size; i++) {
 		dex_parse_class_addrline (bf, &dex->classes[i]);
 	}
 }
 
-static bool dex_cmd(RBinFile *bf, const char *command) {
-	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, false);
+static char *dex_cmd(RBinFile *bf, const char *command) {
+	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
 	if (!command || strcmp (command, "addrline")) {
-		return false;
+		return NULL;
 	}
 	dex_load_addrline (bf);
-	return bf->addrline.used;
+	return bf->addrline.used? strdup (""): NULL;
 }
 
 static RList *classes(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
+	r_bin_file_add_language (bf, R_BIN_LANG_JAVA);
 	RBinDexObj *bin = (RBinDexObj*) bf->bo->bin_obj;
 	const int limit = bf->rbin->options.limit;
 	int count = 0;
@@ -1976,7 +2014,7 @@ static RList *entries(RBinFile *bf) {
 		}
 		// skip abstract/interface methods: their paddr points to the
 		// encoded_method record, not to actual bytecode
-		if (m->size < 1 || !m->type || strcmp (m->type, R_BIN_TYPE_FUNC_STR)) {
+		if (m->attr.size < 1 || !m->type || strcmp (m->type, R_BIN_TYPE_FUNC_STR)) {
 			continue;
 		}
 		const char *oname = r_bin_name_tostring2 (m->name, 'o');
@@ -1997,7 +2035,7 @@ static RList *entries(RBinFile *bf) {
 			if (limit_reached (ret, limit)) {
 				break;
 			}
-			if (m->size < 1 || !m->type || strcmp (m->type, R_BIN_TYPE_FUNC_STR)) {
+			if (m->attr.size < 1 || !m->type || strcmp (m->type, R_BIN_TYPE_FUNC_STR)) {
 				continue;
 			}
 			const char *oname = r_bin_name_tostring2 (m->name, 'o');
@@ -2058,12 +2096,12 @@ static ut64 getoffset(RBinFile *bf, int type, int idx) {
 
 static const char *get_cc(RBinFile *bf, ut64 vaddr) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->rbin, NULL);
-	RBinSymbol *m = r_bin_get_symbol_at (bf->rbin, vaddr);
+	RBinSymbol *m = r_bin_object_get_symbol_at (bf->bo, vaddr);
 	if (!m || !m->arg_prefix) {
 		return NULL;
 	}
 	const char *pfx = m->arg_prefix;
-	const bool instance = !(m->attr & R_BIN_ATTR_STATIC);
+	const bool instance = !(m->attr.flags & R_BIN_ATTR_STATIC);
 	RStrBuf *sb = r_strbuf_new ("dyncc:");
 	if (!sb) {
 		return NULL;
@@ -2072,8 +2110,10 @@ static const char *get_cc(RBinFile *bf, ut64 vaddr) {
 		r_strbuf_appendf (sb, "%s%u+%u", pfx, m->arg_first, m->arg_count);
 	}
 	r_strbuf_append (sb, ":");
-	if (m->ret_count > 0) {
-		r_strbuf_appendf (sb, "v0+%u", m->ret_count);
+	if (m->ret_count == 1) {
+		r_strbuf_append (sb, "result");
+	} else if (m->ret_count > 1) {
+		r_strbuf_append (sb, "result,result_hi");
 	}
 	if (instance) {
 		if (m->arg_count > 0) {
@@ -2187,14 +2227,14 @@ static void fast_code_size(RBinFile *bf) {
 	}
 	RBinSymbol *m;
 	R_VEC_FOREACH (&bin->symbols_vec, m) {
-		if (m->size < 1 || !m->type || strcmp (m->type, R_BIN_TYPE_FUNC_STR)) {
+		if (m->attr.size < 1 || !m->type || strcmp (m->type, R_BIN_TYPE_FUNC_STR)) {
 			continue;
 		}
 		if (!fsym || m->paddr < fsym) {
 			fsym = m->paddr;
 		}
-		ns = m->paddr + m->size;
-		if (ns > bs || m->paddr > bs || m->size > bs) {
+		ns = m->paddr + m->attr.size;
+		if (ns > bs || m->paddr > bs || m->attr.size > bs) {
 			continue;
 		}
 		if (ns > fsymsz) {
@@ -2229,7 +2269,9 @@ static bool sections_vec(RBinFile *bf) {
 		add_limited_section (bf, limit, baddr, "header", s_head, R_PERM_R, NULL);
 	}
 	if (validate_section ("constpool", &s_head, &s_pool, &s_code, &s_file)) {
-		char *s_pool_format = r_str_newf ("Cd %d[%"PFMT64d"]", 4, (ut64) s_pool.size / 4);
+		// only the string_ids and type_ids tables are dword arrays, the rest are structs
+		const ut64 dwords = R_MIN ((ut64)bin->header.strings_size + bin->header.types_size, s_pool.size / 4);
+		char *s_pool_format = dwords? r_str_newf ("Cd 4[%" PFMT64u "]", dwords): NULL;
 		add_limited_section (bf, limit, baddr, "constpool", s_pool, R_PERM_R, s_pool_format);
 	}
 	if (validate_section ("code", &s_pool, &s_code, &s_data, &s_file)) {
@@ -2327,8 +2369,8 @@ static RList *dex_fields(RBinFile *bf) {
 	ROW ("dex_magic", 8, magic, "[8]c");
 	ut32 checksum = r_buf_read_le32 (bf->buf);
 	ROW ("dex_checksum", 4, checksum, "x");
-	ut8 signature[20];
-	ROW ("dex_signature", 8, (size_t)signature, "[20]c");
+	ROW ("dex_signature", 20, 0, "[20]c");
+	r_buf_seek (bf->buf, addr, R_BUF_SET);
 	ut32 size = r_buf_read_le32 (bf->buf);
 	ROW ("dex_size", 4, size, "x");
 	ut32 header_size = r_buf_read_le32 (bf->buf);

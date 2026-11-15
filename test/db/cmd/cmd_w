@@ -261,6 +261,39 @@ idx=1 addr=0x00000002 size=3 030000 -> 555555 (written)
 EOF
 RUN
 
+NAME=wc- touching the start or end of a cache entry trims it
+FILE=malloc://64
+ARGS=-e io.cache=true
+CMDS=<<EOF
+wx 43434343
+wc- $$ $$
+wc
+wx 4545454545454545 @ 0x10
+wc- 0x16 0x17
+wc
+wc- 0x12 0x13
+wc
+p8 8 @ 0x10
+wc- 0x11 0x30
+wc
+wcr
+wc
+?e done
+EOF
+EXPECT=<<EOF
+idx=0 addr=0x00000001 size=3 000000 -> 434343 (not written)
+idx=0 addr=0x00000001 size=3 000000 -> 434343 (not written)
+idx=1 addr=0x00000010 size=6 000000000000 -> 454545454545 (not written)
+idx=0 addr=0x00000001 size=3 000000 -> 434343 (not written)
+idx=1 addr=0x00000010 size=2 0000 -> 4545 (not written)
+idx=2 addr=0x00000014 size=2 0000 -> 4545 (not written)
+4545000045450000
+idx=0 addr=0x00000001 size=3 000000 -> 434343 (not written)
+idx=1 addr=0x00000010 size=1 00 -> 45 (not written)
+done
+EOF
+RUN
+
 NAME=w
 FILE=-
 CMDS=<<EOF
@@ -302,6 +335,14 @@ EOF
 EXPECT=<<EOF
 00000000
 01020304
+EOF
+RUN
+
+NAME=wta alias
+FILE=malloc://4
+CMDS=b 2;wx 4142;wt $a;s 2;wx 4344;wta $a;cat $a
+EXPECT=<<EOF
+ABCD
 EOF
 RUN
 
@@ -511,5 +552,57 @@ EXPECT=<<EOF
 0x0000000a  0000 0000 0000 0000 0000 0000 0000 0000  ................
 0x00000000  6865 6c6c 6f77 6f72 6c64 0000 0000 0000  helloworld......
 00000000000000000000000000000000
+EOF
+RUN
+
+NAME=write commands reject invalid expressions
+FILE=malloc://64
+CMDS=<<EOF
+wx aabbccdd
+wv foo
+wf foo 4
+wd foo 4
+p8 4
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid expression 'foo': invalid octal number
+ERROR: Invalid expression 'foo': invalid octal number
+ERROR: Invalid expression 'foo': invalid octal number
+EOF
+EXPECT=<<EOF
+aabbccdd
+EOF
+RUN
+
+NAME=wff rejects invalid and out-of-range slices
+FILE=malloc://32
+CMDS=<<EOF
+echo '12345678' > .r2-wff-test.txt
+wx aabbccdd
+wff .r2-wff-test.txt foo
+wff .r2-wff-test.txt 8 4
+rm .r2-wff-test.txt
+p8 4
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid expression 'foo': invalid octal number
+EOF
+EXPECT=<<EOF
+aabbccdd
+EOF
+RUN
+
+NAME=wf rejects lengths wider than int
+FILE=malloc://32
+CMDS=<<EOF
+wx aabbccdd
+wf 0 0x80000000
+p8 4
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid expression '0x80000000'
+EOF
+EXPECT=<<EOF
+aabbccdd
 EOF
 RUN

@@ -9,11 +9,13 @@ static inline RNumCalcValue Nsetf(double v) { RNumCalcValue n; n.d = v; n.n =(ut
 // UNUSED static inline RNumCalcValue Naddf(RNumCalcValue n, double v) { n.d += v; n.n += (ut64)v; return n; }
 static inline RNumCalcValue Naddi(RNumCalcValue n, ut64 v) { n.d +=(double)v; n.n += v; return n; }
 static inline RNumCalcValue Nsubi(RNumCalcValue n, ut64 v) { n.d -=(double)v; n.n -= v; return n; }
-static inline RNumCalcValue Nneg(RNumCalcValue n) { n.n = ~n.n; return n; }
+static inline RNumCalcValue Nneg(RNumCalcValue n) { return Nset (~n.n); }
 static inline RNumCalcValue Nor(RNumCalcValue n, RNumCalcValue v) { n.d = v.d; n.n |= v.n; return n; }
 static inline RNumCalcValue Nxor(RNumCalcValue n, RNumCalcValue v) { n.d = v.d; n.n ^= v.n; return n; }
-static inline RNumCalcValue Nlt(RNumCalcValue n, RNumCalcValue v) { n.d = v.d; n.n = n.n < v.n; return n; }
-static inline RNumCalcValue Ngt(RNumCalcValue n, RNumCalcValue v) { n.d = v.d; n.n = n.n > v.n; return n; }
+static inline RNumCalcValue Nlt(RNumCalcValue n, RNumCalcValue v) { return Nset (n.n < v.n); }
+static inline RNumCalcValue Ngt(RNumCalcValue n, RNumCalcValue v) { return Nset (n.n > v.n); }
+static inline RNumCalcValue Nle(RNumCalcValue n, RNumCalcValue v) { return Nset (n.n <= v.n); }
+static inline RNumCalcValue Nge(RNumCalcValue n, RNumCalcValue v) { return Nset (n.n >= v.n); }
 static inline RNumCalcValue Nand(RNumCalcValue n, RNumCalcValue v) { n.d = v.d; n.n &= v.n; return n; }
 static inline RNumCalcValue Nadd(RNumCalcValue n, RNumCalcValue v) { n.d += v.d; n.n += v.n; return n; }
 static inline RNumCalcValue Nsub(RNumCalcValue n, RNumCalcValue v) { n.d -= v.d; n.n -= v.n; return n; }
@@ -77,17 +79,15 @@ static inline RNumCalcValue Ndiv(RNumCalcValue n, RNumCalcValue v) {
 	return n;
 }
 
-static inline RNumCalcValue Bnot(RNumCalcValue n) { n.n = !n.n; return n; }
-static inline RNumCalcValue Bor(RNumCalcValue n, RNumCalcValue v) { n.d = v.d; n.n = n.n || v.n; return n; }
-static inline RNumCalcValue Band(RNumCalcValue n, RNumCalcValue v) { n.d = v.d; n.n = n.n && v.n; return n; }
-static inline RNumCalcValue Bxor(RNumCalcValue n, RNumCalcValue v) { n.d = v.d; n.n = (n.n && !v.n) || (!n.n && v.n); return n; }
+static inline RNumCalcValue Bnot(RNumCalcValue n) { return Nset (!n.n); }
+static inline RNumCalcValue Bor(RNumCalcValue n, RNumCalcValue v) { return Nset (n.n || v.n); }
+static inline RNumCalcValue Band(RNumCalcValue n, RNumCalcValue v) { return Nset (n.n && v.n); }
+static inline RNumCalcValue Bxor(RNumCalcValue n, RNumCalcValue v) { return Nset ((n.n && !v.n) || (!n.n && v.n)); }
 static inline RNumCalcValue Bxnor(RNumCalcValue n, RNumCalcValue v) {
-	n.d = v.d;
-	n.n = (n.n && v.n) || (!n.n && !v.n);
-	return n;
+	return Nset ((n.n && v.n) || (!n.n && !v.n));
 }
-static inline RNumCalcValue Beq(RNumCalcValue n, RNumCalcValue v) { n.d = v.d; n.n = n.n == v.n; return n; }
-static inline RNumCalcValue Bneq(RNumCalcValue n, RNumCalcValue v) { n.d = v.d; n.n = n.n != v.n; return n; }
+static inline RNumCalcValue Beq(RNumCalcValue n, RNumCalcValue v) { return Nset (n.n == v.n); }
+static inline RNumCalcValue Bneq(RNumCalcValue n, RNumCalcValue v) { return Nset (n.n != v.n); }
 
 static RNumCalcValue expr(RNum*, RNumCalc*, int);
 static RNumCalcValue term(RNum*, RNumCalc*, int);
@@ -153,6 +153,8 @@ static RNumCalcValue expr(RNum *num, RNumCalc *nc, int get) {
 		case RNCAND: left = Nand (left, term (num, nc, 1)); break;
 		case RNCLT: left = Nlt (left, term (num, nc, 1)); break;
 		case RNCGT: left = Ngt (left, term (num, nc, 1)); break;
+		case RNCLE: left = Nle (left, term (num, nc, 1)); break;
+		case RNCGE: left = Nge (left, term (num, nc, 1)); break;
 		case RNCBOR: left = Bor (left, term (num, nc, 1)); break;
 		case RNCBAND: left = Band (left, term (num, nc, 1)); break;
 		case RNCBXOR: left = Bxor (left, term (num, nc, 1)); break;
@@ -226,11 +228,9 @@ static RNumCalcValue prim(RNum *num, RNumCalc *nc, int get) {
 		}
 		return v;
 	case RNCBNOT:
-		get_token (num, nc);
-		return Bnot (expr (num, nc, 1));
+		return Bnot (prim (num, nc, 1));
 	case RNCNEG:
-		get_token (num, nc);
-		return Nneg (expr (num, nc, 1));
+		return Nneg (prim (num, nc, 1));
 	case RNCINC:
 		return Naddi (prim (num, nc, 1), 1);
 	case RNCDEC:
@@ -248,6 +248,8 @@ static RNumCalcValue prim(RNum *num, RNumCalc *nc, int get) {
 		}
 	case RNCLT:
 	case RNCGT:
+	case RNCLE:
+	case RNCGE:
 	case RNCEND:
 	case RNCXOR:
 	case RNCAND:
@@ -316,7 +318,7 @@ static bool cin_get(RNum *num, RNumCalc *nc, char *c) {
 }
 
 static int cin_get_num(RNum *num, RNumCalc *nc, RNumCalcValue *n) {
-	double d;
+	double d = 0;
 	char str[R_NUMCALC_STRSZ + 1]; // TODO: move into the heap?
 	int i = 0;
 	char c;
@@ -331,20 +333,21 @@ static int cin_get_num(RNum *num, RNumCalc *nc, RNumCalcValue *n) {
 		}
 	}
 	str[i] = 0;
-#if 1
-	*n = Nset (calc_num_get (num, nc, str));
-#else
-	ut64 v = r_num_get (num, str);
-	if (num && num->nc.errors > 0) {
-		return 0;
-	}
-	*n = Nset (v);
-#endif
-
-	if (isdigit (*str) && strchr (str, '.')) {
-		if (sscanf (str, "%lf", &d) < 1) {
-			return 0;
+	bool floating = isdigit ((ut8)*str) && strchr (str, '.');
+	if (floating) {
+		char *end;
+		d = strtod (str, &end);
+		if (!*end) {
+			if (d >= (double)UT64_MAX) {
+				error (num, nc, "number won't fit into 64 bits");
+				d = 0;
+			}
+			*n = Nsetf (d);
+			return 1;
 		}
+	}
+	*n = Nset (calc_num_get (num, nc, str));
+	if (floating) {
 		if (n->n < d) {
 			*n = Nsetf (d);
 		}
@@ -373,12 +376,6 @@ static RNumCalcToken get_token(RNum *num, RNumCalc *nc) {
 		}
 		cin_putback (num, nc, c);
 		return nc->curr_tok = (RNumCalcToken) ch;
-	case '~': // negate hack
-		if (cin_get (num, nc, &c) && c == '-') {
-			return nc->curr_tok = RNCNEG;
-		}
-		cin_putback (num, nc, c);
-		return nc->curr_tok = (RNumCalcToken) ch;
 	case '-': // negative number
 		if (cin_get (num, nc, &c) && c == '-') {
 			return nc->curr_tok = RNCDEC;
@@ -393,6 +390,9 @@ static RNumCalcToken get_token(RNum *num, RNumCalc *nc) {
 			cin_putback (num, nc, c);
 			return nc->curr_tok = RNCSHL;
 		}
+		if (c == '=') { // "<="
+			return nc->curr_tok = RNCLE;
+		}
 		cin_putback (num, nc, c);
 		return nc->curr_tok = RNCLT; // RNCEND;
 	case '>':
@@ -402,6 +402,9 @@ static RNumCalcToken get_token(RNum *num, RNumCalc *nc) {
 			}
 			cin_putback (num, nc, c);
 			return nc->curr_tok = RNCSHR;
+		}
+		if (c == '=') { // ">="
+			return nc->curr_tok = RNCGE;
 		}
 		cin_putback (num, nc, c);
 		return nc->curr_tok = RNCGT; // RNCEND
@@ -434,6 +437,7 @@ static RNumCalcToken get_token(RNum *num, RNumCalc *nc) {
 		}
 		cin_putback (num, nc, c);
 		return nc->curr_tok = RNCBNOT;
+	case '~':
 	case '*':
 	case '%':
 	case '/':
@@ -461,18 +465,26 @@ static RNumCalcToken get_token(RNum *num, RNumCalc *nc) {
 #define stringValueAppend(x) { const size_t max = sizeof (nc->string_value) - 1; if (i < max) { nc->string_value[i++] = x; } else { nc->string_value[max] = 0; } }
 			stringValueAppend (ch);
 			if (ch == '[') {
-				while (cin_get (num, nc, &ch) && ch != ']') {
-					if (i > R_NUMCALC_STRSZ - 1) {
+				int depth = 1;
+				while (cin_get (num, nc, &ch)) {
+					if (i >= R_NUMCALC_STRSZ - 1) {
 						error (num, nc, "string too long");
 						return 0;
 					}
 					stringValueAppend (ch);
+					if (ch == '[') {
+						if (++depth > 32) {
+							error (num, nc, "reference nesting too deep");
+							return nc->curr_tok = RNCEND;
+						}
+					} else if (ch == ']' && !--depth) {
+						break;
+					}
 				}
-				if (ch != ']') {
+				if (depth) {
 					error (num, nc, "cannot find closing ]");
 					return 0;
 				}
-				stringValueAppend (ch);
 				stringValueAppend (0);
 				pushback = false;
 			} else if (ch == ']') {

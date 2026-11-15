@@ -297,7 +297,7 @@ EXPECT=<<EOF
             ;-- segment.seg_000:
             ;-- mz.dos_header:
 / 50: entry0 ();
-|           0000:0000     b8800b         mov ax, 0xb80                 ; [01] -r-- section size 17426 named .text
+|           0000:0000     b8800b         mov ax, 0xb80                 ; [01] -rwx section size 17426 named .text
 |           0000:0003     ba1c04         mov dx, 0x41c
 |           0000:0006     050000         add ax, 0                     ; RELOC 16 
 |           0000:0009     3b060200       cmp ax, word [2]              ; [0x2:2]=0xba0b
@@ -347,5 +347,47 @@ EOF
 EXPECT=<<EOF
 ax,bx,cx,dx
 si,di,bp,sp
+EOF
+RUN
+
+NAME=x86_16 intel rotate memory destination is read and written
+ARGS=-a x86 -b 16 -e asm.syntax=intel
+FILE=malloc://16
+CMDS=<<EOF
+wx d303;aoj~{[0].opex.operands[0].rw}
+wx d10b;aoj~{[0].opex.operands[0].rw}
+wx c10b05;aoj~{[0].opex.operands[0].rw}
+wx d203;aoj~{[0].opex.operands[0].rw}
+wx 66c11b05;aoj~{[0].opex.operands[0].rw}
+wx ff33;aoj~{[0].opex.operands[0].rw}
+EOF
+EXPECT=<<EOF
+3
+3
+3
+3
+3
+1
+EOF
+RUN
+
+NAME=x86_16 att rotate memory destination is read and written
+ARGS=-a x86 -b 16 -e asm.syntax=att
+FILE=malloc://16
+CMDS=<<EOF
+wx d303;aoj~{[0].opex.operands[0].rw}
+wx d10b;aoj~{[0].opex.operands[0].rw}
+wx c10b05;aoj~{[0].opex.operands[0].rw}
+wx d203;aoj~{[0].opex.operands[0].rw}
+wx 66c11b05;aoj~{[0].opex.operands[0].rw}
+wx ff33;aoj~{[0].opex.operands[0].rw}
+EOF
+EXPECT=<<EOF
+3
+3
+3
+3
+3
+1
 EOF
 RUN

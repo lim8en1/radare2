@@ -1,4 +1,4 @@
-project('radare2', 'c', license : 'LGPL3', meson_version : '>=0.63', version : '6.1.9')
+project('radare2', 'c', license : 'LGPL3', meson_version : '>=0.63', version : '6.2.7')
 
 # Global Arguments First
 
@@ -425,6 +425,7 @@ userconf.set10('HAVE_LIB_Z', sys_zlib.found())
 userconf.set10('USE_LIB_Z', use_sys_zlib)
 userconf.set10('HAVE_LINUX_CAN_H', false)
 userconf.set10('DEBUGGER', has_debugger)
+userconf.set10('R2_NETWORK', get_option('network'))
 userconf.set10('WANT_ZIP', get_option('use_zip'))
 userconf.set('ETCDIR', join_paths(r2_prefix, 'etc'))
 userconf.set('PREFIX', r2_prefix)
@@ -497,6 +498,8 @@ foreach item : [
     ['arc4random_uniform', '#include <stdlib.h>', []],
     ['explicit_bzero', '#include <string.h>', []],
     ['explicit_memset', '#include <string.h>', []],
+    ['memmem', '#define _GNU_SOURCE\n#include <string.h>', []],
+    ['poll', '#include <poll.h>', []],
     ['clock_nanosleep', '#include <time.h>', []],
     ['clock_gettime', '#include <time.h>', [lrt]],
     ['sigaction', '#include <signal.h>', []]
@@ -563,9 +566,10 @@ install_data(script_files, install_dir: r2_scripts)
 
 libsdb_sp = subproject('sdb')
 libsdb_static = libsdb_sp.get_variable('libsdb_static')
+default_library_type = get_option('default_library')
 if host_machine.system() == 'uefi'
   libsdb_dynamic = libsdb_static
-else
+elif default_library_type != 'static'
   libsdb_dynamic = libsdb_sp.get_variable('libsdb').get_shared_lib()
 endif
 libsdb_includes = libsdb_sp.get_variable('sdb_inc')
@@ -605,12 +609,14 @@ elif os_name == 'windows'
     lib_extension = '.dll'
 endif
 
-libsdb_install = custom_target('libr2sdb',
-  input : libsdb_dynamic,
-  output : 'libsdb' + lib_extension,
-  command : copyinout,
-  install : true,
-  install_dir : get_option('libdir'))
+if host_machine.system() == 'uefi' or default_library_type != 'static'
+  libsdb_install = custom_target('libr2sdb',
+    input : libsdb_dynamic,
+    output : 'libsdb' + lib_extension,
+    command : copyinout,
+    install : true,
+    install_dir : get_option('libdir'))
+endif
 
 sdb_gen_cmd_cgen = [ sdb_exe, '-t', '-C', '-o', '@OUTPUT@', '@INPUT@' ]
 sdb_gen_cmd = [ sdb_exe, '@OUTPUT@', '==', '@INPUT@' ]
@@ -685,6 +691,68 @@ subdir('libr/flag/d')
 subdir('libr/main')
 subdir('shlr/panels')
 
+if get_option('libr')
+  if default_library_type != 'static'
+    error('-Dlibr=true requires -Ddefault_library=static')
+  endif
+  libr_parts = [r_util, r_socket, r_muta, r_cons, r_io, r_bp, r_syscall,
+    r_search, r_magic, r_flag, r_reg, r_esil, r_arch, r_fs, r_bin, r_config,
+    r_asm, r_lang, r_anal, r_egg, r_debug, r_core, r_main]
+  libr_objs = []
+  foreach lib : libr_parts
+    libr_objs += lib.extract_all_objects(recursive: false)
+  endforeach
+  libr_link_args = []
+  libr_link_depends = []
+  libr_hide = get_option('libr_hide')
+  if libr_hide.length() > 0
+    libr_hide_libs = []
+    if libr_hide.contains('openssl')
+      if not use_sys_openssl or not get_option('static_sys_openssl')
+        error('-Dlibr_hide=openssl requires -Duse_ssl=true -Duse_sys_openssl=true -Dstatic_sys_openssl=true')
+      endif
+      ssl_libdir = sys_openssl.get_variable(pkgconfig: 'libdir')
+      libr_hide_libs += files(ssl_libdir / 'libssl.a', ssl_libdir / 'libcrypto.a')
+    endif
+    if libr_hide.contains('capstone')
+      if not is_variable('cs')
+        error('-Dlibr_hide=capstone requires the bundled capstone (use_sys_capstone=false)')
+      endif
+      libr_hide_libs += cs.get_variable('libcapstone')
+    endif
+    libr_hide_fmt = host_machine.system() == 'darwin' ? 'darwin' : 'gnu'
+    libr_hide_map = custom_target('libr_hide',
+      input: libr_hide_libs,
+      output: 'libr_hide.map',
+      command: [py3_exe, files('sys/libr_hide.py'), find_program('nm'), libr_hide_fmt, '@OUTPUT@', '@INPUT@'],
+    )
+    if libr_hide_fmt == 'darwin'
+      libr_link_args += '-Wl,-unexported_symbols_list,' + libr_hide_map.full_path()
+    else
+      libr_link_args += '-Wl,--version-script=' + libr_hide_map.full_path()
+    endif
+    libr_link_depends += libr_hide_map
+  endif
+  # own objects are forced in, bundled third party code is pulled from the archives on demand
+  libr = shared_library('r',
+    objects: libr_objs,
+    dependencies: [sdb_dep, r_util_dep, r_socket_dep, r_muta_dep, r_cons_dep,
+      r_io_dep, r_bp_dep, r_syscall_dep, r_search_dep, r_magic_dep, r_flag_dep,
+      r_reg_dep, r_esil_dep, r_arch_dep, r_fs_dep, r_bin_dep, r_config_dep,
+      r_asm_dep, r_lang_dep, r_anal_dep, r_egg_dep, r_debug_dep, r_core_dep,
+      r_main_dep],
+    link_args: libr_link_args,
+    link_depends: libr_link_depends,
+    install: true,
+    install_rpath: rpath_lib,
+    soversion: r2_libversion
+  )
+  libr_dep = declare_dependency(link_with: libr,
+    include_directories: include_directories('.', 'libr/include'),
+    version: r2_version
+  )
+endif
+
 
 subdir('binr')
 if meson.is_subproject()
@@ -720,8 +788,15 @@ endif
 if get_option('use_webui')
   install_subdir('shlr/www',
     install_dir: r2_wwwroot,
-    strip_directory: true
+    strip_directory: true,
+    exclude_directories: ['m', 'p', 't']
   )
+  foreach webui : ['m', 'p', 't']
+    install_subdir(join_paths('shlr/www', webui),
+      install_dir: join_paths(r2_wwwroot, webui),
+      strip_directory: true
+    )
+  endforeach
 endif
 
 subdir('test/unit')

@@ -140,9 +140,39 @@ bool test_anal_sign_avoid_dup_functions(void) {
 	mu_end;
 }
 
+static bool test_anal_sign_collisions(void) {
+	RAnal *anal = r_anal_new ();
+	const char *names[] = { "z", "a", "a", "m" };
+	RSignGraph graph = { .cc = 1, .nbbs = 2, .edges = 3, .ebbs = 4, .bbsum = 5 };
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (names); i++) {
+		r_spaces_set (&anal->zign_spaces, i < 2? "first": "second");
+		mu_assert_true (r_sign_add_bytes (anal, names[i], "9090"), "add colliding bytes");
+		mu_assert_true (r_sign_add_graph (anal, names[i], graph), "add colliding graph");
+	}
+	const char *expected = "b:a,b:m,b:z,g:a,g:m,g:z";
+	int pass;
+	for (pass = 0; pass < 2; pass++) {
+		r_spaces_set (&anal->zign_spaces, NULL);
+		mu_assert_true (r_sign_resolve_collisions (anal), "resolve collisions repeatedly");
+		r_spaces_set (&anal->zign_spaces, "first");
+		RSignItem *item = r_sign_get_item (anal, "a");
+		mu_assert_notnull (item, "reload serialized collision names");
+		mu_assert_streq (item->collisions, expected, "sorted byte and graph collisions");
+		r_sign_item_free (item);
+		item = r_sign_get_item (anal, "z");
+		mu_assert_notnull (item, "reload the cross-space item");
+		mu_assert_streq (item->collisions, "b:a,b:m,g:a,g:m", "deduplicate names from different spaces");
+		r_sign_item_free (item);
+	}
+	r_anal_free (anal);
+	mu_end;
+}
+
 int all_tests(void) {
 	mu_run_test (test_anal_sign_get_set);
 	mu_run_test (test_anal_sign_avoid_dup_functions);
+	mu_run_test (test_anal_sign_collisions);
 	return tests_passed != tests_run;
 }
 

@@ -59,7 +59,7 @@ typedef void * r_ptrace_data_t;
 #elif __APPLE__
 typedef int r_ptrace_request_t;
 typedef int r_ptrace_data_t;
-#elif __OpenBSD__ || __FreeBSD__
+#elif __OpenBSD__ || __FreeBSD__ || __NetBSD__
 typedef int r_ptrace_request_t;
 typedef int r_ptrace_data_t;
 #define R_PTRACE_NODATA 0
@@ -160,7 +160,6 @@ typedef struct r_io_t {
 	char *envprofile;
 	char *args;
 	REvent *event;
-	PrintfCallback cb_printf;
 	RCoreBind coreb;
 	RMutaBind mb;
 	// TODO Wrap ... well its more like a proxy, should unify across OS instead of using separate apis
@@ -194,11 +193,17 @@ typedef struct {
 	bool listener;
 } RIORap;
 
+typedef struct r_io_desc_info_t {
+	bool blkdev;
+	bool chrdev;
+	bool isdbg;
+	bool listener;
+} RIODescInfo;
+
 typedef struct r_io_plugin_t {
 	const RPluginMeta meta;
 	void *data; // kind of globals, used by rlang-io in this case
 	const char *uris;
-	int (*listener)(RIODesc *io);
 	bool isdbg;
 	// int (*is_file_opened)(RIO *io, RIODesc *fd, const char *);
 	char *(*system)(RIO *io, RIODesc *fd, const char *); // Rename to call? or cmd? unify with anal and core
@@ -208,10 +213,7 @@ typedef struct r_io_plugin_t {
 	ut64 (*seek)(RIO *io, RIODesc *fd, ut64 offset, int whence);
 	int (*write)(RIO *io, RIODesc *fd, const ut8 *buf, int count);
 	bool (*close)(RIODesc *desc);
-	// maybe just have a getinfo() that returns this struct
-	// RIOInfo * = struct { isblock, ischar, pid, tid, base, size }
-	bool (*is_blockdevice)(RIODesc *desc);
-	bool (*is_chardevice)(RIODesc *desc);
+	RIODescInfo (*getinfo)(RIODesc *desc);
 	int (*getpid)(RIODesc *desc);
 	int (*gettid)(RIODesc *desc);
 	bool (*getbase)(RIODesc *desc, ut64 *base);
@@ -221,6 +223,7 @@ typedef struct r_io_plugin_t {
 	bool (*accept)(RIO *io, RIODesc *desc, int fd);
 	int (*create)(RIO *io, const char *file, int mode, int type);
 	bool (*check)(RIO *io, const char *, bool many);
+	const char *binuris; // comma-separated URI prefixes accepted from bin redirects
 } RIOPlugin;
 
 #define	R_IO_MAP_TIE_FLG_BACK	1		//ties a map so that it resizes when the desc resizes
@@ -315,11 +318,13 @@ struct r_io_bind_t;
 
 typedef bool (*RIODescUse)(RIO *io, int fd);
 typedef RIODesc *(*RIODescGet)(RIO *io, int fd);
+typedef RIODescInfo (*RIODescGetInfo)(RIODesc *desc);
 typedef ut64(*RIODescSize)(RIODesc *desc);
 typedef RIODesc *(*RIOOpen)(RIO *io, const char *uri, int flags, int mode);
 typedef RIODesc *(*RIOOpenAt)(RIO *io, const  char *uri, int flags, int mode, ut64 at);
 typedef bool (*RIOClose)(RIO *io, int fd);
-typedef bool (*RIOReadAt)(RIO *io, ut64 addr, ut8 *buf, int len);
+// Returns the number of bytes in the contiguous read prefix, or -1 on error.
+typedef int (*RIOReadAt)(RIO *io, ut64 addr, ut8 *buf, int len);
 typedef bool (*RIOWriteAt)(RIO *io, ut64 addr, const ut8 *buf, int len);
 typedef bool (*RIOOverlayWriteAt)(RIO *io, ut64 addr, const ut8 *buf, int len);
 typedef char *(*RIOSystem)(RIO *io, const char* cmd);
@@ -334,7 +339,6 @@ typedef int (*RIOFdRead)(RIO *io, int fd, ut8 *buf, int len);
 typedef int (*RIOFdWrite)(RIO *io, int fd, const ut8 *buf, int len);
 typedef int (*RIOFdReadAt)(RIO *io, int fd, ut64 addr, ut8 *buf, int len);
 typedef int (*RIOFdWriteAt)(RIO *io, int fd, ut64 addr, const ut8 *buf, int len);
-typedef bool (*RIOFdIsDbg)(RIO *io, int fd);
 typedef const char *(*RIOFdGetName)(RIO *io, int fd);
 typedef RList *(*RIOFdGetMap)(RIO *io, int fd);
 typedef bool (*RIOFdRemap)(RIO *io, int fd, ut64 addr);
@@ -358,6 +362,7 @@ typedef struct r_io_bind_t {
 	RIO *io;
 	RIODescUse desc_use;
 	RIODescGet desc_get;
+	RIODescGetInfo desc_info;
 	RIODescSize desc_size;
 	RIOOpen open;
 	RIOOpenAt open_at;
@@ -375,7 +380,6 @@ typedef struct r_io_bind_t {
 	RIOFdWrite fd_write;	//needed for esil
 	RIOFdReadAt fd_read_at;
 	RIOFdWriteAt fd_write_at;
-	RIOFdIsDbg fd_is_dbg;
 	RIOFdGetName fd_get_name;
 	RIOFdGetMap fd_get_map;
 	RIOFdRemap fd_remap;
@@ -500,7 +504,6 @@ R_API bool r_io_write_at(RIO *io, ut64 addr, const ut8 *buf, int len);
 R_API bool r_io_read(RIO *io, ut8 *buf, int len);
 R_API bool r_io_write(RIO *io, ut8 *buf, int len);
 R_API ut64 r_io_size(RIO *io);
-R_API bool r_io_is_listener(RIO *io);
 R_API char *r_io_system(RIO *io, const char* cmd);
 R_API bool r_io_resize(RIO *io, ut64 newsize);
 R_API bool r_io_extend_at(RIO *io, ut64 addr, ut64 size);
@@ -532,7 +535,7 @@ R_API RIOUndos *r_io_sundo(RIO *io, ut64 offset);
 R_API RIOUndos *r_io_sundo_redo(RIO *io);
 R_API void r_io_sundo_push(RIO *io, ut64 off, int cursor);
 R_API void r_io_sundo_reset(RIO *io);
-R_API RList *r_io_sundo_list(RIO *io, int mode);
+R_API char *r_io_sundo_list(RIO *io, int mode);
 /* write undo */
 R_API void r_io_wundo_new(RIO *io, ut64 off, const ut8 *data, int len);
 R_API bool r_io_wundo_apply_all(RIO *io, bool set);
@@ -563,18 +566,15 @@ R_API ut64 r_io_desc_seek(RIODesc *desc, ut64 offset, int whence);
 R_API ut64 r_io_desc_size(RIODesc *desc);
 R_API bool r_io_desc_resize(RIODesc *desc, ut64 newsize);
 R_API char *r_io_desc_system(RIODesc *desc, const char *cmd);
-R_API bool r_io_desc_is_blockdevice(RIODesc *desc);
-R_API bool r_io_desc_is_chardevice(RIODesc *desc);
 R_API bool r_io_desc_exchange(RIO *io, int fd, int fdx);
-R_API bool r_io_desc_is_dbg(RIODesc *desc);
 R_API int r_io_desc_get_pid(RIODesc *desc);
 R_API int r_io_desc_get_tid(RIODesc *desc);
 R_API bool r_io_desc_get_base(RIODesc *desc, ut64 *base);
 R_API int r_io_desc_read_at(RIODesc *desc, ut64 addr, ut8 *buf, int len);
 R_API int r_io_desc_write_at(RIODesc *desc, ut64 addr, const ut8 *buf, int len);
+R_API RIODescInfo r_io_desc_info(RIODesc *desc);
 
 /* lifecycle */
-R_IPI bool r_io_desc_init(RIO *io);
 R_IPI void r_io_desc_fini(RIO *io);
 
 /* io/cache.c */
@@ -588,6 +588,7 @@ R_API bool r_io_cache_writable(RIO *io);
 // apply patches in given buffer
 R_API bool r_io_cache_write_at(RIO *io, ut64 addr, const ut8 *buf, int len);
 R_API bool r_io_cache_read_at(RIO *io, ut64 addr, ut8 *buf, int len);
+R_IPI int r_io_cache_nread_at(RIO *io, ut64 addr, ut8 *buf, int len);
 // invalidate ranges and commit to io
 R_API int r_io_cache_invalidate(RIO *io, ut64 from, ut64 to, bool many);
 R_API void r_io_cache_commit(RIO *io, ut64 from, ut64 to, bool many);
@@ -617,11 +618,8 @@ R_API ut64 r_io_fd_seek(RIO *io, int fd, ut64 addr, int whence);
 R_API ut64 r_io_fd_size(RIO *io, int fd);
 R_API bool r_io_fd_resize(RIO *io, int fd, ut64 newsize);
 R_API char *r_io_fd_system(RIO *io, int fd, const char *cmd);
-R_API bool r_io_fd_is_blockdevice(RIO *io, int fd);
-R_API bool r_io_fd_is_chardevice(RIO *io, int fd);
 R_API int r_io_fd_read_at(RIO *io, int fd, ut64 addr, ut8 *buf, int len);
 R_API int r_io_fd_write_at(RIO *io, int fd, ut64 addr, const ut8 *buf, int len);
-R_API bool r_io_fd_is_dbg(RIO *io, int fd);
 R_API int r_io_fd_get_pid(RIO *io, int fd);
 R_API int r_io_fd_get_tid(RIO *io, int fd);
 R_API bool r_io_fd_get_base(RIO *io, int fd, ut64 *base);
@@ -650,9 +648,11 @@ R_API void *r_io_ptrace_func(RIO *io, void *(*func)(void *), void *user);
 #endif
 
 extern RIOPlugin r_io_plugin_procpid;
+extern RIOPlugin r_io_plugin_ebpf;
 extern RIOPlugin r_io_plugin_malloc;
 extern RIOPlugin r_io_plugin_sparse;
 extern RIOPlugin r_io_plugin_ptrace;
+extern RIOPlugin r_io_plugin_haiku;
 extern RIOPlugin r_io_plugin_w32dbg;
 extern RIOPlugin r_io_plugin_windbg;
 extern RIOPlugin r_io_plugin_mach;
@@ -662,6 +662,7 @@ extern RIOPlugin r_io_plugin_gdb;
 extern RIOPlugin r_io_plugin_rap;
 extern RIOPlugin r_io_plugin_http;
 extern RIOPlugin r_io_plugin_bfdbg;
+extern RIOPlugin r_io_plugin_bits;
 extern RIOPlugin r_io_plugin_w32;
 extern RIOPlugin r_io_plugin_zip;
 extern RIOPlugin r_io_plugin_mmap;

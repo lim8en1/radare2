@@ -10,8 +10,7 @@ typedef struct {
 } ShaState;
 
 static bool sha_check(const char *algo) {
-	return !strcmp (algo, "sha1") || !strcmp (algo, "sha256") ||
-		!strcmp (algo, "sha384") || !strcmp (algo, "sha512");
+	return R_STR_CMP_ANY (algo, "sha1", "sha256", "sha384", "sha512");
 }
 
 static RMutaSession *sha_begin(RMuta *muta) {
@@ -99,7 +98,7 @@ RMutaPlugin r_muta_plugin_sha = {
 		.name = "sha",
 		.desc = "Secure Hash Algorithm (SHA)",
 		.author = "pancake",
-		.license = "MIT",
+		.license = "BSD-3-Clause AND (MPL-1.1 OR GPL-2.0-or-later)",
 	},
 	.type = R_MUTA_TYPE_HASH,
 	.implements = "sha1,sha256,sha384,sha512",

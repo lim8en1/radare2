@@ -12,7 +12,8 @@
 #define MAX_PID_CHARS (5)
 #define MAX_FEATURE_DEPTH (16)
 
-static char *gdbr_read_feature(libgdbr_t *g, const char *file, ut64 *tot_len, int depth) {
+// left: the bytes the description, its inclusions too, may still take
+static char *gdbr_read_feature(libgdbr_t *g, const char *file, ut64 *tot_len, ut64 *left, int depth) {
 	if (depth >= MAX_FEATURE_DEPTH) {
 		*tot_len = 0;
 		return NULL;
@@ -39,6 +40,11 @@ static char *gdbr_read_feature(libgdbr_t *g, const char *file, ut64 *tot_len, in
 			break;
 		}
 		status = g->data[0];
+		// a slice without data makes no progress
+		if (g->data_len == 1 || g->data_len - 1 > *left) {
+			goto exit_err;
+		}
+		*left -= g->data_len - 1;
 		r_strbuf_append_n (sb, g->data + 1, g->data_len - 1);
 		retlen += g->data_len - 1;
 		off = retlen;
@@ -66,7 +72,7 @@ static char *gdbr_read_feature(libgdbr_t *g, const char *file, ut64 *tot_len, in
 			goto exit_err;
 		}
 		subret_space = tmp2 + 2 - tmp;
-		if (!(tmp2 = strstr (tmp, "href="))) {
+		if (!(tmp2 = strstr (tmp, "href=\""))) {
 			goto exit_err;
 		}
 		tmp2 += 6;
@@ -75,20 +81,10 @@ static char *gdbr_read_feature(libgdbr_t *g, const char *file, ut64 *tot_len, in
 		}
 		tmpchar = *tmp3;
 		*tmp3 = '\0';
-		subret = gdbr_read_feature (g, tmp2, &subret_len, depth + 1);
+		subret = gdbr_read_feature (g, tmp2, &subret_len, left, depth + 1);
 		*tmp3 = tmpchar;
 		if (!subret) {
 			goto exit_err;
-		}
-		if (subret_len <= subret_space) {
-			memcpy (tmp, subret, subret_len);
-			memcpy (tmp + subret_len, tmp + subret_space,
-				retlen - (tmp + subret_space - ret));
-			retlen -= subret_space - subret_len;
-			ret[retlen] = '\0';
-			tmp = strstr (tmp3, "<xi:include");
-			free (subret);
-			continue;
 		}
 		if (subret_len > subret_space) {
 			int ptrdiff = tmp - ret;
@@ -106,7 +102,8 @@ static char *gdbr_read_feature(libgdbr_t *g, const char *file, ut64 *tot_len, in
 		retlen += subret_len - subret_space;
 		ret[retlen] = '\0';
 		free (subret);
-		tmp = strstr (tmp3, "<xi:include");
+		// the included document has its own includes resolved already
+		tmp = strstr (tmp + subret_len, "<xi:include");
 	}
 	*tot_len = retlen;
 	return ret;
@@ -136,6 +133,10 @@ static char *gdbr_read_osdata(libgdbr_t *g, const char *file, ut64 *tot_len) {
 			break;
 		}
 		status = g->data[0];
+		// a slice without data makes no progress
+		if (g->data_len == 1 || g->data_len - 1 > GDBR_XFER_MAX - retlen) {
+			goto exit_err;
+		}
 		r_strbuf_append_n (sb, g->data + 1, g->data_len - 1);
 		retlen += g->data_len - 1;
 		off = retlen;
@@ -178,6 +179,7 @@ typedef struct {
 	char type[8];
 	ut32 size;
 	ut32 flagnum;
+	ut64 offset; // in bits; UT64_MAX when the description does not state it
 } gdbr_xml_reg_t;
 
 static void _write_flag_bits(RStrBuf *buf, const gdbr_xml_flags_t *flags);
@@ -194,6 +196,7 @@ static int gdbr_parse_target_xml(libgdbr_t *g, char *xml_data, ut64 len) {
 	gdbr_xml_reg_t *tmpreg;
 	int packed_size = 0;
 	ut64 regnum = 0, regoff = 0;
+	ut32 stubnum = 0;
 	gdb_reg_t *arch_regs = NULL;
 	RStrBuf *profile_buf = r_strbuf_new ("");
 	RStrBuf *pc_alias = r_strbuf_new ("");
@@ -218,12 +221,18 @@ static int gdbr_parse_target_xml(libgdbr_t *g, char *xml_data, ut64 len) {
 		goto exit_err;
 	}
 	r_list_foreach (regs, iter, tmpreg) {
+		// the list holds a register at each number the stub uses, and NULL at those it skips
+		const ut32 num = stubnum++;
 		if (!tmpreg) {
 			continue;
 		}
+		// lldb's stubs state where a register sits in the 'g' block, which need not follow
+		// regnum order; gdb's convention is that the registers follow each other
+		const ut64 off = tmpreg->offset != UT64_MAX? tmpreg->offset: regoff;
 		r_str_ncpy (arch_regs[regnum].name, tmpreg->name, sizeof (arch_regs[regnum].name));
 		arch_regs[regnum].size = tmpreg->size;
-		arch_regs[regnum].offset = regoff;
+		arch_regs[regnum].offset = off;
+		arch_regs[regnum].regnum = num;
 		r_strbuf_set (flag_bits, "");
 		tmpflag = NULL;
 		if (tmpreg->flagnum < r_list_length (flags)) {
@@ -235,7 +244,7 @@ static int gdbr_parse_target_xml(libgdbr_t *g, char *xml_data, ut64 len) {
 			packed_size = tmpreg->size / 8;
 		}
 		r_strbuf_appendf (profile_buf, "%s\t%s\t.%u\t.%" PFMT64d "\t%d\t%s\n", tmpreg->type,
-			tmpreg->name, tmpreg->size, regoff,
+			tmpreg->name, tmpreg->size, off,
 			packed_size,
 			r_strbuf_get (flag_bits));
 		// TODO write flag subregisters
@@ -244,11 +253,11 @@ static int gdbr_parse_target_xml(libgdbr_t *g, char *xml_data, ut64 len) {
 			for (i = 0; i < tmpflag->num_fields; i++) {
 				r_strbuf_appendf (profile_buf, "gpr\t%s\t"
 							".%u\t.%"PFMT64d"\t0\n", tmpflag->fields[i].name,
-							tmpflag->fields[i].sz, tmpflag->fields[i].bit_num + regoff);
+							tmpflag->fields[i].sz, tmpflag->fields[i].bit_num + off);
 			}
 		}
 		regnum++;
-		regoff += tmpreg->size;
+		regoff = R_MAX (regoff, off + tmpreg->size);
 	}
 	// Difficult to parse these out from xml. So manually added from gdb's xml files
 	switch (g->target.arch) {
@@ -328,7 +337,9 @@ static int gdbr_parse_target_xml(libgdbr_t *g, char *xml_data, ut64 len) {
 	r_strbuf_free (pc_alias);
 	r_strbuf_free (flag_bits);
 	g->target.valid = true;
+	free (g->registers);
 	g->registers = arch_regs;
+	gdbr_regs_invalidate (g);
 	return 0;
 
 exit_err:
@@ -440,6 +451,7 @@ static int gdbr_parse_processes_xml(libgdbr_t *g, char *xml_data, ut64 len, int 
 		// Unless pid 0 is requested, only add the requested pid and it's child processes
 		if (0 == pid || ipid == pid || pid_info->ppid == pid) {
 			r_list_append (list, pid_info);
+			pid_info = NULL;
 		} else {
 			if (pid_info) {
 				free (pid_info->path);
@@ -465,8 +477,8 @@ int gdbr_read_target_xml(libgdbr_t *g) {
 		return -1;
 	}
 	char *data;
-	ut64 len;
-	if (!(data = gdbr_read_feature (g, "target.xml", &len, 0))) {
+	ut64 len, left = GDBR_XFER_MAX;
+	if (!(data = gdbr_read_feature (g, "target.xml", &len, &left, 0))) {
 		return -1;
 	}
 	gdbr_parse_target_xml (g, data, len);
@@ -548,7 +560,11 @@ static int _resolve_arch(libgdbr_t *g, char *xml_data) {
 			if (r_str_startswith (arch, ":x86-64")) {
 				g->target.bits = 64;
 			}
-		} else if (r_str_startswith (arch, "aarch64")) {
+		} else if (r_str_startswith (arch, "x86_64")) {
+			// lldb-server
+			g->target.arch = R_SYS_ARCH_X86;
+			g->target.bits = 64;
+		} else if (r_str_startswith (arch, "aarch64") || r_str_startswith (arch, "arm64")) {
 			g->target.arch = R_SYS_ARCH_ARM;
 			g->target.bits = 64;
 		} else if (r_str_startswith (arch, "arm")) {
@@ -648,6 +664,10 @@ static RList *_extract_flags(char *flagstr) {
 			name_sz = sizeof (tmpflag->fields[num_fields].name);
 			r_str_ncpy (tmpflag->fields[num_fields].name, tmp1, name_sz);
 			*tmp2 = '"';
+			// names from the stub end up in the reg profile and in .dr* commands
+			if (!r_name_filter (tmpflag->fields[num_fields].name, -1)) {
+				R_LOG_WARN ("Invalid flag field name in target.xml, using %s", tmpflag->fields[num_fields].name);
+			}
 			// Get offset
 			if (!(tmp1 = strstr (field_start, "start="))) {
 				goto exit_err;
@@ -827,6 +847,20 @@ static RList *_extract_regs(char *regstr, RList *flags, RStrBuf *pc_alias) {
 			}
 			regnum = (ut32)parsed_regnum;
 		}
+		// offset, in bytes
+		ut64 regoffset = UT64_MAX;
+		if ((tmp1 = strstr (regstr, " offset="))) {
+			tmp1 += 9;
+			if (!isdigit ((ut8)*tmp1)) {
+				goto exit_err;
+			}
+			char *end;
+			unsigned long parsed_offset = strtoul (tmp1, &end, 10);
+			if (*end != '"' || parsed_offset > UT32_MAX / 8) {
+				goto exit_err;
+			}
+			regoffset = (ut64)parsed_offset * 8;
+		}
 		flagnum = r_list_length (flags);
 		if ((tmp1 = strstr (regstr, "group="))) {
 			tmp1 += 7;
@@ -887,9 +921,13 @@ static RList *_extract_regs(char *regstr, RList *flags, RStrBuf *pc_alias) {
 		}
 		r_str_ncpy (tmpreg->name, regname, sizeof (tmpreg->name));
 		regname[regname_len] = '"';
+		if (!r_name_filter (tmpreg->name, -1)) {
+			R_LOG_WARN ("Invalid register name in target.xml, using %s", tmpreg->name);
+		}
 		r_str_ncpy (tmpreg->type, regtype, sizeof (tmpreg->type));
 		tmpreg->size = regsize;
 		tmpreg->flagnum = flagnum;
+		tmpreg->offset = regoffset;
 		if (code_ptr) {
 			r_strbuf_set (pc_alias, "=PC\t");
 			r_strbuf_append (pc_alias, tmpreg->name);

@@ -76,6 +76,8 @@ bool test_r_anal_cc_get(void) {
 	mu_assert_null (vv, "get self");
 	vv = r_anal_cc_roleloc (anal, "sectarian", "error");
 	mu_assert_null (vv, "get error");
+	r_anal_cc_set_self (anal, "sectarian", "rsi");
+	mu_assert_streq (r_anal_cc_roleloc (anal, "sectarian", "self"), "rsi", "setter invalidates cached missing self");
 	r_anal_free (anal);
 	mu_end;
 }
@@ -122,11 +124,25 @@ bool test_r_anal_cc_static_fixes(void) {
 	mu_assert_streq (r_anal_cc_argloc (anal, "rev", 3, 0, -1), "^", "static stack argn is canonicalized");
 	sdb_set (anal->sdb_cc, "cc.rev.argn", "stack_rev", 0);
 	mu_assert_streq (r_anal_cc_argloc (anal, "rev", 3, 0, -1), "^-", "static stack_rev argn is canonicalized");
+	sdb_set (anal->sdb_cc, "cc.rev.fparg0", "xmm0", 0);
+	const char *fp = r_anal_cc_argloc (anal, "rev", R_ANAL_CC_MAXARG, 0, 3);
+	mu_assert_notnull (fp, "revarg leaves fp slots unchanged");
+	mu_assert_streq (fp, "xmm0", "revarg fp register");
+	mu_assert_streq (r_anal_cc_argloc (anal, "rev", 0, 0, R_ANAL_CC_MAXARG + 1), "^-", "reversed integer slot does not become an fp slot");
+	mu_assert_streq (r_anal_cc_argloc (anal, "rev", 0, 0, R_ANAL_CC_MAXARG * 2 + 1), "^-", "revarg past cached slots");
+	mu_assert_streq (r_anal_cc_argloc (anal, "rev", 0, 0, ST32_MAX), "^-", "revarg with extreme argc");
+	mu_assert_streq (r_anal_cc_argloc (anal, "rev", 0, 0, 0), "r0", "argc-dependent lookups leave the cache unchanged");
 
 	r_anal_cc_set (anal, "rax grow(r0)");
 	mu_assert_eq (r_anal_cc_max_arg (anal, "grow"), 1, "initial max args");
 	sdb_set (anal->sdb_cc, "cc.grow.arg1", "r1", 0);
 	mu_assert_eq (r_anal_cc_max_arg (anal, "grow"), 2, "max args after db update");
+	mu_assert_streq (r_anal_cc_argloc (anal, "grow", 1, 0, 0), "r1", "switching conventions resolves its own arguments");
+	sdb_set (anal->sdb_cc, "cc.grow.arg1", "r2", 0);
+	mu_assert_streq (r_anal_cc_argloc (anal, "grow", 1, 0, 0), "r2", "argument location after db update");
+	r_anal_cc_reset (anal);
+	mu_assert_eq (r_anal_cc_max_arg (anal, "grow"), 0, "reset invalidates cached count");
+	mu_assert_null (r_anal_cc_argloc (anal, "grow", 1, 0, 0), "reset invalidates cached arguments");
 
 	r_anal_free (anal);
 	mu_end;
@@ -335,7 +351,9 @@ bool test_r_anal_cc_dyncc(void) {
 
 bool test_r_anal_cc_del(void) {
 	RAnal *anal = ref_anal ();
+	mu_assert_eq (r_anal_cc_max_arg (anal, "sectarian"), 2, "warm count before deletion");
 	r_anal_cc_del (anal, "sectarian");
+	mu_assert_eq (r_anal_cc_max_arg (anal, "sectarian"), 0, "deletion invalidates cached count");
 	Sdb *ref = sdb_new0 ();
 	assert_sdb_eq (anal->sdb_cc, ref, "deleted");
 	sdb_free (ref);
@@ -478,12 +496,12 @@ bool test_r_anal_cc_argslot_homes(void) {
 	mu_end;
 }
 
-static bool fake_read_at(RIO *io, ut64 addr, ut8 *buf, int len) {
+static int fake_read_at(RIO *io, ut64 addr, ut8 *buf, int len) {
 	int i;
 	for (i = 0; i < len; i++) {
 		buf[i] = 0x10 + i;
 	}
-	return true;
+	return len;
 }
 
 bool test_r_anal_cc_argval_stack(void) {
@@ -494,12 +512,12 @@ bool test_r_anal_cc_argval_stack(void) {
 		"gpr	esp	.32	0	0\ngpr	eip	.32	4	0\n");
 	r_reg_setv (anal->reg, "esp", 0x1000);
 	ut64 v = 0;
-	mu_assert_false (r_anal_cc_argval (anal, anal->reg, "scc", 0, -1, false, &v), "no io binding fails");
+	mu_assert_false (r_anal_cc_argval (anal, anal->reg, "scc", 0, -1, false, 0, &v), "no io binding fails");
 	anal->iob.read_at = fake_read_at;
-	mu_assert_true (r_anal_cc_argval (anal, anal->reg, "scc", 0, -1, false, &v), "stack argval reads");
+	mu_assert_true (r_anal_cc_argval (anal, anal->reg, "scc", 0, -1, false, 0, &v), "stack argval reads");
 	mu_assert_eq (v, 0x13121110, "little-endian slot decode");
 	anal->config->endian = R_SYS_ENDIAN_BIG;
-	mu_assert_true (r_anal_cc_argval (anal, anal->reg, "scc", 0, -1, false, &v), "big-endian read");
+	mu_assert_true (r_anal_cc_argval (anal, anal->reg, "scc", 0, -1, false, 0, &v), "big-endian read");
 	mu_assert_eq (v, 0x10111213, "big-endian slot decode");
 	r_anal_free (anal);
 	mu_end;
@@ -524,7 +542,7 @@ bool test_r_anal_cc_argval(void) {
 		"gpr	ecx	.32	0	0\ngpr	esp	.32	4	0\ngpr	eip	.32	8	0\n");
 	r_reg_setv (anal->reg, "ecx", 0x1234);
 	ut64 v = 0;
-	mu_assert_true (r_anal_cc_argval (anal, anal->reg, "vcc", 0, -1, false, &v), "reg argval");
+	mu_assert_true (r_anal_cc_argval (anal, anal->reg, "vcc", 0, -1, false, 0, &v), "reg argval");
 	mu_assert_eq (v, 0x1234, "reg value read");
 	r_anal_free (anal);
 	mu_end;
@@ -568,6 +586,34 @@ bool test_r_anal_cc_argslot_home_hole(void) {
 	mu_end;
 }
 
+bool test_r_anal_cc_free_unhooks(void) {
+	RAnal *anal = ref_anal ();
+	Sdb *keep = sdb_new0 ();
+	sdb_ns_set (keep, "anal", anal->sdb);
+	r_anal_free (anal);
+	Sdb *cc = sdb_ns_path (keep, "anal/cc", 0);
+	mu_assert_notnull (cc, "cc db outlives anal");
+	mu_assert_eq (sdb_hook_call (cc, "cc.sectarian.arg0", "rdi"), 0, "no hook left on a freed anal");
+	sdb_set (cc, "cc.sectarian.arg0", "rdi", 0);
+	sdb_free (keep);
+	mu_end;
+}
+
+bool test_r_anal_cc_func_fallback(void) {
+	RAnal *anal = ref_anal ();
+	r_anal_set_cc_default (anal, "sectarian");
+	mu_assert_streq (r_anal_cc_func (anal, "example"), "sectarian", "missing convention uses the default");
+	sdb_set (anal->sdb_types, "func.example.cc", "cdecl", 0);
+	mu_assert_streq (r_anal_cc_func (anal, "example"), "sectarian", "unavailable convention uses the default");
+	r_anal_cc_set (anal, "r0 alternate(a0)");
+	sdb_set (anal->sdb_types, "func.example.cc", "alternate", 0);
+	mu_assert_streq (r_anal_cc_func (anal, "example"), "alternate", "available convention is preserved");
+	sdb_set (anal->sdb_types, "func.example.cc", "dyncc:a0:r0", 0);
+	mu_assert_streq (r_anal_cc_func (anal, "example"), "dyncc:a0:r0", "inline convention is preserved");
+	r_anal_free (anal);
+	mu_end;
+}
+
 bool all_tests(void) {
 	mu_run_test (test_r_anal_cc_set);
 	mu_run_test (test_r_anal_cc_set_self_err);
@@ -589,6 +635,8 @@ bool all_tests(void) {
 	mu_run_test (test_r_anal_cc_argslot_home_hole);
 	mu_run_test (test_r_anal_cc_argval);
 	mu_run_test (test_r_anal_cc_argval_stack);
+	mu_run_test (test_r_anal_cc_free_unhooks);
+	mu_run_test (test_r_anal_cc_func_fallback);
 	return tests_passed != tests_run;
 }
 

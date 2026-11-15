@@ -13,6 +13,21 @@ static int base64_get_key_size(RMutaSession *ms) {
 	return 0;
 }
 
+static int encode(RMutaSession *ms, const ut8 *in, int len, ut8 **out, int *consumed) {
+	R_RETURN_VAL_IF_FAIL (in && len >= 0 && out && consumed, -1);
+	*out = NULL;
+	*consumed = 0;
+	if (len > (INT_MAX / 4) * 3) {
+		return -1;
+	}
+	*out = (ut8 *)r_base64_encode_dyn (in, len);
+	if (!*out) {
+		return -1;
+	}
+	*consumed = len;
+	return (int)strlen ((const char *)*out);
+}
+
 static bool update(RMutaSession *ms, const ut8 *buf, int len) {
 	if (len < 1) {
 		return len == 0;
@@ -22,37 +37,20 @@ static bool update(RMutaSession *ms, const ut8 *buf, int len) {
 	switch (ms->dir) {
 	case R_MUTA_OP_ENCRYPT:
 		obuf = (ut8 *)r_base64_encode_dyn (buf, len);
-		if (!obuf) {
-			return false;
-		}
-		size_t encoded_len = strlen ((const char *)obuf);
-		if (encoded_len > ST32_MAX) {
-			free (obuf);
-			return false;
-		}
-		olen = (int)encoded_len;
+		olen = obuf? (int)strlen ((const char *)obuf): 0;
 		break;
 	case R_MUTA_OP_DECRYPT:
-		olen = 4 + ((len / 4) * 3);
-		if (len > 0) {
-			olen -= (buf[len - 1] == '=')? ((buf[len - 2] == '=')? 2: 1): 0;
-		}
-		obuf = malloc (olen + 4);
-		if (!obuf) {
-			return false;
-		}
-		olen = r_base64_decode (obuf, (const char *)buf, len, false);
+		obuf = r_base64_decode_dyn ((const char *)buf, len, &olen, false);
 		break;
+	}
+	if (!obuf) {
+		return false;
 	}
 	if (olen > 0) {
 		r_muta_session_append (ms, obuf, olen);
 	}
 	free (obuf);
 	return true;
-}
-
-static bool end(RMutaSession *ms, const ut8 *buf, int len) {
-	return update (ms, buf, len);
 }
 
 RMutaPlugin r_muta_plugin_base64 = {
@@ -63,10 +61,11 @@ RMutaPlugin r_muta_plugin_base64 = {
 		.license = "LGPL-3.0-only" },
 	.type = R_MUTA_TYPE_CRYPTO,
 	.implements = "base64",
+	.encode = encode,
 	.set_key = base64_set_key,
 	.get_key_size = base64_get_key_size,
 	.update = update,
-	.end = end
+	.end = update
 };
 
 #ifndef R2_PLUGIN_INCORE

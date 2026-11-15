@@ -71,12 +71,35 @@ static const char *__getname(RBin *bin, int type, int idx, bool sd) {
 	return NULL;
 }
 
+static RBinFile *bin_file_mapped_at(RBin *bin, ut64 vaddr) {
+	RIOBind *iob = &bin->iob;
+	RIOMap *map = (iob->io && iob->map_get_at)? iob->map_get_at (iob->io, vaddr): NULL;
+	RBinFile *bf = map? r_bin_file_find_by_fd (bin, map->fd): NULL;
+	if (!bf) {
+		bf = r_bin_file_at (bin, vaddr);
+	}
+	return bf? bf: r_bin_cur (bin);
+}
+
+// symbols are indexed by their file vaddr; without has_va -B moves nothing
+static ut64 symbol_vaddr_at(RBin *bin, RBinObject *o, ut64 addr) {
+	if (!o->info || !o->info->has_va) {
+		return addr;
+	}
+	RIO *io = bin->iob.io;
+	if (io && !io->va) {
+		RBinSection *s = r_bin_get_section_at (o, addr, false);
+		return s? s->vaddr + (addr - s->paddr): addr;
+	}
+	return addr - (ut64)o->baddr_shift;
+}
+
 static const char *__getcc(RBin *bin, ut64 vaddr) {
-	RBinFile *a = r_bin_cur (bin);
+	RBinFile *a = bin_file_mapped_at (bin, vaddr);
 	if (a) {
 		RBinPlugin *plugin = r_bin_file_cur_plugin (a);
-		if (plugin && plugin->get_cc) {
-			return plugin->get_cc (a, vaddr);
+		if (plugin && plugin->get_cc && a->bo) {
+			return plugin->get_cc (a, symbol_vaddr_at (bin, a->bo, vaddr));
 		}
 	}
 	return NULL;
@@ -123,12 +146,12 @@ R_API void r_bin_xtrdata_free(void /*RBinXtrData*/ *data_) {
 
 R_API RVecRBinString *r_bin_raw_strings(RBinFile *bf, int min) {
 	R_RETURN_VAL_IF_FAIL (bf, NULL);
-	return r_bin_file_get_strings (bf, min, 0, 2);
+	return r_bin_file_get_strings (bf, min, 2, NULL);
 }
 
-R_API RVecRBinString *r_bin_dump_strings(RBinFile *bf, int min, int raw) {
-	R_RETURN_VAL_IF_FAIL (bf, NULL);
-	return r_bin_file_get_strings (bf, min, 1, raw);
+R_API void r_bin_dump_strings(RBinFile *bf, int min, int raw, RStrBuf *output) {
+	R_RETURN_IF_FAIL (bf && output);
+	r_bin_file_get_strings (bf, min, raw, output);
 }
 
 R_API void r_bin_file_options_init(RBinFileOptions *opt, int fd, ut64 baseaddr, ut64 loadaddr, int rawstr) {
@@ -196,6 +219,18 @@ R_API RBinImport *r_bin_import_clone(RBinImport *o) {
 	return res;
 }
 
+// site may point into relocs, which the append can move
+R_IPI void r_bin_reloc_slot_row(RVecRBinReloc *relocs, const RBinReloc *site, ut64 vaddr) {
+	const RBinReloc copy = *site;
+	RBinReloc *row = RVecRBinReloc_emplace_back (relocs);
+	if (row) {
+		*row = copy;
+		row->to_slot = false;
+		row->vaddr = vaddr;
+		row->import = copy.import? r_bin_import_clone (copy.import): NULL;
+	}
+}
+
 R_API void r_bin_import_free(RBinImport *imp) {
 	if (imp) {
 		r_bin_name_free (imp->name);
@@ -222,6 +257,7 @@ R_API void r_bin_symbol_copy(RBinSymbol *dst, RBinSymbol *src) {
 	dst->libname = src->libname? strdup (src->libname): NULL;
 	dst->classname = src->classname? strdup (src->classname): NULL;
 	dst->rtype = src->rtype? strdup (src->rtype): NULL;
+	dst->attr.ns = src->attr.ns? strdup (src->attr.ns): NULL;
 }
 
 R_API RBinSymbol *r_bin_symbol_clone(RBinSymbol *bs) {
@@ -256,6 +292,7 @@ R_API void r_bin_symbol_fini(RBinSymbol *sym) {
 		free (sym->libname);
 		free (sym->classname);
 		free (sym->rtype);
+		free (sym->attr.ns);
 	}
 }
 
@@ -317,6 +354,7 @@ R_API bool r_bin_reload(RBin *bin, ut32 bf_id, ut64 baseaddr) {
 	RBinFileOptions opt;
 	r_bin_file_options_init (&opt, bf->fd, baseaddr, bf->loadaddr, bin->options.rawstr);
 	opt.filename = bf->file;
+	opt.inmem = bf->inmem;
 	if (!bf->buf) {
 		r_bin_file_delete (bin, bf->id);
 		return false;
@@ -485,7 +523,7 @@ R_API bool r_bin_open_io(RBin *bin, RBinFileOptions *opt) {
 	RIOBind *iob = &(bin->iob);
 	RIO *io = iob? iob->io: NULL;
 
-	bool is_debugger = iob->fd_is_dbg (io, opt->fd);
+	bool is_debugger = iob->desc_info (iob->desc_get (io, opt->fd)).isdbg;
 	const char *fname = iob->fd_get_name (io, opt->fd);
 	if (opt->loadaddr == UT64_MAX) {
 		opt->loadaddr = 0;
@@ -505,6 +543,7 @@ R_API bool r_bin_open_io(RBin *bin, RBinFileOptions *opt) {
 		if (buf) {
 			// reading from the backing file on disk, not process memory
 			is_debugger = false;
+			opt->inmem = false;
 			opt->loadaddr = 0;
 			opt->sz = 0;
 		}
@@ -599,12 +638,7 @@ R_API bool r_bin_plugin_remove(RBin *bin, RBinPlugin *plugin) {
 }
 
 static int demangle_type_index(RBinLanguage type) {
-	ut32 value = (ut32)type & 0xffff;
-	if (!value || (value & (value - 1))) {
-		return -1;
-	}
-	int index = r_bits_ctz32 (value);
-	return index < R_BIN_DEMANGLE_TYPE_SLOTS? index: -1;
+	return type > R_BIN_LANG_NONE && type < R_BIN_DEMANGLE_TYPE_SLOTS? type: -1;
 }
 
 static void demangle_names_remove(RBin *bin, RBinDemanglePlugin *plugin) {
@@ -741,6 +775,7 @@ R_API void r_bin_free(RBin *bin) {
 		free (bin->srcdir);
 		free (bin->strenc);
 		free (bin->sdbdir);
+		free (bin->prefix);
 		// r_bin_free_bin_files (bin);
 		r_list_free (bin->binfiles);
 		char **pat;
@@ -755,204 +790,6 @@ R_API void r_bin_free(RBin *bin) {
 		r_id_storage_free (bin->ids);
 		r_str_constpool_fini (&bin->constpool);
 		free (bin);
-	}
-}
-
-static bool r_bin_print_plugin_details(RBin *bin, const RPluginMeta *meta, PJ *pj, int json) {
-	if (json == 'q') {
-		bin->cb_printf ("%s\n", meta->name);
-	} else if (json) {
-		pj_o (pj);
-		pj_ks (pj, "name", meta->name);
-		pj_ks (pj, "description", meta->desc);
-		pj_ks (pj, "license", r_str_get_fail (meta->license, "???"));
-		pj_end (pj);
-	} else {
-		bin->cb_printf ("Name: %s\n", meta->name);
-		bin->cb_printf ("Description: %s\n", meta->desc);
-		if (meta->license) {
-			bin->cb_printf ("License: %s\n", meta->license);
-		}
-		if (meta->version) {
-			bin->cb_printf ("Version: %s\n", meta->version);
-		}
-		if (meta->author) {
-			bin->cb_printf ("Author: %s\n", meta->author);
-		}
-	}
-	return true;
-}
-
-// TODO: this is now a generic function that can reuse RPluginMeta
-static void __printXtrPluginDetails(RBin *bin, RBinXtrPlugin *bx, int json) {
-	if (json == 'q') {
-		bin->cb_printf ("%s\n", bx->meta.name);
-	} else if (json) {
-		PJ *pj = pj_new ();
-		if (!pj) {
-			return;
-		}
-		pj_o (pj);
-		pj_ks (pj, "name", bx->meta.name);
-		pj_ks (pj, "description", bx->meta.desc);
-		pj_ks (pj, "license", r_str_get_fail (bx->meta.license, "???"));
-		pj_end (pj);
-		bin->cb_printf ("%s\n", pj_string (pj));
-		pj_free (pj);
-	} else {
-		bin->cb_printf ("Name: %s\n", bx->meta.name);
-		bin->cb_printf ("Description: %s\n", bx->meta.desc);
-		if (bx->meta.license) {
-			bin->cb_printf ("License: %s\n", bx->meta.license);
-		}
-	}
-}
-
-// TODO: move to libr/core/clist
-R_API bool r_bin_list_plugin(RBin *bin, const char *name, PJ *pj, int json) {
-	R_RETURN_VAL_IF_FAIL (bin && name, false);
-	RList *plugins = bin->libstore->plugins;
-	RList *xtrs = bin->libstore->xtrs;
-	RListIter *it;
-	RBinXtrPlugin *bx;
-	RBinDemanglePlugin *dem;
-	RBinPlugin *prefix_bp = NULL;
-	RBinXtrPlugin *prefix_bx = NULL;
-	RBinDemanglePlugin *prefix_dem = NULL;
-
-	RBinPlugin *bp = r_libstore_find_name (bin->libstore, name);
-	if (bp) {
-		return r_bin_print_plugin_details (bin, &bp->meta, pj, json);
-	}
-	r_list_foreach (plugins, it, bp) {
-		if (!prefix_bp && r_str_startswith (bp->meta.name, name)) {
-			prefix_bp = bp;
-		}
-	}
-	if (prefix_bp) {
-		return r_bin_print_plugin_details (bin, &prefix_bp->meta, pj, json);
-	}
-	bx = r_libstore_find_name_in (bin->libstore, bin->libstore->xtrs, name);
-	if (bx) {
-		__printXtrPluginDetails (bin, bx, json);
-		return true;
-	}
-	r_list_foreach (xtrs, it, bx) {
-		if (!prefix_bx && r_str_startswith (bx->meta.name, name)) {
-			prefix_bx = bx;
-		}
-	}
-	if (prefix_bx) {
-		__printXtrPluginDetails (bin, prefix_bx, json);
-		return true;
-	}
-	dem = r_bin_demangle_plugin_find (bin, name);
-	if (dem) {
-		return r_bin_print_plugin_details (bin, &dem->meta, pj, json);
-	}
-	r_list_foreach (bin->demangle_plugins, it, dem) {
-		if (!prefix_dem && r_str_startswith (dem->meta.name, name)) {
-			prefix_dem = dem;
-		}
-	}
-	if (prefix_dem) {
-		return r_bin_print_plugin_details (bin, &prefix_dem->meta, pj, json);
-	}
-
-	R_LOG_ERROR ("Cannot find plugin %s", name);
-	return false;
-}
-
-// TODO: this is now a generic function that can reuse RPluginMeta
-R_API void r_bin_list(RBin *bin, PJ *pj, int format) {
-	R_RETURN_IF_FAIL (bin);
-	RList *plugins = bin->libstore->plugins;
-	RList *xtrs = bin->libstore->xtrs;
-	RList *ldrs = bin->libstore->ldrs;
-	RList *demanglers = bin->demangle_plugins;
-	RListIter *it;
-	RBinPlugin *bp;
-	RBinXtrPlugin *bx;
-	RBinLdrPlugin *ld;
-	RBinDemanglePlugin *dem;
-	bool local_pj = (format == 'j' && pj == NULL);
-	if (local_pj) {
-		pj = pj_new ();
-	}
-
-	if (format == 'q') {
-		r_list_foreach (plugins, it, bp) {
-			bin->cb_printf ("%s\n", bp->meta.name);
-		}
-		r_list_foreach (xtrs, it, bx) {
-			bin->cb_printf ("%s\n", bx->meta.name);
-		}
-		r_list_foreach (ldrs, it, ld) {
-			bin->cb_printf ("%s\n", ld->meta.name);
-		}
-		r_list_foreach (demanglers, it, dem) {
-			bin->cb_printf ("%s\n", dem->meta.name);
-		}
-	} else if (pj) {
-		pj_o (pj);
-		pj_ka (pj, "bin");
-		r_list_foreach (plugins, it, bp) {
-			pj_o (pj);
-			pj_ks (pj, "name", bp->meta.name);
-			pj_ks (pj, "description", bp->meta.desc);
-			pj_ks (pj, "license", r_str_get_fail (bp->meta.license, "???"));
-			pj_end (pj);
-		}
-		pj_end (pj);
-		pj_ka (pj, "xtr");
-		r_list_foreach (xtrs, it, bx) {
-			pj_o (pj);
-			pj_ks (pj, "name", bx->meta.name);
-			pj_ks (pj, "description", bx->meta.desc);
-			pj_ks (pj, "license", r_str_get_fail (bx->meta.license, "???"));
-			pj_end (pj);
-		}
-		pj_end (pj);
-		pj_ka (pj, "ldr");
-		r_list_foreach (ldrs, it, ld) {
-			pj_o (pj);
-			pj_ks (pj, "name", ld->meta.name);
-			pj_ks (pj, "description", ld->meta.desc);
-			pj_ks (pj, "license", r_str_get_fail (ld->meta.license, "???"));
-			pj_end (pj);
-		}
-		pj_end (pj);
-		pj_ka (pj, "dem");
-		r_list_foreach (demanglers, it, dem) {
-			pj_o (pj);
-			pj_ks (pj, "name", dem->meta.name);
-			pj_ks (pj, "description", dem->meta.desc);
-			pj_ks (pj, "license", r_str_get_fail (dem->meta.license, "???"));
-			pj_end (pj);
-		}
-		pj_end (pj);
-		pj_end (pj);
-	} else {
-		r_list_foreach (plugins, it, bp) {
-			bin->cb_printf ("bin  %-11s %s\n", bp->meta.name, bp->meta.desc);
-			// bin->cb_printf ("bin  %-11s %s %s %s\n", bp->meta.name, bp->meta.desc, r_str_get (bp->meta.version), r_str_get (bp->meta.author));
-		}
-		r_list_foreach (xtrs, it, bx) {
-			const char *name = strncmp (bx->meta.name, "xtr.", 4)? bx->meta.name: bx->meta.name + 3;
-			bin->cb_printf ("xtr  %-11s %s\n", name, bx->meta.desc);
-		}
-		r_list_foreach (ldrs, it, ld) {
-			const char *name = strncmp (ld->meta.name, "ldr.", 4)? ld->meta.name: ld->meta.name + 3;
-			bin->cb_printf ("ldr  %-11s %s\n", name, ld->meta.desc);
-		}
-		r_list_foreach (demanglers, it, dem) {
-			bin->cb_printf ("dem  %-11s %s\n", dem->meta.name, dem->meta.desc);
-		}
-	}
-	if (local_pj) {
-		char *s = pj_drain (pj);
-		bin->cb_printf ("%s\n", s);
-		free (s);
 	}
 }
 
@@ -1023,16 +860,44 @@ R_API RList *r_bin_get_libs(RBin *bin) {
 	return o? o->libs: NULL;
 }
 
-R_API RRBTree *r_bin_patch_relocs(RBinFile *bf) {
+R_API RVecRBinReloc *r_bin_patch_relocs(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->rbin, NULL);
 	RBinObject *o = r_bin_cur_object (bf->rbin);
 	return o? r_bin_object_patch_relocs (bf, o): NULL;
 }
 
-R_API RRBTree *r_bin_get_relocs(RBin *bin) {
+R_API RVecRBinReloc *r_bin_get_relocs(RBin *bin) {
 	R_RETURN_VAL_IF_FAIL (bin, NULL);
 	RBinObject *o = r_bin_cur_object (bin);
 	return o? o->relocs: NULL;
+}
+
+// find the first reloc whose vaddr is inside [vaddr, vaddr + size)
+R_API RBinReloc *r_bin_reloc_at(RVecRBinReloc *relocs, ut64 vaddr, int size) {
+	R_RETURN_VAL_IF_FAIL (relocs, NULL);
+	if (size < 1 || vaddr == UT64_MAX) {
+		return NULL;
+	}
+	// relocs are sorted by vaddr, plain binary search for the lower bound
+	RBinReloc *a = R_VEC_START_ITER (relocs);
+	const size_t len = RVecRBinReloc_length (relocs);
+	size_t lo = 0, hi = len;
+	while (lo < hi) {
+		const size_t mid = lo + ((hi - lo) >> 1);
+		if (a[mid].vaddr < vaddr) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	return (lo < len && a[lo].vaddr < vaddr + size)? &a[lo]: NULL;
+}
+
+// the relocation recorded against exactly vaddr, or NULL
+static RBinReloc *get_reloc_at(RBin *bin, ut64 vaddr) {
+	R_RETURN_VAL_IF_FAIL (bin, NULL);
+	RVecRBinReloc *relocs = r_bin_get_relocs (bin);
+	return relocs? r_bin_reloc_at (relocs, vaddr, 1): NULL;
 }
 
 R_API RVecRBinSection *r_bin_get_sections_vec(RBin *bin) {
@@ -1202,10 +1067,11 @@ R_API RBuffer *r_bin_file_get_resource_data(RBinFile *bf, const RBinResource *re
 			return NULL;
 		}
 		ut64 buffer_size = r_buf_size (bf->buf);
-		if (resource->paddr > buffer_size || resource->size > buffer_size - resource->paddr) {
+		ut64 offset = r_bin_file_get_buffer_offset (bf, resource->paddr);
+		if (offset > buffer_size || resource->size > buffer_size - offset) {
 			return NULL;
 		}
-		raw = r_buf_new_slice (bf->buf, resource->paddr, resource->size);
+		raw = r_buf_new_slice (bf->buf, offset, resource->size);
 	}
 	if (!raw || !decode || R_STR_ISEMPTY (resource->encoding) || r_str_eqi (resource->encoding, "raw")) {
 		return raw;
@@ -1244,6 +1110,9 @@ static bool extract_buffer(RBuffer *buf, const char *file) {
 	if (r_file_exists (file)) {
 		R_LOG_ERROR ("Cannot create extraction file '%s' without overwriting it", file);
 		return false;
+	}
+	if (!r_buf_size (buf)) {
+		return r_file_dump (file, NULL, 0, false);
 	}
 	return r_buf_dump (buf, file);
 }
@@ -1333,8 +1202,9 @@ R_API bool r_bin_file_extract_sections(RBinFile *bf, const char *output, bool se
 		free (name);
 		ut64 buffer_size = r_buf_size (bf->buf);
 		RBuffer *buf = NULL;
-		if (section->paddr <= buffer_size && section->size <= buffer_size - section->paddr) {
-			buf = r_buf_new_slice (bf->buf, section->paddr, section->size);
+		ut64 offset = r_bin_file_get_buffer_offset (bf, section->paddr);
+		if (offset <= buffer_size && section->size <= buffer_size - offset) {
+			buf = r_buf_new_slice (bf->buf, offset, section->size);
 		}
 		if (buf && outfile && extract_buffer (buf, outfile)) {
 			R_LOG_INFO ("%s created (%"PFMT64u")", outfile, r_buf_size (buf));
@@ -1382,7 +1252,7 @@ R_API RVecRBinString *r_bin_reset_strings(RBin *bin) {
 
 	RVecRBinString *strings = plugin && plugin->strings
 		? plugin->strings (bf)
-		: r_bin_file_get_strings (bf, bin->options.minstrlen, 0, bf->rawstr);
+		: r_bin_file_get_strings (bf, bin->options.minstrlen, bf->rawstr, NULL);
 	r_bin_take_strings (&bf->bo->strings, strings);
 	if (bin->options.debase64) {
 		r_bin_object_filter_strings (bf->bo);
@@ -1404,9 +1274,7 @@ R_API RVecRBinSymbol *r_bin_get_symbols_vec(RBin *bin) {
 	return bf? r_bin_file_get_symbols_vec (bf): NULL;
 }
 
-R_API RBinSymbol *r_bin_get_symbol_at(RBin *bin, ut64 addr) {
-	R_RETURN_VAL_IF_FAIL (bin, NULL);
-	RBinObject *o = r_bin_cur_object (bin);
+R_IPI RBinSymbol *r_bin_object_get_symbol_at(RBinObject *o, ut64 addr) {
 	if (!o) {
 		return NULL;
 	}
@@ -1420,12 +1288,18 @@ R_API RBinSymbol *r_bin_get_symbol_at(RBin *bin, ut64 addr) {
 			if (sym->vaddr && sym->vaddr != UT64_MAX) {
 				ht_up_insert (o->symbol_addr_ht, sym->vaddr, sym);
 			}
-			if (sym->paddr && sym->paddr != sym->vaddr && sym->paddr != UT64_MAX) {
-				ht_up_insert (o->symbol_addr_ht, sym->paddr, sym);
-			}
 		}
 	}
 	return ht_up_find (o->symbol_addr_ht, addr, NULL);
+}
+
+R_API RBinSymbol *r_bin_get_symbol_at(RBin *bin, ut64 addr) {
+	R_RETURN_VAL_IF_FAIL (bin, NULL);
+	RBinFile *bf = bin_file_mapped_at (bin, addr);
+	if (!bf || !bf->bo) {
+		return NULL;
+	}
+	return r_bin_object_get_symbol_at (bf->bo, symbol_vaddr_at (bin, bf->bo, addr));
 }
 
 R_API RVecRBinImport *r_bin_get_imports_vec(RBin *bin) {
@@ -1445,15 +1319,6 @@ R_API int r_bin_is_big_endian(RBin *bin) {
 	R_RETURN_VAL_IF_FAIL (bin, -1);
 	RBinObject *o = r_bin_cur_object (bin);
 	return (o && o->info)? o->info->big_endian: -1;
-}
-
-R_API bool r_bin_is_static(RBin *bin) {
-	R_RETURN_VAL_IF_FAIL (bin, false);
-	RBinObject *o = r_bin_cur_object (bin);
-	if (o && o->libs && r_list_length (o->libs) > 0) {
-		return R_BIN_DBG_STATIC & o->info->dbg_info;
-	}
-	return true;
 }
 
 static bool collect_symclass_glob(void *user, const char *k, const char *v) {
@@ -1488,7 +1353,6 @@ R_API RBin *r_bin_new(void) {
 			sdb_free (db);
 		}
 	}
-	bin->cb_printf = (PrintfCallback)printf;
 	bin->options.minstrlen = 0;
 	bin->options.setflags = true;
 	bin->options.load_unnamed = true;
@@ -1507,6 +1371,12 @@ R_API RBin *r_bin_new(void) {
 
 R_API bool r_bin_use_arch(RBin *bin, const char *arch, int bits, const char *name) {
 	R_RETURN_VAL_IF_FAIL (bin && arch, false);
+	if (name && (!bin->cur || !bin->cur->file || strcmp (bin->cur->file, name))) {
+		RBinFile *named_file = r_bin_file_find_by_name (bin, name);
+		if (named_file) {
+			bin->cur = named_file;
+		}
+	}
 
 	RBinFile *binfile = r_bin_file_find_by_arch_bits (bin, arch, bits);
 	if (!binfile) {
@@ -1517,6 +1387,14 @@ R_API bool r_bin_use_arch(RBin *bin, const char *arch, int bits, const char *nam
 	RBinObject *obj = r_bin_object_find_by_arch_bits (binfile, arch, bits, name);
 	if (!obj && binfile->xtr_data) {
 		RBinXtrData *xtr_data = r_list_get_n (binfile->xtr_data, 0);
+		RListIter *iter;
+		RBinXtrData *candidate;
+		r_list_foreach (binfile->xtr_data, iter, candidate) {
+			if (candidate->metadata && candidate->metadata->arch && !strcmp (candidate->metadata->arch, arch)) {
+				xtr_data = candidate;
+				break;
+			}
+		}
 		if (xtr_data && !xtr_data->loaded) {
 			if (!r_bin_file_object_new_from_xtr_data (bin, binfile, UT64_MAX, r_bin_get_laddr (bin), xtr_data)) {
 				return false;
@@ -1556,7 +1434,7 @@ R_API bool r_bin_select_bfid(RBin *bin, ut32 bf_id) {
 	return bf? r_bin_file_set_obj (bin, bf, NULL): false;
 }
 
-static void list_xtr_archs(RBin *bin, PJ *pj, int mode) {
+static void list_xtr_archs(RBin *bin, PJ *pj, RStrBuf *output, int mode) {
 	RBinFile *binfile = r_bin_cur (bin);
 	if (binfile->xtr_data) {
 		RListIter *iter_xtr;
@@ -1578,7 +1456,7 @@ static void list_xtr_archs(RBin *bin, PJ *pj, int mode) {
 			bits = xtr_data->metadata->bits;
 			switch (mode) {
 			case 'q': // "iAq"
-				bin->cb_printf ("%s\n", arch);
+				r_strbuf_appendf (output, "%s\n", arch);
 				break;
 			case 'j': // "iAj"
 				{
@@ -1592,7 +1470,7 @@ static void list_xtr_archs(RBin *bin, PJ *pj, int mode) {
 					break;
 				}
 			default:
-				bin->cb_printf ("%03i 0x%08" PFMT64x
+				r_strbuf_appendf (output, "%03i 0x%08" PFMT64x
 					" %" PFMT64d " %s_%i %s\n",
 					i++,
 					xtr_data->offset,
@@ -1624,9 +1502,10 @@ static char *get_arch_string(const char *arch, int bits, RBinInfo *info) {
 	return r_strbuf_drain (sb);
 }
 
-R_API void r_bin_list_archs(RBin *bin, PJ *pj, RTable *t, int mode) {
-	R_RETURN_IF_FAIL (bin);
+R_API R_OWNED char *r_bin_list_archs(RBin *bin, PJ *pj, RTable *t, int mode) {
+	R_RETURN_VAL_IF_FAIL (bin, NULL);
 
+	RStrBuf output = {0};
 	char unk[128];
 	char archline[256];
 	RBinFile *binfile = r_bin_cur (bin);
@@ -1636,21 +1515,21 @@ R_API void r_bin_list_archs(RBin *bin, PJ *pj, RTable *t, int mode) {
 	// r_bin_select (bin, "arm", 64, "arm");
 	// xtr format, or native multi-slice (fat Mach-O) with xtr_data list
 	if (binfile && (binfile->curxtr || !r_list_empty (binfile->xtr_data))) {
-		list_xtr_archs (bin, pj, mode);
-		return;
+		list_xtr_archs (bin, pj, &output, mode);
+		return r_strbuf_drain_nofree (&output);
 	}
 	Sdb *binfile_sdb = binfile? binfile->sdb: NULL;
 	if (!binfile_sdb) {
 		//	R_LOG_ERROR ("Cannot find SDB!");
-		return;
+		return r_strbuf_drain_nofree (&output);
 	}
 	if (!binfile) {
 		//	R_LOG_ERROR ("Binary format not currently loaded!");
-		return;
+		return r_strbuf_drain_nofree (&output);
 	}
 	RBinFile *nbinfile = r_bin_file_find_by_name (bin, name);
 	if (!nbinfile) {
-		return;
+		return r_strbuf_drain_nofree (&output);
 	}
 	RTable *table = t? t: r_table_new ("bins", NULL);
 	const char *fmt = "dXnss";
@@ -1675,7 +1554,7 @@ R_API void r_bin_list_archs(RBin *bin, PJ *pj, RTable *t, int mode) {
 	if (info && narch > 1) {
 		switch (mode) {
 		case 'q':
-			bin->cb_printf ("%s\n", arch);
+			r_strbuf_appendf (&output, "%s\n", arch);
 			break;
 		case 'j':
 			pj_o (pj);
@@ -1700,7 +1579,7 @@ R_API void r_bin_list_archs(RBin *bin, PJ *pj, RTable *t, int mode) {
 			r_table_add_rowf (table, fmt, 0, boffset, obj_size, str_fmt, machine);
 			free (str_fmt);
 			char *s = r_table_tostring (table);
-			bin->cb_printf ("%s", s);
+			r_strbuf_append (&output, s);
 			free (s);
 		}
 		snprintf (archline, sizeof (archline) - 1, "0x%08" PFMT64x ":%" PFMT64u ":%s:%d:%s", boffset, obj_size, arch, bits, machine);
@@ -1708,7 +1587,7 @@ R_API void r_bin_list_archs(RBin *bin, PJ *pj, RTable *t, int mode) {
 		if (info) {
 			switch (mode) {
 			case 'q':
-				bin->cb_printf ("%s\n", arch);
+				r_strbuf_appendf (&output, "%s\n", arch);
 				break;
 			case 'j':
 				pj_o (pj);
@@ -1733,14 +1612,14 @@ R_API void r_bin_list_archs(RBin *bin, PJ *pj, RTable *t, int mode) {
 				r_table_add_rowf (table, fmt, 0, boffset, obj_size, str_fmt, "");
 				free (str_fmt);
 				char *s = r_table_tostring (table);
-				bin->cb_printf ("%s", s);
+				r_strbuf_append (&output, s);
 				free (s);
 			}
 			snprintf (archline, sizeof (archline), "0x%08" PFMT64x ":%" PFMT64u ":%s:%d", boffset, obj_size, arch, bits);
 		} else if (nbinfile && mode) {
 			switch (mode) {
 			case 'q':
-				bin->cb_printf ("%s\n", arch);
+				r_strbuf_appendf (&output, "%s\n", arch);
 				break;
 			case 'j':
 				pj_o (pj);
@@ -1756,7 +1635,7 @@ R_API void r_bin_list_archs(RBin *bin, PJ *pj, RTable *t, int mode) {
 			default:
 				r_table_add_rowf (table, fmt, 0, boffset, obj_size, "", "");
 				char *s = r_table_tostring (table);
-				bin->cb_printf ("%s", s);
+				r_strbuf_append (&output, s);
 				free (s);
 			}
 			snprintf (archline, sizeof (archline), "0x%08" PFMT64x ":%" PFMT64u ":%s:%d", boffset, obj_size, "unk", 0);
@@ -1768,6 +1647,7 @@ R_API void r_bin_list_archs(RBin *bin, PJ *pj, RTable *t, int mode) {
 		pj_end (pj);
 	}
 	r_table_free (table);
+	return r_strbuf_drain_nofree (&output);
 }
 
 R_API void r_bin_set_user_ptr(RBin *bin, void *user) {
@@ -1792,7 +1672,10 @@ R_API void r_bin_bind(RBin *bin, RBinBind *b) {
 		b->get_vsect_at = __get_vsection_at;
 		b->get_symbols_vec = r_bin_get_symbols_vec;
 		b->get_symbol_at = r_bin_get_symbol_at;
+		b->get_sym = r_bin_get_sym;
+		b->get_reloc_at = get_reloc_at;
 		b->demangle = r_bin_demangle;
+		b->swift_roles = r_bin_demangle_swift_roles;
 	}
 }
 
@@ -1968,7 +1851,7 @@ R_API RBinField *r_bin_field_new(ut64 paddr, ut64 vaddr, ut64 value, int size, c
 	ptr->format_named = format_named;
 	ptr->vaddr = vaddr;
 	ptr->paddr = paddr;
-	ptr->size = size;
+	ptr->attr.size = size > 0? size: 0;
 	ptr->value = value;
 	// ptr->attr = default attributes for fields?
 	return ptr;
@@ -1980,6 +1863,7 @@ R_API void r_bin_field_fini(RBinField *field) {
 		r_bin_name_free (field->type);
 		free (field->comment);
 		free (field->format);
+		free (field->attr.ns);
 	}
 }
 
@@ -2003,14 +1887,6 @@ R_API void r_bin_section_fini(RBinSection *bs) {
 		free (bs->name);
 		free (bs->format);
 	}
-}
-
-R_API RBinSection *r_bin_section_clone(RBinSection *s) {
-	RBinSection *d = R_NEW0 (RBinSection);
-	memcpy (d, s, sizeof (RBinSection));
-	d->name = s->name? strdup (s->name): NULL;
-	d->format = s->format? strdup (s->format): NULL;
-	return d;
 }
 
 R_API void r_bin_section_free(RBinSection *bs) {
@@ -2039,20 +1915,6 @@ R_API RBinFile *r_bin_file_at(RBin *bin, ut64 at) {
 	return NULL;
 }
 
-R_API RBinTrycatch *r_bin_trycatch_new(ut64 source, ut64 from, ut64 to, ut64 handler, ut64 filter) {
-	RBinTrycatch *tc = R_NEW0 (RBinTrycatch);
-	tc->source = source;
-	tc->from = from;
-	tc->to = to;
-	tc->handler = handler;
-	tc->filter = filter;
-	return tc;
-}
-
-R_API void r_bin_trycatch_free(RBinTrycatch *tc) {
-	free (tc);
-}
-
 R_API RBinChainedChunk *r_bin_chained_chunk_new(ut64 begin, ut64 end, ut64 parent) {
 	RBinChainedChunk *c = R_NEW0 (RBinChainedChunk);
 	c->begin = begin;
@@ -2079,7 +1941,7 @@ R_API void r_bin_eh_funclet_free(RBinEhFunclet *f) {
 
 R_API const char *r_bin_field_kindstr(RBinField *f) {
 	R_RETURN_VAL_IF_FAIL (f, NULL);
-	switch (f->kind) {
+	switch (f->attr.kind) {
 	case R_BIN_FIELD_KIND_PROPERTY:
 		return "property";
 	case R_BIN_FIELD_KIND_FIELD:
@@ -2225,12 +2087,20 @@ static const char *attr_bit_name(ut64 n, bool compact) {
 		return compact? "": "transient";
 	case R_BIN_ATTR_ENUM:
 		return compact? "": "enum";
+	case R_BIN_ATTR_STRUCT:
+		return compact? "": "struct";
 	case R_BIN_ATTR_RACIST:
 		return compact? "": "racist";
 	case R_BIN_ATTR_SUPER:
 		return compact? "S": "super";
 	case R_BIN_ATTR_ANNOTATION:
 		return compact? "A": "annotation";
+	case R_BIN_ATTR_MIXIN:
+		return compact? "M": "mixin";
+	case R_BIN_ATTR_LATE:
+		return compact? "l": "late";
+	case R_BIN_ATTR_GENERATOR:
+		return compact? "G": "generator";
 	case R_BIN_ATTR_WEAK:
 		return compact? "w": "weak";
 	case R_BIN_ATTR_CLASS:
@@ -2275,6 +2145,10 @@ static const char *attr_bit_name(ut64 n, bool compact) {
 		return compact? "A": "miranda";
 	case R_BIN_ATTR_CONSTRUCTOR:
 		return compact? "C": "constructor";
+	case R_BIN_ATTR_DESTRUCTOR:
+		return compact? "D": "destructor";
+	case R_BIN_ATTR_ABSOLUTE:
+		return compact? "B": "absolute";
 	case R_BIN_ATTR_DECLARED_SYNCHRONIZED:
 		return compact? "y": "declared_synchronized";
 	default:
@@ -2288,10 +2162,14 @@ R_API char *r_bin_attr_tostring(ut64 attr, bool singlechar) {
 	for (i = 0; i < 64; i++) {
 		const ut64 bit = (1ULL << i);
 		if (attr & bit) {
+			const char *bn = attr_bit_name (bit, singlechar);
+			if (R_STR_ISEMPTY (bn)) {
+				continue;
+			}
 			if (!singlechar && !r_strbuf_is_empty (sb)) {
 				r_strbuf_append (sb, " ");
 			}
-			r_strbuf_append (sb, attr_bit_name (bit, singlechar));
+			r_strbuf_append (sb, bn);
 		}
 	}
 	return r_strbuf_drain (sb);
@@ -2306,8 +2184,8 @@ R_API ut64 r_bin_attr_fromstring(const char *s, bool compact) {
 		const char *w = s;
 		while (*w) {
 			for (i = 0; i < 64; i++) {
-				const char *bn = attr_bit_name (i, true);
-				if (bn && *w == *bn) {
+				const char *bn = attr_bit_name (1ULL << i, true);
+				if (R_STR_ISNOTEMPTY (bn) && *w == *bn) {
 					bits |= (1ULL << i);
 					break;
 				}
@@ -2318,9 +2196,13 @@ R_API ut64 r_bin_attr_fromstring(const char *s, bool compact) {
 		char *a = strdup (s);
 		RList *words = r_str_split_list (a, " ", 0);
 		r_list_foreach (words, iter, word) {
+			if (!strcmp (word, "factory")) { // static constructor
+				bits |= R_BIN_ATTR_CONSTRUCTOR | R_BIN_ATTR_STATIC;
+				continue;
+			}
 			for (i = 0; i < 64; i++) {
-				const char *bn = attr_bit_name (i, false);
-				if (!strcmp (bn, word)) {
+				const char *bn = attr_bit_name (1ULL << i, false);
+				if (bn && !strcmp (bn, word)) {
 					bits |= (1ULL << i);
 					break;
 				}
@@ -2332,7 +2214,56 @@ R_API ut64 r_bin_attr_fromstring(const char *s, bool compact) {
 	return bits;
 }
 
-R_API bool r_bin_cmd(RBin *bin, const char *input) {
+R_API char *r_bin_attr_update(RBinAttr *a, const char *s) {
+	R_RETURN_VAL_IF_FAIL (a, NULL);
+	RStrBuf *rest = r_strbuf_new ("");
+	char *w, *save, *str = strdup (r_str_get (s));
+	for (w = r_str_tok_r (str, " ", &save); w; w = r_str_tok_r (NULL, " ", &save)) {
+		bool handled = false;
+		char *eq = strchr (w, '=');
+		if (eq) {
+			*eq++ = 0;
+			if (!strcmp (w, "size")) {
+				a->size = r_num_get (NULL, eq);
+				handled = true;
+			} else if (!strcmp (w, "offset")) {
+				a->offset = r_num_get (NULL, eq);
+				handled = true;
+			} else if (!strcmp (w, "ns") || !strcmp (w, "lib")) {
+				free (a->ns);
+				a->ns = strdup (eq);
+				handled = true;
+			} else if (!strcmp (w, "lang")) {
+				RBinLanguage lang = r_bin_lang_fromstring (eq);
+				if (lang) {
+					a->lang = lang;
+					handled = true;
+				}
+			}
+			eq[-1] = '=';
+		} else {
+			ut64 attr = r_bin_attr_fromstring (w, false);
+			if (attr) {
+				a->flags |= attr;
+				handled = true;
+			} else if (!strcmp (w, "property")) {
+				a->kind = R_BIN_FIELD_KIND_PROPERTY;
+				handled = true;
+			}
+		}
+		if (!handled) {
+			r_strbuf_appendf (rest, "%s%s", r_strbuf_is_empty (rest)? "": " ", w);
+		}
+	}
+	free (str);
+	if (r_strbuf_is_empty (rest)) {
+		r_strbuf_free (rest);
+		return NULL;
+	}
+	return r_strbuf_drain (rest);
+}
+
+R_API char *r_bin_cmd(RBin *bin, const char *input) {
 	RBinFile *a = r_bin_cur (bin);
 	if (a) {
 		RBinPlugin *plugin = r_bin_file_cur_plugin (a);
@@ -2340,5 +2271,5 @@ R_API bool r_bin_cmd(RBin *bin, const char *input) {
 			return plugin->cmd (a, input);
 		}
 	}
-	return false;
+	return NULL;
 }

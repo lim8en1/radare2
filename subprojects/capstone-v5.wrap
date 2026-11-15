@@ -1,7 +1,7 @@
 [wrap-git]
 url = https://github.com/capstone-engine/capstone.git
-revision = f39c12aa3e0315ab065c3959242e70f4c4d6048e
+revision = 1549a0e927a6e77c4f9e4ed07e872a3c0a1ee754
 patch_directory = capstone-v5
 directory = capstone-v5
-diff_files = capstone-v5/capstone-patches/fix-x86-16.patch
+diff_files = capstone-v5/capstone-patches/fix-x86-16.patch, capstone-v5/capstone-patches/fix-arm-post-index.patch, capstone-v5/capstone-patches/fix-x86-att-detail.patch, capstone-v5/capstone-patches/fix-sh-unistd-collision.patch, capstone-v5/capstone-patches/fix-x86-rotate-mem-access.patch
 depth = 1

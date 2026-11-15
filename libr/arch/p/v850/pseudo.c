@@ -7,8 +7,8 @@
 
 // https://www.renesas.com/us/en/doc/products/mpumcu/doc/v850/r01us0037ej0100_v850e2.pdf
 
-static int replace(int argc, const char *argv[], char *newstr) {
-	int i, j, k;
+static char *replace(int argc, const char *argv[]) {
+	int i, j;
 	struct {
 		int narg;
 		const char *op;
@@ -18,8 +18,8 @@ static int replace(int argc, const char *argv[], char *newstr) {
 		{0, "di", "disable-interrupts" },
 		{0, "reti", "ret" },
 		{2, "ld.hu", "2 = 1" },
-		{1, "zxb", "1 = O" },
-		{1, "zxh", "1 = O" },
+		{1, "zxb", "1 &= Oxff" },
+		{1, "zxh", "1 &= Oxffff" },
 		{1, "zxw", "1 = O" },
 		{2, "set1", "2 |= (I << 2)" },
 		{2, "clr1", "2 &= ~(I << 2)" },
@@ -38,7 +38,7 @@ static int replace(int argc, const char *argv[], char *newstr) {
 		{2, "sst.b", "2 = (byte) 1" },
 		{2, "stsr", "2 = 1" },
 		{2, "ldsr", "2 = 1" },
-		{2, "and", "3 = 2 & 1" },
+		{2, "and", "2 &= 1" },
 		{3, "andi", "3 = 2 & 1" },
 		{2, "add", "2 += 1" },
 		{3, "addi", "3 = 2 + 1" },
@@ -60,15 +60,12 @@ static int replace(int argc, const char *argv[], char *newstr) {
 		{4, "cmov", "4 == 1 ? 2 : 3" },
 		{2, "mov", "2 = 1" },
 		{3, "movhi", "3 = (1 << XX) + 2" },
-		{3, "movea", "3 = 1 & 2" },
+		{3, "movea", "3 = 2 + 1" },
 		{3, "ori", "3 = 1 | 2" },
 		{2, "jarl", "call 1 # 2" },
 		{0, NULL}
 	};
-	if (!newstr) {
-		return false;
-	}
-
+	RStrBuf *sb = r_strbuf_new ("");
 	for (i = 0; ops[i].op; i++) {
 		if (ops[i].narg) {
 			if (argc - 1 != ops[i].narg) {
@@ -76,51 +73,42 @@ static int replace(int argc, const char *argv[], char *newstr) {
 			}
 		}
 		if (!strcmp (ops[i].op, argv[0])) {
-			for (j = k = 0; ops[i].str[j]; j++, k++) {
-				if (isdigit (ops[i].str[j])) {
-					int index = ops[i].str[j] - '0';
-					if (index >= 0 && index < argc) {
-						const char *w = argv[index];
-						if (!R_STR_ISEMPTY (w)) {
-							r_str_cpy (newstr + k, w);
-							k += strlen (w) - 1;
-						}
+			const char *str = ops[i].str;
+			for (j = 0; str[j]; j++) {
+				if (isdigit (str[j])) {
+					int index = str[j] - '0';
+					if (index < argc && R_STR_ISNOTEMPTY (argv[index])) {
+						r_strbuf_append (sb, argv[index]);
 					}
-				} else if (ops[i].str[j] == 'X') {
-					newstr[k] = '1';
-					k++;
+				} else if (str[j] == 'X') {
+					r_strbuf_append (sb, "16");
 					j++;
-					newstr[k] = '6';
-				} else if (ops[i].str[j] == 'I') {
-					newstr[k] = '1';
-				} else if (ops[i].str[j] == 'O') {
-					newstr[k] = '0';
+				} else if (str[j] == 'I') {
+					r_strbuf_append (sb, "1");
+				} else if (str[j] == 'O') {
+					r_strbuf_append (sb, "0");
 				} else {
-					newstr[k] = ops[i].str[j];
+					r_strbuf_append_n (sb, str + j, 1);
 				}
 			}
-			newstr[k] = '\0';
 			if (argc == 4 && argv[2][0] == '[') {
-				strcat (newstr + k, "+");
-				strcat (newstr + k + 3, argv[2]);
+				r_strbuf_append (sb, "+");
 			}
-			return true;
+			return r_strbuf_drain (sb);
 		}
 	}
-
-	/* TODO: this is slow */
-	newstr[0] = '\0';
 	for (i = 0; i < argc; i++) {
-		strcat (newstr, argv[i]);
-		strcat (newstr, (i == 0 || i == argc - 1) ? " " : ",");
+		if (i) {
+			r_strbuf_append (sb, (i == 1)? " ": ",");
+		}
+		r_strbuf_append (sb, argv[i]);
 	}
-	r_str_replace_in (newstr, strlen (newstr), "+= -", "-= ", true);
-	r_str_replace_in (newstr, strlen (newstr), " + -", " - ", true);
-//	strcpy (newstr, a);
-	return false;
+	char *res = r_strbuf_drain (sb);
+	res = r_str_replace (res, "+= -", "-= ", true);
+	return r_str_replace (res, " + -", " - ", true);
 }
 
-// UNSAFE
+// rewrites "arg[reg]" as "reg[arg]" in place
 static char *reorder(char *buf) {
 	char *arr = strstr (buf, "-0x");
 	if (!arr) {
@@ -131,12 +119,12 @@ static char *reorder(char *buf) {
 	}
 	char *par = strchr (arr + 2, '[');
 	if (par) {
-		char arg[32], reg[32];
 		char *end = strchr (par + 1, ']');
 		if (end) {
-			r_str_ncpy (reg, par + 1, end - par);
-			r_str_ncpy (arg, arr, par - arr + 1);
-			snprintf (buf, 128, "%s[%s]", reg, arg);
+			// never longer than the operand it comes from
+			char *s = r_str_newf ("%.*s[%.*s]", (int)(end - par - 1), par + 1, (int)(par - arr), arr);
+			strcpy (buf, s);
+			free (s);
 		}
 	}
 	return buf;
@@ -171,7 +159,6 @@ static char *parse(RAsmPluginSession *p, const char *data) {
 	}
 
 	char *buf = strdup (data);
-	char *str = malloc (strlen (data) + 128);
 	guard_braces (buf);
 	RListIter *iter;
 	char *sp = strchr (buf, ' ');
@@ -191,8 +178,7 @@ static char *parse(RAsmPluginSession *p, const char *data) {
 			}
 		}
 	}
-	replace (nw, wa, str);
-
+	char *str = replace (nw, wa);
 	free (buf);
 	r_list_free (list);
 
@@ -203,16 +189,15 @@ static char *subvar(RAsmPluginSession *aps, RAnalFunction *f, ut64 addr, int opl
 	if (!data) {
 		return NULL;
 	}
-	char *r0 = strstr (data, "[r0]");
+	const char *r0 = strstr (data, "[r0]");
 	if (r0) {
-		char *neg = strstr (data, " -");
+		const char *neg = strstr (data, " -");
 		if (neg && neg < r0) {
 			char *n = r_str_ndup (r_str_trim_head_ro (neg), (int)(size_t)(r0 - neg - 1));
 			int negdelta = strstr (n, "0x")? -((int)r_num_get (NULL, n + 1)): atoi (n);
 			free (n);
-			*neg = 0;
-			ut64 addr = UT32_MAX + negdelta + 1;
-			return r_str_newf ("%s 0x%"PFMT64x"%s", data, addr, r0 + 4);
+			const ut64 at = UT32_MAX + negdelta + 1;
+			return r_str_newf ("%.*s 0x%"PFMT64x"%s", (int)(neg - data), data, at, r0 + 4);
 		}
 	}
 	return NULL;

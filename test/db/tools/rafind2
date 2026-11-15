@@ -195,10 +195,13 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=rafind2 -a -b 0x3
+NAME=rafind2 hexdump across small blocks
 FILE=-
-CMDS=!rafind2 -X -s 250382 -b 0x3 bins/elf/ioli/crackme0x00
+CMDS=!rafind2 -cX -s 250382 -b 0x3 bins/elf/ioli/crackme0x00
 EXPECT=<<EOF
+0x58f
+- offset -   0 1  2 3  4 5  6 7  8 9  A B  C D  E F  0123456789ABCDEF
+0x0000058f  3235 30                                  250
 EOF
 RUN
 
@@ -326,6 +329,17 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=rafind2 regexp without slashes
+FILE=-
+CMDS=!rafind2 -e R.A..E -e /Th.s/ bins/arm/README
+EXPECT=<<EOF
+0xf
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid regexp, use /pattern/flags
+EOF
+RUN
+
 NAME=rafind2 ""
 FILE=-
 CMDS=!rafind2 ""
@@ -390,5 +404,122 @@ CMDS=<<EOF
 EOF
 EXPECT=<<EOF
 0xfe
+EOF
+RUN
+
+NAME=rafind2 adjacent hits
+FILE=--
+CMDS=<<EOF
+!rafind2 -s xx hex://7878414243787878787878
+EOF
+EXPECT=<<EOF
+0x0
+0x5
+0x7
+0x9
+EOF
+RUN
+
+NAME=rafind2 shrink unordered keywords
+FILE=hex://41414242
+ARGS=-n
+CMDS=<<EOF
+e log.level=0
+wtf rafind2-shrink-unordered-keywords.bin 4
+!rafind2 -s BB -s AA -g -R s:Z rafind2-shrink-unordered-keywords.bin > /dev/null
+o rafind2-shrink-unordered-keywords.bin
+p8 $s
+o-.
+rm rafind2-shrink-unordered-keywords.bin
+EOF
+EXPECT=<<EOF
+5a5a
+EOF
+RUN
+
+NAME=rafind2 grow unordered keywords across blocks
+FILE=hex://4141424241414242
+ARGS=-n
+CMDS=<<EOF
+e log.level=0
+wtf rafind2-grow-unordered-keywords-across-blocks.bin 8
+!rafind2 -b 3 -s BB -s AA -g -R s:XYZ rafind2-grow-unordered-keywords-across-blocks.bin > /dev/null
+o rafind2-grow-unordered-keywords-across-blocks.bin
+p8 $s
+o-.
+rm rafind2-grow-unordered-keywords-across-blocks.bin
+EOF
+EXPECT=<<EOF
+58595a58595a58595a58595a
+EOF
+RUN
+
+NAME=rafind2 resize overlapping keywords
+FILE=hex://41414141
+ARGS=-n
+CMDS=<<EOF
+e log.level=0
+wtf rafind2-resize-overlapping-keywords.bin 4
+!rafind2 -s AAA -s AA -g -R s:Z rafind2-resize-overlapping-keywords.bin > /dev/null
+o rafind2-resize-overlapping-keywords.bin
+p8 $s
+o-.
+rm rafind2-resize-overlapping-keywords.bin
+EOF
+EXPECT=<<EOF
+5a5a
+EOF
+RUN
+
+NAME=rafind2 resize duplicate and same-address keywords
+FILE=hex://41414242
+ARGS=-n
+CMDS=<<EOF
+e log.level=0
+wtf rafind2-resize-duplicate-and-same-address-keywords.bin 4
+!rafind2 -s AA -s AABB -s AABB -g -R s:Z rafind2-resize-duplicate-and-same-address-keywords.bin > /dev/null
+o rafind2-resize-duplicate-and-same-address-keywords.bin
+p8 $s
+o-.
+rm rafind2-resize-duplicate-and-same-address-keywords.bin
+EOF
+EXPECT=<<EOF
+5a
+EOF
+RUN
+
+NAME=rafind2 offset and flag output across small blocks
+FILE=--
+CMDS=<<EOF
+!rafind2 -b 3 -s abcdef hex://5f61626364656600
+!rafind2 -b 3 -r -s abcdef hex://5f61626364656600
+EOF
+EXPECT=<<EOF
+0x1
+f hit0_0 = 0x00000001 # hex://5f61626364656600
+EOF
+RUN
+
+NAME=rafind2 string context with small blocks
+FILE=--
+CMDS=!rafind2 -b 2 -Z -s ab hex://5f61626364656600
+EXPECT=<<EOF
+0x1 abcdef
+EOF
+RUN
+
+NAME=rafind2 wide string context with small blocks
+FILE=--
+CMDS=!rafind2 -b 2 -Z -S ab hex://5f006100620063000000
+EXPECT=<<EOF
+0x2 abc
+EOF
+RUN
+
+NAME=rafind2 JSON context with small blocks
+FILE=--
+CMDS=!rafind2 -b 2 -j -s ab hex://5f61626364656600
+EXPECT=<<EOF
+[{"file":"hex://5f61626364656600","offset":1,"type":"string","data":"abcdef"}]
 EOF
 RUN

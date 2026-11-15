@@ -60,9 +60,41 @@ R_API void r_print_portionbar(RPrint *p, const ut64 *portions, int n_portions) {
 R_API char *r_print_columns(RPrint *p, const ut8 *buf, int len, int height) {
 	R_RETURN_VAL_IF_FAIL (p, NULL);
 	RStrBuf *sb = r_strbuf_new ("");
-	size_t i, j;
-	int cols = (p->consb.get_size && p->consb.cons) ? p->consb.get_size (p->consb.cons, NULL) : 78;
-	int rows = height > 0 ? height : 10;
+	if (!sb) {
+		return NULL;
+	}
+	const int cols = (p->consb.get_size && p->consb.cons) ? p->consb.get_size (p->consb.cons, NULL) : 78;
+	// row levels are 255 - i * (255 / rows), which needs at least one step per row
+	const int rows = height > 0 ? R_MIN (height, 255) : 10;
+	if (!buf || len < 1 || cols < 1) {
+		return r_strbuf_drain (sb);
+	}
+	// reserve room on the right for the value ruler: " | ff"
+	const int ruler_width = 5;
+	// one plot column next to the ruler is still useful
+	const bool ruler = cols > ruler_width;
+	const int plot_cols = ruler ? cols - ruler_width : cols;
+	// fold every sample into its plot column, keeping the peak, so squeezing never drops one
+	ut8 *peaks = malloc (plot_cols);
+	if (!peaks) {
+		r_strbuf_free (sb);
+		return NULL;
+	}
+	int i, j;
+	for (j = 0; j < plot_cols; j++) {
+		const ut64 from = (ut64)j * len / plot_cols;
+		ut64 to = (ut64)(j + 1) * len / plot_cols;
+		if (to <= from) {
+			// fewer samples than columns: stretch the sample over several columns
+			to = from + 1;
+		}
+		ut8 peak = 0;
+		ut64 k;
+		for (k = from; k < to; k++) {
+			peak = R_MAX (peak, buf[k]);
+		}
+		peaks[j] = peak;
+	}
 	bool colors = (p->flags & R_PRINT_FLAGS_COLOR) && p->consb.cons;
 	const bool useutf8 = p->flags & R_PRINT_FLAGS_USEUTF8;
 	const char *vline = useutf8 ? RUNE_LINE_VERT : "|";
@@ -80,12 +112,12 @@ R_API char *r_print_columns(RPrint *p, const ut8 *buf, int len, int height) {
 	const char *hit_suffix = (colors || p->histblock) ? Color_RESET : "";
 	bool has_color = colors || p->histblock;
 	for (i = 0; i < rows; i++) {
-		size_t threshold = i * (0xff / rows);
+		// a bar reaches a row when its value is at least the level the ruler shows for it
+		const ut8 level = 255 - i * (255 / rows);
 		const char *hit_prefix = colors ? kol[i * 5 / rows] : (p->histblock ? Color_BGGRAY : "");
 		bool is_bottom = (i + 1 == rows);
-		for (j = 0; j < cols; j++) {
-			size_t realJ = j * len / cols;
-			if (255 - buf[realJ] < threshold || (colors && is_bottom)) {
+		for (j = 0; j < plot_cols; j++) {
+			if (peaks[j] >= level || (colors && is_bottom)) {
 				if (has_color) {
 					r_strbuf_appendf (sb, "%s%s%s", hit_prefix, line, hit_suffix);
 				} else {
@@ -97,8 +129,12 @@ R_API char *r_print_columns(RPrint *p, const ut8 *buf, int len, int height) {
 				r_strbuf_append (sb, " ");
 			}
 		}
+		if (ruler) {
+			r_strbuf_appendf (sb, " %s %02x", vline, level);
+		}
 		r_strbuf_append (sb, "\n");
 	}
+	free (peaks);
 	return r_strbuf_drain (sb);
 }
 
@@ -656,7 +692,7 @@ R_API void r_print_offset(RPrint *p, ut64 off, int invert, int delta, const char
 R_API char* r_print_hexpair(RPrint *p, const char *str, int n) {
 	R_RETURN_VAL_IF_FAIL (p && str, NULL);
 	const char *s, *lastcol = Color_WHITE;
-	char *d, *dst = (char *) calloc ((strlen (str) + 2), 32);
+	RStrBuf *sb = r_strbuf_new ("");
 	int colors = p->flags & R_PRINT_FLAGS_COLOR;
 	const char *color_0x00 = "";
 	const char *color_0x7f = "";
@@ -682,25 +718,17 @@ R_API char* r_print_hexpair(RPrint *p, const char *str, int n) {
 		cur = ocur;
 	}
 	ocur++;
-	d = dst;
-// XXX: overflow here
-// TODO: Use r_cons primitives here
-#define memcat(x, y)\
-	{ \
-		memcpy ((x), (y), strlen (y));\
-		(x) += strlen (y);\
-	}
 	for (s = str, i = 0; *s; i++) {
 		int d_inc = 2;
 		if (p->cur_enabled) {
 			if (i == ocur - n) {
-				memcat (d, Color_RESET);
+				r_strbuf_append (sb, Color_RESET);
 			}
 			if (colors) {
-				memcat (d, lastcol);
+				r_strbuf_append (sb, lastcol);
 			}
 			if (i >= cur - n && i < ocur - n) {
-				memcat (d, Color_INVERT);
+				r_strbuf_append (sb, R_CONS_INVERT (true, true));
 			}
 		}
 		if (colors) {
@@ -721,27 +749,31 @@ R_API char* r_print_hexpair(RPrint *p, const char *str, int n) {
 				}
 				lastcol = IS_PRINTABLE (ch) ? color_text: color_other;
 			}
-			memcat (d, lastcol);
+			if (n >= 0 && p->colorfor) {
+				const char *color = p->colorfor (p->user, n + i, r_hex_pair2bin (s), false);
+				if (color) {
+					lastcol = color;
+				}
+			}
+			r_strbuf_append (sb, lastcol);
 		}
 		if (s[0] == '.') {
 			d_inc = 1;
 		}
-		memcpy (d, s, d_inc);
-		d += d_inc;
+		r_strbuf_append_n (sb, s, d_inc);
 		s += d_inc;
 		if (bs) {
-			memcat (d, " ");
+			r_strbuf_append (sb, " ");
 		}
 	}
 	if (colors || p->cur_enabled) {
 		if (p->resetbg) {
-			memcat (d, Color_RESET);
+			r_strbuf_append (sb, Color_RESET);
 		} else {
-			memcat (d, Color_RESET_NOBG);
+			r_strbuf_append (sb, Color_RESET_NOBG);
 		}
 	}
-	*d = '\0';
-	return dst;
+	return r_strbuf_drain (sb);
 }
 
 #define P(x) (p->consb.cons && p->consb.cons->context->pal.x)? p->consb.cons->context->pal.x
@@ -1072,18 +1104,27 @@ R_API void r_print_hexdump(RPrint *p, ut64 addr, const ut8 *buf, int len, int ba
 	const char *bytefmt = "%02x";
 	const char *pre = "";
 	int last_sparse = 0;
+	ut64 gap_lines = 2;
+	size_t sparse_start = 0;
+	size_t sparse_end = 0;
 	bool use_hexa = true;
 	bool use_align = false;
 	bool use_unalloc = false;
 	const char *a, *b;
 	int K = 0;
 	bool hex_style = false;
+	if (step < 1) {
+		step = 1;
+	}
 	if (step < len) {
 		len = len - (len % step);
 	}
 	if (p) {
 		pairs = p->pairs;
 		use_sparse = p->flags & R_PRINT_FLAGS_SPARSE;
+		if (use_sparse && p->coreb.cfgGetI) {
+			gap_lines = p->coreb.cfgGetI (p->coreb.core, "hex.gaplines");
+		}
 		use_header = p->flags & R_PRINT_FLAGS_HEADER;
 		use_hdroff = p->flags & R_PRINT_FLAGS_HDROFF;
 		use_segoff = p->flags & R_PRINT_FLAGS_SEGOFF;
@@ -1099,9 +1140,6 @@ R_API void r_print_hexdump(RPrint *p, ut64 addr, const ut8 *buf, int len, int ba
 	}
 	if (!use_hexa) {
 		inc *= 4;
-	}
-	if (step < 1) {
-		step = 1;
 	}
 	if (inc < 1) {
 		inc = 1;
@@ -1166,6 +1204,10 @@ R_API void r_print_hexdump(RPrint *p, ut64 addr, const ut8 *buf, int len, int ba
 			inc = 8;
 		}
 		break;
+	}
+	ut64 gap_size;
+	if (r_mul_overflow_ut64 (gap_lines, inc, &gap_size)) {
+		gap_size = UT64_MAX;
 	}
 	const char *space = hex_style? ".": " ";
 	// TODO: Use base to change %03o and so on
@@ -1292,6 +1334,9 @@ R_API void r_print_hexdump(RPrint *p, ut64 addr, const ut8 *buf, int len, int ba
 		if (p && p->consb.cons && p->consb.cons->context && p->consb.cons->context->breaked) {
 			break;
 		}
+		if (use_sparse) {
+			j = i;
+		}
 		rowbytes = inc;
 		if (use_align) {
 			int sz = (p && p->offsize)? p->offsize (p->user, addr + j): -1;
@@ -1301,11 +1346,22 @@ R_API void r_print_hexdump(RPrint *p, ut64 addr, const ut8 *buf, int len, int ba
 		}
 
 		if (use_sparse) {
-			if (checkSparse (buf + i, inc, sparse_char)) {
-				if (i + inc >= len || checkSparse (buf + i + inc, inc, sparse_char)) {
-					if (i + inc + inc >= len ||
-					checkSparse (buf + i + inc + inc, inc, sparse_char)) {
-						sparse_char = buf[j];
+			if (i >= sparse_end) {
+				sparse_start = i;
+				sparse_end = i + 1;
+				while (sparse_end < len && buf[sparse_end] == buf[i]) {
+					sparse_end++;
+				}
+			}
+			if (sparse_end - sparse_start >= gap_size && i + inc <= len && checkSparse (buf + i, inc, 0)) {
+				if (sparse_char != buf[i]) {
+					last_sparse = 0;
+				}
+				if (i + inc == len || (i + 2 * (size_t)inc <= len &&
+					checkSparse (buf + i + inc, inc, buf[i]))) {
+					if (i + 2 * (size_t)inc >= len || (i + 3 * (size_t)inc <= len &&
+						checkSparse (buf + i + 2 * (size_t)inc, inc, buf[i]))) {
+						sparse_char = buf[i];
 						last_sparse++;
 						if (last_sparse == 2) {
 							r_print_printf (p, "%s", " ...\n");
@@ -1314,7 +1370,11 @@ R_API void r_print_hexdump(RPrint *p, ut64 addr, const ut8 *buf, int len, int ba
 						if (last_sparse > 2) {
 							continue;
 						}
+					} else {
+						last_sparse = 0;
 					}
+				} else {
+					last_sparse = 0;
 				}
 			} else {
 				last_sparse = 0;
@@ -1774,6 +1834,27 @@ R_API void r_print_hexdump(RPrint *p, ut64 addr, const ut8 *buf, int len, int ba
 	}
 }
 
+static int print_strbuf_printf(RCons *cons, const char *fmt, ...) {
+	RStrBuf *sb = cons->user;
+	const size_t len = r_strbuf_length (sb);
+	va_list ap;
+	va_start (ap, fmt);
+	bool appended = r_strbuf_vappendf (sb, fmt, ap);
+	va_end (ap);
+	return appended? (int)(r_strbuf_length (sb) - len): -1;
+}
+
+R_API void r_print_hexdump_strbuf(RPrint *p, RStrBuf *sb, ut64 addr, const ut8 *buf, int len, int base, int step, size_t zoomsz) {
+	R_RETURN_IF_FAIL (p && sb);
+	RCons cons = { 0 };
+	cons.context = p->consb.cons? p->consb.cons->context: NULL;
+	cons.user = sb;
+	RPrint print = *p;
+	print.consb.cons = &cons;
+	print.consb.cb_printf = print_strbuf_printf;
+	r_print_hexdump (&print, addr, buf, len, base, step, zoomsz);
+}
+
 R_API void r_print_hexdump_simple(const ut8 *buf, int len) {
 	r_print_hexdump (NULL, 0, buf, len, 16, 16, 0);
 }
@@ -2195,7 +2276,9 @@ R_API void r_print_zoom_buf(RPrint *p, RPrintZoomCallback cb, void *user, ut64 f
 			if (p->consb.cons->context->breaked) {
 				break;
 			}
-			p->iob.read_at (p->iob.io, from + j, bufz2, size);
+			if (p->iob.read_at (p->iob.io, from + j, bufz2, size) != size) {
+				break;
+			}
 			bufz[i] = cb (user, p->zoom->mode, from + j, bufz2, size);
 			j += size;
 		}
@@ -2643,8 +2726,7 @@ R_API char* r_print_colorize_opcode(RPrint *print, char *p, const char *reg, con
 		}
 		case '$':
 			colorize_append (&sb, num, '$');
-			i++;
-			break;
+			continue;
 		case '+':
 		case '-':
 		case '/':

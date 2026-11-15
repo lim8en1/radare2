@@ -214,6 +214,9 @@ R_API char *r_config_list(RConfig *cfg, const char *str, int rad) {
 				if (r_str_startswith (node->name, "dir.")) {
 					continue;
 				}
+				if (!strcmp (node->name, "scr.theme")) {
+					continue;
+				}
 				config_print_node (cfg, node, sb, NULL, "'e ", "", verbose);
 			}
 		}
@@ -432,6 +435,10 @@ static inline bool is_true_or_false(const char *s) {
 R_API RConfigNode* r_config_set(RConfig *cfg, const char *name, const char *value) {
 	R_RETURN_VAL_IF_FAIL (cfg && cfg->ht, NULL);
 	R_RETURN_VAL_IF_FAIL (!IS_NULLSTR (name), NULL);
+	if (value && strpbrk (value, "\r\n")) {
+		R_LOG_ERROR ("Config values cannot contain newlines");
+		return NULL;
+	}
 	char *ov = NULL;
 	ut64 oi;
 	RConfigNode *node = r_config_node_get (cfg, name);
@@ -492,6 +499,7 @@ R_API RConfigNode* r_config_set(RConfig *cfg, const char *name, const char *valu
 				}
 				ht_pp_insert (cfg->ht, node->name, node);
 				r_list_append (cfg->nodes, node);
+				cfg->sorted = false;
 			} else {
 				R_LOG_ERROR ("unable to create a new RConfigNode");
 			}
@@ -569,6 +577,7 @@ R_API RConfigNode* r_config_set_b(RConfig *cfg, const char *name, bool b) {
 			ht_pp_insert (cfg->ht, node->name, node);
 			if (cfg->nodes) {
 				r_list_append (cfg->nodes, node);
+				cfg->sorted = false;
 			}
 		}
 	}
@@ -586,7 +595,7 @@ R_API RConfigNode* r_config_set_i(RConfig *cfg, const char *name, const ut64 i) 
 			goto beach;
 		}
 		ov = node->value;
-		r_config_node_value_format_i (buf, sizeof (buf), i, NULL);
+		r_config_node_value_format_i (buf, sizeof (buf), i, node);
 		node->value = strdup (buf);
 		if (!node->value) {
 			node = NULL;
@@ -606,6 +615,7 @@ R_API RConfigNode* r_config_set_i(RConfig *cfg, const char *name, const ut64 i) 
 			ht_pp_insert (cfg->ht, node->name, node);
 			if (cfg->nodes) {
 				r_list_append (cfg->nodes, node);
+				cfg->sorted = false;
 			}
 		} else {
 			R_LOG_ERROR ("Cannot create a new '%s' key because config is locked", name);
@@ -710,7 +720,11 @@ static int cmp(RConfigNode *a, RConfigNode *b) {
 }
 
 R_API void r_config_lock(RConfig *cfg, bool lock) {
-	r_list_sort (cfg->nodes, (RListComparator) cmp);
+	R_RETURN_IF_FAIL (cfg);
+	if (lock && !cfg->sorted) {
+		r_list_sort (cfg->nodes, (RListComparator) cmp);
+		cfg->sorted = true;
+	}
 	cfg->lock = lock;
 }
 

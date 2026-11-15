@@ -451,6 +451,8 @@ typedef struct {
 #define SHT_CREL          20            /* Compact relocations with explicit addends */
 #define	SHT_NUM		  21		/* Number of defined types.  */
 #define SHT_LOOS	  0x60000000	/* Start OS-specific.  */
+#define SHT_ANDROID_REL   0x60000001
+#define SHT_ANDROID_RELA  0x60000002
 #define SHT_GNU_ATTRIBUTES 0x6ffffff5	/* Object attributes.  */
 #define SHT_GNU_HASH	  0x6ffffff6	/* GNU-style hash table.  */
 #define SHT_GNU_LIBLIST	  0x6ffffff7	/* Prelink library list */
@@ -882,6 +884,14 @@ typedef struct {
 #define DT_RELR		36
 #define DT_RELRENT	37
 #define	DT_NUM		38		/* Number used */
+/* Android packed relocations (APS2 format) */
+#define DT_ANDROID_REL		0x6000000f
+#define DT_ANDROID_RELSZ	0x60000010
+#define DT_ANDROID_RELA		0x60000011
+#define DT_ANDROID_RELASZ	0x60000012
+#define DT_ANDROID_RELR		0x6fffe000
+#define DT_ANDROID_RELRSZ	0x6fffe001
+#define DT_ANDROID_RELRENT	0x6fffe003
 #define DT_LOOS		0x6000000d	/* Start of OS-specific */
 #define DT_HIOS		0x6ffff000	/* End of OS-specific */
 #define DT_LOPROC	0x70000000	/* Start of processor-specific */

@@ -25,8 +25,11 @@
 #include <grub/types.h>
 #include <grub/charset.h>
 #include <r_types.h>
+#include <sdb/set.h>
 
 #define GRUB_JFS_MAX_SYMLNK_CNT 8
+#define GRUB_JFS_MAX_SYMLNK_LEN 4096
+#define GRUB_JFS_MAX_NAME_LEN 255
 #define GRUB_JFS_FILETYPE_MASK 0170000
 #define GRUB_JFS_FILETYPE_REG 0100000
 #define GRUB_JFS_FILETYPE_LNK 0120000
@@ -223,71 +226,57 @@ R_PACKED(
 		struct grub_jfs_data *data;
 		struct grub_jfs_inode *inode;
 		int count;
-		char *sorted;
+		int slots;
+		grub_uint8_t *sorted;
 		struct grub_jfs_leaf_dirent *leaf;
 		struct grub_jfs_leaf_next_dirent *next_leaf;
+		SetU *pages;
 
 		/* The filename and inode of the last read dirent.  */
-		char name[255];
+		char name[GRUB_JFS_MAX_NAME_LEN * 3 + 1];
 		grub_uint32_t ino;
 	});
 
 static grub_err_t grub_jfs_lookup_symlink(struct grub_jfs_data *data,
 	int ino);
 
-struct getblk_closure {
-	struct grub_jfs_data *data;
-	unsigned int blk;
-};
-
-static int
-getblk(struct grub_jfs_treehead *treehead,
-	struct grub_jfs_tree_extent *extents,
-	struct getblk_closure *c) {
-	int found = -1;
-	int i;
-
-	for (i = 0; i < grub_le_to_cpu16 (treehead->count) - 2; i++) {
-		if (treehead->flags & GRUB_JFS_TREE_LEAF) {
-			/* Read the leafnode.  */
-			if (grub_le_to_cpu32 (extents[i].offset2) <= c->blk && ((grub_le_to_cpu16 (extents[i].extent.length)) + (extents[i].extent.length2 << 8) + grub_le_to_cpu32 (extents[i].offset2)) > c->blk) {
-				return (c->blk - grub_le_to_cpu32 (extents[i].offset2) + grub_le_to_cpu32 (extents[i].extent.blk2));
-			}
-		} else if (c->blk >= grub_le_to_cpu32 (extents[i].offset2)) {
-			found = i;
-		}
-	}
-
-	if (found != -1) {
-		struct
-		{
-			struct grub_jfs_treehead treehead;
-			struct grub_jfs_tree_extent extents[254];
-		} tree;
-
-		if (grub_disk_read (c->data->disk,
-			grub_le_to_cpu32 (extents[found].extent.blk2)
-				<< (grub_le_to_cpu16 (c->data->sblock.log2_blksz) - GRUB_DISK_SECTOR_BITS),
-			0,
-			sizeof (tree),
-			(char *)&tree)) {
-			return -1;
-		}
-
-		return getblk (&tree.treehead, &tree.extents[0], c);
-	}
-
-	return -1;
-}
-
 /* Get the block number for the block BLK in the node INODE in the
 mounted filesystem DATA.  */
 static int
 grub_jfs_blkno(struct grub_jfs_data *data, struct grub_jfs_inode *inode, unsigned int blk) {
-	struct getblk_closure c;
-	c.data = data;
-	c.blk = blk;
-	return getblk (&inode->file.tree, &inode->file.extents[0], &c);
+	struct {
+		struct grub_jfs_treehead treehead;
+		struct grub_jfs_tree_extent extents[254];
+	} tree;
+	struct grub_jfs_treehead *treehead = &inode->file.tree;
+	struct grub_jfs_tree_extent *extents = inode->file.extents;
+	int max = 16;
+	int depth;
+	for (depth = 0; depth < 16; depth++) {
+		const int count = R_MIN (grub_le_to_cpu16 (treehead->count) - 2, max);
+		int found = -1;
+		int i;
+		for (i = 0; i < count; i++) {
+			if (treehead->flags & GRUB_JFS_TREE_LEAF) {
+				/* Read the leafnode.  */
+				if (grub_le_to_cpu32 (extents[i].offset2) <= blk && ((grub_le_to_cpu16 (extents[i].extent.length)) + (extents[i].extent.length2 << 8) + grub_le_to_cpu32 (extents[i].offset2)) > blk) {
+					return (blk - grub_le_to_cpu32 (extents[i].offset2) + grub_le_to_cpu32 (extents[i].extent.blk2));
+				}
+			} else if (blk >= grub_le_to_cpu32 (extents[i].offset2)) {
+				found = i;
+			}
+		}
+		if (found == -1 || grub_disk_read (data->disk,
+				grub_le_to_cpu32 (extents[found].extent.blk2)
+					<< (grub_le_to_cpu16 (data->sblock.log2_blksz) - GRUB_DISK_SECTOR_BITS),
+				0, sizeof (tree), (char *)&tree)) {
+			return -1;
+		}
+		treehead = &tree.treehead;
+		extents = tree.extents;
+		max = R_ARRAY_SIZE (tree.extents);
+	}
+	return -1;
 }
 
 static grub_err_t
@@ -338,7 +327,9 @@ grub_jfs_mount(grub_disk_t disk) {
 		goto fail;
 	}
 
-	if (strncmp ((char *) (data->sblock.magic), "JFS1", 4)) {
+	const grub_uint16_t log2_blksz = grub_le_to_cpu16 (data->sblock.log2_blksz);
+	if (strncmp ((char *) (data->sblock.magic), "JFS1", 4) || log2_blksz < GRUB_DISK_SECTOR_BITS
+			|| log2_blksz > 12 || grub_le_to_cpu32 (data->sblock.blksz) != 1U << log2_blksz) {
 		grub_error (GRUB_ERR_BAD_FS, "not a JFS filesystem");
 		goto fail;
 	}
@@ -362,6 +353,23 @@ fail:
 	}
 
 	return 0;
+}
+
+// point DIRO at the dirents of the page it just read
+static int
+grub_jfs_setpage(struct grub_jfs_diropen *diro) {
+	const int slots = grub_le_to_cpu32 (diro->data->sblock.blksz) / 32;
+	const int sindex = diro->dirpage->header.sindex;
+	if (sindex >= slots) {
+		return 0;
+	}
+	diro->leaf = diro->dirpage->dirent;
+	diro->next_leaf = diro->dirpage->next_dirent;
+	diro->sorted = (grub_uint8_t *)&diro->dirpage->sorted[sindex * 32];
+	diro->count = R_MIN (diro->dirpage->header.count, (slots - sindex) * 32);
+	diro->slots = slots;
+	diro->index = 0;
+	return 1;
 }
 
 static struct grub_jfs_diropen *
@@ -389,8 +397,9 @@ grub_jfs_opendir(struct grub_jfs_data *data, struct grub_jfs_inode *inode) {
 	if (inode->file.tree.flags & GRUB_JFS_TREE_LEAF) {
 		diro->leaf = inode->dir.dirents;
 		diro->next_leaf = (struct grub_jfs_leaf_next_dirent *)de;
-		diro->sorted = (char *) (inode->dir.header.sorted);
-		diro->count = inode->dir.header.count;
+		diro->sorted = inode->dir.header.sorted;
+		diro->count = R_MIN (inode->dir.header.count, sizeof (inode->dir.header.sorted));
+		diro->slots = R_ARRAY_SIZE (inode->dir.dirents);
 
 		return diro;
 	}
@@ -401,30 +410,27 @@ grub_jfs_opendir(struct grub_jfs_data *data, struct grub_jfs_inode *inode) {
 		return 0;
 	}
 
-	blk = grub_le_to_cpu32 (de[inode->dir.header.sorted[0]].ex.blk2);
-	blk <<= (grub_le_to_cpu16 (data->sblock.log2_blksz) - GRUB_DISK_SECTOR_BITS);
-
 	/* Read in the nodes until we are on the leaf node level.  */
-	do {
-		int index;
-		if (grub_disk_read (data->disk, blk, 0, grub_le_to_cpu32 (data->sblock.blksz), diro->dirpage->sorted)) {
-			grub_free (diro->dirpage);
-			grub_free (diro);
-			return 0;
+	int index = inode->dir.header.sorted[0];
+	int slots = R_ARRAY_SIZE (inode->dir.dirents);
+	int depth;
+	for (depth = 0; depth < 16 && index < slots; depth++) {
+		blk = grub_le_to_cpu32 (de[index].ex.blk2) << (grub_le_to_cpu16 (data->sblock.log2_blksz) - GRUB_DISK_SECTOR_BITS);
+		if (grub_disk_read (data->disk, blk, 0, grub_le_to_cpu32 (data->sblock.blksz), diro->dirpage->sorted) || !grub_jfs_setpage (diro)) {
+			break;
 		}
-
+		if (diro->dirpage->header.flags & GRUB_JFS_TREE_LEAF) {
+			diro->pages = set_u_new ();
+			set_u_add (diro->pages, blk);
+			return diro;
+		}
 		de = (struct grub_jfs_internal_dirent *)diro->dirpage->dirent;
-		index = diro->dirpage->sorted[diro->dirpage->header.sindex * 32];
-		blk = (grub_le_to_cpu32 (de[index].ex.blk2)
-			<< (grub_le_to_cpu16 (data->sblock.log2_blksz) - GRUB_DISK_SECTOR_BITS));
-	} while (! (diro->dirpage->header.flags & GRUB_JFS_TREE_LEAF));
-
-	diro->leaf = diro->dirpage->dirent;
-	diro->next_leaf = diro->dirpage->next_dirent;
-	diro->sorted = &diro->dirpage->sorted[diro->dirpage->header.sindex * 32];
-	diro->count = diro->dirpage->header.count;
-
-	return diro;
+		index = diro->sorted[0];
+		slots = diro->slots;
+	}
+	grub_free (diro->dirpage);
+	grub_free (diro);
+	return 0;
 }
 
 static void
@@ -432,6 +438,7 @@ grub_jfs_closedir(struct grub_jfs_diropen *diro) {
 	if (!diro) {
 		return;
 	}
+	set_u_free (diro->pages);
 	grub_free (diro->dirpage);
 	grub_free (diro);
 }
@@ -450,57 +457,55 @@ grub_jfs_getent(struct grub_jfs_diropen *diro) {
 	struct grub_jfs_leaf_dirent *leaf;
 	struct grub_jfs_leaf_next_dirent *next_leaf;
 	int len;
+	int chunk;
 	int nextent;
-	grub_uint16_t filename[255];
+	grub_uint16_t filename[GRUB_JFS_MAX_NAME_LEN];
 
 	/* Add the unicode string to the utf16 filename buffer.  */
 
-	/* The last node, read in more.  */
-	if (diro->index == diro->count) {
-		unsigned int next;
-
-		/* If the inode contains the entry tree or if this was the last
-		node, there is nothing to read.  */
-		if ((diro->inode->file.tree.flags & GRUB_JFS_TREE_LEAF) || !grub_le_to_cpu64 (diro->dirpage->header.nextb)) {
+	for (;;) {
+		if (diro->index == diro->count) {
+			/* If the inode contains the entry tree or if this was the last
+			node, there is nothing to read.  */
+			if ((diro->inode->file.tree.flags & GRUB_JFS_TREE_LEAF) || !grub_le_to_cpu64 (diro->dirpage->header.nextb)) {
+				return GRUB_ERR_OUT_OF_RANGE;
+			}
+			unsigned int next = grub_le_to_cpu64 (diro->dirpage->header.nextb);
+			next <<= (grub_le_to_cpu16 (diro->data->sblock.log2_blksz) - GRUB_DISK_SECTOR_BITS);
+			// a leaf page chained twice is a cycle
+			if (set_u_contains (diro->pages, next)) {
+				return GRUB_ERR_OUT_OF_RANGE;
+			}
+			set_u_add (diro->pages, next);
+			// callers iterate until out of range, so any failure ends the directory
+			if (grub_disk_read (diro->data->disk, next, 0, grub_le_to_cpu32 (diro->data->sblock.blksz), diro->dirpage->sorted) || !grub_jfs_setpage (diro)) {
+				return GRUB_ERR_OUT_OF_RANGE;
+			}
+		}
+		if (diro->sorted[diro->index] >= diro->slots) {
 			return GRUB_ERR_OUT_OF_RANGE;
 		}
-
-		next = grub_le_to_cpu64 (diro->dirpage->header.nextb);
-		next <<= (grub_le_to_cpu16 (diro->data->sblock.log2_blksz) - GRUB_DISK_SECTOR_BITS);
-
-		if (grub_disk_read (diro->data->disk, next, 0, grub_le_to_cpu32 (diro->data->sblock.blksz), diro->dirpage->sorted)) {
-			return grub_errno;
+		leaf = &diro->leaf[diro->sorted[diro->index]];
+		len = leaf->len;
+		if (len) {
+			break;
 		}
-
-		diro->leaf = diro->dirpage->dirent;
-		diro->next_leaf = diro->dirpage->next_dirent;
-		diro->sorted = &diro->dirpage->sorted[diro->dirpage->header.sindex * 32];
-		diro->count = diro->dirpage->header.count;
-		diro->index = 0;
-	}
-
-	leaf = &diro->leaf[(int)diro->sorted[diro->index]];
-
-	len = leaf->len;
-	if (!len) {
 		diro->index++;
-		return grub_jfs_getent (diro);
 	}
 
-	addstr ((grub_uint16_t *)leaf->namepart, len < 11? len: 11, filename, &strpos);
+	chunk = R_MIN (len, 11);
+	addstr ((grub_uint16_t *)leaf->namepart, chunk, filename, &strpos);
 	diro->ino = grub_le_to_cpu32 (leaf->inode);
-	len -= 11;
+	len -= chunk;
 
 	/* Move down to the leaf level.  */
 	nextent = leaf->next;
-	if (leaf->next != 255) {
-		do {
-			next_leaf = &diro->next_leaf[nextent];
-			addstr ((grub_uint16_t *)next_leaf->namepart, len < 15? len: 15, filename, &strpos);
-
-			len -= 15;
-			nextent = next_leaf->next;
-		} while (next_leaf->next != 255 && len > 0);
+	while (nextent < diro->slots && len > 0) {
+		next_leaf = &diro->next_leaf[nextent];
+		chunk = R_MIN (len, 15);
+		addstr ((grub_uint16_t *)next_leaf->namepart, chunk, filename, &strpos);
+		len -= chunk;
+		nextent = next_leaf->next;
 	}
 
 	diro->index++;
@@ -578,12 +583,14 @@ grub_jfs_read_file(struct grub_jfs_data *data,
 DATA.  */
 static grub_err_t
 grub_jfs_find_file(struct grub_jfs_data *data, const char *path) {
-	char *fpath = grub_malloc (grub_strlen (path));
+	char *fpath = grub_strdup (path);
 	char *name = fpath;
 	char *next;
 	struct grub_jfs_diropen *diro;
 
-	grub_strncpy (fpath, path, grub_strlen (path) + 1);
+	if (!fpath) {
+		return grub_errno;
+	}
 
 	if (grub_jfs_read_inode (data, GRUB_JFS_AGGR_INODE, &data->currinode)) {
 		grub_free (fpath);
@@ -676,22 +683,23 @@ grub_jfs_find_file(struct grub_jfs_data *data, const char *path) {
 
 static grub_err_t
 grub_jfs_lookup_symlink(struct grub_jfs_data *data, int ino) {
-	int size = grub_le_to_cpu64 (data->currinode.size);
-#ifndef _MSC_VER
-	char symlink[size + 1];
-#else
-	char *symlink = grub_malloc (size + 1);
-#endif
+	grub_uint64_t size = grub_le_to_cpu64 (data->currinode.size);
 	if (++data->linknest > GRUB_JFS_MAX_SYMLNK_CNT) {
 		return grub_error (GRUB_ERR_SYMLINK_LOOP, "too deep nesting of symlinks");
 	}
-
-	if (size <= 128) {
-		grub_strncpy (symlink, (char *) (data->currinode.symlink.path), 128);
-	} else if (grub_jfs_read_file (data, 0, 0, 0, size, symlink) < 0) {
+	if (size < 1 || size > GRUB_JFS_MAX_SYMLNK_LEN) {
+		return grub_error (GRUB_ERR_BAD_FS, "invalid symlink size");
+	}
+	char *symlink = grub_malloc (size + 1);
+	if (!symlink) {
 		return grub_errno;
 	}
-
+	if (size <= sizeof (data->currinode.symlink.path)) {
+		grub_memcpy (symlink, data->currinode.symlink.path, size);
+	} else if (grub_jfs_read_file (data, 0, 0, 0, size, symlink) < 0) {
+		grub_free (symlink);
+		return grub_errno;
+	}
 	symlink[size] = '\0';
 
 	/* The symlink is an absolute path, go back to the root inode.  */
@@ -700,15 +708,13 @@ grub_jfs_lookup_symlink(struct grub_jfs_data *data, int ino) {
 	}
 
 	/* Now load in the old inode.  */
-	if (grub_jfs_read_inode (data, ino, &data->currinode)) {
-		return grub_errno;
+	if (!grub_jfs_read_inode (data, ino, &data->currinode)) {
+		grub_jfs_find_file (data, symlink);
+		if (grub_errno) {
+			grub_error (grub_errno, "cannot follow symlink `%s'", symlink);
+		}
 	}
-
-	grub_jfs_find_file (data, symlink);
-	if (grub_errno) {
-		grub_error (grub_errno, "cannot follow symlink `%s'", symlink);
-	}
-
+	grub_free (symlink);
 	return grub_errno;
 }
 
