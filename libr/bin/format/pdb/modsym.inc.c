@@ -74,7 +74,7 @@ static void parse_modsym_stream(STpiStream *ss, void *stream, R_STREAM_FILE *str
 	while (consumed + 2 <= mod_stream->sym_size) {
 		ut16 len = stream_file_read_le16 (stream_file);
 		consumed += 2;
-		if (len == 0 || consumed + len > mod_stream->sym_size) {
+		if (len < 2 || consumed + len > mod_stream->sym_size) {
 			break;
 		}
 		ut8 *data = malloc (len);

@@ -15690,7 +15690,9 @@ static void anal_recover_flag_only_callers(RCore *core) {
 		ut64 caller = ref->addr; // reversed-query convention, see above
 		// dedupe first: most callers have many xrefs, and the function lookup
 		// below is the expensive part of this pass
-		if (ht_up_find (seen, caller, NULL)) {
+		bool already_seen = false;
+		ht_up_find (seen, caller, &already_seen);
+		if (already_seen) {
 			continue;
 		}
 		ht_up_insert (seen, caller, NULL);

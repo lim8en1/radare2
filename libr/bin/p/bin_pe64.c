@@ -735,12 +735,34 @@ static RVecRBinTrycatch *trycatch(RBinFile *bf) {
 // for why: MSVC splits a function's cold path into its own .pdata entry,
 // chained back to the real function via UNW_FLAG_CHAININFO, and r2 never
 // attributed that address range to the real function.
+static bool follow_unwind_redirects(RIO *io, ut64 baseAddr, PE64_RUNTIME_FUNCTION *rfcn) {
+	int chain;
+	// redirects can form cycles in malformed binaries, so bound the walk
+	for (chain = 0; rfcn->UnwindData & 1; chain++) {
+		if (chain >= PE64_UNWIND_CHAIN_LIMIT) {
+			return false;
+		}
+		// XXX this ugly (int) cast is needed for MSVC for not to crash
+		if (!read_runtime_function_at (io, baseAddr + ((int)rfcn->UnwindData & (int)~1), rfcn)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool is_amd64(struct PE_(r_bin_pe_obj_t) *bin) {
+	return bin->nt_headers && bin->nt_headers->file_header.Machine == PE_IMAGE_FILE_MACHINE_AMD64;
+}
+
 static RList *chained_chunks(RBinFile *bf) {
 	RIO *io = bf->rbin->iob.io;
 	ut64 baseAddr = bf->bo->baddr;
 	ut64 offset;
 
 	struct PE_(r_bin_pe_obj_t) * bin = bf->bo->bin_obj;
+	if (!is_amd64 (bin)) {
+		return NULL;
+	}
 	PE_(image_data_directory) *expdir = &bin->optional_header->DataDirectory[PE_IMAGE_DIRECTORY_ENTRY_EXCEPTION];
 	if (!expdir->Size) {
 		return NULL;
@@ -753,18 +775,12 @@ static RList *chained_chunks(RBinFile *bf) {
 
 	for (offset = expdir->VirtualAddress; offset < (ut64)expdir->VirtualAddress + expdir->Size; offset += sizeof (PE64_RUNTIME_FUNCTION)) {
 		PE64_RUNTIME_FUNCTION rfcn;
-		bool suc = read_runtime_function_at (io, offset + baseAddr, &rfcn);
-		if (!rfcn.BeginAddress) {
+		if (!read_runtime_function_at (io, offset + baseAddr, &rfcn) || !rfcn.BeginAddress) {
 			break;
 		}
 		ut32 savedBeginOff = rfcn.BeginAddress;
 		ut32 savedEndOff = rfcn.EndAddress;
-		while (suc && rfcn.UnwindData & 1) {
-			// XXX this ugly (int) cast is needed for MSVC for not to crash
-			int delta = (rfcn.UnwindData & (int)~1);
-			ut64 at = baseAddr + delta;
-			suc = read_runtime_function_at (io, at, &rfcn);
-		}
+		bool suc = follow_unwind_redirects (io, baseAddr, &rfcn);
 		rfcn.BeginAddress = savedBeginOff;
 		rfcn.EndAddress = savedEndOff;
 		if (!suc) {
@@ -786,8 +802,9 @@ static RList *chained_chunks(RBinFile *bf) {
 		ut64 exceptionDataOff = baseAddr + rfcn.UnwindData + offsetof (PE64_UNWIND_INFO, UnwindCode) + sizeOfCodeEntries;
 
 		ut64 parentBegin = 0;
+		int chains = 0;
 		do {
-			if (!read_runtime_function_at (io, exceptionDataOff, &rfcn)) {
+			if (chains++ >= PE64_UNWIND_CHAIN_LIMIT || !read_runtime_function_at (io, exceptionDataOff, &rfcn)) {
 				suc = false;
 				break;
 			}
@@ -795,10 +812,7 @@ static RList *chained_chunks(RBinFile *bf) {
 			if (!suc || (info.Version != 1 && info.Version != 2)) {
 				break;
 			}
-			while (suc && (rfcn.UnwindData & 1)) {
-				// XXX this ugly (int) cast is needed for MSVC for not to crash
-				suc = read_runtime_function_at (io, baseAddr + ((int)rfcn.UnwindData & (int)~1), &rfcn);
-			}
+			suc = follow_unwind_redirects (io, baseAddr, &rfcn);
 			if (!suc || (info.Version != 1 && info.Version != 2)) {
 				break;
 			}
@@ -866,13 +880,8 @@ static int read_eh_entry(RIO *io, ut64 baseAddr, ut64 entryOff, ut32 *begin, ut3
 	}
 	ut32 savedBegin = rfcn.BeginAddress;
 	ut32 savedEnd = rfcn.EndAddress;
-	bool suc = true;
-	while (suc && (rfcn.UnwindData & 1)) {
-		// XXX this ugly (int) cast is needed for MSVC for not to crash
-		suc = read_runtime_function_at (io, baseAddr + ((int)rfcn.UnwindData & (int)~1), &rfcn);
-	}
 	PE64_UNWIND_INFO info;
-	if (!suc || !read_unwind_info_at (io, rfcn.UnwindData + baseAddr, &info)) {
+	if (!follow_unwind_redirects (io, baseAddr, &rfcn) || !read_unwind_info_at (io, rfcn.UnwindData + baseAddr, &info)) {
 		return 0;
 	}
 	// Accept version 2 as well as 1, for the same reason chained_chunks does:
@@ -986,6 +995,9 @@ static RList *eh_funclets(RBinFile *bf) {
 	int i, j;
 
 	struct PE_(r_bin_pe_obj_t) * bin = bf->bo->bin_obj;
+	if (!is_amd64 (bin)) {
+		return NULL;
+	}
 	PE_(image_data_directory) *expdir = &bin->optional_header->DataDirectory[PE_IMAGE_DIRECTORY_ENTRY_EXCEPTION];
 	if (!expdir->Size) {
 		return NULL;
