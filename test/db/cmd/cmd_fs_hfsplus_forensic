@@ -1,0 +1,269 @@
+NAME=HFS+ discovers retained catalog records in free nodes and live leaf slack
+FILE=gzip://bins/fs/hfsplus-forensic/hfsplus.img.gz
+CMDS=<<EOF2
+mdxj /root
+mdxj /root 0
+EOF2
+EXPECT=<<EOF2
+[{"type":"directory","size":0,"name":"gone","id":9223372036854788390,"deleted":true,"flags":3},{"type":"file","size":27,"name":"slack.txt","id":9223372036854784796,"deleted":true,"flags":3},{"type":"file","size":1024,"name":"vanished.bin","id":9223372036854788110,"deleted":true,"flags":3}]
+[{"type":"file","size":27,"name":"slack.txt","id":9223372036854784796,"deleted":true,"flags":3},{"type":"file","size":1024,"name":"vanished.bin","id":9223372036854788110,"deleted":true,"flags":3},{"type":"directory","size":0,"name":"gone","id":9223372036854788390,"deleted":true,"flags":3},{"type":"file","size":6,"name":"child.txt","id":9223372036854788494,"deleted":true,"flags":3}]
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=HFS+ maps live data through extent overflow records
+FILE=gzip://bins/fs/hfsplus-forensic/hfsplus.img.gz
+CMDS=<<EOF2
+mie /root/fragmented.bin
+EOF2
+EXPECT=<<EOF2
+0x00000000 0x0000a400 512 0x2
+0x00000200 0x0000a800 512 0x2
+0x00000400 0x0000ac00 512 0x2
+0x00000600 0x0000b000 512 0x2
+0x00000800 0x0000b400 512 0x2
+0x00000a00 0x0000b800 512 0x2
+0x00000c00 0x0000bc00 512 0x2
+0x00000e00 0x0000c000 512 0x2
+0x00001000 0x0000c400 512 0x2
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=HFS+ checked recovery reads deleted files and deleted directory children
+FILE=gzip://bins/fs/hfsplus-forensic/hfsplus.img.gz
+CMDS=<<EOF2
+mie /root 0x800000000000300e
+mgx /root 0x800000000000231c -
+mgx /root 0x800000000000318e -
+EOF2
+EXPECT=<<EOF2
+0x00000000 0x0000dc00 512 0x1
+0x00000200 0x0000e000 512 0x1
+Deleted from catalog slack
+child
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=HFS+ identifies allocated orphans and bad blocks while protecting metadata and other forks
+FILE=gzip://bins/fs/hfsplus-forensic/hfsplus.img.gz
+CMDS=<<EOF2
+mfuj /root orphan
+mfuj /root bad
+EOF2
+EXPECT=<<EOF2
+{"ranges":[{"logical":64512,"physical":64512,"size":512,"flags":6}],"status":"complete"}
+{"ranges":[{"logical":63488,"physical":63488,"size":512,"flags":8}],"status":"complete"}
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=HFS+ resolves disk offsets inside live overflow extents and deleted file fragments
+FILE=gzip://bins/fs/hfsplus-forensic/hfsplus.img.gz
+CMDS=<<EOF2
+mfo /root 0xa001
+mfo /root 0xc401
+mix /root 0xe001
+EOF2
+EXPECT=<<EOF2
+/root/live.txt
+/root/fragmented.bin
+/root/vanished.bin
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=HFSX signature autodetection enables deleted catalog discovery
+FILE=gzip://bins/fs/hfsplus-forensic/hfsx.img.gz
+CMDS=<<EOF2
+mdx /root
+EOF2
+EXPECT=<<EOF2
+x 0x8000000000003126 gone
+x 0x800000000000231c slack.txt
+x 0x800000000000300e vanished.bin
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=HFS+ recovery uses allocation block size rather than sector size
+FILE=gzip://bins/fs/hfsplus-forensic/hfsplus-4k.img.gz
+CMDS=<<EOF2
+mie /root 0x800000000000300e
+EOF2
+EXPECT=<<EOF2
+0x00000000 0x0006e000 4096 0x1
+0x00001000 0x00070000 4096 0x1
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=HFS+ wrapper recovery includes the embedded volume offset
+FILE=gzip://bins/fs/hfsplus-forensic/wrapped.img.gz
+ARGS=-n
+CMDS=<<EOF2
+m /wrap hfsplus 0
+mie /wrap 0x800000000000300e
+mgx /wrap 0x800000000000231c -
+EOF2
+EXPECT=<<EOF2
+0x00000000 0x00011c00 512 0x1
+0x00000200 0x00012000 512 0x1
+Deleted from catalog slack
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=HFS+ lists live resource forks and attributes with stream IDs
+FILE=gzip://bins/fs/hfsplus-forensic/names-forks.img.gz
+CMDS=<<EOF2
+mdj /root/live.txt/..namedfork
+EOF2
+EXPECT=<<EOF2
+[{"type":"file","size":15,"name":"data","id":20,"deleted":false,"flags":0},{"type":"file","size":8,"name":"rsrc","id":4611686018427387906,"deleted":false,"flags":0},{"type":"file","size":600,"name":"xattr:com.example.fragmented","id":4611686018427387918,"deleted":false,"flags":0},{"type":"file","size":12,"name":"xattr:com.example.inline","id":4611686018427387919,"deleted":false,"flags":0},{"type":"file","size":9,"name":"xattr:demo","id":4611686018427387920,"deleted":false,"flags":0}]
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=HFS+ opens hard links and normalized Unicode or escaped names
+FILE=gzip://bins/fs/hfsplus-forensic/names-forks.img.gz
+CMDS=<<EOF2
+mc /root/linked.txt
+mc /root/linked-dir/inside.txt
+mc /root/CAFÉ.TXT
+mc /root/percent%25%2Ffile
+EOF2
+EXPECT=<<EOF2
+Hard link contents
+
+directory child
+
+unicode
+
+escaped
+
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=HFS+ maps fragmented attributes and resolves resource fork disk offsets
+FILE=gzip://bins/fs/hfsplus-forensic/names-forks.img.gz
+CMDS=<<EOF2
+mie /root/live.txt/..namedfork/xattr:com.example.fragmented
+mie /root/linked.txt/..namedfork/rsrc
+mfo /root/linked.txt/..namedfork 0x10201
+EOF2
+EXPECT=<<EOF2
+0x00000000 0x00011600 512 0x2
+0x00000200 0x00011a00 88 0x2
+0x00000000 0x00010200 16 0x2
+/root/linked.txt/..namedfork/rsrc
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=HFS+ enumerates and recovers deleted hard link backing resource forks
+FILE=gzip://bins/fs/hfsplus-forensic/names-forks.img.gz
+CMDS=<<EOF2
+mdxj /root 0x8000000000006120
+mgx /root 0x8000000000006120 -
+mgx /root 0x400000000000000b -
+EOF2
+EXPECT=<<EOF2
+[{"type":"file","size":22,"name":"data","id":9223372036854800672,"deleted":true,"flags":3},{"type":"file","size":19,"name":"rsrc","id":4611686018427387915,"deleted":true,"flags":3}]
+Recovered linked file
+Recovered resource
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=HFS+ recovers retained attribute versions and removed attributes of live files
+FILE=gzip://bins/fs/hfsplus-forensic/names-forks.img.gz
+CMDS=<<EOF2
+mdxj /root/live.txt/..namedfork
+mgx /root 0x4000000000000011 -
+mgx /root 0x4000000000000013 -
+mgx /root 0x4000000000000014 -
+mgx /root 0x4000000000000015 -
+mgx /root 0x4000000000000016 -
+mgx /root 0x4000000000000018 -
+EOF2
+EXPECT=<<EOF2
+[{"type":"file","size":13,"name":"xattr:user.removed","id":4611686018427387921,"deleted":true,"flags":3}]
+removed attr
+old attribute
+one
+two
+deleted inline
+orphan attr
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=HFS+ reconstructs thread ancestry without attaching ambiguous parent versions
+FILE=gzip://bins/fs/hfsplus-forensic/names-forks.img.gz
+CMDS=<<EOF2
+mdxr /root
+EOF2
+EXPECT=<<EOF2
+0x800000000000600e f 22 /root/%00%00%00%00HFS+ Private Data/iNode5678
+0x8000000000003126 d 0 /root/gone
+0x800000000000318e f 6 /root/gone/child.txt
+0x8000000000006394 d 0 /root/lost-dir
+0x80000000000063b6 f 11 /root/lost-dir/child.txt
+0x80000000000064c8 d 0 /root/old-a
+0x8000000000006532 d 0 /root/old-b
+0x8000000000006238 f 19 /root/removed-but-linked.txt
+0x8000000000004122 f 27 /root/slack.txt
+0x8000000000006364 f 0 /root/thread-only.txt
+0x8000000000006120 f 22 /root/unlinked.txt
+0x800000000000300e f 1024 /root/vanished.bin
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=hfsplus mounts erased primary metadata through a validated alternate
+FILE=gzip://bins/fs/hfsplus-forensic/hfsplus.img.gz
+ARGS=-n
+CMDS=<<EOF2
+e io.cache=true
+w0 512 @ 0x400
+m /h hfsplus 0
+miej /h/live.txt
+mgx /h 0x800000000000231c -
+EOF2
+EXPECT=<<EOF2
+{"ranges":[{"logical":0,"physical":40960,"size":15,"flags":2}],"status":"complete","flags":2}
+Deleted from catalog slack
+EOF2
+EXPECT_ERR=<<EOF2
+WARN: Using alternate HFS+ volume metadata
+EOF2
+RUN
+
+NAME=hfsplus retains inspection when the alternate would replace ambiguous mappings
+FILE=gzip://bins/fs/hfsplus-forensic/hfsplus.img.gz
+ARGS=-n
+CMDS=<<EOF2
+e io.cache=true
+wx 000000c8 @ 0x520
+m /h hfsplus 0
+mc /h/live.txt
+mfuj /h free
+mfuj /h orphan
+EOF2
+EXPECT=<<EOF2
+Live HFS+ file
+
+{"ranges":[],"status":"error"}
+{"ranges":[],"status":"error"}
+EOF2
+EXPECT_ERR=<<EOF2
+WARN: Using alternate HFS+ volume metadata
+WARN: Conflicting HFS volume metadata: retaining inspection only
+WARN: Incomplete HFS+ ownership: retaining readable catalog evidence
+ERROR: Filesystem range enumeration: error
+ERROR: Filesystem range enumeration: error
+EOF2
+RUN

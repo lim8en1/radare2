@@ -77,18 +77,16 @@ static RDebugSession *ref_session(void) {
 	}
 	checkpoint.snaps = r_list_newf ((RListFree)r_debug_snap_free);
 	snap = R_NEW0 (RDebugSnap);
-	if (snap) {
-		snap->name = strdup ("[stack]");
-		snap->addr = 0x7fffffde000;
-		snap->addr_end = 0x7fffffde100;
-		snap->size = 0x100;
-		snap->perm = 7;
-		snap->user = 0;
-		snap->shared = true;
-		snap->data = malloc (snap->size);
-		memset (snap->data, 0xf0, snap->size);
-		r_list_append (checkpoint.snaps, snap);
-	}
+	snap->name = strdup ("[stack]");
+	snap->addr = 0x7fffffde000;
+	snap->addr_end = 0x7fffffde100;
+	snap->size = 0x100;
+	snap->perm = 7;
+	snap->user = 0;
+	snap->shared = true;
+	snap->data = malloc (snap->size);
+	memset (snap->data, 0xf0, snap->size);
+	r_list_append (checkpoint.snaps, snap);
 	RVecDebugCheckpoint_push_back (session->checkpoints, &checkpoint);
 	session->current_checkpoint_id = checkpoint.id;
 	session->next_checkpoint_id = 2;
@@ -391,6 +389,78 @@ static bool test_checkpoint_restore_preserves_resume_breakpoint_addr(void) {
 	mu_end;
 }
 
+static bool test_checkpoint_restore_bounds_arena_size(void) {
+	RDebugSession *session = r_debug_session_new ();
+	RDebugCheckpoint checkpoint = {0};
+	RDebug dbg = {0};
+
+	mu_assert ("session", session != NULL);
+	dbg.session = session;
+	dbg.reg = r_reg_new ();
+	mu_assert ("debug reg", dbg.reg != NULL);
+	RRegArena *live = dbg.reg->regset[R_REG_TYPE_GPR].arena;
+	mu_assert ("live arena", live && live->bytes);
+	const int live_size = live->size;
+
+	// a checkpoint as loaded from a session file: its arena is larger than the live one
+	checkpoint.id = 1;
+	checkpoint.parent_id = UT64_MAX;
+	checkpoint.arena[R_REG_TYPE_GPR] = r_reg_arena_new (live_size + 4096);
+	mu_assert ("checkpoint arena", checkpoint.arena[R_REG_TYPE_GPR] != NULL);
+	memset (checkpoint.arena[R_REG_TYPE_GPR]->bytes, 0x41, live_size + 4096);
+	checkpoint.snaps = r_list_newf ((RListFree)r_debug_snap_free);
+	RVecDebugCheckpoint_push_back (session->checkpoints, &checkpoint);
+
+	mu_assert ("restore checkpoint", r_debug_session_restore (&dbg, 1));
+	live = dbg.reg->regset[R_REG_TYPE_GPR].arena;
+	mu_assert_eq (live->size, live_size, "live arena size after dtsr");
+	mu_assert_eq (live->bytes[0], 0x41, "live arena bytes after dtsr");
+
+	live->bytes[0] = 0;
+	r_debug_session_restore_reg_mem (&dbg, 0);
+	live = dbg.reg->regset[R_REG_TYPE_GPR].arena;
+	mu_assert_eq (live->size, live_size, "live arena size after dtsf");
+	mu_assert_eq (live->bytes[0], 0x41, "live arena bytes after dtsf");
+
+	r_reg_free (dbg.reg);
+	r_debug_session_free (session);
+	mu_end;
+}
+
+static int snapshot_read_at(RIO *io, ut64 addr, ut8 *buf, int len) {
+	memset (buf, 0x5a, len);
+	return len;
+}
+
+static bool test_checkpoint_snapshot_ownership(void) {
+	RDebug *dbg = r_debug_new (false);
+	dbg->session = r_debug_session_new ();
+	dbg->iob.read_at = snapshot_read_at;
+	dbg->options.maxsnapsize = 4096;
+	RDebugMap *map = r_debug_map_new ("stack", 0x1000, 0x2000, R_PERM_RW, 0);
+	r_list_append (dbg->maps, map);
+
+	mu_assert ("add checkpoint", r_debug_add_checkpoint (dbg));
+	RDebugCheckpoint *checkpoint = r_debug_session_checkpoint_get (dbg->session, 1);
+	mu_assert_notnull (checkpoint, "checkpoint");
+	mu_assert_eq (r_list_length (checkpoint->snaps), 1, "checkpoint snapshot");
+	mu_assert ("checkpoint snapshots are private", r_list_empty (dbg->snaps));
+	free (r_debug_session_list_memory (dbg));
+	mu_assert ("memory listing leaves no snapshots", r_list_empty (dbg->snaps));
+
+	RDebugSnap *user = r_debug_snap_map (dbg, map);
+	mu_assert_notnull (user, "user snapshot");
+	mu_assert ("registered user snapshot", r_list_first (dbg->snaps) == user);
+	r_debug_snap_delete (dbg, -1);
+	mu_assert ("user snapshots deleted", r_list_empty (dbg->snaps));
+	RDebugSnap *saved = r_list_first (checkpoint->snaps);
+	mu_assert_notnull (saved, "checkpoint retains its snapshot");
+	mu_assert_eq (saved->data[0], 0x5a, "checkpoint survives user snapshot deletion");
+
+	r_debug_free (dbg);
+	mu_end;
+}
+
 int all_tests(void) {
 	mu_run_test (test_session_save);
 	mu_run_test (test_session_load);
@@ -399,6 +469,8 @@ int all_tests(void) {
 	mu_run_test (test_session_delete_leaf_checkpoint);
 	mu_run_test (test_session_delete_rejects_current_or_parent);
 	mu_run_test (test_checkpoint_restore_preserves_resume_breakpoint_addr);
+	mu_run_test (test_checkpoint_restore_bounds_arena_size);
+	mu_run_test (test_checkpoint_snapshot_ownership);
 	return tests_passed != tests_run;
 }
 

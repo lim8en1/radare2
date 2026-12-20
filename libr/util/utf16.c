@@ -10,9 +10,9 @@ R_API int r_utf16_decode(const ut8 *ptr, int ptrlen, RRune *ch, bool bigendian) 
 	}
 	int high = !bigendian;
 	int low = !high;
-	if (ptrlen > 3 && (ptr[high] & 0xdc) == 0xd8 && (ptr[high + 2] & 0xdc) == 0xdc) {
+	if (ptrlen > 3 && (ptr[high] & 0xfc) == 0xd8 && (ptr[high + 2] & 0xfc) == 0xdc) {
 		if (ch) {
-			*ch = ((ptr[high] & 3) << 24 | ptr[low] << 16 | (ptr[high + 2] & 3) << 8 | ptr[low + 2])
+			*ch = ((ptr[high] & 3) << 18 | ptr[low] << 10 | (ptr[high + 2] & 3) << 8 | ptr[low + 2])
 			      + 0x10000;
 		}
 		return 4;
@@ -75,10 +75,10 @@ R_API int r_utf16be_encode(ut8 *ptr, RRune ch) {
 		ch -= 0x10000;
 		high = 0xd800 + (ch >> 10 & 0x3ff);
 		low = 0xdc00 + (ch & 0x3ff);
-		ptr[3] = high & 0xff;
-		ptr[2] = high >> 8 & 0xff;
-		ptr[1] = low & 0xff;
-		ptr[0] = low >> 8 & 0xff;
+		ptr[1] = high & 0xff;
+		ptr[0] = high >> 8 & 0xff;
+		ptr[3] = low & 0xff;
+		ptr[2] = low >> 8 & 0xff;
 		return 4;
 	}
 	return 0;

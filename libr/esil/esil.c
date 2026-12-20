@@ -290,6 +290,7 @@ R_API bool r_esil_init(REsil *esil, REsilOptions *R_NULLABLE opt) {
 	}
 	//not initializing stats here, it needs get reworked and should live in anal
 	//trace is created on demand once the vm stack is set up (see aeim)
+	r_ref_init (esil, NULL);
 	esil->stacksize = stacksize;
 	esil->parse_goto_count = R_ESIL_GOTO_LIMIT;
 	esil->iotrap = opt->iotrap;
@@ -344,9 +345,6 @@ R_API ut32 r_esil_add_voyeur(REsil *esil, void *user, void *vfn, REsilVoyeurType
 		return R_ESIL_VOYEUR_ERR;
 	}
 	REsilVoyeur *voyeur = R_NEW (REsilVoyeur);
-	if (!voyeur) {
-		return R_ESIL_VOYEUR_ERR;
-	}
 	ut32 id;
 	if (!r_id_storage_add (&esil->voyeur[vt], voyeur, &id)) {
 		free (voyeur);
@@ -1275,6 +1273,8 @@ R_API bool r_esil_parse(REsil *esil, const char *str) {
 	if (R_STR_ISEMPTY (str)) {
 		return false;
 	}
+	// the commands and callbacks that run from here must not free the vm
+	(void)r_ref (esil);
 	r_esil_set_trap (esil, R_ANAL_TRAP_NONE, 0);
 	// Start each parse with an empty stack.
 	esil->stackptr = 0;
@@ -1322,6 +1322,7 @@ beach:
 			esil->jump_target_set = 0;
 		}
 	}
+	r_unref (esil);
 	return rc;
 }
 
@@ -1415,8 +1416,6 @@ R_API bool r_esil_setup(REsil *esil, RAnal *anal, bool romem, bool stats, bool n
 	esil->anal = anal;
 	esil->parse_goto_count = anal->esil_goto_limit;
 	r_esil_set_trap (esil, 0, 0);
-	// esil->user = NULL;
-	// esil->debug = 0;
 	esil->cb.reg_read = internal_esil_reg_read;
 	if (nonull) {
 		// Disallow writing 0 to PC/SP/BP — treats it as NULL deref.
@@ -1453,7 +1452,6 @@ R_API bool r_esil_setup(REsil *esil, RAnal *anal, bool romem, bool stats, bool n
 		};
 	}
 	r_esil_mem_ro (esil, romem);
-	r_esil_setup_ops (esil);
 
 	// Try arch esil init cb first, then anal as fallback
 	RArch *arch = anal->arch;

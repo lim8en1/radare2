@@ -34,6 +34,7 @@ typedef struct _RCFParseState {
 
 static RCFParseState *r_cf_parse_state_new(RCFParsePhase phase);
 static void r_cf_parse_state_free(RCFParseState *state);
+static void r_cf_parse_state_abort(RCFParseState *state);
 
 static RCFKeyValue *r_cf_key_value_new(R_OWNED char *key, R_OWNED RCFValue *value);
 static void r_cf_key_value_free(RCFKeyValue *key_value);
@@ -75,10 +76,11 @@ static void r_cf_value_free(RCFValue *value);
 #define R_CF_IDREF_VALUES_MAX (1 << 20)
 
 RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, int options) {
-	RList *idlist = NULL;
+	HtUP *idlist = NULL; // ID attribute -> value, IDs follow document start order, not completion order
 	RCFValueDict *result = NULL;
 	int i;
 	char *content = NULL;
+	RCFParseState *popped = NULL;
 
 	// the declared size comes from a section header: never allocate beyond what the buffer holds
 	const ut64 file_size = r_buf_size (file_buf);
@@ -105,7 +107,7 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 	}
 
 	if (options & R_CF_OPTION_SUPPORT_IDREF) {
-		idlist = r_list_new ();
+		idlist = ht_up_new (NULL, NULL, NULL);
 		if (!idlist) {
 			goto beach;
 		}
@@ -197,13 +199,16 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 			RCFParseState *state = (RCFParseState *)r_list_pop (stack);
 			RCFParseState *next_state = (RCFParseState *)r_list_last (stack);
 			if (!state || !next_state) {
+				r_cf_parse_state_free (state);
 				goto beach;
 			}
+			popped = state;
 
 			if (next_state->phase == R_CF_STATE_ROOT) {
 				if (state->phase == R_CF_STATE_IN_DICT) {
 					result = state->dict;
 					r_cf_parse_state_free (state);
+					popped = NULL;
 					break;
 				} else {
 					R_LOG_ERROR ("Root element is not a dict");
@@ -218,6 +223,7 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 				}
 				free (next_state->key);
 				next_state->key = content;
+				content = NULL;
 			}
 
 			if (state->phase != R_CF_STATE_IN_KEY) {
@@ -229,7 +235,7 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 				}
 
 				if (idlist && state->idstate == R_CF_ID_STATE_REF) {
-					value = r_list_get_n (idlist, (int)state->id);
+					value = ht_up_find (idlist, (ut64)state->id, NULL);
 					if (!value) {
 						R_LOG_ERROR ("Missing value for IDREF %u", state->id);
 						goto beach;
@@ -242,7 +248,7 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 						r_cf_value_dict_free (state->dict);
 						state->dict = NULL;
 					} else if (state->phase == R_CF_STATE_IN_ARRAY) {
-						if (r_list_length (state->dict->pairs) != 0) {
+						if (r_list_length (state->array->values) != 0) {
 							R_LOG_ERROR ("Array with IDREF already has elements");
 							goto beach;
 						}
@@ -271,6 +277,7 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 							switch (state->value_type) {
 							case R_CF_STRING:
 								value = (RCFValue *)r_cf_value_string_new (content);
+								content = NULL; // the string value owns it
 								break;
 							case R_CF_INTEGER:
 								value = (RCFValue *)r_cf_value_integer_new (content);
@@ -297,7 +304,7 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 
 					if (idlist && state->idstate == R_CF_ID_STATE_SET) {
 						if (value) {
-							r_list_insert (idlist, state->id, value);
+							ht_up_update (idlist, (ut64)state->id, value);
 						} else {
 							R_LOG_WARN ("Missing value for ID %u", state->id);
 						}
@@ -326,10 +333,19 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 						r_cf_value_free ((RCFValue *)value);
 						goto beach;
 					}
+				} else if (value) {
+					// a value outside a dict or array has no owner, a container is still freed through popped
+					R_LOG_ERROR ("Value outside of a dict or array");
+					if (value != (RCFValue *)state->dict && value != (RCFValue *)state->array) {
+						r_cf_value_free (value);
+					}
+					goto beach;
 				}
 			}
-			content = NULL;
+			// text that no value consumed, such as the content of a container or a bool
+			R_FREE (content);
 			r_cf_parse_state_free (state);
+			popped = NULL;
 			break;
 		}
 		case R_XML_CONTENT: {
@@ -406,9 +422,21 @@ RCFValueDict *r_cf_value_dict_parse (RBuffer *file_buf, ut64 offset, ut64 size, 
 		R_LOG_ERROR ("Invalid xml");
 	}
 beach:
+	r_cf_parse_state_abort (popped);
+	r_cf_parse_state_free (popped);
+	if (stack) {
+		// containers still on the stack were never handed to a parent
+		RListIter *it;
+		RCFParseState *st;
+		r_list_foreach (stack, it, st) {
+			if (st->phase == R_CF_STATE_IN_DICT || st->phase == R_CF_STATE_IN_ARRAY) {
+				r_cf_parse_state_abort (st);
+			}
+		}
+	}
 	r_xml_free (x);
 	r_list_free (stack);
-	r_list_free (idlist);
+	ht_up_free (idlist);
 	free (content);
 	free (buf);
 
@@ -417,10 +445,22 @@ beach:
 
 static RCFParseState *r_cf_parse_state_new(RCFParsePhase phase) {
 	RCFParseState *state = R_NEW0 (RCFParseState);
-	if (state) {
-		state->phase = phase;
-	}
+	state->phase = phase;
 	return state;
+}
+
+// frees the dict or array the state still owns, the state itself is freed by its owner
+static void r_cf_parse_state_abort(RCFParseState *state) {
+	if (!state) {
+		return;
+	}
+	if (state->phase == R_CF_STATE_IN_DICT && state->dict) {
+		r_cf_value_dict_free (state->dict);
+		state->dict = NULL;
+	} else if (state->phase == R_CF_STATE_IN_ARRAY && state->array) {
+		r_cf_value_array_free (state->array);
+		state->array = NULL;
+	}
 }
 
 static void r_cf_parse_state_free(RCFParseState *state) {
@@ -433,9 +473,6 @@ static void r_cf_parse_state_free(RCFParseState *state) {
 
 static RCFKeyValue *r_cf_key_value_new(R_OWNED char *key, R_OWNED RCFValue *value) {
 	RCFKeyValue *key_value = R_NEW0 (RCFKeyValue);
-	if (!key_value) {
-		return NULL;
-	}
 
 	key_value->key = key;
 	key_value->value = value;
@@ -461,9 +498,6 @@ static void r_cf_key_value_free(RCFKeyValue *key_value) {
 
 static RCFValueDict *r_cf_value_dict_new(void) {
 	RCFValueDict *dict = R_NEW0 (RCFValueDict);
-	if (!dict) {
-		return NULL;
-	}
 
 	dict->type = R_CF_DICT;
 	dict->pairs = r_list_newf ((RListFree)&r_cf_key_value_free);
@@ -507,10 +541,8 @@ static void r_cf_value_dict_print(RCFValueDict *dict) {
 
 static RCFValueArray *r_cf_value_array_new(void) {
 	RCFValueArray *array = R_NEW0 (RCFValueArray);
-	if (array) {
-		array->type = R_CF_ARRAY;
-		array->values = r_list_newf ((RListFree)&r_cf_value_free);
-	}
+	array->type = R_CF_ARRAY;
+	array->values = r_list_newf ((RListFree)&r_cf_value_free);
 	return array;
 }
 
@@ -549,9 +581,6 @@ static void r_cf_value_array_print(RCFValueArray *array) {
 
 static RCFValueString *r_cf_value_string_new(char *string) {
 	RCFValueString *value_string = R_NEW0 (RCFValueString);
-	if (!value_string) {
-		return NULL;
-	}
 
 	value_string->type = R_CF_STRING;
 	value_string->value = string;
@@ -581,9 +610,6 @@ static void r_cf_value_string_print(RCFValueString *string) {
 
 static RCFValueInteger *r_cf_value_integer_new(char *string) {
 	RCFValueInteger *integer = R_NEW0 (RCFValueInteger);
-	if (!integer) {
-		return NULL;
-	}
 
 	integer->type = R_CF_INTEGER;
 	integer->value = r_num_get (NULL, string);
@@ -606,9 +632,6 @@ static void r_cf_value_integer_print(RCFValueInteger *integer) {
 
 static RCFValueData *r_cf_value_data_new(char *string) {
 	RCFValueData *data = R_NEW0 (RCFValueData);
-	if (!data) {
-		return NULL;
-	}
 
 	const int len = strlen (string);
 	int out_len;
@@ -645,9 +668,6 @@ static void r_cf_value_data_print(RCFValueData *data) {
 
 static RCFValueNULL *r_cf_value_null_new(void) {
 	RCFValueNULL *null = R_NEW0 (RCFValueNULL);
-	if (!null) {
-		return NULL;
-	}
 
 	null->type = R_CF_NULL;
 
@@ -669,9 +689,6 @@ static void r_cf_value_null_print(RCFValueNULL *null) {
 
 static RCFValueBool *r_cf_value_bool_new(bool value) {
 	RCFValueBool *bool_value = R_NEW0 (RCFValueBool);
-	if (!bool_value) {
-		return NULL;
-	}
 
 	bool_value->type = value ? R_CF_TRUE : R_CF_FALSE;
 	return bool_value;
@@ -759,33 +776,27 @@ static R_OWNED RCFValue *r_cf_value_clone(RCFValue *value, R_INOUT ut64 *budget)
 	}
 	case R_CF_STRING: {
 		RCFValueString *string = R_NEW0 (RCFValueString);
-		if (string) {
-			string->value = strdup (((RCFValueString *)value)->value);
-			if (string->value) {
-				copy = (RCFValue *)string;
-			} else {
-				R_FREE (string);
-			}
+		string->value = strdup (((RCFValueString *)value)->value);
+		if (string->value) {
+			copy = (RCFValue *)string;
+		} else {
+			R_FREE (string);
 		}
 		break;
 	}
 	case R_CF_INTEGER: {
 		RCFValueInteger *integer = R_NEW0 (RCFValueInteger);
-		if (integer) {
-			integer->value = ((RCFValueInteger *)value)->value;
-			copy = (RCFValue *)integer;
-		}
+		integer->value = ((RCFValueInteger *)value)->value;
+		copy = (RCFValue *)integer;
 		break;
 	}
 	case R_CF_DATA: {
 		RCFValueData *data = R_NEW0 (RCFValueData);
-		if (data) {
-			data->value = r_buf_new_with_buf(((RCFValueData *)value)->value);
-			if (data->value) {
-				copy = (RCFValue *)data;
-			} else {
-				R_FREE (data);
-			}
+		data->value = r_buf_new_with_buf(((RCFValueData *)value)->value);
+		if (data->value) {
+			copy = (RCFValue *)data;
+		} else {
+			R_FREE (data);
 		}
 		break;
 	}

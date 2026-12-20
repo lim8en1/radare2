@@ -31,17 +31,15 @@ R_API int r_core_setup_debugger(RCore *r, const char *debugbackend, bool attach)
 	//this makes to attach twice showing warnings in the output
 	//we get "resource busy" so it seems isn't an issue
 	r_core_cmd (r, ".dr*", 0);
-	/* honor dbg.bep */
-	{
-		const char *bep = r_config_get (r->config, "dbg.bep");
-		if (bep) {
-			if (!strcmp (bep, "loader")) {
-				/* do nothing here */
-			} else if (!strcmp (bep, "entry")) {
-				r_core_cmd (r, "dcu entry0", 0);
-			} else {
-				r_core_cmdf (r, "dcu %s", bep);
-			}
+	const char *bep = r_config_get (r->config, "dbg.bep");
+	if (R_STR_ISNOTEMPTY (bep) && strcmp (bep, "loader")) {
+		const char *target = !strcmp (bep, "entry")? "entry0": bep;
+		const char *err = NULL;
+		ut64 addr = r_num_math_err (r->num, target, &err);
+		if (err || r_num_failed (r->num) || r->num->dbz || addr == UT64_MAX) {
+			R_LOG_ERROR ("Cannot continue until unknown address '%s'", target);
+		} else {
+			r_core_callf (r, "dcu 0x%"PFMT64x, addr);
 		}
 	}
 	r_core_cmd (r, "sr PC", 0);
@@ -445,36 +443,65 @@ R_API int r_core_seek_delta(RCore *core, st64 addr) {
 	return r_core_seek (core, addr, true);
 }
 
+static void update_breakpoint_bytes(RCore *core, ut64 addr, const ut8 *buf, int size) {
+	const RIO *io = core->io;
+	if ((io->cache.mode & R_PERM_X) || (io->p_cache & R_PERM_W)) {
+		return;
+	}
+	RListIter *iter;
+	RBreakpointItem *b;
+	r_list_foreach (core->dbg->bp->bps, iter, b) {
+		if (b->hw || !b->obytes || b->size < 1) {
+			continue;
+		}
+		// Use offsets so the patch can wrap at the end of the address space.
+		const ut64 start = b->addr - addr < size? b->addr: addr;
+		const ut64 patch_offset = start - addr;
+		const ut64 bp_offset = start - b->addr;
+		if (bp_offset >= b->size) {
+			continue;
+		}
+		const int len = R_MIN (size - patch_offset, b->size - bp_offset);
+		ut8 *saved = b->obytes + bp_offset;
+		const ut8 *patch = buf + patch_offset;
+		if (io->write_mask) {
+			int i;
+			for (i = 0; i < len; i++) {
+				saved[i] = patch[i] & io->write_mask[(patch_offset + i) % io->write_mask_len];
+			}
+		} else {
+			memcpy (saved, patch, len);
+		}
+		if (b->enabled) {
+			R_LOG_WARN ("Memory patch overlaps software breakpoint at 0x%08"PFMT64x, b->addr);
+		}
+	}
+}
+
 // TODO: R2_610 deprecate this wrapper
 R_API bool r_core_write_at(RCore *core, ut64 addr, const ut8 *buf, int size) {
 	R_RETURN_VAL_IF_FAIL (core && buf, false);
 	if (size < 1) {
 		return false;
 	}
-	bool ret = false;
 	if (core->io->va && !r_config_get_b (core->config, "io.voidwrites")) {
 		ut64 vaddr = addr;
 		if ((UT64_MAX - (size - 1)) < addr) {
 			int len = UT64_MAX - addr + 1;
-			if (!r_io_map_locate (core->io, &vaddr, len, 1) || vaddr != addr) {
-				ret = r_io_write_at (core->io, addr, buf, size);
-				goto beach;
+			if (r_io_map_locate (core->io, &vaddr, len, 1) && vaddr == addr) {
+				vaddr = 0;
+				if (r_io_map_locate (core->io, &vaddr, size - len, 1) && !vaddr) {
+					return false;
+				}
 			}
-			vaddr = 0;
-			if (!r_io_map_locate (core->io, &vaddr, size - len, 1) || vaddr != 0ULL) {
-				ret = r_io_write_at (core->io, addr, buf, size);
-			} else {
-				return false;
-			}
-		} else if (!r_io_map_locate (core->io, &vaddr, size, 1) || vaddr != addr) {
-			ret = r_io_write_at (core->io, addr, buf, size);
-		} else {
+		} else if (r_io_map_locate (core->io, &vaddr, size, 1) && vaddr == addr) {
 			return false;
 		}
-	} else {
-		ret = r_io_write_at (core->io, addr, buf, size);
 	}
-beach:
+	const bool ret = r_io_write_at (core->io, addr, buf, size);
+	if (ret) {
+		update_breakpoint_bytes (core, addr, buf, size);
+	}
 	if (addr >= core->addr && addr <= core->addr + core->blocksize - 1) {
 		r_core_block_read (core);
 	}

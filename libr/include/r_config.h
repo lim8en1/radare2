@@ -15,6 +15,7 @@ R_LIB_VERSION_HEADER(r_config);
 #define CN_STR   0x000008
 #define CN_RO    0x000010
 #define CN_RW    0x000020
+#define CN_SENSITIVE 0x000040
 
 #if LEFTOVER_FOR_MY_FUTURE_SELF
 // type != attrib
@@ -61,18 +62,21 @@ typedef struct r_config_hold_t {
 
 #ifdef R_API
 
-// TODO: simplify this API?
 R_API RConfigHold* r_config_hold_new(RConfig *cfg);
 R_API bool r_config_hold(RConfigHold *h, ...);
 R_API void r_config_hold_free(RConfigHold *h);
 R_API void r_config_hold_restore(RConfigHold *h);
+
+static inline bool r_config_hold_isempty(const RConfigHold * R_NULLABLE h) {
+	return !h || !h->list || !h->list->length;
+}
 
 R_API RConfig *r_config_new(void *user);
 R_API RConfig *r_config_clone(RConfig *cfg);
 R_API void r_config_free(RConfig *cfg);
 
 R_API void r_config_lock(RConfig *cfg, bool lock);
-R_API char *r_config_eval(RConfig *cfg, const char *str, bool many, bool * R_NULLABLE error);
+R_API R_OWNED char *r_config_eval(RConfig *cfg, const char *str, char separator, bool * R_NULLABLE error);
 R_API void r_config_bump(RConfig *cfg, const char *key);
 R_API bool r_config_get_b(RConfig *cfg, const char *name);
 R_API RConfigNode* r_config_set_b(RConfig *cfg, const char *name, bool b);
@@ -110,14 +114,20 @@ R_API RConfigNode *r_config_node_new(const char *name, const char *value);
 R_API void r_config_node_free(void *n);
 R_API void r_config_node_value_format_i(char *buf, size_t buf_size, const ut64 i, RConfigNode * R_NULLABLE node);
 
-static inline bool r_config_node_is_bool(RConfigNode *R_NONNULL node) {
+static inline bool r_config_node_is_bool(const RConfigNode *R_NONNULL node) {
 	return node->flags & CN_BOOL;
 }
 static inline bool r_config_node_is_int(RConfigNode *R_NONNULL node) {
 	return node->flags & CN_INT;
 }
-static inline bool r_config_node_is_ro(RConfigNode * R_NONNULL node) {
+static inline bool r_config_node_is_ro(const RConfigNode *R_NONNULL node) {
 	return node->flags & CN_RO;
+}
+static inline RConfigNode *r_config_node_set_sensitive(RConfigNode *R_NULLABLE node, bool sensitive) {
+	if (node) {
+		node->flags = sensitive? node->flags | CN_SENSITIVE: node->flags & ~CN_SENSITIVE;
+	}
+	return node;
 }
 static inline bool r_config_node_is_str(RConfigNode * R_NONNULL node) {
 	return node->flags & CN_STR;

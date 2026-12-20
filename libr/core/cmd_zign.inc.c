@@ -593,12 +593,26 @@ static void apply_name(RCore *core, RAnalFunction *fcn, RSignItem *it, bool rad)
 		return;
 	}
 	// set alternate spelling as realname for the function flag if available
-	if (R_STR_ISNOTEMPTY (alt)) {
+	if (r_anal_function_is_registered (fcn) && R_STR_ISNOTEMPTY (alt)) {
 		RFlagItem *nf = r_flag_get (core->flags, fcn->name);
 		if (nf) {
 			r_flag_item_set_realname (core->flags, nf, alt);
 		}
 	}
+}
+
+static void apply_sign(RCore *core, RAnalFunction *fcn, RSignItem *it, bool rad) {
+	(void)r_ref (fcn);
+	apply_name (core, fcn, it, rad);
+	if (it->types && r_anal_function_is_registered (fcn)) {
+		char *tmp = r_str_newf ("%s;", it->types);
+		r_anal_str_to_fcn (core->anal, fcn, tmp);
+		free (tmp);
+	}
+	if (it->vars && r_anal_function_is_registered (fcn)) {
+		r_anal_function_set_var_prot (fcn, it->vars);
+	}
+	r_unref (fcn);
 }
 
 static void apply_flag(RCore *core, RSignItem *it, ut64 addr, int size, int count, const char *prefix, bool rad) {
@@ -630,15 +644,7 @@ static int searchBytesHitCB(RSignItem *it, RSearchKeyword *kw, ut64 addr, void *
 	apply_flag (ctx->core, it, addr, kw->keyword_length, kw->count, "bytes", ctx->rad);
 	if (ctx->bytes_only) {
 		if (fcn) {
-			char *tmp = NULL;
-			apply_name (ctx->core, fcn, it, ctx->rad);
-			if (it->types && (tmp = r_str_newf ("%s;", it->types))) { // apply types
-				r_anal_str_to_fcn (ctx->core->anal, fcn, tmp);
-				free (tmp);
-			}
-			if (it->vars) {
-				r_anal_function_set_var_prot (fcn, it->vars);
-			}
+			apply_sign (ctx->core, fcn, it, ctx->rad);
 		}
 		ctx->bytes_count++;
 	}
@@ -705,21 +711,15 @@ static int fcnMatchCB(RSignItem *it, RAnalFunction *fcn, RSignType *types, void 
 	}
 
 	if (!collides) {
-		char *tmp = NULL;
-		apply_name (ctx->core, fcn, it, ctx->rad);
-		if (it->types && (tmp = r_str_newf ("%s;", it->types))) { // apply types
-			r_anal_str_to_fcn (ctx->core->anal, fcn, tmp);
-			free (tmp);
-		}
-		if (it->vars) {
-			r_anal_function_set_var_prot (fcn, it->vars);
-		}
+		apply_sign (ctx->core, fcn, it, ctx->rad);
 	}
 	return 1;
 }
 
 static bool searchRange(RCore *core, ut64 from, ut64 to, bool rad, struct ctxSearchCB *ctx) {
-	ut8 *buf = malloc (core->blocksize);
+	// cmd.fcn.new can change core->blocksize while searching
+	const ut32 bsize = core->blocksize;
+	ut8 *buf = malloc (bsize);
 	ut64 at;
 	int rlen;
 	bool retval = true;
@@ -733,12 +733,12 @@ static bool searchRange(RCore *core, ut64 from, ut64 to, bool rad, struct ctxSea
 	r_sign_search_init (core->anal, ss, minsz, searchBytesHitCB, ctx);
 
 	r_cons_break_push (core->cons, NULL, NULL);
-	for (at = from; at < to; at += core->blocksize) {
+	for (at = from; at < to; at += bsize) {
 		if (r_cons_is_breaked (core->cons)) {
 			retval = false;
 			break;
 		}
-		rlen = R_MIN (core->blocksize, to - at);
+		rlen = R_MIN (bsize, to - at);
 		if (!r_io_is_valid_offset (core->io, at, 0)) {
 			retval = false;
 			break;
@@ -872,9 +872,10 @@ static bool search(RCore *core, bool rad, bool only_func) {
 	}
 
 	// Function search
+	bool metric_search_failed = false;
 	if (!ctx.bytes_only) {
 		R_LOG_INFO ("searching function metrics");
-		r_sign_metric_search (core->anal, &sm);
+		metric_search_failed = r_sign_metric_search (core->anal, &sm) < 0;
 	}
 
 	if (rad) {
@@ -884,6 +885,11 @@ static bool search(RCore *core, bool rad, bool only_func) {
 			R_LOG_ERROR ("cannot restore flagspace");
 			return false;
 		}
+	}
+	if (metric_search_failed) {
+		R_LOG_ERROR ("cannot freeze the function list");
+		r_core_return_code (core, R_CMD_RC_FAILURE);
+		return false;
 	}
 	print_ctx_hits (&ctx);
 	return ctx.count > 0;
@@ -1456,9 +1462,10 @@ static bool listCB(RSignItem *it, void *user) {
 	}
 #endif
 	// End item
-	char *bytes = r_hex_bin2strdup (it->bytes->bytes, it->bytes->size);
-	char *masks = r_hex_bin2strdup (it->bytes->mask, it->bytes->size);
-	r_table_add_rowf (ctx->t, "dssss", it->addr, it->name, it->hash->bbhash, bytes, masks);
+	char *bytes = it->bytes? r_hex_bin2strdup (it->bytes->bytes, it->bytes->size): NULL;
+	char *masks = it->bytes? r_hex_bin2strdup (it->bytes->mask, it->bytes->size): NULL;
+	const char *bbhash = it->hash? it->hash->bbhash: NULL;
+	r_table_add_rowf (ctx->t, "xssss", it->addr, it->name, bbhash, bytes, masks);
 	free (bytes);
 	free (masks);
 

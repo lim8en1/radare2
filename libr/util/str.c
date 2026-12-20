@@ -5,6 +5,27 @@
 #include <r_userconf.h>
 
 /* stable code */
+R_API char *r_str_random(size_t length) {
+	size_t size;
+	if (r_add_overflow (length, (size_t)1, &size)) {
+		return NULL;
+	}
+	char *token = malloc (size);
+	if (!token) {
+		return NULL;
+	}
+	if (!r_num_randbuf ((ut8 *)token, length)) {
+		free (token);
+		return NULL;
+	}
+	size_t i;
+	for (i = 0; i < length; i++) {
+		token[i] = "0123456789abcdef"[(ut8)token[i] & 0xf];
+	}
+	token[length] = 0;
+	return token;
+}
+
 static const char *const rwxstr[] = {
 	[0] = "---",
 	[1] = "--x",
@@ -649,32 +670,38 @@ R_API char *r_str_lstr(const char *s, const char *sub) {
 
 /* find the last char chr in the substring str[start:end] with end not included */
 R_API const char *r_sub_str_lchr(const char *str, int start, int end, char chr) {
-	do {
+	while (end > start) {
 		end--;
-	} while (str[end] != chr && end >= start);
-	return str[end] == chr? &str[end]: NULL;
+		if (str[end] == chr) {
+			return str + end;
+		}
+	}
+	return NULL;
 }
 
 /* find the first char chr in the substring str[start:end] with end not included */
 R_API const char *r_sub_str_rchr(const char *str, int start, int end, char chr) {
-	while (str[start] != chr && start < end) {
+	while (start < end) {
+		if (str[start] == chr) {
+			return str + start;
+		}
 		start++;
 	}
-	return str[start] == chr? str + start: NULL;
+	return NULL;
 }
 
 R_API const char *r_str_nchr(const char *str, char chr, int maxlen) {
 	int count = 0;
-	while (*str) {
-		if (maxlen > 0 && count++ >= maxlen) {
-			return NULL;
-		}
+	while ((maxlen <= 0 || count < maxlen) && *str) {
 		if (*str == chr) {
 			return str;
 		}
 		str++;
+		if (maxlen > 0) {
+			count++;
+		}
 	}
-	return *str? str: NULL;
+	return NULL;
 }
 
 R_API const char *r_str_sep(const char *base, const char *sep) {
@@ -833,7 +860,7 @@ R_API size_t r_str_ncpy(char *dst, const char *src, size_t n) {
 	}
 
 	n--;
-	for (i = 0; src[i] && n > 0; i++, n--) {
+	for (i = 0; n > 0 && src[i]; i++, n--) {
 		dst[i] = src[i];
 	}
 	dst[i] = 0;
@@ -1928,7 +1955,19 @@ enum {
 static size_t str_ansi_length(const char *s, size_t left) {
 	size_t i = 1;
 	if (*s == 0x1b) {
-		if (i < left && s[i] == '[') {
+		if (i < left && s[i] == ']') {
+			i++;
+			while (i < left && s[i]) {
+				if (s[i] == '\a') {
+					return i + 1;
+				}
+				if (s[i] == 0x1b && i + 1 < left && s[i + 1] == '\\') {
+					return i + 2;
+				}
+				i++;
+			}
+			return i;
+		} else if (i < left && s[i] == '[') {
 			i++;
 			while (i < left && s[i] && s[i] != 'J' && s[i] != 'm' && s[i] != 'H' && s[i] != 'K') {
 				i++;
@@ -2167,12 +2206,11 @@ R_API bool r_str_is_printable(const char *str) {
 }
 
 R_API bool r_str_is_printable_limited(const char *str, int size) {
-	int left = size;
-
 	while (size > 0 && *str) {
-		int ulen = r_utf8_decode ((const ut8 *)str, left, NULL);
+		int ulen = r_utf8_decode ((const ut8 *)str, size, NULL);
 		if (ulen > 1) {
 			str += ulen;
+			size -= ulen;
 			continue;
 		}
 		if (!IS_PRINTABLE (*str)) {
@@ -2180,7 +2218,6 @@ R_API bool r_str_is_printable_limited(const char *str, int size) {
 		}
 		str++;
 		size--;
-		left -= ulen;
 	}
 
 	return size == 0;
@@ -2931,21 +2968,37 @@ R_API size_t r_str_len_utf8_ansi(const char *str) {
 	return str_dwidth (str, 0, true);
 }
 
-// XXX must find across the ansi tags, as well as support utf8
+// Find b in a ignoring ANSI escape sequences, returns the match start in a
 R_API const char *r_strstr_ansi(const char *a, const char *b) {
-	// XXX not working well if "\x1b[32mF\x1b[32mOO" -> FOO not found
-	const char *ch, *p = a;
-	do {
-		ch = strchr (p, '\x1b');
-		if (ch) {
-			const char *v = r_str_nstr (p, b, ch - p);
-			if (v) {
-				return v;
-			}
-			p = ch + str_ansi_length (ch, SIZE_MAX);
+	R_RETURN_VAL_IF_FAIL (a && b, NULL);
+	if (!*b) {
+		return a;
+	}
+	const char *start = a;
+	while (*start) {
+		if (*start == 0x1b) {
+			start += str_ansi_length (start, SIZE_MAX);
+			continue;
 		}
-	} while (ch);
-	return strstr (p, b);
+		const char *h = start;
+		const char *n = b;
+		while (*n) {
+			if (*h == 0x1b) {
+				h += str_ansi_length (h, SIZE_MAX);
+				continue;
+			}
+			if (*h != *n) {
+				break;
+			}
+			h++;
+			n++;
+		}
+		if (!*n) {
+			return start;
+		}
+		start++;
+	}
+	return NULL;
 }
 
 R_API const char *r_str_casestr(const char *a, const char *b) {
@@ -2968,78 +3021,6 @@ R_API const char *r_str_casestr(const char *a, const char *b) {
 
 R_API int r_str_write(int fd, const char *b) {
 	return write (fd, b, strlen (b));
-}
-
-R_API void r_str_range_foreach(const char *r, RStrRangeCallback cb, void *u) {
-	const char *p = r;
-	for (; *r; r++) {
-		if (*r == ',') {
-			cb (u, atoi (p));
-			p = r + 1;
-		}
-		if (*r == '-') {
-			if (p != r) {
-				int from = atoi (p);
-				int to = atoi (r + 1);
-				for (; from <= to; from++) {
-					cb (u, from);
-				}
-			} else {
-				R_LOG_ERROR ("Invalid range");
-			}
-			for (r++; *r && *r != ',' && *r != '-'; r++) {
-				;
-			}
-			p = r;
-		}
-	}
-	if (*p) {
-		cb (u, atoi (p));
-	}
-}
-
-R_API bool r_str_range_in(const char *r, ut64 addr) {
-	const char *p = r;
-	ut64 min = UT64_MAX;
-	ut64 max = 0;
-	if (!r) {
-		return false;
-	}
-	for (; *r; r++) {
-		if (*r == ',') {
-			if (max == 0) {
-				if (addr == r_num_get (NULL, p)) {
-					return true;
-				}
-			} else {
-				if (addr >= min && addr <= r_num_get (NULL, p)) {
-					return true;
-				}
-			}
-			p = r + 1;
-		}
-		if (*r == '-') {
-			if (p != r) {
-				ut64 from = r_num_get (NULL, p);
-				ut64 to = r_num_get (NULL, r + 1);
-				if (addr >= from && addr <= to) {
-					return true;
-				}
-			} else {
-				R_LOG_ERROR ("Invalid range");
-			}
-			for (r++; *r && *r != ',' && *r != '-'; r++) {
-				;
-			}
-			p = r;
-		}
-	}
-	if (*p) {
-		if (addr == r_num_get (NULL, p)) {
-			return true;
-		}
-	}
-	return false;
 }
 
 // Percent-decode a string in place and return its possibly binary length.
@@ -3672,6 +3653,41 @@ R_API bool r_str_isnumber(const char *str) {
 	return true;
 }
 
+R_API bool r_str_isnoise(const ut8 *buf, size_t len, size_t offset, size_t text_length, ut8 tolerance, RStrNoise *cache) {
+	R_RETURN_VAL_IF_FAIL (buf && offset < len, false);
+	if (tolerance >= 100 || text_length >= 24) {
+		return false;
+	}
+	const size_t start = offset - offset % R_STR_NOISE_WINDOW;
+	const size_t size = R_MIN (len - start, R_STR_NOISE_WINDOW);
+	const size_t end = start + size;
+	if (cache && cache->end == end) {
+		return cache->noisy;
+	}
+	// Text and padding usually reuse far fewer bytes than noise.
+	const size_t max_distinct = R_MAX (size, 64) * tolerance / 100;
+	bool seen[256] = {0};
+	size_t distinct = 0;
+	bool noisy = false;
+	size_t i;
+	for (i = start; i < end; i++) {
+		const ut8 ch = buf[i];
+		if (!seen[ch]) {
+			seen[ch] = true;
+			distinct++;
+			if (distinct > max_distinct) {
+				noisy = true;
+				break;
+			}
+		}
+	}
+	if (cache) {
+		cache->end = end;
+		cache->noisy = noisy;
+	}
+	return noisy;
+}
+
 R_API const char *r_str_last(const char *str, const char *ch) {
 	if (!str || !ch) {
 		return NULL;
@@ -3692,24 +3708,24 @@ R_API const char *r_str_last(const char *str, const char *ch) {
 	return NULL;
 }
 
-// copies the WHOLE string but check n against non color code chars only.
-static int strncpy_with_color_codes(char *s1, char *s2, int n) {
-	int i = 0, j = 0;
+// bytes of s holding its first n non color code chars, color codes included
+static int color_codes_span(const char *s, int n) {
+	int i = 0;
 	int count = 0;
-	while (s2[j] && count < n) {
-		// detect (consecutive) color codes
-		while (s2[j] == 0x1b) {
-			// copy till 'm'
-			while (s2[j] && s2[j] != 'm') {
-				s1[i++] = s2[j++];
+	while (s[i] && count < n) {
+		// skip (consecutive) color codes
+		while (s[i] == 0x1b) {
+			// skip till 'm'
+			while (s[i] && s[i] != 'm') {
+				i++;
 			}
-			// copy 'm'
-			if (s2[j]) {
-				s1[i++] = s2[j++];
+			// skip 'm'
+			if (s[i]) {
+				i++;
 			}
 		}
-		if (s2[j]) {
-			s1[i++] = s2[j++];
+		if (s[i]) {
+			i++;
 			count++;
 		}
 	}
@@ -3738,6 +3754,9 @@ static int strncmp_ansi(const char *s1, const char *s2, int n) {
 		}
 		if (s1[i] != s2[j]) {
 			return -1;
+		}
+		if (!s1[i]) {
+			return 0;
 		}
 	}
 
@@ -3773,11 +3792,6 @@ R_API char *r_str_highlight(char *str, const char *word, const char *color, cons
 	if (!*str) {
 		return NULL;
 	}
-	size_t i = 0, j = 0, to_copy;
-	char *start = str;
-	size_t l_str = strlen (str);
-	ut32 l_reset = strlen (color_reset);
-	ut32 l_color = color? strlen (color): 0;
 	if (!color) {
 		return strdup (str);
 	}
@@ -3785,53 +3799,33 @@ R_API char *r_str_highlight(char *str, const char *word, const char *color, cons
 		return r_str_newf ("%s%s%s", color, str, color_reset);
 	}
 	ut32 l_word = strlen (word);
-	// XXX don't use static buffers
-	char o[1024] = { 0 };
-	while (start && (start < str + l_str)) {
-		int copied = 0;
+	RStrBuf *sb = r_strbuf_new ("");
+	const char *p = str;
+	while (*p) {
 		// find first letter
-		start = strchr_ansi (str + i, *word);
-		if (start) {
-			to_copy = start - (str + i);
-			if (to_copy + j + 1 > sizeof (o)) {
-				// XXX. no limits
-				break;
-			}
-			strncpy (o + j, str + i, to_copy);
-			i += to_copy;
-			j += to_copy;
-			if (!strncmp_ansi (start, word, l_word)) {
-				if (j + strlen (color) >= sizeof (o)) {
-					// XXX. no limits
-					break;
-				}
-				strcpy (o + j, color);
-				j += l_color;
-				if (j + l_word >= sizeof (o)) {
-					// XXX. no limits
-					break;
-				}
-				copied = strncpy_with_color_codes (o + j, str + i, l_word);
-				i += copied;
-				j += copied;
-				if (j + strlen (color_reset) >= sizeof (o)) {
-					// XXX. no limits
-					break;
-				}
-				strcpy (o + j, color_reset);
-				j += l_reset;
-			} else {
-				o[j++] = str[i++];
-			}
-		} else {
-			if (j + strlen (str + i) >= sizeof (o)) {
-				break;
-			}
-			strcpy (o + j, str + i);
+		const char *start = strchr_ansi (p, *word);
+		if (!start) {
+			r_strbuf_append (sb, p);
 			break;
 		}
+		r_strbuf_append_n (sb, p, start - p);
+		p = start;
+		if (!*p) {
+			break;
+		}
+		if (!strncmp_ansi (p, word, l_word)) {
+			// the color codes inside the word are copied too
+			const int span = color_codes_span (p, l_word);
+			r_strbuf_append (sb, color);
+			r_strbuf_append_n (sb, p, span);
+			r_strbuf_append (sb, color_reset);
+			p += span;
+		} else {
+			r_strbuf_append_n (sb, p, 1);
+			p++;
+		}
 	}
-	return strdup (o);
+	return r_strbuf_drain (sb);
 }
 
 R_API wchar_t *r_str_mb_to_wc_l(const char *buf, int len) {

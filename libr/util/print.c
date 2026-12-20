@@ -4,8 +4,10 @@
 #include <r_util/r_base36.h>
 #include <r_util/r_str.h>
 #include <r_anal.h>
+#include "print_priv.h"
 
 #define DFLT_ROWS 16
+#define MAX_ROWS 0x1000000
 
 static const char hex[16] = "0123456789ABCDEF";
 
@@ -548,14 +550,9 @@ static void r_print_addr(RPrint *p, ut64 addr) {
 	r_print_font_print_cfg (p, "scr.font.addr", buf);
 }
 
-static int print_offset_len(ut64 off, bool with_delta) {
+static int print_offset_len(ut64 off) {
 	char buf[64];
-	buf[0] = 0;
-	if (with_delta) {
-		snprintf (buf, sizeof (buf), "+0x%" PFMT64x, off);
-	} else {
-		snprintf (buf, sizeof (buf), "0x%08" PFMT64x, off);
-	}
+	snprintf (buf, sizeof (buf), "0x%08" PFMT64x, off);
 	return strlen (buf);
 }
 
@@ -587,6 +584,30 @@ R_API bool r_print_offset_strbuf(RPrint *p, RStrBuf *sb, ut64 off, int invert, i
 			k = "";
 		}
 	}
+	if ((delta > 0 || label) && (!offseg || base8 || base36)) {
+		char delta_str[32] = "";
+		if (delta > 0) {
+			if (base36) {
+				char b36str[16];
+				b36_fromnum (b36str, delta);
+				snprintf (delta_str, sizeof (delta_str), "+%s", b36str);
+			} else {
+				const char *fmt = base8? "+0%o": offdec? "+%d": "+0x%x";
+				snprintf (delta_str, sizeof (delta_str), fmt, delta);
+			}
+		}
+		const int sz = print_offset_len (off);
+		const int sz2 = strlen (delta_str);
+		if (label) {
+			const int label_padding = 10;
+			ok &= r_strbuf_appendf (sb, "%s%s%s%s%s", k, inv, label, show_color? reset: "", delta_str);
+			ok &= r_strbuf_pad (sb, ' ', sz - sz2 + label_padding);
+		} else {
+			ok &= r_strbuf_pad (sb, ' ', show_color? sz - sz2: sz - 5 - sz2 - 3);
+			ok &= r_strbuf_appendf (sb, "%s%s", delta_str, reset);
+		}
+		return ok && (!show_color || r_strbuf_append (sb, " "));
+	}
 	if (base8) {
 		if (show_color) {
 			ok &= r_strbuf_appendf (sb, "%s%s0%" PFMT64o "%s", k, inv, off, reset);
@@ -615,32 +636,13 @@ R_API bool r_print_offset_strbuf(RPrint *p, RStrBuf *sb, ut64 off, int invert, i
 			} else {
 				ok &= r_strbuf_appendf (sb, "%s%s%04x:%04x%s", k, inv, s, a, reset);
 			}
+		} else if (offdec) {
+			snprintf (space, sizeof (space), "%" PFMT64u, off);
+			ok &= r_strbuf_appendf (sb, "%s%s%10s%s", k, inv, space, reset);
+		} else if (p->wide_offsets) {
+			ok &= r_strbuf_appendf (sb, "%s%s0x%016" PFMT64x "%s", k, inv, off, reset);
 		} else {
-			const int sz = print_offset_len (off, false);
-			const int sz2 = print_offset_len (delta, true);
-			if (delta > 0 || label) {
-				if (label) {
-					const int label_padding = 10;
-					ok &= r_strbuf_appendf (sb, "%s%s%s%s", k, inv, label, reset);
-					if (delta > 0) {
-						ok &= r_strbuf_appendf (sb, offdec? "+%d": "+0x%x", delta);
-						ok &= r_strbuf_pad (sb, ' ', sz - sz2 + label_padding);
-					} else {
-						ok &= r_strbuf_pad (sb, ' ', sz + label_padding);
-					}
-				} else {
-					ok &= r_strbuf_pad (sb, ' ', sz - sz2);
-					ok &= r_strbuf_appendf (sb, offdec? "+%d": "+0x%x", delta);
-					ok &= r_strbuf_append (sb, reset);
-				}
-			} else if (offdec) {
-				snprintf (space, sizeof (space), "%" PFMT64u, off);
-				ok &= r_strbuf_appendf (sb, "%s%s%10s%s", k, inv, space, reset);
-			} else if (p->wide_offsets) {
-				ok &= r_strbuf_appendf (sb, "%s%s0x%016" PFMT64x "%s", k, inv, off, reset);
-			} else {
-				ok &= r_strbuf_appendf (sb, "%s%s0x%08" PFMT64x "%s", k, inv, off, reset);
-			}
+			ok &= r_strbuf_appendf (sb, "%s%s0x%08" PFMT64x "%s", k, inv, off, reset);
 		}
 		return ok && r_strbuf_append (sb, " ");
 	}
@@ -652,25 +654,6 @@ R_API bool r_print_offset_strbuf(RPrint *p, RStrBuf *sb, ut64 off, int invert, i
 			return r_strbuf_appendf (sb, "%9s%s", space, reset);
 		}
 		return r_strbuf_appendf (sb, "%04x:%04x", s & 0xffff, a & 0xffff);
-	}
-	const int sz = print_offset_len (off, false);
-	const int sz2 = print_offset_len (delta, true);
-	if (delta > 0 || label) {
-		if (label) {
-			const int label_padding = 10;
-			ok &= r_strbuf_append (sb, label);
-			if (delta > 0) {
-				ok &= r_strbuf_appendf (sb, offdec? "+%d": "+0x%x", delta);
-				ok &= r_strbuf_pad (sb, ' ', sz - sz2 + label_padding);
-			} else {
-				ok &= r_strbuf_pad (sb, ' ', sz + label_padding);
-			}
-		} else {
-			ok &= r_strbuf_pad (sb, ' ', sz - 5 - sz2 - 3);
-			ok &= r_strbuf_appendf (sb, offdec? "+%d": "+0x%x", delta);
-			ok &= r_strbuf_append (sb, reset);
-		}
-		return ok;
 	}
 	if (offdec) {
 		snprintf (space, sizeof (space), "%" PFMT64u, off);
@@ -688,6 +671,9 @@ R_API void r_print_offset(RPrint *p, ut64 off, int invert, int delta, const char
 	}
 	r_strbuf_fini (&sb);
 }
+
+// Reading the palette requires it to remain stable during the call.
+#define PRINT_COLOR_DEF(p, field, fallback) ((p)->consb.cons && (p)->consb.cons->context->pal.field? (p)->consb.cons->context->pal.field: (fallback))
 
 R_API char* r_print_hexpair(RPrint *p, const char *str, int n) {
 	R_RETURN_VAL_IF_FAIL (p && str, NULL);
@@ -707,12 +693,11 @@ R_API char* r_print_hexpair(RPrint *p, const char *str, int n) {
 	int ch, i;
 
 	if (colors) {
-#define P(x) (p->consb.cons && p->consb.cons->context->pal.x)? p->consb.cons->context->pal.x
-		color_0x00 = P (b0x00): Color_GREEN;
-		color_0x7f = P (b0x7f): Color_YELLOW;
-		color_0xff = P (b0xff): Color_RED;
-		color_text = P (btext): Color_MAGENTA;
-		color_other = P (other): "";
+		color_0x00 = PRINT_COLOR_DEF (p, b0x00, Color_GREEN);
+		color_0x7f = PRINT_COLOR_DEF (p, b0x7f, Color_YELLOW);
+		color_0xff = PRINT_COLOR_DEF (p, b0xff, Color_RED);
+		color_text = PRINT_COLOR_DEF (p, btext, Color_MAGENTA);
+		color_other = PRINT_COLOR_DEF (p, other, "");
 	}
 	if (p->cur_enabled && cur == -1) {
 		cur = ocur;
@@ -776,7 +761,6 @@ R_API char* r_print_hexpair(RPrint *p, const char *str, int n) {
 	return r_strbuf_drain (sb);
 }
 
-#define P(x) (p->consb.cons && p->consb.cons->context->pal.x)? p->consb.cons->context->pal.x
 R_API const char *r_print_byte_color(RPrint *p, ut64 addr, int ch) {
 	if (p && p->flags & R_PRINT_FLAGS_RAINBOW) {
 		// EXPERIMENTAL
@@ -796,10 +780,10 @@ R_API const char *r_print_byte_color(RPrint *p, ut64 addr, int ch) {
 		return NULL;
 	}
 	switch (ch) {
-	case 0x00: return P (b0x00): Color_GREEN;
-	case 0x7F: return P (b0x7f): Color_YELLOW;
-	case 0xFF: return P (b0xff): Color_RED;
-	default: return IS_PRINTABLE (ch)? P (btext): Color_MAGENTA: P (other): Color_WHITE;
+	case 0x00: return PRINT_COLOR_DEF (p, b0x00, Color_GREEN);
+	case 0x7F: return PRINT_COLOR_DEF (p, b0x7f, Color_YELLOW);
+	case 0xFF: return PRINT_COLOR_DEF (p, b0xff, Color_RED);
+	default: return IS_PRINTABLE (ch)? PRINT_COLOR_DEF (p, btext, Color_MAGENTA): PRINT_COLOR_DEF (p, other, Color_WHITE);
 	}
 	return NULL;
 }
@@ -948,13 +932,11 @@ static bool isAllZeros(const ut8 *buf, int len) {
 	return true;
 }
 
-// THREAD-SAFETY: Pal reads cons->context->pal without locking; safe only if palette is not mutated concurrently
-#define Pal(x,y) (x->consb.cons && x->consb.cons->context->pal.y)? x->consb.cons->context->pal.y
 R_API void r_print_hexii(RPrint *rp, ut64 addr, const ut8 *buf, int len, int step) {
 	bool c = rp->flags & R_PRINT_FLAGS_COLOR;
-	const char *color_0xff = c? (Pal (rp, b0xff): Color_RED): "";
-	const char *color_text = c? (Pal (rp, btext): Color_MAGENTA): "";
-	const char *color_other = c? (Pal (rp, other): Color_WHITE): "";
+	const char *color_0xff = c? PRINT_COLOR_DEF (rp, b0xff, Color_RED): "";
+	const char *color_text = c? PRINT_COLOR_DEF (rp, btext, Color_MAGENTA): "";
+	const char *color_other = c? PRINT_COLOR_DEF (rp, other, Color_WHITE): "";
 	const char *color_reset = c? Color_RESET: "";
 	int i, j;
 	bool show_offset = rp->show_offset;
@@ -1081,6 +1063,58 @@ R_API void r_print_printf(const RPrint *p, const char *fmt, ...) {
 	va_end (ap);
 }
 
+// NULL unless a flag color is in the range; release the spans with RVecPrintColorSpan_free
+R_API RVecPrintColorSpan *r_print_color_spans(RPrint *p, ut64 addr, size_t len) {
+	R_RETURN_VAL_IF_FAIL (p, NULL);
+	if (!p->colorspans || !len || !(p->flags & R_PRINT_FLAGS_COLOR)) {
+		return NULL;
+	}
+	const ut64 last = (len - 1 > UT64_MAX - addr)? UT64_MAX: addr + len - 1;
+	RVecPrintColorSpan *spans = p->colorspans (p->user, addr, last);
+	if (spans && RVecPrintColorSpan_empty (spans)) {
+		RVecPrintColorSpan_free (spans);
+		return NULL;
+	}
+	return spans;
+}
+
+static const char *color_spans_at(const RPrint *p, const RVecPrintColorSpan *spans, ut64 addr) {
+	if (!spans) {
+		return NULL;
+	}
+	if (p->colormask) {
+		addr &= p->colormask;
+	}
+	size_t lo = 0;
+	size_t hi = RVecPrintColorSpan_length (spans);
+	while (lo < hi) {
+		const size_t mid = lo + (hi - lo) / 2;
+		const RPrintColorSpan *span = RVecPrintColorSpan_at (spans, mid);
+		if (addr < span->from) {
+			hi = mid;
+		} else if (addr > span->last) {
+			lo = mid + 1;
+		} else {
+			return span->color;
+		}
+	}
+	return NULL;
+}
+
+// the flag color of the word at `at` comes first, the rest is colored as it was before the flags:
+// the unmapped color if asked for, then the colorfor hook at `fallback`
+R_API const char *r_print_word_color(RPrint *p, const RVecPrintColorSpan *spans, ut64 at, ut64 fallback, ut64 value, bool unmapped) {
+	R_RETURN_VAL_IF_FAIL (p, NULL);
+	const char *color = color_spans_at (p, spans, at);
+	if (color) {
+		return color;
+	}
+	if (unmapped && !p->iob.addr_is_mapped (p->iob.io, at)) {
+		return p->consb.cons->context->pal.ai_unmap;
+	}
+	return p->colorfor? p->colorfor (p->user, fallback, value, true): NULL;
+}
+
 // THREAD-SAFETY: r_print_hexdump reads p->flags, p->consb.cons->context->pal,
 // and various callbacks (colorfor, offname, offsize, iob) without locking.
 // Concurrent mutation of RPrint or its callbacks during hexdump is unsafe.
@@ -1088,7 +1122,7 @@ R_API void r_print_hexdump(RPrint *p, ut64 addr, const ut8 *buf, int len, int ba
 	R_RETURN_IF_FAIL (buf && len > 0);
 	bool c = p? (p->flags & R_PRINT_FLAGS_COLOR): false;
 	const bool trimlast = p->flags & R_PRINT_FLAGS_TRIMLAST;
-	const char *color_title = c? (Pal (p, addr): Color_MAGENTA): "";
+	const char *color_title = c? PRINT_COLOR_DEF (p, addr, Color_MAGENTA): "";
 	int inc = p? p->cols : 16;
 	size_t i, j, k;
 	int sparse_char = 0;
@@ -1205,6 +1239,7 @@ R_API void r_print_hexdump(RPrint *p, ut64 addr, const ut8 *buf, int len, int ba
 		}
 		break;
 	}
+	RVecPrintColorSpan *flag_colors = (c && (base == 32 || base == 64))? r_print_color_spans (p, addr, len): NULL;
 	ut64 gap_size;
 	if (r_mul_overflow_ut64 (gap_lines, inc, &gap_size)) {
 		gap_size = UT64_MAX;
@@ -1483,11 +1518,7 @@ R_API void r_print_hexdump(RPrint *p, ut64 addr, const ut8 *buf, int len, int ba
 					r_print_cursor (p, j, sz_n, 1);
 					// stub for colors
 					if (p && p->colorfor) {
-						if (!p->iob.addr_is_mapped (p->iob.io, addr + j)) {
-							a = p->consb.cons->context->pal.ai_unmap;
-						} else {
-							a = p->colorfor (p->user, addr, n, true);
-						}
+						a = r_print_word_color (p, flag_colors, addr + j, addr, n, true);
 						if (a && *a) {
 							b = Color_RESET;
 						} else {
@@ -1832,6 +1863,7 @@ R_API void r_print_hexdump(RPrint *p, ut64 addr, const ut8 *buf, int len, int ba
 			}
 		}
 	}
+	RVecPrintColorSpan_free (flag_colors);
 }
 
 static int print_strbuf_printf(RCons *cons, const char *fmt, ...) {
@@ -2255,41 +2287,31 @@ R_API void r_print_zoom_buf(RPrint *p, RPrintZoomCallback cb, void *user, ut64 f
 		len = 1;
 	}
 
-	if (p->priv.zoom_mode == p->zoom->mode && from == p->zoom->from && to == p->zoom->to && size == p->zoom->size) {
-		// get from cache
-		bufz = p->zoom->buf;
-		size = p->zoom->size;
-	} else {
-		p->priv.zoom_mode = p->zoom->mode;
-		bufz = (ut8 *) calloc (1, len);
-		if (!bufz) {
-			return;
-		}
-		bufz2 = (ut8 *) calloc (1, size);
-		if (!bufz2) {
-			free (bufz);
-			return;
-		}
-
-		// TODO: memoize blocks or gtfo
-		for (i = 0; i < len; i++) {
-			if (p->consb.cons->context->breaked) {
-				break;
-			}
-			if (p->iob.read_at (p->iob.io, from + j, bufz2, size) != size) {
-				break;
-			}
-			bufz[i] = cb (user, p->zoom->mode, from + j, bufz2, size);
-			j += size;
-		}
-		free (bufz2);
-		// memoize
-		free (p->zoom->buf);
-		p->zoom->buf = bufz;
-		p->zoom->from = from;
-		p->zoom->to = to;
-		p->zoom->size = len; // size;
+	bufz = (ut8 *) calloc (1, len);
+	if (!bufz) {
+		return;
 	}
+	bufz2 = (ut8 *) calloc (1, size);
+	if (!bufz2) {
+		free (bufz);
+		return;
+	}
+	for (i = 0; i < len; i++) {
+		if (p->consb.cons->context->breaked) {
+			break;
+		}
+		if (p->iob.read_at (p->iob.io, from + j, bufz2, size) != size) {
+			break;
+		}
+		bufz[i] = cb (user, p->zoom->mode, from + j, bufz2, size);
+		j += size;
+	}
+	free (bufz2);
+	free (p->zoom->buf);
+	p->zoom->buf = bufz;
+	p->zoom->from = from;
+	p->zoom->to = to;
+	p->zoom->size = len;
 }
 
 R_API void r_print_zoom(RPrint *p, RPrintZoomCallback cb, void *user, ut64 from, ut64 to, int len, int maxlen) {
@@ -2627,6 +2649,9 @@ static bool is_flag(const char *p) {
 			while (*p && *p != 'm') {
 				p++;
 			}
+			if (!*p) {
+				break;
+			}
 		}
 		p++;
 	}
@@ -2640,10 +2665,101 @@ static bool is_flag(const char *p) {
 	return (e - p) > 3;
 }
 
+static const char *theme_immediate_color(const RConsContext *ctx, size_t index) {
+#define IMM_COLOR(field) { r_offsetof (RConsPalette, field), r_offsetof (RConsPrintablePalette, field) }
+	static const struct {
+		size_t raw;
+		size_t printable;
+	} colors[R_PRINT_IMM_COLORS] = {
+		IMM_COLOR (b0x00),
+		IMM_COLOR (b0x7f),
+		IMM_COLOR (b0xff),
+		IMM_COLOR (fname),
+		IMM_COLOR (nop),
+		IMM_COLOR (push),
+		IMM_COLOR (diff_match),
+	};
+#undef IMM_COLOR
+	const RColor *raw = (const RColor *) ((const ut8 *)&ctx->cpal + colors[index].raw);
+	const char *color = *(char *const *) ((const ut8 *)&ctx->pal + colors[index].printable);
+	return raw->a == ALPHA_FG && R_STR_ISNOTEMPTY (color)? color: NULL;
+}
+
+static const char *foreground_sgr(const char *color) {
+	color += 2;
+	while (color[0] && color[1] == ';') {
+		color += 2;
+	}
+	return color;
+}
+
+static void immediate_colors_init(RPrintImmColors *colors, const RConsContext *ctx) {
+	const char *styles[R_PRINT_IMM_COLORS];
+	size_t i, j;
+	for (i = 0; i < R_PRINT_IMM_COLORS; i++) {
+		const char *color = theme_immediate_color (ctx, i);
+		if (!color || !r_str_startswith (color, "\x1b[")) {
+			continue;
+		}
+		const char *sgr = foreground_sgr (color);
+		for (j = 0; j < colors->count; j++) {
+			if (!strcmp (sgr, styles[j])) {
+				break;
+			}
+		}
+		if (j == colors->count) {
+			styles[j] = sgr;
+			colors->palette[colors->count++] = i;
+		}
+	}
+	if (colors->count > 1) {
+		colors->assignments = ht_uu_new0 ();
+		colors->available = (1ULL << colors->count) - 1;
+	}
+	colors->initialized = true;
+}
+
+static size_t immediate_color_slot(RPrintImmColors *colors, ut64 value) {
+	const size_t preferred = value % colors->count;
+	if (colors->assignments) {
+		bool found;
+		const ut64 slot = ht_uu_find (colors->assignments, value, &found);
+		if (found) {
+			return slot;
+		}
+		if (colors->available) {
+			const ut64 remaining = colors->available & (UT64_MAX << preferred);
+			const int next = r_bits_ctz64 (remaining? remaining: colors->available);
+			if (ht_uu_insert (colors->assignments, value, next)) {
+				colors->available &= ~(1ULL << next);
+				return next;
+			}
+		}
+	}
+	return preferred;
+}
+
+static const char *immediate_color(const RConsContext *ctx, RPrintImmColors *colors, ut64 value, const char *fallback) {
+	size_t index;
+	if (colors) {
+		if (!colors->initialized) {
+			immediate_colors_init (colors, ctx);
+		}
+		if (!colors->count) {
+			return fallback;
+		}
+		index = colors->palette[immediate_color_slot (colors, value)];
+	} else {
+		index = value % R_PRINT_IMM_COLORS;
+	}
+	const char *color = theme_immediate_color (ctx, index);
+	return color? color: fallback;
+}
+
 R_IPI bool r_print_reg_rainbow_enabled (RPrint *print);
 R_IPI char *r_print_reg_rainbow_color (RPrint *print, const char *p);
 
-R_API char* r_print_colorize_opcode(RPrint *print, char *p, const char *reg, const char *num, bool partial_reset, ut64 func_addr) {
+R_API char *r_print_colorize_opcode_scoped(RPrint *print, char *p, const char *reg, const char *num, bool partial_reset, ut64 func_addr, RPrintImmColors *colors) {
 	R_RETURN_VAL_IF_FAIL (print && reg && num, NULL);
 	bool expect_reg = true;
 	int i, k, is_mod, is_float = 0, is_arg = 0;
@@ -2657,6 +2773,8 @@ R_API char* r_print_colorize_opcode(RPrint *print, char *p, const char *reg, con
 	RCons *cons = print->consb.cons;
 	const char *color_flag = cons? cons->context->pal.flag: NULL;
 	const char *var_type = cons? cons->context->pal.var_type: NULL;
+	const RConsContext *imm_context = cons && (print->flags & R_PRINT_FLAGS_UNIQIMM) && cons->context->color_mode
+		? cons->context: NULL;
 	RStrBuf sb;
 
 	if (R_STR_ISEMPTY (p)) {
@@ -2678,12 +2796,16 @@ R_API char* r_print_colorize_opcode(RPrint *print, char *p, const char *reg, con
 		was_ansi = false;
 		was_ansi_reset = false;
 		if (i > 0 && p[i - 1] == ' ' && (p[i] == '0' && p[i + 1] == 0)) {
-			colorize_append (&sb, num, '0');
+			colorize_append (&sb, imm_context? immediate_color (imm_context, colors, 0, num): num, '0');
 			i++;
 			break;
 		}
-		if (p[i] == '-' && isdigit (p[i + 1])) {
-			colorize_append (&sb, num, '-');
+		const bool negative = p[i] == '-' && isdigit ((ut8)p[i + 1]);
+		const bool color_sign = negative && imm_context && !prev_was_ansi && issymbol (previous);
+		if (negative) {
+			if (!color_sign) {
+				colorize_append (&sb, num, '-');
+			}
 			i++;
 		}
 		/* colorize numbers */
@@ -2695,8 +2817,13 @@ R_API char* r_print_colorize_opcode(RPrint *print, char *p, const char *reg, con
 			const char *name = (print->offname && color_flag && print->offname (print->user, n))? color_flag: NULL;
 			if (name) {
 				num2 = name;
+			} else if (imm_context) {
+				num2 = immediate_color (imm_context, colors, negative? -n: n, num);
 			}
 			r_strbuf_append (&sb, num2);
+			if (color_sign) {
+				r_strbuf_append_n (&sb, "-", 1);
+			}
 		}
 		previous = p[i];
 		if (is_arg && r_print_reg_rainbow_enabled (print) && (i < 1 || issymbol (p[i - 1]))
@@ -2830,6 +2957,10 @@ R_API char* r_print_colorize_opcode(RPrint *print, char *p, const char *reg, con
 	return r_strbuf_drain_nofree (&sb);
 }
 
+R_API char *r_print_colorize_opcode(RPrint *print, char *p, const char *reg, const char *num, bool partial_reset, ut64 func_addr) {
+	return r_print_colorize_opcode_scoped (print, p, reg, num, partial_reset, func_addr, NULL);
+}
+
 // reset the status of row_offsets
 R_API void r_print_init_rowoffsets(RPrint *p) {
 	if (p->calc_row_offsets) {
@@ -2843,24 +2974,22 @@ R_API void r_print_set_rowoff(RPrint *p, int i, ut32 offset, bool overwrite) {
 	if (!overwrite) {
 		return;
 	}
-	if (i < 0) {
+	// pD counts bytes, so the row index can be as large as a meta item
+	if (i < 0 || i >= MAX_ROWS) {
 		return;
 	}
-	if (!p->row_offsets || !p->row_offsets_sz) {
-		p->row_offsets_sz = R_MAX (i + 1, DFLT_ROWS);
-		p->row_offsets = R_NEWS (ut32, p->row_offsets_sz);
-	}
-	if (i >= p->row_offsets_sz) {
-		p->row_offsets_sz *= 2;
-		//XXX dangerous
-		while (i >= p->row_offsets_sz) {
-			p->row_offsets_sz *= 2;
+	if (!p->row_offsets || i >= p->row_offsets_sz) {
+		// grow in a local so the capacity cannot overflow below MAX_ROWS
+		int new_sz = (p->row_offsets && p->row_offsets_sz > 0)? p->row_offsets_sz: R_MAX (i + 1, DFLT_ROWS);
+		while (i >= new_sz) {
+			new_sz = R_MIN (new_sz * 2, MAX_ROWS);
 		}
-		size_t new_size = sizeof (ut32) * p->row_offsets_sz;
-		void *row_offsets = realloc (p->row_offsets, new_size);
-		if (row_offsets) {
-			p->row_offsets = row_offsets;
+		ut32 *row_offsets = r_array_resize (p->row_offsets, new_sz, sizeof (ut32));
+		if (!row_offsets) {
+			return;
 		}
+		p->row_offsets = row_offsets;
+		p->row_offsets_sz = new_sz;
 	}
 	p->row_offsets[i] = offset;
 }

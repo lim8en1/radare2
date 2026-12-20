@@ -373,9 +373,6 @@ static void r_debug_options_fini(RDebugOptions *options) {
 
 R_API RDebug *r_debug_new(int hard) {
 	RDebug *dbg = R_NEW0 (RDebug);
-	if (!dbg) {
-		return NULL;
-	}
 	// R_SYS_ARCH
 	dbg->arch = strdup (R_SYS_ARCH);
 	dbg->bits = R_SYS_BITS_CHECK (R_SYS_BITS, 64)? 64: 32;
@@ -715,6 +712,7 @@ R_API const char *r_debug_reason_tostring(int type) {
 	switch (type) {
 	case R_DEBUG_REASON_ABORT: return "abort";
 	case R_DEBUG_REASON_BREAKPOINT: return "breakpoint";
+	case R_DEBUG_REASON_COND: return "cond-breakpoint";
 	case R_DEBUG_REASON_DEAD: return "dead";
 	case R_DEBUG_REASON_DIVBYZERO: return "div-by-zero";
 	case R_DEBUG_REASON_ERROR: return "error";
@@ -735,10 +733,15 @@ R_API const char *r_debug_reason_tostring(int type) {
 	case R_DEBUG_REASON_STOPPED: return "stopped";
 	case R_DEBUG_REASON_TERMINATED: return "terminated";
 	case R_DEBUG_REASON_SWI: return "software-interrupt";
+	case R_DEBUG_REASON_SYSCALL_ENTRY: return "syscall-entry";
+	case R_DEBUG_REASON_SYSCALL_RETURN: return "syscall-return";
 	case R_DEBUG_REASON_TRACEPOINT: return "tracepoint";
 	case R_DEBUG_REASON_TRAP: return "trap";
 	case R_DEBUG_REASON_UNKNOWN: return "unknown";
 	case R_DEBUG_REASON_USERSUSP: return "suspended-by-user";
+	case R_DEBUG_REASON_WATCHPOINT_WRITE: return "write-watchpoint";
+	case R_DEBUG_REASON_WATCHPOINT_READ: return "read-watchpoint";
+	case R_DEBUG_REASON_WATCHPOINT_ACCESS: return "access-watchpoint";
 	case R_DEBUG_REASON_WRITERR: return "write-error";
 	}
 	return "unhandled";
@@ -761,8 +764,6 @@ R_API RDebugReasonType r_debug_stop_reason(RDebug *dbg) {
  */
 R_API RDebugReasonType r_debug_wait(RDebug * R_NONNULL dbg, RBreakpointItem ** R_NULLABLE bp) {
 	R_RETURN_VAL_IF_FAIL (dbg, R_DEBUG_REASON_ERROR);
-	RCore *core = dbg->coreb.core;
-	RCons *cons = core->cons;
 	RDebugReasonType reason = R_DEBUG_REASON_ERROR;
 	if (bp) {
 		*bp = NULL;
@@ -778,7 +779,11 @@ R_API RDebugReasonType r_debug_wait(RDebug * R_NONNULL dbg, RBreakpointItem ** R
 	if (plugin && plugin->wait) {
 		reason = plugin->wait (dbg, dbg->pid);
 		if (reason == R_DEBUG_REASON_DEAD) {
-			R_LOG_INFO ("==> Process finished");
+			if (dbg->reason.exited_normally) {
+				R_LOG_INFO ("==> Process exited with status %"PFMT32u, dbg->reason.exit_code);
+			} else {
+				R_LOG_INFO ("==> Process finished");
+			}
 			REventDebugProcessFinished event = {
 				.pid = dbg->pid
 			};
@@ -824,7 +829,9 @@ R_API RDebugReasonType r_debug_wait(RDebug * R_NONNULL dbg, RBreakpointItem ** R
 			/* get the value */
 			pc = r_reg_get_value (dbg->reg, pc_ri);
 
-			if (!r_debug_bp_hit (dbg, pc_ri, pc, &b)) {
+			const bool hit = r_debug_bp_hit (dbg, pc_ri, pc, &b);
+			r_unref (pc_ri);
+			if (!hit) {
 				return R_DEBUG_REASON_ERROR;
 			}
 
@@ -852,7 +859,7 @@ R_API RDebugReasonType r_debug_wait(RDebug * R_NONNULL dbg, RBreakpointItem ** R
 			const char *name = r_signal_tostring (dbg->reason.signum);
 			const char *humn = r_signal_to_human (dbg->reason.signum);
 			if (name && strcmp ("SIGTRAP", name)) {
-				r_cons_printf (cons, "[+] signal %d aka %s received %d (%s)\n",
+				R_LOG_INFO ("signal %d aka %s received %d (%s)",
 						dbg->reason.signum, name, what, humn);
 			}
 		}
@@ -1047,10 +1054,10 @@ R_API int r_debug_step(RDebug *dbg, int steps) {
 		return steps_taken;
 	}
 
-	// R2_590 - add a var in RDebug.esil_step_cmd instead of pulling config on every stel
-	const char *cmd_step = dbg->coreb.cfgGet (dbg->coreb.core, "cmd.step");
-	if (R_STR_ISEMPTY (cmd_step)) {
-		cmd_step = NULL;
+	bool run_step_hook = false;
+	if (dbg->coreb.cfgGet) {
+		const char *cmd_step = dbg->coreb.cfgGet (dbg->coreb.core, "cmd.step");
+		run_step_hook = R_STR_ISNOTEMPTY (cmd_step);
 	}
 	dbg->reason.type = R_DEBUG_REASON_STEP;
 
@@ -1074,7 +1081,7 @@ R_API int r_debug_step(RDebug *dbg, int steps) {
 		} else {
 			ret = r_debug_step_hard (dbg, &bp);
 		}
-		if (cmd_step && dbg->coreb.cmd) {
+		if (run_step_hook && dbg->coreb.cmd) {
 			dbg->coreb.cmd (dbg->coreb.core, ".e cmd.step @r:PC");
 		}
 		if (!ret) {
@@ -1091,6 +1098,13 @@ R_API int r_debug_step(RDebug *dbg, int steps) {
 			dbg->session->bp = bp;
 		}
 		dbg->steps++;
+		if (dbg->reason.type == R_DEBUG_REASON_WATCHPOINT_WRITE
+		    || dbg->reason.type == R_DEBUG_REASON_WATCHPOINT_READ
+		    || dbg->reason.type == R_DEBUG_REASON_WATCHPOINT_ACCESS
+		    || dbg->reason.type == R_DEBUG_REASON_SYSCALL_ENTRY
+		    || dbg->reason.type == R_DEBUG_REASON_SYSCALL_RETURN) {
+			return steps_taken + 1;
+		}
 		dbg->reason.type = R_DEBUG_REASON_STEP;
 	}
 
@@ -1255,16 +1269,19 @@ R_API int r_debug_continue_kill(RDebug *dbg, int sig) {
 		bool has_bp = false;
 		RRegItem *ripc = r_reg_get (dbg->reg, "PC", R_REG_TYPE_GPR);
 		RVecDebugChangeReg *vreg = ht_up_find (dbg->session->registers, ripc->offset | (ripc->arena << 16), NULL);
+		r_unref (ripc);
 		RDebugChangeReg *reg;
-		R_VEC_FOREACH_PREV (vreg, reg) {
-			if (reg->cnum <= dbg->session->cnum) {
-				continue;
-			}
-			has_bp = r_bp_get_in (dbg->bp, reg->data, R_BP_PROT_EXEC);
-			if (has_bp) {
-				R_LOG_DEBUG ("hit breakpoint at: 0x%" PFMT64x " cnum: %d", reg->data, reg->cnum);
-				r_debug_goto_cnum (dbg, reg->cnum);
-				return dbg->tid;
+		if (vreg) {
+			R_VEC_FOREACH_PREV (vreg, reg) {
+				if (reg->cnum <= dbg->session->cnum) {
+					continue;
+				}
+				has_bp = r_bp_get_in (dbg->bp, reg->data, R_BP_PROT_EXEC);
+				if (has_bp) {
+					R_LOG_DEBUG ("hit breakpoint at: 0x%" PFMT64x " cnum: %d", reg->data, reg->cnum);
+					r_debug_goto_cnum (dbg, reg->cnum);
+					return dbg->tid;
+				}
 			}
 		}
 
@@ -1296,7 +1313,10 @@ repeat:
 			return 0;
 		}
 		/* tell the inferior to go! */
-		ret = plugin->cont (dbg, dbg->pid, dbg->tid, sig);
+		if (!plugin->cont (dbg, dbg->pid, dbg->tid, sig)) {
+			r_bp_restore (dbg->bp, false);
+			return 0;
+		}
 		//XXX(jjd): why? //dbg->reason.signum = 0;
 		reason = r_debug_wait (dbg, &bp);
 	} else {
@@ -1593,6 +1613,7 @@ R_API bool r_debug_continue_back(RDebug *dbg) {
 
 	RRegItem *ripc = r_reg_get (dbg->reg, "PC", R_REG_TYPE_GPR);
 	RVecDebugChangeReg *vreg = ht_up_find (dbg->session->registers, ripc->offset | (ripc->arena << 16), NULL);
+	r_unref (ripc);
 	if (!vreg) {
 		R_LOG_ERROR ("cannot find PC change vector");
 		return false;

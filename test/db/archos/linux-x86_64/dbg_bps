@@ -131,3 +131,38 @@ EXPECT=<<EOF
 hw
 EOF
 RUN
+
+NAME=di reports a stop on a conditional breakpoint
+FILE=bins/elf/analysis/tiny-crackme-vm-x86_64
+ARGS=-d
+CMDS=<<EOF
+e scr.color=0
+e cmd.hitinfo=0
+db 0x4000ce
+dbC 0x4000ce ?vi 0
+dc
+di~stopreason
+dk 9
+EOF
+EXPECT=<<EOF
+0
+stopreason=cond-breakpoint
+EOF
+RUN
+
+NAME=dbg.wx over breakpoint keeps the patch after restore (r2#22321)
+FILE=bins/elf/analysis/tiny-crackme-vm-x86_64
+ARGS=-d
+CMDS=<<EOF
+e scr.color=0
+db 0x4000ce
+wx 90 @ 0x4000ce
+p8 1 @ 0x4000ce
+ds
+p8 1 @ 0x4000ce
+EOF
+EXPECT=<<EOF
+90
+90
+EOF
+RUN

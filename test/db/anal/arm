@@ -1,3 +1,20 @@
+NAME=Thumb arguments read only by compare branches
+FILE=malloc://16
+ARGS=-a arm -b 16
+CMDS=<<EOF
+wx 01b170477047
+wx 02b970477047 @ 8
+af
+afvr
+af @ 8
+afvr @ 8
+EOF
+EXPECT=<<EOF
+arg int32_t arg1 @ r1
+arg int32_t arg1 @ r2
+EOF
+RUN
+
 NAME=arm asm disasm
 FILE=malloc://32
 CMDS=<<EOF
@@ -177,7 +194,7 @@ EOF
 RUN
 
 NAME=arm 16 BE 4 bytes instruction
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 16
 CMDS=<<EOF
 e cfg.bigendian=1
@@ -505,7 +522,7 @@ EOF
 RUN
 
 NAME=arm subrel <256
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 0c009fe5
 e asm.arch=arm
@@ -615,7 +632,7 @@ aa
 afl~weak
 EOF
 EXPECT=<<EOF
-0x00010304    1     28 sym.call_weak_fn
+0x00010304    2     28 sym.call_weak_fn
 EOF
 RUN
 
@@ -626,7 +643,7 @@ af @@ sym*
 afl~weak
 EOF
 EXPECT=<<EOF
-0x00010304    1     28 sym.call_weak_fn
+0x00010304    2     28 sym.call_weak_fn
 EOF
 RUN
 
@@ -656,9 +673,9 @@ EXPECT=<<EOF
 0x000102a4    1     12 sym.imp.__libc_start_main
 0x000102bc    1     12 sym.imp.abort
 0x000102c8    1     44 entry0
-0x00010304    1     28 sym.call_weak_fn
-0x00010328    1     36 sym.deregister_tm_clones
-0x00010358    1     44 sym.register_tm_clones
+0x00010304    2     28 sym.call_weak_fn
+0x00010328    3     36 sym.deregister_tm_clones
+0x00010358    3     44 sym.register_tm_clones
 0x00010390    2     36 entry.fini0
 0x000103b8    4     44 entry.init0
 0x000103ec    1     28 sym.func
@@ -858,11 +875,34 @@ EOF
 RUN
 
 NAME=arm thumb basic block detection with ITTE
-BROKEN=1
 FILE=bins/elf/analysis/bug-it-bb
 CMDS=aaa ; s 0x00010074 ; afb
 EXPECT=<<EOF
-0x00010074 0x0001007a 00:0000 6 j 0x0001007a f 0x0001007e 0x0001007a 0x0001007e 00:0000 4 j 0x00010080 0x0001007e 0x00010080 00:0000 2 j 0x00010080 0x00010080 0x00010082 00:0000 2
+0x00010074 0x0001007a 00:0000 6 j 0x0001007a f 0x0001007e
+0x0001007a 0x0001007e 00:0000 4 j 0x00010080
+0x0001007e 0x00010080 00:0000 2 j 0x00010080
+0x00010080 0x00010082 00:0000 2
+EOF
+RUN
+
+NAME=thumb ITE follows wide slots without splitting interleaved ITET
+FILE=malloc://64
+ARGS=-a arm -b 16
+CMDS=<<EOF
+wx 88428cbf4ff0010010467047
+af
+afb
+s 0x20
+wx 88420abf0846104618467047
+af
+afb
+EOF
+EXPECT=<<EOF
+0x00000000 0x00000004 00:0000 4 j 0x00000004 f 0x00000008
+0x00000004 0x00000008 00:0000 4 j 0x0000000a
+0x00000008 0x0000000a 00:0000 2 j 0x0000000a
+0x0000000a 0x0000000c 00:0000 2
+0x00000020 0x0000002c 00:0000 12
 EOF
 RUN
 
@@ -1026,7 +1066,7 @@ EOF
 RUN
 
 NAME=arm show registers in table
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=arm
 e asm.bits=32
@@ -1151,7 +1191,7 @@ EOF
 RUN
 
 NAME=thumb bx lr
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 000090e50fe0a0e113ff2fe1000090e51eff2fe1
 e asm.arch=arm
@@ -1259,9 +1299,9 @@ EXPECT=<<EOF
 push.w {r7, fp, lr}
 pop.w {r7, fp, lr}
 bx lr
-address    noret size  nbbs edges    cc cost  min bound range max bound  calls locals args xref frame name
-========== ===== ===== ===== ===== ===== ==== ========== ===== ========== ===== ====== ==== ==== ===== ====
-0x00000000     0   10     1     0     1    7 0x00000000    10 0x0000000a     0    0      0    0    12 fcn.00000000
+address    size  nbbs edges    cc cost  min bound range max bound  calls locals args xref frame attrs name
+========== ===== ===== ===== ===== ==== ========== ===== ========== ===== ====== ==== ==== ===== ===== ====
+0x00000000   10     1     0     1    7 0x00000000    10 0x0000000a     0    0      0    0    12 E     fcn.00000000
 EOF
 RUN
 
@@ -1398,6 +1438,26 @@ var int64_t var_8h @ x29+0x8
 EOF
 RUN
 
+NAME=arm64 argument registers survive a bits switch inside a function
+FILE=malloc://512
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 3f010aeb0100000ac0035fd61f2003d5
+wx 0000a0e30000a0e30000a0e31eff2fe1 @ 0x10
+ahb 32 @ 4
+ahb 64 @ 8
+ahb 32 @ 0x10
+af
+afva
+afb
+EOF
+EXPECT=<<EOF
+0x00000000 0x00000008 00:0000 8 j 0x00000010 f 0x00000008
+0x00000008 0x0000000c 00:0000 4
+0x00000010 0x00000020 00:0000 16
+EOF
+RUN
+
 NAME=arm pop pc records return stack displacement
 FILE=malloc://16
 ARGS=-a arm -b 32
@@ -1430,4 +1490,249 @@ x8 &= x2
 r0 = r1 & r2
 r0 &= r1
 EOF2
+RUN
+
+NAME=arm conditional register accesses are independent of ESIL flags
+FILE=malloc://64
+ARGS=-a arm -b 32
+CMDS=<<EOF
+wx 0100a0010100a0111eff2f01
+ar zf=0
+aoj 3~{0.regs_read}
+aoj 3~{0.regs_write}
+aoj 3~{1.regs_read}
+aoj 3~{1.regs_write}
+aoj 3~{2.regs_read}
+aoj 3~{2.regs_write}
+ar zf=1
+aoj 3~{0.regs_read}
+aoj 3~{0.regs_write}
+ar zf
+EOF
+EXPECT=<<EOF
+["r1","zf"]
+["r0"]
+["r1","zf"]
+["r0"]
+["lr","zf"]
+["pc"]
+["r1","zf"]
+["r0"]
+0x00000001
+EOF
+RUN
+
+NAME=arm compound condition register accesses
+FILE=malloc://64
+ARGS=-a arm -b 32
+CMDS=<<EOF
+wx 0100a0810100a0c1
+aoj 2~{0.regs_read}
+aoj 2~{0.regs_write}
+aoj 2~{1.regs_read}
+aoj 2~{1.regs_write}
+EOF
+EXPECT=<<EOF
+["r1","cf","zf"]
+["r0"]
+["r1","zf","nf","vf"]
+["r0"]
+EOF
+RUN
+
+NAME=thumb IT block register accesses
+FILE=malloc://64
+ARGS=-a arm -b 16
+CMDS=<<EOF
+wx 8cbf08461046
+aoj 3~{1.opcode}
+aoj 3~{1.regs_read}
+aoj 3~{1.regs_write}
+aoj 3~{2.opcode}
+aoj 3~{2.regs_read}
+aoj 3~{2.regs_write}
+EOF
+EXPECT=<<EOF
+movhi r0, r1
+["r1","cf","zf"]
+["r0"]
+movls r0, r2
+["r2","cf","zf"]
+["r0"]
+EOF
+RUN
+
+
+NAME=bxns lr is a return
+FILE=malloc://32
+REQUIRE=cs5+
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=16
+wx 7447
+ao 1~type
+EOF
+EXPECT=<<EOF
+type: ret
+EOF
+RUN
+
+NAME=blxns r0 is a call
+FILE=malloc://32
+REQUIRE=cs5+
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=16
+wx 8447
+ao 1~type
+EOF
+EXPECT=<<EOF
+type: rcall
+EOF
+RUN
+
+NAME=thumb vpush and vpop count in the stack frame
+FILE=malloc://0x400
+ARGS=-a arm -b 16
+CMDS=<<EOF
+wx 2ded028b10b582b0019002b0bde81040bdec028b7047
+af
+afi~stackframe
+ao 1~stackptr
+ao 1 @ 0x10~stackptr
+EOF
+EXPECT=<<EOF
+stackframe: 24
+stackptr: 8
+stackptr: -8
+EOF
+RUN
+
+NAME=thumb addw, subw and adr from pc point to the aligned pc
+FILE=malloc://0x400
+ARGS=-a arm -b 16
+CMDS=<<EOF
+wx 00bf0ff20400aff2040102a2
+aoj 1 @ 2~{0.type}
+aoj 1 @ 2~{0.ptr}
+aoj 1 @ 6~{0.type}
+aoj 1 @ 6~{0.ptr}
+aoj 1 @ 0xa~{0.ptr}
+EOF
+EXPECT=<<EOF
+add
+8
+sub
+4
+20
+EOF
+RUN
+
+NAME=arm add and sub from pc point to pc plus 8
+FILE=malloc://0x400
+ARGS=-a arm -b 32
+CMDS=<<EOF
+wx 04008fe204104fe2042081e2
+aoj 1 @ 0~{0.type}
+aoj 1 @ 0~{0.ptr}
+aoj 1 @ 4~{0.ptr}
+aoj 1 @ 8~{0.type}
+EOF
+EXPECT=<<EOF
+add
+12
+8
+add
+EOF
+RUN
+
+NAME=arm post-indexed str moves the stack by the signed offset
+FILE=malloc://0x400
+ARGS=-a arm -b 32
+CMDS=<<EOF
+wx 04000de404008de4
+aoj 1 @ 0~{0.stackptr}
+aoj 1 @ 4~{0.stackptr}
+EOF
+EXPECT=<<EOF
+4
+-4
+EOF
+RUN
+
+NAME=thumb post-indexed str moves the stack by the signed offset
+FILE=malloc://0x400
+ARGS=-a arm -b 16
+CMDS=<<EOF
+wx 4df804094df8040b
+aoj 1 @ 0~{0.stackptr}
+aoj 1 @ 4~{0.stackptr}
+EOF
+EXPECT=<<EOF
+4
+-4
+EOF
+RUN
+
+NAME=arm pld from pc points to pc plus 8
+FILE=malloc://0x400
+ARGS=-a arm -b 32
+CMDS=<<EOF
+wx 00f020e304f0dff504f05ff5
+aoj 1 @ 4~{0.ptr}
+aoj 1 @ 8~{0.ptr}
+EOF
+EXPECT=<<EOF
+16
+12
+EOF
+RUN
+
+NAME=thumb pld from pc points to the aligned pc
+FILE=malloc://0x400
+ARGS=-a arm -b 16
+CMDS=<<EOF
+wx 00bf9ff804f01ff804f0
+aoj 1 @ 2~{0.ptr}
+aoj 1 @ 6~{0.ptr}
+EOF
+EXPECT=<<EOF
+8
+4
+EOF
+RUN
+
+NAME=arm stm with fp first in the list sets no frame access
+FILE=malloc://0x400
+ARGS=-a arm -b 32
+CMDS=<<EOF
+wx 004820e9
+aoj 1~{0.type}
+ao 1~?stackop
+ao 1~?ptr:
+EOF
+EXPECT=<<EOF
+push
+0
+0
+EOF
+RUN
+
+NAME=arm conditional bx is a conditional return or jump
+FILE=malloc://0x400
+ARGS=-a arm -b 32
+CMDS=<<EOF
+wx 000050e31eff2f110100a0e313ff2f011eff2fe1
+aoj 1 @ 4~{0.type}
+aoj 1 @ 0xc~{0.type}
+aoj 1 @ 0x10~{0.type}
+af
+afi~num-bbs
+EOF
+EXPECT=<<EOF
+cret
+ucjmp
+ret
+num-bbs: 3
+EOF
 RUN

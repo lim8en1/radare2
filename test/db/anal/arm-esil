@@ -64,7 +64,7 @@ EOF
 EXPECT=<<EOF
 8,r0,+,0xffffffff,&,[2],0xffff,&,r2,=
 0,r0,+,0xffffffff,&,[2],16,SWAP,~,r2,=
-r0,12,+,[1],r1,=
+12,r0,+,0xffffffff,&,[1],0xff,&,r1,=
 EOF
 RUN
 
@@ -190,7 +190,7 @@ EXPECT=<<EOF
                           fcn.0003e150+8 0x3e158 > CODE:--x > 0x2d588 sym.std::__ndk1::to_string_int_
 0
 203
-926
+945
 EOF
 RUN
 
@@ -265,5 +265,40 @@ EXPECT=<<EOF
 0x0800003c    1      2 sym.tf
 0x08000040    1     16 sym.armf
                               sym.caller 0x8000034 > CALL:--x > 0x800003c sym.tf
+EOF
+RUN
+
+NAME=arm aea preserves conditional execution and incoming registers
+FILE=malloc://64
+ARGS=-a arm -b 32
+CMDS=<<EOF
+wx 2010a003002091e5
+aei
+aeim
+aer r1=0x10
+aer zf=1
+aeaj 2
+aer zf=0
+aeaj 2
+EOF
+EXPECT=<<EOF
+{"A":["zf","r1","r2"],"I":["zf"],"R":["zf","r1"],"W":["r1","r2"],"V":["32","0"],"N":["zf"],"@R":[32]}
+{"A":["zf","r1","r2"],"I":["zf","r1"],"R":["zf","r1"],"W":["r2"],"V":["0"],"N":["zf","r1"],"@R":[16]}
+EOF
+RUN
+
+NAME=arm aea executes a conditional increment once
+FILE=malloc://64
+ARGS=-a arm -b 32
+CMDS=<<EOF
+wx 01008002
+aei
+aeim
+aer r0=0
+aer zf=1
+aeaj 1
+EOF
+EXPECT=<<EOF
+{"A":["zf","r0"],"I":["zf","r0"],"R":["zf","r0"],"W":["r0"],"V":["1"],"N":["zf"]}
 EOF
 RUN

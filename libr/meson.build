@@ -15,8 +15,8 @@ bin_plugins = [ 'null' ]
 bin_demangle_plugins = get_option('demanglers')
 bin_ldr_plugins = [ 'ldr_linux' ]
 bin_xtr_plugins = []
-io_plugins = [ 'malloc', 'cyclic', 'xattr', 'fd', 'tap', 'default', 'null', 'rbuf', 'r2pipe' ]
-fs_plugins = [ 'r2', 'posix', 'io', 'ubifs', 'bfs', 'fatmacho', 'sep64', 'fossil', 'p9', 'tmp', 'apfs' ]
+io_plugins = [ 'malloc', 'cyclic', 'xattr', 'fd', 'tap', 'content', 'default', 'null', 'rbuf', 'r2pipe' ]
+fs_plugins = [ 'r2', 'posix', 'io', 'ubifs', 'bfs', 'btrfs', 'fatmacho', 'omflib', 'sep64', 'fossil', 'p9', 'tmp', 'apfs', 'ofs', 'ffs' ]
 
 if get_option('use_zip')
   io_plugins += [ 'zip' ]
@@ -172,6 +172,7 @@ if get_option('plugins') == ''
     'kvx',
     'lh5801',
     'lm32',
+    'lua',
     'm680x_cs',
     'm68k_cs',
     'mcore',
@@ -260,10 +261,12 @@ if get_option('plugins') == ''
     'io',
     'java',
     'le',
+    'lua',
     'hunk',
     'mach0',
     'mach064',
     'mbn',
+    'mdt',
     'mdmp',
     'mclf',
     'menuet',
@@ -402,6 +405,7 @@ io_plugins += [
     'procpid',
     'ptrace',
     'r2k',
+    'r2web',
     'rap',
     'rbuf',
     'self',
@@ -453,6 +457,7 @@ io_plugins += [
   endif
 
   asm_plugins += [
+    'lua',
     '6502',
     '8051',
     'bf',
@@ -475,6 +480,7 @@ io_plugins += [
     's1c88',
     's390',
     'sh',
+    'sm5xx',
     'stm8',
     'sparc',
     'tms320',
@@ -598,6 +604,7 @@ r_util_files = [
   'include/r_util/r_range.h',
   'include/r_util/r_rbtree.h',
   'include/r_util/r_ref.h',
+  'include/r_util/r_freeze.h',
   'include/r_util/r_sandbox.h',
   'include/r_util/r_signal.h',
   'include/r_util/r_spaces.h',

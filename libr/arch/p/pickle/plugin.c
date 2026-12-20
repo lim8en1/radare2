@@ -39,7 +39,7 @@ static inline int handle_long(RArch *a, RAnalOp *op, int sz) {
 	const ut8 *buf = op->bytes + 1;
 	ut64 longlen = r_mem_get_num (buf, sz);
 	buf += sz;
-	int buflen = op->size - sz + 1;
+	int buflen = op->size - sz - 1;
 	op->size = sz + longlen + 1;
 
 	if (longlen <= sizeof (op->val) && longlen <= buflen) {
@@ -778,20 +778,17 @@ static int pickle_info(RArchSession *s, ut32 q) {
 
 static inline char *pickle_json_mnemonic(int id) {
 	PJ *pj = pj_new ();
-	if (pj) {
-		pj_a (pj);
-		if (id >= 0 && id < R_ARRAY_SIZE (op_name_map)) {
-			pj_s (pj, op_name_map[id].name);
-		} else if (id == -1) {
-			size_t i;
-			for (i = 0; i < R_ARRAY_SIZE (op_name_map); i++) {
-				pj_s (pj, op_name_map[i].name);
-			}
+	pj_a (pj);
+	if (id >= 0 && id < R_ARRAY_SIZE (op_name_map)) {
+		pj_s (pj, op_name_map[id].name);
+	} else if (id == -1) {
+		size_t i;
+		for (i = 0; i < R_ARRAY_SIZE (op_name_map); i++) {
+			pj_s (pj, op_name_map[i].name);
 		}
-		pj_end (pj);
-		return pj_drain (pj);
 	}
-	return NULL;
+	pj_end (pj);
+	return pj_drain (pj);
 }
 
 static char *pickle_mnemonics(RArchSession *s, int id, bool json) {
@@ -816,10 +813,8 @@ static char *pickle_mnemonics(RArchSession *s, int id, bool json) {
 static bool pickle_init(RArchSession *s) {
 	R_RETURN_VAL_IF_FAIL (s, false);
 	s->data = R_NEW (int);
-	if (s->data) {
-		*((int *)s->data) = MAXSTRLEN;
-		return true;
-	}
+	*((int *)s->data) = MAXSTRLEN;
+	return true;
 	return false;
 }
 

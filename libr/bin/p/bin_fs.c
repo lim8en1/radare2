@@ -2,10 +2,15 @@
 
 #include <r_bin.h>
 #include <r_fs.h>
+#include "../../fs/p/fs_fat.h"
 
 static char *fsname(RBuffer *b) {
 	ut8 buf[1024];
 	int i, j;
+	FatGeometry geometry;
+	if (r_buf_read_at (b, 0, buf, 512) == 512 && fat_geometry (buf, &geometry)) {
+		return strdup ("fat");
+	}
 
 	for (i = 0; ; i++) {
 		const RFSType *f = r_fs_type_index (i);
@@ -63,20 +68,18 @@ static RVecRBinString *strings(RBinFile *bf) {
 static RBinInfo* info(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf, NULL);
 	RBinInfo *ret = R_NEW0 (RBinInfo);
-	if (ret) {
-		ret->file = bf->file? strdup (bf->file): NULL;
-		ret->type = strdup ("fs");
-		ret->bclass = fsname (bf->buf);
-		ret->rclass = strdup ("fs");
-		ret->os = strdup ("any");
-		ret->subsystem = strdup ("unknown");
-		ret->machine = strdup ("any");
-		// ret->arch = strdup ("any");
-		ret->has_va = 0;
-		ret->bits = 32;
-		ret->big_endian = 0;
-		ret->dbg_info = 0;
-	}
+	ret->file = bf->file? strdup (bf->file): NULL;
+	ret->type = strdup ("fs");
+	ret->bclass = fsname (bf->buf);
+	ret->rclass = strdup ("fs");
+	ret->os = strdup ("any");
+	ret->subsystem = strdup ("unknown");
+	ret->machine = strdup ("any");
+	// ret->arch = strdup ("any");
+	ret->has_va = 0;
+	ret->bits = 32;
+	ret->big_endian = 0;
+	ret->dbg_info = 0;
 	return ret;
 }
 

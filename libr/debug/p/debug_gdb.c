@@ -2,23 +2,21 @@
 
 #include <r_core.h>
 #include <libgdbr.h>
+#include <gdbr_common.h>
 #include <gdbclient/commands.h>
+#include <errno.h>
 
 typedef struct {
 	libgdbr_t desc;
 } RIOGdb;
 
-#define UNKNOWN (-1)
-#define UNSUPPORTED 0
-#define SUPPORTED 1
-
 typedef struct plugin_data_t {
-	RIOGdb ** origriogdb;
 	libgdbr_t *desc;
 	ut8* reg_buf;
+	RList *modules;
+	ut64 modules_generation;
+	int modules_pid;
 	int buf_size;
-	int support_sw_bp;
-	int support_hw_bp;
 } PluginData;
 
 // Take the arch, bits, pid and thread from the stub where it stated them
@@ -34,13 +32,37 @@ static void sync_gdb_target(RDebug *dbg, libgdbr_t *desc) {
 	}
 }
 
-static bool r_debug_gdb_attach(RDebug *dbg, int pid);
-
-static void check_connection(RDebug *dbg) {
-	PluginData *pd = R_UNWRAP3 (dbg, current, plugin_data);
-	if (pd && !pd->desc) {
-		r_debug_gdb_attach (dbg, -1);
+static void check_connection(RDebug *dbg, PluginData *pd) {
+	RIO *io = dbg->iob.io;
+	RIODesc *desc = io? io->desc: NULL;
+	libgdbr_t *g = NULL;
+	if (desc && desc->plugin && desc->plugin->meta.name && desc->data
+	    && !strcmp (desc->plugin->meta.name, "gdb")) {
+		RIOGdb *remote = desc->data;
+		g = &remote->desc;
 	}
+	if (pd->desc == g) {
+		return;
+	}
+	pd->desc = g;
+	R_FREE (pd->reg_buf);
+	pd->buf_size = 0;
+	r_list_free (pd->modules);
+	pd->modules = NULL;
+	if (g) {
+		int arch = r_sys_arch_id (dbg->arch);
+		int bits = dbg->anal->config->bits;
+		gdbr_set_architecture (g, arch, bits);
+		sync_gdb_target (dbg, g);
+	}
+}
+
+static bool execution_failed(RDebug *dbg, libgdbr_t *desc) {
+	if (desc) {
+		desc->stop_reason.is_valid = false;
+	}
+	dbg->reason = (RDebugReason){ .type = R_DEBUG_REASON_ERROR };
+	return false;
 }
 
 static bool r_debug_gdb_step(RDebug *dbg) {
@@ -49,11 +71,10 @@ static bool r_debug_gdb_step(RDebug *dbg) {
 		return false;
 	}
 
-	check_connection (dbg);
-	if (!pd->desc) {
-		return false;
+	check_connection (dbg, pd);
+	if (!pd->desc || gdbr_step (pd->desc, dbg->tid) < 0) {
+		return execution_failed (dbg, pd->desc);
 	}
-	gdbr_step (pd->desc, dbg->tid);
 	return true;
 }
 
@@ -63,6 +84,7 @@ static RList* r_debug_gdb_threads(RDebug *dbg, int pid) {
 		return NULL;
 	}
 
+	check_connection (dbg, pd);
 	RList *list;
 	if ((list = gdbr_threads_list (pd->desc, pid))) {
 		list->free = (RListFree) &r_debug_pid_free;
@@ -76,6 +98,7 @@ static RList* r_debug_gdb_pids(RDebug *dbg, int pid) {
 		return NULL;
 	}
 
+	check_connection (dbg, pd);
 	RList *list;
 	if ((list = gdbr_pids_list (pd->desc, pid))) {
 		list->free = (RListFree) &r_debug_pid_free;
@@ -91,7 +114,7 @@ static bool gdb_reg_read(RDebug *dbg, int type, ut8 *buf, int size) {
 
 	int copy_size;
 	int buflen = 0;
-	check_connection (dbg);
+	check_connection (dbg, pd);
 	if (!pd->desc) {
 		return false;
 	}
@@ -167,14 +190,66 @@ static char *read_remote_maps(RDebug *dbg, ut64 *buflen) {
 	return buf;
 }
 
-static RList *r_debug_gdb_map_get(RDebug* dbg) { // TODO
+static RXmlNode *read_xml_object(libgdbr_t *g, const char *object) {
+	char *data = gdbr_read_xfer (g, object, "", GDBR_XFER_MAX, NULL);
+	RXmlNode *doc = data? rxml_dom_parse (data): NULL;
+	free (data);
+	return doc;
+}
+
+static bool read_xml_number(const RXmlNode *node, const char *key, ut64 *out) {
+	const char *text = rxml_dom_get_attribute (node, key);
+	if (!text || !isdigit ((ut8)*text)) {
+		return false;
+	}
+	char *end;
+	errno = 0;
+	*out = strtoull (text, &end, 0);
+	return !*end && errno != ERANGE;
+}
+
+static RList *read_memory_map(libgdbr_t *g) {
+	RXmlNode *doc = read_xml_object (g, "memory-map");
+	RXmlNode *root = rxml_dom_child (doc, "memory-map");
+	RList *maps = root? r_debug_map_list_new (): NULL;
+	if (maps) {
+		RXmlNode *node;
+		for (node = root->children; node; node = node->next) {
+			if (!node->name || strcmp (node->name, "memory")) {
+				continue;
+			}
+			const char *type = rxml_dom_get_attribute (node, "type");
+			ut64 start, len, end;
+			if (!type || !read_xml_number (node, "start", &start)
+			    || !read_xml_number (node, "length", &len) || !len
+			    || r_add_overflow_ut64 (start, len, &end)) {
+				continue;
+			}
+			int perm = R_PERM_R;
+			if (!strcmp (type, "ram")) {
+				perm |= R_PERM_W;
+			} else if (strcmp (type, "rom") && strcmp (type, "flash")) {
+				continue;
+			}
+			RDebugMap *map = r_debug_map_new ((char *)type, start, end, perm, 0);
+			if (map && !r_list_append (maps, map)) {
+				r_debug_map_free (map);
+			}
+		}
+	}
+	rxml_dom_free (doc);
+	return maps;
+}
+
+static RList *r_debug_gdb_map_get(RDebug *dbg) {
 	PluginData *pd = R_UNWRAP3 (dbg, current, plugin_data);
 	if (!pd) {
 		return NULL;
 	}
 
-	check_connection (dbg);
-	if (!pd->desc || pd->desc->pid <= 0) {
+	check_connection (dbg, pd);
+	libgdbr_t *g = pd->desc;
+	if (!g) {
 		return NULL;
 	}
 	RList *retlist = NULL;
@@ -195,6 +270,15 @@ static RList *r_debug_gdb_map_get(RDebug* dbg) { // TODO
 		}
 	}
 
+	if (g->stub_features.qXfer_memory_map_read) {
+		RList *maps = read_memory_map (g);
+		if (maps) {
+			return maps;
+		}
+	}
+	if (g->pid <= 0) {
+		return NULL;
+	}
 	ut64 buflen = 0;
 	ut8 *buf = (ut8*) read_remote_maps (dbg, &buflen);
 	if (!buf) {
@@ -215,7 +299,7 @@ static RList *r_debug_gdb_map_get(RDebug* dbg) { // TODO
 		free (buf);
 		return NULL;
 	}
-	if (!(retlist = r_list_new ())) {
+	if (!(retlist = r_debug_map_list_new ())) {
 		free (buf);
 		return NULL;
 	}
@@ -302,7 +386,106 @@ static RList *r_debug_gdb_map_get(RDebug* dbg) { // TODO
 	return retlist;
 }
 
-static RList* r_debug_gdb_modules_get(RDebug *dbg) {
+static ut64 library_base(const RXmlNode *library) {
+	ut64 base = UT64_MAX;
+	const RXmlNode *node;
+	for (node = library->children; node; node = node->next) {
+		ut64 address;
+		if (node->name && (!strcmp (node->name, "segment") || !strcmp (node->name, "section"))
+		    && read_xml_number (node, "address", &address)) {
+			base = R_MIN (base, address);
+		}
+	}
+	return base;
+}
+
+static RList *read_libraries(libgdbr_t *g, bool svr4) {
+	RXmlNode *doc = read_xml_object (g, svr4? "libraries-svr4": "libraries");
+	RXmlNode *root = rxml_dom_child (doc, svr4? "library-list-svr4": "library-list");
+	RList *maps = root? r_debug_map_list_new (): NULL;
+	if (maps) {
+		RXmlNode *node;
+		for (node = root->children; node; node = node->next) {
+			if (!node->name || strcmp (node->name, "library")) {
+				continue;
+			}
+			const char *name = rxml_dom_get_attribute (node, "name");
+			if (R_STR_ISEMPTY (name)) {
+				continue;
+			}
+			ut64 bias = 0;
+			ut64 base = UT64_MAX;
+			if (svr4) {
+				if (!read_xml_number (node, "l_addr", &bias)) {
+					continue;
+				}
+				// l_addr is a relocation bias. It is the base only when an ELF image starts there.
+				ut8 magic[4];
+				if (gdbr_read_memory (g, bias, magic, sizeof (magic)) == sizeof (magic)
+				    && !memcmp (magic, "\x7f" "ELF", sizeof (magic))) {
+					base = bias;
+				}
+			} else {
+				base = library_base (node);
+				if (base == UT64_MAX) {
+					continue;
+				}
+			}
+			RDebugMap *map = r_debug_map_new ((char *)name, base, base, 0, 0);
+			if (map) {
+				map->offset = bias;
+				map->file = strdup (name);
+				if (!map->file || !r_list_append (maps, map)) {
+					r_debug_map_free (map);
+				}
+			}
+		}
+	}
+	rxml_dom_free (doc);
+	return maps;
+}
+
+static void refresh_libraries(PluginData *pd) {
+	libgdbr_t *g = pd->desc;
+	if (pd->modules && pd->modules_pid == g->pid && pd->modules_generation == g->library_generation) {
+		return;
+	}
+	r_list_free (pd->modules);
+	pd->modules = g->stub_features.qXfer_libraries_svr4_read? read_libraries (g, true): NULL;
+	if (!pd->modules && g->stub_features.qXfer_libraries_read) {
+		pd->modules = read_libraries (g, false);
+	}
+	pd->modules_pid = g->pid;
+	pd->modules_generation = g->library_generation;
+}
+
+static void *clone_library_map(const void *data) {
+	const RDebugMap *map = data;
+	RDebugMap *clone = r_debug_map_new (map->name, map->addr, map->addr_end, map->perm, map->user);
+	if (clone) {
+		clone->file = strdup (map->file);
+		clone->offset = map->offset;
+		if (!clone->file) {
+			r_debug_map_free (clone);
+			return NULL;
+		}
+	}
+	return clone;
+}
+
+static RList *r_debug_gdb_modules_get(RDebug *dbg) {
+	PluginData *pd = R_UNWRAP3 (dbg, current, plugin_data);
+	if (!pd) {
+		return NULL;
+	}
+	check_connection (dbg, pd);
+	if (!pd->desc) {
+		return NULL;
+	}
+	refresh_libraries (pd);
+	if (pd->modules) {
+		return r_list_clone (pd->modules, clone_library_map);
+	}
 	char *lastname = NULL;
 	RDebugMap *map;
 	RListIter *iter, *iter2;
@@ -346,7 +529,7 @@ static bool gdb_reg_write(RDebug *dbg, int type, const ut8 *buf, int size) {
 		return false;
 	}
 
-	check_connection (dbg);
+	check_connection (dbg, pd);
 	if (!pd->desc) {
 		return false;
 	}
@@ -361,6 +544,7 @@ static bool gdb_reg_write(RDebug *dbg, int type, const ut8 *buf, int size) {
 		if (bits != reg->size) {
 			bits = reg->size;
 		}
+		r_unref (reg);
 	}
 	free (r_reg_get_bytes (dbg->reg, type, &buflen));
 	// some implementations of the gdb protocol are acting weird.
@@ -387,7 +571,9 @@ static bool gdb_reg_write(RDebug *dbg, int type, const ut8 *buf, int size) {
 		if (!current) {
 			break;
 		}
-		gdbr_write_reg (pd->desc, current->name, (char*)arena->bytes + (current->offset / 8), current->size / 8);
+		if (gdbr_write_reg (pd->desc, current->name, (char*)arena->bytes + (current->offset / 8), current->size / 8) < 0) {
+			return false;
+		}
 	}
 	return true;
 }
@@ -398,16 +584,13 @@ static bool r_debug_gdb_continue(RDebug *dbg, int pid, int tid, int sig) {
 		return false;
 	}
 
-	check_connection (dbg);
-	if (!pd->desc) {
-		return false;
+	check_connection (dbg, pd);
+	if (!pd->desc || gdbr_continue (pd->desc, pid, pd->desc->non_stop? tid: -1, sig) < 0) {
+		return execution_failed (dbg, pd->desc);
 	}
-	gdbr_continue (pd->desc, pid, -1, sig); // Continue all threads
-	if (pd->desc->stop_reason.is_valid && pd->desc->stop_reason.thread.present) {
-		//if (pd->desc->tid != pd->desc->stop_reason.thread.tid) {
-		//	eprintf ("thread id (%d) in reason differs from current thread id (%d)\n", dbg->pid, dbg->tid);
-		//}
-		pd->desc->tid = pd->desc->stop_reason.thread.tid;
+	const libgdbr_stop_reason_t *stop = &pd->desc->stop_reason;
+	if (!pd->desc->non_stop && stop->is_valid && stop->reason != R_DEBUG_REASON_DEAD && stop->thread.present) {
+		pd->desc->tid = stop->thread.tid;
 	}
 	dbg->tid = pd->desc->tid;
 	return true;
@@ -419,7 +602,7 @@ static RDebugReasonType r_debug_gdb_wait(RDebug *dbg, int pid) {
 		return 0;
 	}
 
-	check_connection (dbg);
+	check_connection (dbg, pd);
 	if (!pd->desc) {
 		return R_DEBUG_REASON_UNKNOWN;
 	}
@@ -429,18 +612,32 @@ static RDebugReasonType r_debug_gdb_wait(RDebug *dbg, int pid) {
 			return R_DEBUG_REASON_UNKNOWN;
 		}
 	}
-	if (pd->desc->stop_reason.thread.present) {
-		dbg->reason.tid = pd->desc->stop_reason.thread.tid;
-		dbg->pid = pd->desc->stop_reason.thread.pid;
-		dbg->tid = pd->desc->stop_reason.thread.tid;
+	const libgdbr_stop_reason_t *stop = &pd->desc->stop_reason;
+	dbg->reason.ptr = 0;
+	dbg->reason.addr = stop->watchpoint.present? stop->watchpoint.addr: 0;
+	dbg->reason.signum = stop->signum;
+	dbg->reason.type = stop->reason;
+	if (stop->reason == R_DEBUG_REASON_SYSCALL_ENTRY || stop->reason == R_DEBUG_REASON_SYSCALL_RETURN) {
+		dbg->reason.syscall_number = stop->syscall_number;
+	}
+	if (stop->reason == R_DEBUG_REASON_DEAD) {
+		dbg->reason.tid = stop->thread.tid;
+		dbg->reason.exit_code = stop->exit_code;
+		dbg->reason.exited_normally = stop->exited_normally;
+	} else if (stop->thread.present) {
+		dbg->reason.tid = stop->thread.tid;
+		if (pd->desc->stub_features.multiprocess) {
+			dbg->pid = stop->thread.pid;
+		}
+		dbg->tid = stop->thread.tid;
 		if (dbg->pid != pd->desc->pid || dbg->tid != pd->desc->tid) {
-			//eprintf ("= attach %d %d\n", dbg->pid, dbg->tid);
 			gdbr_select (pd->desc, dbg->pid, dbg->tid);
 		}
 	}
-	dbg->reason.signum = pd->desc->stop_reason.signum;
-	dbg->reason.type = pd->desc->stop_reason.reason;
-	return pd->desc->stop_reason.reason;
+	if (stop->library) {
+		refresh_libraries (pd);
+	}
+	return dbg->reason.type;
 }
 
 static bool r_debug_gdb_attach(RDebug *dbg, int pid) {
@@ -449,25 +646,12 @@ static bool r_debug_gdb_attach(RDebug *dbg, int pid) {
 		return false;
 	}
 
-	RIODesc *d = dbg->iob.io->desc;
-	// TODO: the core must update the dbg.swstep config var when this var is changed
-	dbg->options.swstep = false;
-	if (d && d->plugin && d->plugin->meta.name && d->data) {
-		if (!strcmp ("gdb", d->plugin->meta.name)) {
-			RIOGdb *g = d->data;
-			pd->origriogdb = (RIOGdb **)&d->data;	//TODO bit of a hack, please improve
-			pd->support_sw_bp = UNKNOWN;
-			pd->support_hw_bp = UNKNOWN;
-			pd->desc = &g->desc;
-			int arch = r_sys_arch_id (dbg->arch);
-			int bits = dbg->anal->config->bits;
-			gdbr_set_architecture (pd->desc, arch, bits);
-			sync_gdb_target (dbg, pd->desc);
-		} else {
-			R_LOG_ERROR ("Underlying IO descriptor is not a GDB one");
-		}
+	check_connection (dbg, pd);
+	if (pd->desc) {
+		dbg->options.swstep = false;
+		sync_gdb_target (dbg, pd->desc);
 	}
-	return true;
+	return pd->desc != NULL;
 }
 
 static bool r_debug_gdb_detach(RDebug *dbg, int pid) {
@@ -475,18 +659,12 @@ static bool r_debug_gdb_detach(RDebug *dbg, int pid) {
 	if (!pd) {
 		return false;
 	}
-
-	bool ret = false;
-
-	if (pid <= 0 || !pd->desc->stub_features.multiprocess) {
-		ret = gdbr_detach (pd->desc);
+	check_connection (dbg, pd);
+	if (!pd->desc) {
+		return false;
 	}
-	ret = gdbr_detach_pid (pd->desc, pid);
-
-	if (dbg->pid == pid) {
-		pd->desc = NULL;
-	}
-	return ret;
+	libgdbr_t *g = pd->desc;
+	return (pid > 0 && g->stub_features.multiprocess? gdbr_detach_pid (g, pid): gdbr_detach (g)) >= 0;
 }
 
 static char *r_debug_gdb_reg_profile(RDebug *dbg) {
@@ -495,7 +673,7 @@ static char *r_debug_gdb_reg_profile(RDebug *dbg) {
 		return NULL;
 	}
 
-	check_connection (dbg);
+	check_connection (dbg, pd);
 	int arch = r_sys_arch_id (dbg->arch);
 	int bits = dbg->anal->config->bits;
 	// XXX This happens when radare2 set dbg.backend before opening io_gdb
@@ -515,60 +693,65 @@ static char *r_debug_gdb_reg_profile(RDebug *dbg) {
 static int r_debug_gdb_set_reg_profile(RDebug *dbg, const char *str) {
 	PluginData *pd = R_UNWRAP3 (dbg, current, plugin_data);
 	if (!pd) {
-		return false;
+		return -1;
 	}
 
-	if (pd->desc && str) {
-		return gdbr_set_reg_profile (pd->desc, str);
-	}
-	return false;
+	check_connection (dbg, pd);
+	return pd->desc && str? gdbr_set_reg_profile (pd->desc, str): -1;
 }
 
 static bool r_debug_gdb_breakpoint(RBreakpoint *bp, RBreakpointItem *b, bool set) {
-	int ret = 0, bpsize;
+	int ret;
 	RDebug *dbg = bp->user;
 	PluginData *pd = R_UNWRAP3 (dbg, current, plugin_data);
 	if (!pd || !b) {
 		return false;
 	}
-	bpsize = b->size;
-	// TODO handle conditions
+	check_connection (dbg, pd);
+	if (!pd->desc) {
+		return false;
+	}
+	const int size = b->size;
+	// The debugger evaluates breakpoint conditions locally.
 	switch (b->perm) {
 	case R_BP_PROT_EXEC : {
 		if (set) {
 			ret = b->hw?
-				gdbr_set_hwbp (pd->desc, b->addr, "", bpsize):
-				gdbr_set_bp (pd->desc, b->addr, "", bpsize);
+				gdbr_set_hwbp (pd->desc, b->addr, "", size):
+				gdbr_set_bp (pd->desc, b->addr, "", size);
 		} else {
-			ret = b->hw ? gdbr_remove_hwbp (pd->desc, b->addr, bpsize) : gdbr_remove_bp (pd->desc, b->addr, bpsize);
+			ret = b->hw ? gdbr_remove_hwbp (pd->desc, b->addr, size) : gdbr_remove_bp (pd->desc, b->addr, size);
 		}
 		break;
 	}
-	// TODO handle size (area of watch in upper layer and then bpsize. For the moment watches are set on exact on byte
 	case R_PERM_W: {
 		if (set) {
-			gdbr_set_hww (pd->desc, b->addr, "", 1);
+			ret = gdbr_set_hww (pd->desc, b->addr, "", size);
 		} else {
-			gdbr_remove_hww (pd->desc, b->addr, 1);
+			ret = gdbr_remove_hww (pd->desc, b->addr, size);
 		}
 		break;
 	}
 	case R_PERM_R: {
 		if (set) {
-			gdbr_set_hwr (pd->desc, b->addr, "", 1);
+			ret = gdbr_set_hwr (pd->desc, b->addr, "", size);
 		} else {
-			gdbr_remove_hwr (pd->desc, b->addr, 1);
+			ret = gdbr_remove_hwr (pd->desc, b->addr, size);
 		}
 		break;
 	}
-	case R_PERM_ACCESS: {
+	case R_BP_PROT_ACCESS:
+	case R_PERM_ACCESS:
+	case R_PERM_RW: {
 		if (set) {
-			gdbr_set_hwa (pd->desc, b->addr, "", 1);
+			ret = gdbr_set_hwa (pd->desc, b->addr, "", size);
 		} else {
-			gdbr_remove_hwa (pd->desc, b->addr, 1);
+			ret = gdbr_remove_hwa (pd->desc, b->addr, size);
 		}
 		break;
 	}
+	default:
+		return false;
 	}
 	return !ret;
 }
@@ -579,13 +762,18 @@ static bool r_debug_gdb_kill(RDebug *dbg, int pid, int tid, int sig) {
 		return false;
 	}
 
-	// TODO kill based on pid and signal
-	if (sig != 0) {
-		if (gdbr_kill (pd->desc) < 0) {
-			return false;
-		}
+	check_connection (dbg, pd);
+	libgdbr_t *g = pd->desc;
+	if (!g) {
+		return false;
 	}
-	return true;
+	if (!sig) {
+		return g->connected || g->stop_reason.is_valid;
+	}
+	if (sig != 9) {
+		return false;
+	}
+	return (pid > 0 && g->stub_features.multiprocess? gdbr_kill_pid (g, pid): gdbr_kill (g)) >= 0;
 }
 
 static bool r_debug_gdb_select(RDebug *dbg, int pid, int tid) {
@@ -593,18 +781,8 @@ static bool r_debug_gdb_select(RDebug *dbg, int pid, int tid) {
 	if (!pd) {
 		return false;
 	}
-
-	if (!pd->desc || !*pd->origriogdb) {
-		pd->desc = NULL;	//TODO hacky fix, please improve. I would suggest using a **desc instead of a *desc, so it is automatically updated
-		return false;
-	}
-
-	int child = gdbr_select (pd->desc, pid, tid);
-	if (child != -1) {
-		dbg->tid = child;
-		return true;
-	}
-	return false;
+	check_connection (dbg, pd);
+	return pd->desc && gdbr_select (pd->desc, pid, tid) >= 0;
 }
 
 static RDebugInfo* r_debug_gdb_info(RDebug *dbg, const char *arg) {
@@ -613,10 +791,13 @@ static RDebugInfo* r_debug_gdb_info(RDebug *dbg, const char *arg) {
 		return NULL;
 	}
 
-	RDebugInfo *rdi;
-	if (!(rdi = R_NEW0 (RDebugInfo))) {
+	check_connection (dbg, pd);
+	if (!pd->desc) {
 		return NULL;
 	}
+
+	RDebugInfo *rdi;
+	rdi = R_NEW0 (RDebugInfo);
 	RList *th_list;
 	bool list_alloc = false;
 	if (dbg->threads) {
@@ -629,19 +810,20 @@ static RDebugInfo* r_debug_gdb_info(RDebug *dbg, const char *arg) {
 	RListIter *it;
 	bool found = false;
 	r_list_foreach (th_list, it, th) {
-		if (th->pid == dbg->pid) {
+		if (th->pid == dbg->tid) {
 			found = true;
 			break;
 		}
 	}
 	rdi->pid = dbg->pid;
 	rdi->tid = dbg->tid;
-	rdi->exe = gdbr_exec_file_read (pd->desc, dbg->pid);
+	if (pd->desc->connected && pd->desc->stub_features.qXfer_exec_file_read) {
+		rdi->exe = gdbr_exec_file_read (pd->desc, dbg->pid);
+	}
 	rdi->status = found ? th->status : R_DBG_PROC_STOP;
 	rdi->uid = found ? th->uid : -1;
 	rdi->gid = found ? th->gid : -1;
-	if (gdbr_stop_reason (pd->desc) >= 0) {
-		R_LOG_INFO ("signal: %d", pd->desc->stop_reason.signum);
+	if (pd->desc->stop_reason.is_valid) {
 		rdi->signum = pd->desc->stop_reason.signum;
 	}
 	if (list_alloc) {
@@ -660,12 +842,7 @@ static bool init_plugin(RDebug *dbg, RDebugPluginSession *ds) {
 	R_RETURN_VAL_IF_FAIL (dbg && ds, false);
 
 	PluginData *pd = R_NEW0 (PluginData);
-	if (!pd) {
-		return false;
-	}
 
-	pd->support_sw_bp = UNKNOWN;
-	pd->support_hw_bp = UNKNOWN;
 	ds->plugin_data = pd;
 	return true;
 }
@@ -679,6 +856,7 @@ static bool fini_plugin(RDebug *dbg, RDebugPluginSession *ds) {
 	}
 
 	free (pd->reg_buf);
+	r_list_free (pd->modules);
 	R_FREE (ds->plugin_data);
 	// no need to free desc and origriogdb? owned by other code?
 	return true;
@@ -692,8 +870,7 @@ RDebugPlugin r_debug_plugin_gdb = {
 		.desc = "gdb debug plugin",
 		.license = "LGPL-3.0-only",
 	},
-	/* TODO: Add support for more architectures here */
-	.arch = "x86,arm,sh,mips,avr,lm32,v850,ba2",
+	.arch = "x86,arm,sh,mips,avr,lm32,v850,ba2,riscv,bpf,sbpf",
 	.bits = R_SYS_BITS_PACK3 (16, 32, 64),
 	.init_plugin = init_plugin,
 	.fini_plugin = fini_plugin,

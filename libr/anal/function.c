@@ -53,7 +53,7 @@ static bool __fcn_exists(RAnal *anal, const char *name, ut64 addr) {
 	return false;
 }
 
-R_IPI void r_anal_var_free(RAnalVar *av);
+static void function_free(RAnalFunction *fcn);
 
 R_API RAnalFunction *r_anal_function_new(RAnal *anal) {
 	// XXX fcn->name is null because its r_anal_create_function the one that must be called
@@ -69,40 +69,41 @@ R_API RAnalFunction *r_anal_function_new(RAnal *anal) {
 	fcn->has_changed = true;
 	fcn->bp_frame = true;
 	fcn->swift_roles = UT8_MAX;
-	fcn->is_noreturn = false;
 	fcn->meta._min = UT64_MAX;
 	fcn->stack_pop = R_ANAL_CC_STACK_POP_UNKNOWN;
 	fcn->meta.numrefs = -1;
 	fcn->meta.numcallrefs = -1;
 	RVecAnalVarPtr_init (&fcn->vars);
 	fcn->ts = r_time_now ();
+	r_ref_init (fcn, function_free);
 	return fcn;
 }
 
-R_API void r_anal_function_free(RAnalFunction *fcn) {
-	if (!fcn) {
-		return;
-	}
-
+static void function_detach_blocks(RAnalFunction *fcn) {
+	r_freeze_detach (&fcn->frozen_bbs);
 	RAnalBlock **it;
 	R_VEC_FOREACH (&fcn->bbs, it) {
 		r_list_delete_data ((*it)->fcns, fcn);
 		r_unref (*it);
 	}
 	RVecAnalBlockPtr_fini (&fcn->bbs);
+	fcn->meta._min = UT64_MAX;
+}
 
+R_IPI void r_anal_function_unregister(void *data) {
+	RAnalFunction *fcn = data;
 	RAnal *anal = fcn->anal;
-	if (ht_up_find (anal->ht_addr_fun, fcn->addr, NULL) == fcn) {
-		ht_up_delete (anal->ht_addr_fun, fcn->addr);
-	}
-	if (fcn->name && ht_pp_find (anal->ht_name_fun, fcn->name, NULL) == fcn) {
-		ht_pp_delete (anal->ht_name_fun, fcn->name);
-	}
+	fcn->registered = false;
+	ht_up_delete (anal->ht_addr_fun, fcn->addr);
+	ht_pp_delete (anal->ht_name_fun, fcn->name);
+	function_detach_blocks (fcn);
+	r_unref (fcn);
+}
 
+static void function_free(RAnalFunction *fcn) {
+	function_detach_blocks (fcn);
 	ht_up_free (fcn->inst_vars);
-	fcn->inst_vars = NULL;
-	r_anal_function_delete_all_vars (fcn);
-	RVecAnalVarPtr_fini (&fcn->vars);
+	r_anal_function_vars_fini (fcn);
 
 	ht_up_free (fcn->labels);
 	ht_pp_free (fcn->label_addrs);
@@ -114,6 +115,13 @@ R_API void r_anal_function_free(RAnalFunction *fcn) {
 	r_anal_diff_free (fcn->diff);
 	r_list_free (fcn->imports);
 	free (fcn);
+}
+
+R_API void r_anal_function_free(R_OWNED RAnalFunction *fcn) {
+	if (fcn && !fcn->registered) {
+		function_detach_blocks (fcn);
+	}
+	r_unref (fcn);
 }
 
 // names come from binaries and users and reach terminals and generated r2 scripts
@@ -130,18 +138,17 @@ static bool function_name_filter(char *s) {
 }
 
 R_API bool r_anal_add_function(RAnal *anal, RAnalFunction *fcn) {
-	R_RETURN_VAL_IF_FAIL (anal && fcn, false);
+	R_RETURN_VAL_IF_FAIL (anal && fcn && fcn->anal == anal, false);
+	if (fcn->registered) {
+		return false;
+	}
 	bool filtered = function_name_filter (fcn->name);
 	if (R_STR_ISEMPTY (fcn->name)) {
 		R_LOG_WARN ("Unnamed function at 0x%08"PFMT64x, fcn->addr);
 		// r_sys_breakpoint ();
 		free (fcn->name);
 		const char *fcnprefix = r_anal_fcn_prefix_at (anal, fcn->addr);
-		if (R_STR_ISEMPTY (fcnprefix)) {
-			fcn->name = r_str_newf ("fcn_%08"PFMT64x, fcn->addr);
-		} else {
-			fcn->name = r_str_newf ("%s.%"PFMT64x, fcnprefix, fcn->addr);
-		}
+		fcn->name = r_str_newf ("%s.%"PFMT64x, fcnprefix, fcn->addr);
 	}
 	if (filtered && !r_anal_function_rename_unique (fcn, fcn->name)) {
 		return false;
@@ -154,17 +161,28 @@ R_API bool r_anal_add_function(RAnal *anal, RAnalFunction *fcn) {
 	if (anal->cb.on_fcn_new) {
 		anal->cb.on_fcn_new (anal, anal->user, fcn);
 	}
+	if (!ht_pp_insert (anal->ht_name_fun, fcn->name, fcn)) {
+		return false;
+	}
+	if (!ht_up_insert (anal->ht_addr_fun, fcn->addr, fcn)) {
+		ht_pp_delete (anal->ht_name_fun, fcn->name);
+		return false;
+	}
+	R_MASK_SET (fcn->attrs, R_ANAL_FCN_ATTR_NORETURN, r_anal_noreturn_at_addr (anal, fcn->addr));
+	// Keep the caller's reference until the notifications finish.
+	r_list_append (anal->fcns, r_ref (fcn));
+	fcn->registered = true;
 	if (anal->flg_fcn_set) {
 		anal->flg_fcn_set (anal->flb.f, fcn->name, fcn->addr, r_anal_function_size_from_entry (fcn));
 	}
-	fcn->is_noreturn = r_anal_noreturn_at_addr (anal, fcn->addr);
-	r_list_append (anal->fcns, fcn);
-	ht_pp_insert (anal->ht_name_fun, fcn->name, fcn);
-	ht_up_insert (anal->ht_addr_fun, fcn->addr, fcn);
-	{
+	if (fcn->registered) {
 		REventFunction event = { .addr = fcn->addr, .fcn = fcn };
 		r_event_send (anal->ev, R_EVENT_FUNCTION_ADDED, &event);
 	}
+	if (!fcn->registered) {
+		return false;
+	}
+	r_unref (fcn);
 	return true;
 }
 
@@ -180,11 +198,7 @@ R_API RAnalFunction *r_anal_create_function(RAnal *anal, const char *name, ut64 
 		fcn->name = strdup (name);
 	} else {
 		const char *fcnprefix = r_anal_fcn_prefix_at (anal, fcn->addr);
-		if (R_STR_ISEMPTY (fcnprefix)) {
-			fcn->name = r_str_newf ("fcn_%08"PFMT64x, fcn->addr);
-		} else {
-			fcn->name = r_str_newf ("%s.%08"PFMT64x, fcnprefix, fcn->addr);
-		}
+		fcn->name = r_str_newf ("%s.%08"PFMT64x, fcnprefix, fcn->addr);
 	}
 	if (diff) {
 		fcn->diff->type = diff->type;
@@ -202,9 +216,12 @@ R_API RAnalFunction *r_anal_create_function(RAnal *anal, const char *name, ut64 
 }
 
 R_API bool r_anal_function_delete(RAnal *anal, RAnalFunction *fcn) {
-	R_RETURN_VAL_IF_FAIL (fcn, false);
+	R_RETURN_VAL_IF_FAIL (anal && fcn && fcn->anal == anal, false);
+	if (!fcn->registered) {
+		return false;
+	}
 	ut64 fcn_addr = fcn->addr;
-	bool found = r_list_delete_data (fcn->anal->fcns, fcn);
+	bool found = r_list_delete_data (anal->fcns, fcn);
 	if (found) {
 		REventFunction event = { .addr = fcn_addr };
 		r_event_send (anal->ev, R_EVENT_FUNCTION_DELETED, &event);
@@ -231,13 +248,14 @@ R_API bool r_anal_function_relocate(RAnalFunction *fcn, ut64 addr) {
 	if (r_anal_get_function_at (anal, addr)) {
 		return false;
 	}
-	if (r_anal_get_function_at (anal, fcn->addr) == fcn) {
+	if (fcn->registered) {
+		if (!ht_up_insert (anal->ht_addr_fun, addr, fcn)) {
+			return false;
+		}
 		ht_up_delete (anal->ht_addr_fun, fcn->addr);
-		ht_up_insert (anal->ht_addr_fun, addr, fcn);
 	}
 	fcn->addr = addr;
 	fcn->meta.numrefs = -1;
-	r_anal_function_bump_dirty_epoch (fcn);
 	return true;
 }
 
@@ -255,19 +273,23 @@ R_API bool r_anal_function_rename(RAnalFunction *fcn, const char *name) {
 		return !existing || existing == fcn;
 	}
 	char *oldname = fcn->name;
-	bool registered = oldname && ht_pp_find (anal->ht_name_fun, oldname, NULL) == fcn;
+	const bool registered = fcn->registered;
 	if (registered) {
+		if (!ht_pp_insert (anal->ht_name_fun, newname, fcn)) {
+			free (newname);
+			return false;
+		}
 		ht_pp_delete (anal->ht_name_fun, oldname);
-		ht_pp_insert (anal->ht_name_fun, newname, fcn);
 	}
 	fcn->name = newname;
-	r_anal_function_bump_dirty_epoch (fcn);
+	(void)r_ref (fcn);
 	REventFunction event = { .addr = fcn->addr, .fcn = fcn };
 	r_event_send (anal->ev, R_EVENT_FUNCTION_RENAMED, &event);
-	if (registered && anal->cb.on_fcn_rename) {
+	if (registered && fcn->registered && anal->cb.on_fcn_rename) {
 		anal->cb.on_fcn_rename (anal, anal->user, fcn, oldname);
 	}
 	free (oldname);
+	r_unref (fcn);
 	return true;
 }
 
@@ -283,9 +305,20 @@ static int bb_addr_cmp(RAnalBlock *const *a, RAnalBlock *const *b) {
 R_API void r_anal_function_sort_blocks(RAnalFunction *fcn) {
 	R_RETURN_IF_FAIL (fcn);
 	if (!fcn->bbs_sorted) {
+		r_freeze_detach (&fcn->frozen_bbs);
 		RVecAnalBlockPtr_sort (&fcn->bbs, bb_addr_cmp);
 		fcn->bbs_sorted = true;
 	}
+}
+
+R_API RFreeze *r_anal_freeze_functions(RAnal *anal) {
+	R_RETURN_VAL_IF_FAIL (anal, NULL);
+	return r_freeze_list (anal->fcns, R_REF_LAYOUT (RAnalFunction));
+}
+
+R_API RFreeze *r_anal_function_freeze_blocks(RAnalFunction *fcn) {
+	R_RETURN_VAL_IF_FAIL (fcn, NULL);
+	return r_freeze_vec (&fcn->frozen_bbs, &fcn->bbs, RAnalBlock);
 }
 
 R_API RAnalBlock *r_anal_function_bbget_at(RAnal *anal, RAnalFunction *fcn, ut64 addr) {
@@ -312,6 +345,7 @@ R_API void r_anal_function_add_block(RAnalFunction *fcn, RAnalBlock *bb) {
 	if (fcn->bbs_sorted && len && (*RVecAnalBlockPtr_last (&fcn->bbs))->addr > bb->addr) {
 		fcn->bbs_sorted = false;
 	}
+	r_freeze_detach (&fcn->frozen_bbs);
 	RAnalBlock **slot = RVecAnalBlockPtr_emplace_back (&fcn->bbs);
 	if (!slot) {
 		return;
@@ -347,6 +381,7 @@ R_API void r_anal_function_remove_block(RAnalFunction *fcn, RAnalBlock *bb) {
 	if (idx == SZT_MAX || *RVecAnalBlockPtr_at (&fcn->bbs, idx) != bb) {
 		return;
 	}
+	r_freeze_detach (&fcn->frozen_bbs);
 	r_list_delete_data (bb->fcns, fcn);
 
 	if (fcn->meta._min != UT64_MAX
@@ -470,21 +505,6 @@ R_API int r_anal_function_coverage(RAnalFunction *fcn) {
 	return (traced * 100) / total;
 }
 
-R_API ut64 r_anal_function_dirty_epoch(const RAnalFunction *fcn) {
-	R_RETURN_VAL_IF_FAIL (fcn, 0);
-	return fcn->dirty_epoch;
-}
-
-R_API ut64 r_anal_function_bump_dirty_epoch(RAnalFunction *fcn) {
-	R_RETURN_VAL_IF_FAIL (fcn, 0);
-	fcn->dirty_epoch++;
-	if (!fcn->dirty_epoch) {
-		fcn->dirty_epoch++;
-	}
-	fcn->has_changed = true;
-	return fcn->dirty_epoch;
-}
-
 // The convention a bare "dyncc" stands for: what the bin plugin says about the
 // function's address, or "reg" when nothing does. Only once the address is known.
 static const char *resolved_callconv(RAnal *anal, RAnalFunction *fcn, const char *callconv) {
@@ -507,11 +527,12 @@ R_API bool r_anal_function_store_callconv(RAnal *anal, RAnalFunction *fcn, const
 			return false;
 		}
 	}
+	const char *self = pooled? r_anal_cc_roleloc (anal, pooled, r_str_startswith (pooled, "dyncc:")? "T": "self"): NULL;
+	R_MASK_SET (fcn->attrs, R_ANAL_FCN_ATTR_METHOD, R_STR_ISNOTEMPTY (self));
 	if (fcn->callconv == pooled) {
 		return true;
 	}
 	fcn->callconv = pooled;
-	r_anal_function_bump_dirty_epoch (fcn);
 	return true;
 }
 

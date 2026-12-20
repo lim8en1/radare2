@@ -87,13 +87,13 @@ EXPECT=<<EOF
 / 42: int main (int argc, char **argv, char **envp);
 | 0x004004a6      pushq %rbp
 | 0x004004a7      movq %rsp, %rbp
-| 0x004004aa      movq arg_8h, %rax
+| 0x004004aa      movq arg_0h, %rax
 | 0x004004af      movq -8(%rsp), %rax
-| 0x004004b4      movq arg_8h, %rax
+| 0x004004b4      movq arg_0h, %rax
 | 0x004004b8      movq var_8h, %rax
-| 0x004004bc      movq arg_18h, %rax
+| 0x004004bc      movq arg_10h, %rax
 | 0x004004c1      movq -0x18(%rsp), %rax
-| 0x004004c6      movq arg_18h, %rax
+| 0x004004c6      movq arg_10h, %rax
 | 0x004004ca      movq var_18h, %rax
 | 0x004004ce      leave
 \ 0x004004cf      retq
@@ -116,13 +116,13 @@ EXPECT=<<EOF
 / 42: int main (int argc, char **argv, char **envp);
 | 0x004004a6      pushq %rbp
 | 0x004004a7      movq %rsp, %rbp
-| 0x004004aa      movq arg_8h(%rsp), %rax
+| 0x004004aa      movq arg_0h(%rsp), %rax
 | 0x004004af      movq -8(%rsp), %rax
-| 0x004004b4      movq arg_8h(%rbp), %rax
+| 0x004004b4      movq arg_0h(%rbp), %rax
 | 0x004004b8      movq var_8h(%rbp), %rax
-| 0x004004bc      movq arg_18h(%rsp), %rax
+| 0x004004bc      movq arg_10h(%rsp), %rax
 | 0x004004c1      movq -0x18(%rsp), %rax
-| 0x004004c6      movq arg_18h(%rbp), %rax
+| 0x004004c6      movq arg_10h(%rbp), %rax
 | 0x004004ca      movq var_18h(%rbp), %rax
 | 0x004004ce      leave
 \ 0x004004cf      retq
@@ -130,7 +130,7 @@ EOF
 RUN
 
 NAME=att mov imm val/ptr fields (issue 24192)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -145,7 +145,7 @@ EOF
 RUN
 
 NAME=att mov imm esil correct order (issue 24192)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -159,7 +159,7 @@ EOF
 RUN
 
 NAME=att mov reg esil correct order (issue 24192)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -173,7 +173,7 @@ EOF
 RUN
 
 NAME=att mov mem write esil and direction (issue 24192)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -188,7 +188,7 @@ EOF
 RUN
 
 NAME=att mov mem read esil and direction (issue 24192)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -217,7 +217,7 @@ EOF
 RUN
 
 NAME=intel mov imm val/ptr fields (reference)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -232,7 +232,7 @@ EOF
 RUN
 
 NAME=intel mov imm esil (reference)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -246,7 +246,7 @@ EOF
 RUN
 
 NAME=att add stack val field (issue 24192)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64

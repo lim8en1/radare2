@@ -6,6 +6,7 @@ extern "C" {
 #endif
 
 #include <r_types.h>
+#include <r_bind.h>
 #include <r_th.h>
 #include <r_util/pj.h>
 #include <r_util/r_graph.h>
@@ -66,10 +67,6 @@ extern "C" {
 R_LIB_VERSION_HEADER(r_cons);
 
 #define R_CONS_CMD_DEPTH 100
-
-#ifndef R2_BIND_H
-typedef const char *const RCoreHelpMessage[];
-#endif
 
 typedef struct r_cons_code_colors_t {
 	char *string; // = Color_YELLOW;
@@ -242,6 +239,7 @@ typedef struct r_cons_palette_t {
         RColor diff_unmatch;
         RColor diff_unknown;
         RColor diff_new;
+	RColor fcn_bg; // R2_620, since ABI 202
 } RConsPalette;
 
 typedef struct r_cons_printable_palette_t {
@@ -325,6 +323,7 @@ typedef struct r_cons_printable_palette_t {
 	char *graph_current;
 	char **rainbow;
 	size_t rainbow_sz;
+	char *fcn_bg; // R2_620, since ABI 202
 } RConsPrintablePalette;
 
 typedef void (*RConsEvent)(void *);
@@ -472,8 +471,8 @@ typedef struct r_cons_context_t {
 	int color_limit; // maximum mode based TERM envvar
 	RConsPalette cpal;
 	RConsPrintablePalette pal;
-	bool pal_dirty; // cpal was modified, needs refresh
-	bool pal_batch; // batch mode: skip auto-reload after pal_set
+	bool pal_dirty; // propagate palette changes when popping the context
+	bool pal_batch; // defer printable palette updates until the batch ends
 
 	bool demo;
 	bool is_html;
@@ -768,6 +767,7 @@ See 'man 4 console_codes' for details:
 #define RColor_BBLUE      RCOLOR(ALPHA_FG,  59, 120, 255, 0x00, 0x00, 0x00, 12)
 #define RColor_BBGBLUE    RCOLOR(ALPHA_BG,  59, 120, 255, 0x00, 0x00, 0x00, 12)
 #endif
+#define RColor_BROWN      RCOLOR(ALPHA_FG, 0xa5, 0x2a, 0x2a, 0x00, 0x00, 0x00,  3)
 #define RColor_GRAY       RColor_BBLACK
 #define RColor_BGGRAY     RColor_BBGBLACK
 
@@ -839,6 +839,10 @@ typedef struct r_cons_canvas_line_style_t {
 #define ARROW_LEFT 9
 
 #ifdef R_API
+// Packed RGB/RGBA, alpha ignored. ASCII and half-block modes repeat an odd final row.
+// Modes: a=ASCII, c=truecolor ASCII, b=truecolor Braille, B=monochrome Braille, A=ANSI, 2=256, g=grey, r=RGB, s=sixel.
+// Braille uses 2x4 pixels per cell and pads partial cells with black.
+// Returns owned text. Incomplete source rows are ignored; unsupported components return NULL.
 R_API char *r_cons_image(const ut8 *buf, int bufsz, int width, int mode, int components);
 R_API RConsCanvas* r_cons_canvas_new(RCons *cons, int w, int h, int flags);
 R_API int r_cons_canvas_flags(RCons * R_NONNULL cons);
@@ -970,6 +974,7 @@ R_API bool r_cons_is_windows(void);
 R_API void r_cons_cmd_help(RCons *cons, RCoreHelpMessage help);
 R_API void r_cons_cmd_help_json(RCons *cons, const char * const help[]);
 R_API int r_cons_cmd_help_match(RCons *cons, RCoreHelpMessage help, const char * R_NONNULL cmd, char spec, bool exact);
+R_API int r_cons_cmd_help_prefix(RCons *cons, RCoreHelpMessage help, const char * R_NONNULL cmd);
 R_API void r_cons_log_stub(const char *output, const char *funcname, const char *filename,
  unsigned int lineno, unsigned int level, const char *tag, const char *fmtstr, ...) R_PRINTF_CHECK(7, 8);
 
@@ -1254,6 +1259,8 @@ R_API void r_cons_breakword(RCons *cons, const char * R_NULLABLE s);
 R_API bool r_cons_is_breaked(RCons *cons);
 R_API void r_cons_break_push(RCons *cons, RConsBreak cb, void *user);
 R_API void r_cons_break_pop(RCons *cons);
+// Borrows cons. Keep its context active for the duration of each scope.
+R_API RBreakBind r_cons_break_bind(RCons *cons);
 
 // visual
 R_API void r_cons_visual_flush(RCons *cons);

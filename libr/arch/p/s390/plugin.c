@@ -16,9 +16,6 @@
 static void opex(RStrBuf *buf, csh handle, cs_insn *insn) {
 	int i;
 	PJ *pj = pj_new ();
-	if (!pj) {
-		return;
-	}
 	pj_o (pj);
 	pj_ka (pj, "operands");
 	cs_sysz *x = &insn->detail->sysz;
@@ -61,7 +58,7 @@ static void opex(RStrBuf *buf, csh handle, cs_insn *insn) {
 
 static char *mnemonics(RArchSession *s, int id, bool json) {
 	CapstonePluginData *cpd = (CapstonePluginData*)s->data;
-	return r_arch_cs_mnemonics (s, cpd->cs_handle, id, json);
+	return r2cs_mnemonics (s, r2cs_handle (s, cpd), id, json);
 }
 
 static bool init(RArchSession *s) {
@@ -72,8 +69,7 @@ static bool init(RArchSession *s) {
 	}
 	s->data = R_NEW0 (CapstonePluginData);
 	CapstonePluginData *cpd = (CapstonePluginData*)s->data;
-	if (!r_arch_cs_init (s, &cpd->cs_handle)) {
-		R_LOG_ERROR ("Cannot initialize capstone");
+	if (!r2cs_handle (s, cpd)) {
 		R_FREE (s->data);
 		return false;
 	}
@@ -82,7 +78,10 @@ static bool init(RArchSession *s) {
 
 static bool decode(RArchSession *a, RAnalOp *op, RArchDecodeMask mask) {
 	CapstonePluginData *cpd = (CapstonePluginData*)a->data;
-// static int analop(RAnal *a, RAnalOp *op, ut64 addr, const ut8 *buf, int len, RAnalOpMask mask) {
+	csh handle = r2cs_handle (a, cpd);
+	if (!handle) {
+		return false;
+	}
 	const ut8 *buf = op->bytes;
 	size_t len = op->size;
 	ut64 addr = op->addr;
@@ -90,7 +89,7 @@ static bool decode(RArchSession *a, RAnalOp *op, RArchDecodeMask mask) {
 	op->addr = addr;
 
 	RArchCSInsn csi;
-	bool ok = r_arch_cs_disasm_iter (cpd->cs_handle, buf, len, addr, &csi);
+	bool ok = r2cs_disasm_iter (handle, buf, len, addr, &csi);
 	cs_insn *insn = &csi.insn;
 	if (!ok) {
 		if (mask & R_ARCH_OP_MASK_DISASM) {
@@ -128,7 +127,7 @@ static bool decode(RArchSession *a, RAnalOp *op, RArchDecodeMask mask) {
 		op->type = R_ANAL_OP_TYPE_PUSH;
 		break;
 	case SYSZ_INS_BASR:
-		op->type = R_ANAL_OP_TYPE_CALL;
+		op->type = R_ANAL_OP_TYPE_RCALL;
 		break;
 	case SYSZ_INS_BALR:
 		op->type = R_ANAL_OP_TYPE_RCALL;
@@ -141,6 +140,12 @@ static bool decode(RArchSession *a, RAnalOp *op, RArchDecodeMask mask) {
 		break;
 #endif
 	case SYSZ_INS_BRCL:
+		// branch relative on condition long; mask 15 is the jg alias,
+		// which capstone reports as SYSZ_INS_JG instead
+		op->type = R_ANAL_OP_TYPE_CJMP;
+		op->jump = INSOP (1).imm;
+		op->fail = addr + op->size;
+		break;
 	case SYSZ_INS_BRASL:
 		op->type = R_ANAL_OP_TYPE_CALL;
 		op->jump = INSOP (1).imm;
@@ -269,7 +274,6 @@ static bool decode(RArchSession *a, RAnalOp *op, RArchDecodeMask mask) {
 	case SYSZ_INS_JGNL:
 	case SYSZ_INS_JGNO:
 	case SYSZ_INS_JGO:
-	case SYSZ_INS_JG:
 #endif
 	case SYSZ_INS_JHE:
 	case SYSZ_INS_JH:
@@ -293,6 +297,15 @@ static bool decode(RArchSession *a, RAnalOp *op, RArchDecodeMask mask) {
 		break;
 	case SYSZ_INS_OI:
 		op->type = R_ANAL_OP_TYPE_OR;
+		break;
+#if CS_NEXT_VERSION < 6
+	case SYSZ_INS_JG:
+#else
+	case SYSTEMZ_INS_J_G_LU_: // capstone 6 name of jg
+#endif
+		// unconditional long jump (brcl with mask 15)
+		op->type = R_ANAL_OP_TYPE_JMP;
+		op->jump = INSOP (0).imm;
 		break;
 	case SYSZ_INS_J:
 		op->type = R_ANAL_OP_TYPE_JMP;
@@ -358,7 +371,7 @@ static int archinfo(RArchSession *as, ut32 q) {
 static bool fini(RArchSession *s) {
 	R_RETURN_VAL_IF_FAIL (s, false);
 	CapstonePluginData *cpd = (CapstonePluginData*)s->data;
-	cs_close (&cpd->cs_handle);
+	r2cs_fini (cpd);
 	R_FREE (s->data);
 	return true;
 }

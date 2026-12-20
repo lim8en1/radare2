@@ -334,6 +334,15 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=arm SHN_ABS thumb function in a relocatable object has no file offset
+FILE=bins/elf/arm-abs-thumb.o
+CMDS=is,name/eq/romfn,paddr/cols/vaddr/type/name,:csv
+EXPECT=<<EOF
+paddr,vaddr,type,name
+----------,0x08000100,FUNC,romfn
+EOF
+RUN
+
 NAME=SHN_ABS function in a mapped segment at its file offset in physical mode
 FILE=bins/elf/abs_func_mapped
 ARGS=-e io.va=false
@@ -382,5 +391,42 @@ is~?fcn
 EOF
 EXPECT=<<EOF
 36
+EOF
+RUN
+
+NAME=ET_REL NOBITS symbols have no file offset and keep their rebased address
+FILE=bins/elf/random_39855/random_39855.oo
+ARGS=-B 0x1000 -e bin.relocs.apply=true
+CMDS=<<EOF
+is,name/eq/crc32_tab,paddr/cols/vaddr/type/name,:csv
+is,name/eq/platform_main_begin,paddr/cols/vaddr/type/name,:csv
+EOF
+EXPECT=<<EOF
+paddr,vaddr,type,name
+----------,0x00013af8,OBJ,crc32_tab
+paddr,vaddr,type,name
+0x000000c8,0x000010c8,FUNC,platform_main_begin
+EOF
+RUN
+
+NAME=ET_REL x86 NOBITS symbols keep their virtual address without reloc patching
+FILE=bins/elf/radare2.c.obj
+ARGS=-B 0x1000
+CMDS=is,name/eq/rabin_cmd,paddr/cols/vaddr/type/name,:csv
+EXPECT=<<EOF
+paddr,vaddr,type,name
+----------,0x00041e40,OBJ,rabin_cmd
+EOF
+RUN
+
+NAME=ELF: a tls symbol value is an offset in the tls block, not a file offset
+FILE=bins/elf/ifunc_rel64
+CMDS=<<EOF
+is~ TLS ~errno,data.9107
+EOF
+EXPECT=<<EOF
+569  ---------- 0x00000048 LOCAL  TLS    8         data.9107
+894  ---------- 0x00000020 GLOBAL TLS    4         errno
+1294 ---------- 0x00000020 GLOBAL TLS    4         __libc_errno
 EOF
 RUN

@@ -71,7 +71,7 @@ static RCoreHelpMessage help_msg_tf = {
 	"tf", " <name>", "show function signature",
 	"tf-", "<name>", "delete function type (supports glob with *)",
 	"tfc", " [name]", "list all/given function signatures in C format with newlines",
-	"tfcj", " <name>", "same as above but in JSON",
+	"tfcj", " [name]", "list all/given function signatures in JSON (alias for tfj)",
 	"tfe", " <name>", "edit function signature with cfg.editor",
 	"tfj", "", "list all function definitions in JSON",
 	"tfj", " <name>", "show function signature in JSON",
@@ -799,9 +799,6 @@ static void types_remove_glob(RCore *core, SdbForeachCallback filter, const char
 */
 static int print_struct_union_list_json(RCore *core, Sdb *TDB, SdbForeachCallback filter) {
 	PJ *pj = r_core_pj_new (core);
-	if (!pj) {
-		return 0;
-	}
 	SdbList *l = sdb_foreach_list_filter (TDB, filter, true);
 	SdbListIter *it;
 	SdbKv *kv;
@@ -1031,13 +1028,11 @@ static RList *collect_type_xrefs(RCore *core, const char *type_name) {
 				RAnalVarAccess *acc;
 				R_VEC_FOREACH (&var->accesses, acc) {
 					TypeXref *xref = R_NEW0 (TypeXref);
-					if (xref) {
-						xref->addr = fcn->addr + acc->offset;
-						xref->fcn_name = strdup (fcn->name);
-						xref->field_name = NULL;
-						xref->access_type = acc->type;
-						r_list_append (xrefs, xref);
-					}
+					xref->addr = fcn->addr + acc->offset;
+					xref->fcn_name = strdup (fcn->name);
+					xref->field_name = NULL;
+					xref->access_type = acc->type;
+					r_list_append (xrefs, xref);
 				}
 			}
 			free (var_type);
@@ -1082,13 +1077,11 @@ static RList *collect_field_xrefs(RCore *core, const char *type_name, const char
 				R_VEC_FOREACH (&var->accesses, acc) {
 					if (acc->stackptr == (st64)field_offset) {
 						TypeXref *xref = R_NEW0 (TypeXref);
-						if (xref) {
-							xref->addr = fcn->addr + acc->offset;
-							xref->fcn_name = strdup (fcn->name);
-							xref->field_name = strdup (field_name);
-							xref->access_type = acc->type;
-							r_list_append (xrefs, xref);
-						}
+						xref->addr = fcn->addr + acc->offset;
+						xref->fcn_name = strdup (fcn->name);
+						xref->field_name = strdup (field_name);
+						xref->access_type = acc->type;
+						r_list_append (xrefs, xref);
 					}
 				}
 			}
@@ -1360,13 +1353,11 @@ static RList *collect_func_xrefs(RCore *core, const char *func_name) {
 					if (rt == R_ANAL_REF_TYPE_CALL || rt == R_ANAL_REF_TYPE_CODE) {
 						RAnalFunction *caller = r_anal_get_fcn_in (core->anal, ref->addr, 0);
 						TypeXref *xref = R_NEW0 (TypeXref);
-						if (xref) {
-							xref->addr = ref->addr;
-							xref->fcn_name = strdup (caller ? caller->name : "unknown");
-							xref->field_name = NULL;
-							xref->access_type = R_PERM_X;
-							r_list_append (xrefs, xref);
-						}
+						xref->addr = ref->addr;
+						xref->fcn_name = strdup (caller ? caller->name : "unknown");
+						xref->field_name = NULL;
+						xref->access_type = R_PERM_X;
+						r_list_append (xrefs, xref);
 					}
 				}
 				RVecAnalRef_free (refs);
@@ -1691,19 +1682,31 @@ static bool printkey_cb(void *user, const char *k, const char *v) {
 }
 
 // maybe dupe?. should return char *instead of print for reusability
+// Use the exact key. Recovered arguments can exist without a declaration,
+// and a struct with the same name can overwrite the top-level function tag.
+static bool has_function_type(RCore *core, const char *name) {
+	Sdb *tdb = core->anal->sdb_types;
+	const char *kind = sdb_const_get (tdb, name, 0);
+	if ((kind && !strcmp (kind, "func"))
+		|| sdb_const_getf (tdb, NULL, "func.%s.ret", name)
+		|| sdb_const_getf (tdb, NULL, "func.%s.args", name)) {
+		return true;
+	}
+	R_LOG_ERROR ("Cannot find '%s' function type", name);
+	r_core_return_code (core, R_CMD_RC_FAILURE);
+	return false;
+}
+
 static void printFunctionTypeC(RCore *core, const char *input) {
 	Sdb *TDB = core->anal->sdb_types;
-	r_strf_buffer (256);
-	char *res = sdb_querys (TDB, NULL, -1, r_strf ("func.%s.args", input));
 	const char *name = r_str_trim_head_ro (input);
+	if (!has_function_type (core, name)) {
+		return;
+	}
 	int i, args = sdb_num_getf (TDB, NULL, "func.%s.args", name);
 	const char *ret = sdb_const_getf (TDB, NULL, "func.%s.ret", name);
 	if (!ret) {
 		ret = "void";
-	}
-	if (!ret || !name) {
-		// missing function name specified
-		return;
 	}
 
 	r_cons_printf (core->cons, "%s %s (", ret, name);
@@ -1721,7 +1724,6 @@ static void printFunctionTypeC(RCore *core, const char *input) {
 		free (type);
 	}
 	r_cons_printf (core->cons, ");\n");
-	free (res);
 }
 
 static void printFunctionTypeJson(TypePrintCtx *ctx, const char *input) {
@@ -1792,6 +1794,10 @@ static void printFunctionTypeJson(TypePrintCtx *ctx, const char *input) {
 }
 
 static void printFunctionType(RCore *core, const char *input) {
+	if (!has_function_type (core, r_str_trim_head_ro (input))) {
+		r_cons_print (core->cons, "null");
+		return;
+	}
 	PJ *pj = r_core_pj_new (core);
 	TypePrintCtx ctx = { .core = core, .cons = core->cons, .pj = pj };
 	printFunctionTypeJson (&ctx, input);
@@ -1811,16 +1817,15 @@ static bool stdiffunc(void *p, const char *k, const char *v) {
 	return !strcmp (v, "func");
 }
 
-static bool sdbdeletelink(void *p, const char *k, const char *v) {
-	RCore *core = (RCore *)p;
-	if (r_str_startswith (k, "link.")) {
-		r_type_del (core->anal->sdb_types, k);
-	}
-	return true;
-}
-
 static bool stdiflink(void *p, const char *k, const char *v) {
 	return r_str_startswith (k, "link.");
+}
+
+static bool delete_type_link(void *p, const char *k, const char *v) {
+	if (stdiflink (p, k, v) || r_str_startswith (k, "range.")) {
+		sdb_unset (p, k, 0);
+	}
+	return true;
 }
 
 static bool print_link_cb(void *p, const char *k, const char *v) {
@@ -1854,6 +1859,7 @@ static bool print_link_readable_cb(void *p, const char *k, const char *v) {
 	r_cons_printf (ctx->cons, "(%s)\n", v);
 	ut64 at = (ut64)strtoull (k + strlen ("link."), NULL, 16);
 	r_core_callf_at (core, at, "pf %s", fmt);
+	free (fmt);
 	return true;
 }
 
@@ -2077,9 +2083,8 @@ R_API void r_core_link_stroff(RCore *core, RAnalFunction *fcn) {
 	REsilOptions opt = r_esil_options (NULL, NULL);
 	opt.stacksize = r_config_get_i (core->config, "esil.stack.depth");
 	opt.iotrap = r_config_get_i (core->config, "esil.iotrap");
-	opt.addrsize = r_config_get_i (core->config, "esil.addr.size");
 	opt.ifaces.reg.reg = reg;
-	REsil *esil = r_esil_new (&opt);
+	REsil *esil = r_core_esil_new (core, core->anal->arch, &opt);
 	if (!esil) {
 		r_reg_free (reg);
 		return;
@@ -2108,6 +2113,7 @@ R_API void r_core_link_stroff(RCore *core, RAnalFunction *fcn) {
 	} else {
 		stack_fd = link_stroff_stack_new (core, reg);
 	}
+	r_io_cache_push (core->io);
 	r_config_set_b (core->config, "io.cache", true);
 	r_config_set_i (core->config, "dbg.follow", 0);
 	ut64 oldoff = core->addr;
@@ -2208,7 +2214,7 @@ R_API void r_core_link_stroff(RCore *core, RAnalFunction *fcn) {
 		}
 	}
 beach:
-	r_core_call (core, "wc-*"); // drop cache writes
+	r_io_cache_pop (core->io); // drop the emulated writes
 	if (stack_fd >= 0) {
 		r_io_fd_close (core->io, stack_fd);
 	}
@@ -2266,6 +2272,15 @@ static int cmd_test(RCore *core, const char *input) {
 	}
 	free (filePath);
 	return 0;
+}
+
+static void print_function_types_json(RCore *core, const char *args) {
+	if (*args == ' ') {
+		printFunctionType (core, args);
+		r_cons_newline (core->cons);
+	} else {
+		print_keys (core, stdiffunc, printfunc_json_cb, true);
+	}
 }
 
 static int cmd_type(void *data, const char *input) {
@@ -2949,6 +2964,9 @@ static int cmd_type(void *data, const char *input) {
 			break;
 		case ' ': {
 			char *type = strdup (input + 2);
+			if (!type) {
+				break;
+			}
 			char *ptr = strchr (type, '=');
 			ut64 addr = core->addr;
 
@@ -2964,9 +2982,7 @@ static int cmd_type(void *data, const char *input) {
 				}
 			}
 			r_str_trim (type);
-			char *tmp = sdb_get (TDB, type, 0);
-			if (R_STR_ISNOTEMPTY (tmp)) {
-				r_anal_types_set_link (core->anal, type, addr);
+			if (R_STR_ISNOTEMPTY (type) && r_anal_types_set_link (core->anal, type, addr)) {
 				RList *fcns = r_anal_get_functions_in (core->anal, core->addr);
 				if (r_list_length (fcns) > 1) {
 					R_LOG_ERROR ("Multiple functions found in here");
@@ -2977,7 +2993,6 @@ static int cmd_type(void *data, const char *input) {
 					R_LOG_ERROR ("Cannot find any function here");
 				}
 				r_list_free (fcns);
-				free (tmp);
 			} else {
 				R_LOG_ERROR ("unknown type %s", type);
 			}
@@ -2985,22 +3000,23 @@ static int cmd_type(void *data, const char *input) {
 			break;
 		}
 		case 's': {
-			char *ptr = r_str_trim_dup (input + 2);
-			ut64 addr = r_num_math (NULL, ptr);
-			char *query = r_str_newf ("link.%08" PFMT64x, addr);
+			const char *err = NULL;
+			ut64 addr = r_num_math_err (core->num, r_str_trim_head_ro (input + 2), &err);
+			if (err) {
+				break;
+			}
+			r_strf_var (query, 32, "link.%08" PFMT64x, addr);
 			const char *link = sdb_const_get (TDB, query, 0);
 			if (link) {
 				TypePrintCtx ctx = { .core = core, .cons = core->cons };
 				print_link_readable_cb (&ctx, query, link);
 			}
-			free (ptr);
-			free (query);
 			break;
 		}
 		case '-':
 			switch (input[2]) {
 			case '*':
-				sdb_foreach (TDB, sdbdeletelink, core);
+				sdb_foreach (TDB, delete_type_link, TDB);
 				break;
 			case ' ': {
 				const char *ptr = input + 3;
@@ -3148,7 +3164,9 @@ static int cmd_type(void *data, const char *input) {
 			break;
 		}
 		case 'c': // "tfc"
-			if (input[2] == ' ') {
+			if (input[2] == 'j') { // "tfcj"
+				print_function_types_json (core, input + 3);
+			} else if (input[2] == ' ') {
 				printFunctionTypeC (core, input + 3);
 			} else {
 				// No argument: print all function signatures in C syntax
@@ -3172,12 +3190,7 @@ static int cmd_type(void *data, const char *input) {
 			}
 			break;
 		case 'j': // "tfj"
-			if (input[2] == ' ') {
-				printFunctionType (core, input + 2);
-				r_cons_newline (core->cons);
-			} else {
-				print_keys (core, stdiffunc, printfunc_json_cb, true);
-			}
+			print_function_types_json (core, input + 2);
 			break;
 		case 'v': // "tfv"
 			if (input[2] == ' ') {

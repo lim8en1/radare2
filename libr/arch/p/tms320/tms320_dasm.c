@@ -739,7 +739,7 @@ void decode_addresses(tms320_dasm_t *dasm) {
 	// program address label
 
 	if (field_valid (dasm, l1) && field_valid (dasm, l3)) {
-		substitute (dasm->syntax, "l4", "0x%01X", (field_value (dasm, l3) << 1) | field_value (dasm, l1));
+		substitute (dasm->syntax, "l4", "0x%01X", tms320_c55x_l4 (dasm));
 	}
 
 	// program memory address
@@ -960,7 +960,7 @@ void decode_addressing_modes(tms320_dasm_t *dasm) {
 				substitute (tmp, "k16", "0x%04X", r_read_be16 (dasm->stream + dasm->length));
 				dasm->length += 2;
 			} else if (strstr (tmp, "k23")) {
-				substitute (tmp, "k23", "0x%06X", be24 (r_read_le32 (dasm->stream + dasm->length) & 0x7FFFFF));
+				substitute (tmp, "k23", "0x%06X", r_read_be24 (dasm->stream + dasm->length) & 0x7FFFFF);
 				dasm->length += 3;
 			} else if (strstr (tmp, "K16")) {
 				substitute (tmp, "K16", "0x%04X", r_read_be16 (dasm->stream + dasm->length));
@@ -976,6 +976,9 @@ void decode_addressing_modes(tms320_dasm_t *dasm) {
 }
 
 void decode_qualifiers(tms320_dasm_t *dasm) {
+	if (dasm->length >= sizeof (dasm->stream)) {
+		return;
+	}
 	switch (dasm->stream[dasm->length]) {
 	case 0x98:
 		// 1001 1000 - mmap
@@ -1006,11 +1009,12 @@ static insn_item_t *finalize(tms320_dasm_t *dasm) {
 
 	// add some qualifiers
 
+	char *mnemonic = r_str_startswith (dasm->syntax, "|| ")? dasm->syntax + 3: dasm->syntax;
 	if (field_value (dasm, q_lr)) {
-		replace (dasm->syntax, " ", ".lr ");
+		replace (mnemonic, " ", ".lr ");
 	}
 	if (field_value (dasm, q_cr)) {
-		replace (dasm->syntax, " ", ".cr ");
+		replace (mnemonic, " ", ".cr ");
 	}
 
 	return dasm->insn;
@@ -1024,7 +1028,6 @@ insn_item_t *decode_insn(tms320_dasm_t *dasm) {
 
 	decode_bits (dasm);
 	decode_braces (dasm);
-	decode_qualifiers (dasm);
 
 	decode_constants (dasm);
 	decode_addresses (dasm);
@@ -1035,6 +1038,8 @@ insn_item_t *decode_insn(tms320_dasm_t *dasm) {
 
 	decode_registers (dasm);
 	decode_addressing_modes (dasm);
+	// qualifiers follow the Smem extension bytes
+	decode_qualifiers (dasm);
 
 	return finalize (dasm);
 }
@@ -1171,7 +1176,7 @@ bool tms320_dasm_init(tms320_dasm_t *dasm) {
 	return true;
 }
 
-int tms320_dasm_fini(tms320_dasm_t *dasm) {
+void tms320_dasm_fini(tms320_dasm_t *dasm) {
 	if (dasm) {
 		if (dasm->map) {
 			ht_up_free (dasm->map);
@@ -1179,5 +1184,4 @@ int tms320_dasm_fini(tms320_dasm_t *dasm) {
 		/* avoid double free */
 		memset (dasm, 0, sizeof (tms320_dasm_t));
 	}
-	return 0;
 }

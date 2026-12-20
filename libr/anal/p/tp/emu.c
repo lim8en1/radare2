@@ -335,18 +335,14 @@ TPState *tps_init(RAnal *anal) {
 	r_reg_setv (reg, "SP", sp);
 	r_reg_setv (reg, "BP", sp);
 	REsilOptions esil_opt = r_esil_options (NULL, NULL);
-	// VM address width, not the decode width (config->bits is 16 on thumb); SP-reg width is the library-mode fallback
-	ut64 aw = 64;
-	if (anal->coreb.cfgGetI) {
-		aw = anal->coreb.cfgGetI (anal->coreb.core, "esil.addr.size");
-	} else {
+	if (!anal->coreb.cfgGetI) {
+		// Standalone analysis uses the stack pointer width for its synthetic stack.
 		RRegItem *spri = r_reg_get (reg, "SP", -1);
 		if (spri) {
-			aw = spri->size? spri->size: aw;
+			esil_opt.addrsize = spri->size;
 			r_unref (spri);
 		}
 	}
-	esil_opt.addrsize = aw;
 	esil_opt.ifaces.reg = tps->reg_if;
 	esil_opt.ifaces.mem = tps->mem_if;
 	if (!r_esil_init (&tps->esil, &esil_opt)) {
@@ -356,6 +352,14 @@ TPState *tps_init(RAnal *anal) {
 		}
 		free (tps);
 		return NULL;
+	}
+	if (anal->coreb.cfgGetI) {
+		const ut64 width = anal->coreb.cfgGetI (anal->coreb.core, "esil.addr.size");
+		if (width) {
+			tps->esil.addrmask = r_num_bitmask (R_MIN (width, 64));
+		} else if (anal->esil) {
+			tps->esil.addrmask = anal->esil->addrmask;
+		}
 	}
 	tps->esil.user = tps;
 	tps->esil.cb.reg_read = tt_esil_reg_read;
@@ -834,8 +838,6 @@ TPEmuResult tp_emulate_linear(TPState *tps, RAnalFunction *fcn, int max_ops, TPE
 	int ret, total = 0;
 	TPEmuResult res = TP_EMU_DONE;
 	RAnalOp *next_op = R_NEW0 (RAnalOp);
-	RCons *cons = r_cons_singleton ();
-	r_cons_break_push (cons, NULL, NULL);
 	RVecBuf buf;
 	RVecBuf_init (&buf);
 	RVecUT64 bblist;
@@ -895,10 +897,6 @@ TPEmuResult tp_emulate_linear(TPState *tps, RAnalFunction *fcn, int max_ops, TPE
 		ut64 addr = bb_addr;
 		bool have_cached_op = false;
 		for (i = 0; i < bb_size;) {
-			if (r_cons_is_breaked (cons)) {
-				res = TP_EMU_BREAK;
-				goto beach;
-			}
 			if ((max_ops && ++total > max_ops) || type_trace_full (&etrace->db)) {
 				res = TP_EMU_BUDGET;
 				goto beach;
@@ -962,7 +960,7 @@ TPEmuResult tp_emulate_linear(TPState *tps, RAnalFunction *fcn, int max_ops, TPE
 					}
 					have_cached_op = true;
 				}
-				op_cb (user, &aop, lookahead? next_op: NULL, addr, bb_addr);
+				op_cb (user, &aop, have_cached_op? next_op: NULL, addr, bb_addr);
 			}
 			if (tp_op_call_base (aop.type)) {
 				if (cur_hdr) {
@@ -1012,7 +1010,6 @@ beach:
 	ht_up_free (bbstate);
 	r_anal_op_fini (&aop);
 	r_anal_op_free (next_op); // a cached lookahead op may still be live on a break/budget exit
-	r_cons_break_pop (cons);
 	RVecBuf_fini (&buf);
 	RVecUT64_fini (&bblist);
 	return res;

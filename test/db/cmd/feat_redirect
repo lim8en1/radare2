@@ -25,7 +25,7 @@ EOF
 RUN
 
 NAME=append to file
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 echo Hello > .r2-append-to-file.test
 echo World >> .r2-append-to-file.test
@@ -35,5 +35,58 @@ EOF
 EXPECT=<<EOF
 Hello
 World
+EOF
+RUN
+
+NAME="stdout and stderr redirect to aliases (r2#22650)"
+FILE=malloc://512
+CMDS=<<EOF
+(streams;?e stdout;?ee errline)
+.(streams) 2> $err
+cat $err
+?ee more 2>> $err
+?e passthrough 2>> $err
+cat $err
+.(streams) 1> $out
+cat $out
+?ee restored
+EOF
+EXPECT=<<EOF
+stdout
+errline
+passthrough
+errlinemore
+stdout
+EOF
+EXPECT_ERR=<<EOF
+errline
+restored
+EOF
+RUN
+
+NAME=reject stdin as an output descriptor
+CMDS=<<EOF
+$out=$unchanged
+?e skipped 0> $out || ?e rejected
+cat $out
+EOF
+EXPECT=<<EOF
+rejected
+unchanged
+EOF
+EXPECT_ERR=<<EOF
+WARN: Invalid output file descriptor 0
+EOF
+RUN
+
+NAME=reject shell file descriptor duplication
+CMDS=<<EOF
+?ee skipped 2>&1 || ?e rejected
+EOF
+EXPECT=<<EOF
+rejected
+EOF
+EXPECT_ERR=<<EOF
+WARN: File descriptor duplication is unsupported
 EOF
 RUN

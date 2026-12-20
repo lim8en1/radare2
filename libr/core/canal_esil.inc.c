@@ -57,18 +57,27 @@ typedef struct {
 typedef struct {
 	RAnalOp *op;
 	RAnal *anal;
-	RAnalFunction *fcn;
+	ut64 fcn_addr; // UT64_MAX if none, commands run by the emulation can delete the function
 	char *spname;
 	ut64 initial_sp;
+	ut64 pair_base;
 	ut64 last_read;
 	ut64 last_data;
 	ut64 ntarget;
+	int target_bits;
+	REsilUtilInterface util_if;
 	bool strings_only;
+	RefSearch *listing;
+	RVecAnalRef *listed;
 	EsilClobCtx clob;
 	EsilCallClobbers *call_clobbers; // Shared by CFG snapshots.
 } EsilBreakCtx;
 
 typedef int RPerm;
+
+static RAnalFunction *esilbreak_fcn(EsilBreakCtx *ctx) {
+	return ctx->fcn_addr == UT64_MAX? NULL: r_anal_get_function_at (ctx->anal, ctx->fcn_addr);
+}
 
 static bool esil_reg_taint_overlap_item(const EsilRegTaint *taint, const RRegItem *item) {
 	if (taint->arena != item->arena || taint->size < 1 || item->size < 1) {
@@ -190,6 +199,8 @@ static void esilbreak_ctx_fini(REsil *esil, EsilBreakCtx *ctx) {
 	esil->cb.hook_reg_read = NULL;
 	esil->cb.hook_reg_write = NULL;
 	esil->user = NULL;
+	esil->util_if = ctx->util_if;
+	r_unref (esil);
 	RVecEsilRegTaint_fini (&ctx->clob.reg_taints);
 	free (ctx->clob.delayed_call_cc);
 	RVecEsilRegTaint_fini (&ctx->call_clobbers->spans);
@@ -260,7 +271,7 @@ static void esil_step_delayed_call_clobbers(EsilBreakCtx *ctx) {
 }
 
 static void esil_delay_flow_taint_clear(EsilBreakCtx *ctx, RAnalOp *op) {
-	if (ctx->strings_only && ctx->fcn) {
+	if (ctx->strings_only && ctx->fcn_addr != UT64_MAX) {
 		return;
 	}
 	const int type = op->type & R_ANAL_OP_TYPE_MASK;
@@ -298,38 +309,27 @@ static void clob_op_begin(EsilBreakCtx *ctx, RAnalOp *op, ut64 cur) {
 	esil_delay_flow_taint_clear (ctx, op);
 }
 
-static const char *reg_name_for_access(RAnalOp* op, RPerm type) {
-	if (type == R_PERM_W) {
-		RAnalValue *dst = RVecRArchValue_at (&op->dsts, 0);
-		if (dst) {
-			return dst->reg;
-		}
-	} else {
-		RAnalValue *src = RVecRArchValue_at (&op->srcs, 0);
-		if (src) {
-			return src->reg;
-		}
-	}
-	return NULL;
+static inline const RAnalValue *esil_access_operand(RAnalOp *op, RPerm type) {
+	return RVecRArchValue_at (type == R_PERM_W? &op->dsts: &op->srcs, 0);
 }
 
-static ut64 delta_for_access(RAnalOp *op, RPerm type) {
-	RAnalValue *dst = RVecRArchValue_at (&op->dsts, 0);
-	RAnalValue *src0 = RVecRArchValue_at (&op->srcs, 0);
-	RAnalValue *src1 = RVecRArchValue_at (&op->srcs, 1);
-	if (type == R_PERM_W) {
-		if (dst) {
-			return dst->imm + dst->delta;
-		}
-	} else {
-		if (src1 && (src1->imm || src1->delta)) {
-			return src1->imm + src1->delta;
-		}
-		if (src0) {
-			return src0->imm + src0->delta;
-		}
+static inline ut64 esil_pair_base(EsilBreakCtx *ctx) {
+	RAnalOp *op = ctx->op;
+	const ut32 type = op->type & R_ANAL_OP_TYPE_MASK & ~R_ANAL_OP_TYPE_COND;
+	if (ctx->strings_only || ctx->fcn_addr == UT64_MAX
+			|| (type != R_ANAL_OP_TYPE_LOAD && type != R_ANAL_OP_TYPE_STORE)) {
+		return UT64_MAX;
 	}
-	return 0;
+	RVecRArchValue *values = type == R_ANAL_OP_TYPE_STORE? &op->dsts: &op->srcs;
+	const size_t count = RVecRArchValue_length (values);
+	if (count < 2) {
+		return UT64_MAX;
+	}
+	const RAnalValue *first = RVecRArchValue_at (values, 0);
+	const RAnalValue *last = RVecRArchValue_at (values, count - 1);
+	// Save the common base before ESIL can apply pre-indexed writeback.
+	return first->memref && last->memref && first->reg && last->reg && !strcmp (first->reg, last->reg)
+		? r_reg_getv (ctx->anal->reg, first->reg): UT64_MAX;
 }
 
 static bool esilbreak_is_default_stack_var(const char *name) {
@@ -339,17 +339,36 @@ static bool esilbreak_is_default_stack_var(const char *name) {
 static void handle_var_stack_access(REsil *esil, ut64 addr, RPerm type, int len, bool clobbered_write) {
 	R_RETURN_IF_FAIL (esil && esil->user);
 	EsilBreakCtx *ctx = esil->user;
-	const char *regname = reg_name_for_access (ctx->op, type);
-	RAnalFunction *fcn = ctx->fcn;
-	if (ctx->strings_only || !fcn || !regname) {
+	RAnalOp *op = ctx->op;
+	const RAnalValue *value = esil_access_operand (op, type);
+	if (ctx->strings_only || !value || !value->reg) {
 		return;
+	}
+	if (type == R_PERM_NONE) {
+		const ut32 op_type = op->type & R_ANAL_OP_TYPE_MASK & ~R_ANAL_OP_TYPE_COND;
+		// The memory hooks cover loads and stores, including those with writeback.
+		if (op_type == R_ANAL_OP_TYPE_LOAD || op_type == R_ANAL_OP_TYPE_STORE) {
+			return;
+		}
 	}
 	ut64 spaddr = r_reg_getv (esil->anal->reg, ctx->spname);
 	if (addr < spaddr || addr >= ctx->initial_sp) {
 		return;
 	}
+	RAnalFunction *fcn = esilbreak_fcn (ctx);
+	if (!fcn) {
+		return;
+	}
 	int stack_off = addr - ctx->initial_sp;
-	ut64 delta = delta_for_access (ctx->op, type);
+	st64 delta = value->imm + value->delta;
+	if (type != R_PERM_NONE && value->memref && ctx->pair_base != UT64_MAX) {
+		delta = (st64)(addr - ctx->pair_base);
+	} else if (type != R_PERM_W && (type == R_PERM_NONE || !value->memref)) {
+		const RAnalValue *src = RVecRArchValue_at (&op->srcs, 1);
+		if (src && (src->imm || src->delta)) {
+			delta = src->imm + src->delta;
+		}
+	}
 	RAnalVar *var = r_anal_function_get_var (fcn, R_ANAL_VAR_KIND_SPV, stack_off);
 	if (!var) {
 		var = r_anal_function_get_var (fcn, R_ANAL_VAR_KIND_BPV, stack_off);
@@ -369,7 +388,7 @@ static void handle_var_stack_access(REsil *esil, ut64 addr, RPerm type, int len,
 		free (varname);
 	}
 	if (var) {
-		r_anal_var_set_access (fcn->anal, var, regname, ctx->op->addr, type, delta);
+		r_anal_var_set_access (fcn->anal, var, value->reg, op->addr, type, delta);
 	}
 }
 
@@ -389,7 +408,8 @@ static bool esilbreak_addr_tainted(REsil *esil, RPerm type) {
 	if (!ctx->clob.enabled || RVecEsilRegTaint_length (&ctx->clob.reg_taints) < 1) {
 		return false;
 	}
-	const char *regname = reg_name_for_access (ctx->op, type);
+	const RAnalValue *value = esil_access_operand (ctx->op, type);
+	const char *regname = value? value->reg: NULL;
 	if (!regname) {
 		return false;
 	}
@@ -438,9 +458,10 @@ static bool clob_op_end(EsilBreakCtx *ctx, RAnalOp *op) {
 	if (!ctx->clob.enabled) {
 		return false;
 	}
-	if (ctx->clob.read_tainted_reg[0]) {
+	if (!ctx->listing && ctx->clob.read_tainted_reg[0]) {
 		RRegItem *item = r_reg_get (ctx->anal->reg, ctx->clob.read_tainted_reg, -1);
-		const char *cc = ctx->fcn? r_anal_function_cc (ctx->fcn): NULL;
+		RAnalFunction *fcn = esilbreak_fcn (ctx);
+		const char *cc = fcn? r_anal_function_cc (fcn): NULL;
 		cc = cc? cc: r_anal_cc_default (ctx->anal);
 		if (item && item->type != R_REG_TYPE_FLG && item->size > 1
 				&& strcmp (ctx->clob.read_tainted_reg, ctx->spname)
@@ -456,8 +477,50 @@ static bool clob_op_end(EsilBreakCtx *ctx, RAnalOp *op) {
 	return ctx->clob.read_clobbered;
 }
 
+static void esil_list_ref(EsilBreakCtx *ctx, ut64 from, ut64 to, RAnalRefType type, bool detect_string) {
+	RefSearch *listing = ctx->listing;
+	if (refsearch_stopped (listing) || !refsearch_matches (listing, to)) {
+		return;
+	}
+	const RAnalRef *ref;
+	R_VEC_FOREACH (ctx->listed, ref) {
+		if (ref->at == from && ref->addr == to && ref->type == type) {
+			return;
+		}
+	}
+	if (detect_string) {
+		RCore *core = ctx->anal->coreb.core;
+		char str[STRSZ] = {0};
+		if (is_stack (core->io, to) || (!r_flag_exist_at (core->flags, "str.", 4, to)
+				&& (!is_string_at (core, to, str, NULL) || !*str))) {
+			return;
+		}
+	}
+	if (refsearch_emit_match (listing, from, to, type)) {
+		RAnalRef *entry = RVecAnalRef_emplace_back (ctx->listed);
+		if (entry) {
+			*entry = (RAnalRef){ .at = from, .addr = to, .type = type };
+		} else {
+			listing->failed = true;
+		}
+	}
+}
+
+static void esil_search_ref(EsilBreakCtx *ctx, ut64 from, ut64 to, RAnalRefType type) {
+	if (ctx->listing) {
+		esil_list_ref (ctx, from, to, type, false);
+	} else {
+		r_anal_xrefs_set (ctx->anal, from, to, type);
+	}
+}
+
 static void esil_string_ref(REsil *esil, ut64 addr) {
 	EsilBreakCtx *ctx = esil->user;
+	const RAnalRefType type = R_ANAL_REF_TYPE_STRN | R_ANAL_REF_TYPE_READ;
+	if (ctx->listing) {
+		esil_list_ref (ctx, esil->addr, addr, type, true);
+		return;
+	}
 	RCore *core = ctx->anal->coreb.core;
 	if (ctx->ntarget != UT64_MAX && ctx->ntarget != addr) {
 		return;
@@ -466,7 +529,7 @@ static void esil_string_ref(REsil *esil, ut64 addr) {
 		return;
 	}
 	if (r_flag_exist_at (core->flags, "str.", 4, addr) || add_string_ref (core, esil->addr, addr)) {
-		r_anal_xrefs_set (ctx->anal, esil->addr, addr, R_ANAL_REF_TYPE_STRN | R_ANAL_REF_TYPE_READ);
+		esil_search_ref (ctx, esil->addr, addr, type);
 	}
 }
 
@@ -484,10 +547,12 @@ static bool esilbreak_mem_write(REsil *esil, ut64 addr, const ut8 *buf, int len)
 		return true;
 	}
 	// ignore writes in stack
-	if (myvalid (core, addr) && r_io_read_at (core->io, addr, (ut8*)buf, len)) {
+	if (len > 0 && myvalid (core, addr)) {
 		if (!is_stack (core->io, addr)) {
-			r_anal_xrefs_set (core->anal, esil->addr, addr, R_ANAL_REF_TYPE_DATA | R_ANAL_REF_TYPE_WRITE);
-			anal_global_access (core, ctx->op, addr, len, UT64_MAX);
+			esil_search_ref (ctx, esil->addr, addr, R_ANAL_REF_TYPE_DATA | R_ANAL_REF_TYPE_WRITE);
+			if (!ctx->listing) {
+				anal_global_access (core, ctx->op, addr, len, UT64_MAX);
+			}
 		}
 	}
 	return true;
@@ -511,7 +576,10 @@ static bool esilbreak_mem_read(REsil *esil, ut64 addr, ut8 *buf, int len) {
 		}
 	}
 	handle_var_stack_access (esil, addr, R_PERM_R, len, false);
-	if ((ctx->strings_only || myvalid (core, addr)) && r_io_read_at (core->io, addr, buf, len)) {
+	const bool listing = ctx->listing != NULL;
+	if ((ctx->strings_only || myvalid (core, addr)) && ((listing || r_anal_esil_mem_wraps (esil, addr, len))
+			? r_esil_mem_read_silent (esil, addr, buf, len)
+			: r_io_read_at (core->io, addr, buf, len))) {
 		ut64 refptr = UT64_MAX;
 		bool trace = true;
 		switch (len) {
@@ -529,15 +597,16 @@ static bool esilbreak_mem_read(REsil *esil, ut64 addr, ut8 *buf, int len) {
 			break;
 		default:
 			trace = false;
-			r_io_read_at (core->io, addr, (ut8*)buf, len);
 			break;
 		}
-		if (trace && myvalid (core, refptr) && (ctx->ntarget == UT64_MAX || ctx->ntarget == refptr)) {
+		if (trace && myvalid (core, refptr) && (listing || ctx->ntarget == UT64_MAX || ctx->ntarget == refptr)) {
 			if (ctx->strings_only) {
 				esil_string_ref (esil, refptr);
 			} else {
-				r_anal_xrefs_set (core->anal, esil->addr, refptr, R_ANAL_REF_TYPE_DATA | R_ANAL_REF_TYPE_READ);
-				add_string_ref (core, esil->addr, refptr);
+				esil_search_ref (ctx, esil->addr, refptr, R_ANAL_REF_TYPE_DATA | R_ANAL_REF_TYPE_READ);
+				if (!listing) {
+					add_string_ref (core, esil->addr, refptr);
+				}
 			}
 			ctx->last_data = UT64_MAX;
 		}
@@ -545,10 +614,13 @@ static bool esilbreak_mem_read(REsil *esil, ut64 addr, ut8 *buf, int len) {
 			if (ctx->strings_only) {
 				esil_string_ref (esil, addr);
 			} else {
-				r_anal_xrefs_set (core->anal, esil->addr, addr, R_ANAL_REF_TYPE_DATA | R_ANAL_REF_TYPE_READ);
-				anal_global_access (core, ctx->op, addr, len, refptr);
+				esil_search_ref (ctx, esil->addr, addr, R_ANAL_REF_TYPE_DATA | R_ANAL_REF_TYPE_READ);
+				if (!listing) {
+					anal_global_access (core, ctx->op, addr, len, refptr);
+				}
 			}
 		}
+		return listing;
 	}
 	return false; // fallback
 }
@@ -639,35 +711,20 @@ static bool esilbreak_reg_write(REsil *esil, const char *name, ut64 *val) {
 	}
 	if (ctx->strings_only) {
 		RRegItem *item = r_reg_get (anal->reg, name, -1);
+		const char *sp = ctx->listing? r_reg_alias_getname (anal->reg, R_REG_ALIAS_SP): ctx->spname;
 		if (item && item->type == R_REG_TYPE_GPR && item->size > 1
-				&& !esil_reg_taint_overlap_item (&ctx->clob.pc_span, item) && strcmp (name, ctx->spname)) {
+				&& !esil_reg_taint_overlap_item (&ctx->clob.pc_span, item) && strcmp (name, r_str_get (sp))) {
 			esil_string_ref (esil, *val);
 		}
 		r_unref (item);
 		return false;
 	}
+	if (ctx->listing) {
+		return false;
+	}
 	handle_var_stack_access (esil, *val, R_PERM_NONE, bits / 8, false);
-	//specific case to handle blx/bx cases in arm through emulation
-	// XXX this thing creates a lot of false positives
 	ut64 at = *val;
 	if (is_arm) {
-		if (anal->opt.armthumb) {
-			if (bits != 64 && !strcmp (name, "pc") && op) {
-				const bool is_ubranch = (op->type == R_ANAL_OP_TYPE_UCALL || op->type == R_ANAL_OP_TYPE_UJMP);
-				if (is_ubranch) {
-					if ((*val & 1)) {
-						ut64 snv = r_reg_getv (anal->reg, "pc");
-						if (snv != UT32_MAX && snv != UT64_MAX) {
-							if (r_io_is_valid_offset (anal->iob.io, *val, 1)) {
-								r_anal_hint_set_bits (anal, *val - 1, 16);
-							}
-						}
-					} else {
-						r_anal_hint_set_bits (anal, *val, 32);
-					}
-				}
-			}
-		}
 		if (bits == 32) {
 			if ((!(at & 1)) && r_io_is_valid_offset (anal->iob.io, at, 0)) { //  !core->anal->opt.noncode)) {
 				add_string_ref (anal->coreb.core, esil->addr, at);
@@ -684,105 +741,11 @@ static bool esilbreak_reg_write(REsil *esil, const char *name, ut64 *val) {
 	return 0;
 }
 
-static void getpcfromstack(RCore *core, REsil *esil) {
-	ut64 cur;
-	ut64 size;
-	int idx;
-	REsil esil_cpy;
-	RAnalOp op = {0};
-	ut8 *buf = NULL;
-	char *tmp_esil_str = NULL;
-	int tmp_esil_str_len;
-	const int maxaddrlen = 20;
-	const char *spname = NULL;
-	if (!esil) {
-		return;
-	}
-
-	memcpy (&esil_cpy, esil, sizeof (esil_cpy));
-	ut64 addr = cur = esil_cpy.cur;
-	RAnalFunction *fcn = r_anal_get_fcn_in (core->anal, addr, 0);
-	if (!fcn) {
-		return;
-	}
-
-	size = r_anal_function_linear_size (fcn);
-	if (size <= 0) {
-		return;
-	}
-
-	buf = malloc (size + 2);
-	if (!buf) {
-		r_sys_perror ("malloc");
-		return;
-	}
-
-	r_io_read_at (core->io, addr, buf, size + 1);
-
-	// TODO Hardcoding for 2 instructions (mov e_p,[esp];ret). More work needed
-	idx = 0;
-	if (r_anal_op (core->anal, &op, cur, buf + idx, size - idx, R_ARCH_OP_MASK_ESIL) <= 0 ||
-			op.size <= 0 ||
-			(op.type != R_ANAL_OP_TYPE_MOV && op.type != R_ANAL_OP_TYPE_CMOV)) {
-		goto err_anal_op;
-	}
-
-	r_asm_set_pc (core->rasm, cur);
-	const char *esilstr = R_STRBUF_SAFEGET (&op.esil);
-	if (!esilstr) {
-		goto err_anal_op;
-	}
-	// Ugly code
-	// This is a hack, since ESIL doesn't always preserve values pushed on the stack. That probably needs to be rectified
-	spname = r_reg_alias_getname (core->anal->reg, R_REG_ALIAS_SP);
-	if (R_STR_ISEMPTY (spname)) {
-		goto err_anal_op;
-	}
-	tmp_esil_str_len = strlen (esilstr) + strlen (spname) + maxaddrlen;
-	tmp_esil_str = (char*) malloc (tmp_esil_str_len);
-	if (!tmp_esil_str) {
-		goto err_anal_op;
-	}
-	tmp_esil_str[tmp_esil_str_len - 1] = '\0';
-	snprintf (tmp_esil_str, tmp_esil_str_len - 1, "%s,[", spname);
-	if (!*esilstr || (strncmp (esilstr, tmp_esil_str, strlen (tmp_esil_str)))) {
-		free (tmp_esil_str);
-		goto err_anal_op;
-	}
-
-	snprintf (tmp_esil_str, tmp_esil_str_len - 1, "%20" PFMT64u "%s", esil_cpy.old, &esilstr[strlen (spname) + 4]);
-	r_str_trim (tmp_esil_str);
-	idx += op.size;
-	r_esil_set_pc (&esil_cpy, cur);
-	r_esil_parse (&esil_cpy, tmp_esil_str);
-	r_esil_stack_free (&esil_cpy);
-	free (tmp_esil_str);
-
-	cur = addr + idx;
-	r_anal_op_fini (&op);
-	if (r_anal_op (core->anal, &op, cur, buf + idx, size - idx, R_ARCH_OP_MASK_ESIL) <= 0 ||
-			op.size <= 0 ||
-			(op.type != R_ANAL_OP_TYPE_RET && op.type != R_ANAL_OP_TYPE_CRET)) {
-		goto err_anal_op;
-	}
-	r_asm_set_pc (core->rasm, cur);
-
-	esilstr = R_STRBUF_SAFEGET (&op.esil);
-	r_esil_set_pc (&esil_cpy, cur);
-	if (R_STR_ISEMPTY (esilstr)) {
-		goto err_anal_op;
-	}
-	r_esil_parse (&esil_cpy, esilstr);
-	r_esil_stack_free (&esil_cpy);
-
-	memcpy (esil, &esil_cpy, sizeof (esil_cpy));
-
- err_anal_op:
-	r_anal_op_fini (&op);
-	free (buf);
+static void esil_block_fini(RAnalBlock **bb) {
+	r_unref (*bb);
 }
 
-R_VEC_TYPE(RVecEsilBlock, RAnalBlock *);
+R_VEC_TYPE_WITH_FINI(RVecEsilBlock, RAnalBlock *, esil_block_fini);
 R_VEC_TYPE(RVecEsilState, EsilBreakCtx);
 
 typedef struct {
@@ -799,6 +762,10 @@ typedef struct {
 
 static bool esil_block_enter(RAnalBlock *bb, void *user) {
 	IterCtx *ctx = user;
+	if (bb) {
+		// commands run by the emulation can delete the block
+		(void)r_ref (bb);
+	}
 	RVecEsilBlock_push_back (&ctx->blocks, &bb);
 	return true;
 }
@@ -833,7 +800,8 @@ static bool get_next_i(IterCtx *ctx, size_t *next_i) {
 			}
 			EsilBreakCtx *state = ctx->state;
 			RVecEsilState_push_back (&ctx->path, state);
-			state->fcn = r_list_first (bb->fcns);
+			RAnalFunction *fcn = r_list_first (bb->fcns);
+			state->fcn_addr = fcn? fcn->addr: UT64_MAX;
 			EsilClobCtx saved = state->clob;
 			RVecEsilRegTaint_init (&state->clob.reg_taints);
 			RVecEsilRegTaint_append (&state->clob.reg_taints, &saved.reg_taints, NULL);
@@ -884,32 +852,67 @@ static ut64 thumb_slot_target(RCore *core, ut64 slot, ut64 dst) {
 	return (sym && sym->bits == 16 && reloc_sym_vaddr (core, sym) == dst - 1)? dst - 1: dst;
 }
 
+// a linear scan keeps its decoder: a branch leaving its mode stops with the code pointer in pc
+static bool esilbreak_set_bits(void *user, int bits) {
+	EsilBreakCtx *ctx = user;
+	ctx->target_bits = bits;
+	return bits == ctx->anal->config->bits;
+}
+
+// a target is followed only in a mode that is known or may be hinted
+static bool esil_target_mode(RCore *core, ut64 entry, int bits) {
+	RAnal *anal = core->anal;
+	int known_bits = anal->config->bits;
+	r_core_arch_bits_at (core, entry, &known_bits, NULL);
+	if (!bits || bits == known_bits) {
+		return true;
+	}
+	if (!anal->opt.armthumb) {
+		return false;
+	}
+	r_anal_hint_set_bits (anal, entry, bits);
+	return true;
+}
+
+static int esil_arch_kind(const RArchConfig *cfg) {
+	if (!strcmp (cfg->arch, "arm")) {
+		switch (cfg->bits) {
+		case 64: return R2_ARCH_ARM64;
+		case 32: return R2_ARCH_ARM32;
+		case 16: return R2_ARCH_THUMB;
+		}
+	}
+	return !strcmp (cfg->arch, "mips")? R2_ARCH_MIPS: -1;
+}
+
 // R2R db/cmd/cmd_search_esil db/cmd/cmd_aae
-R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *target /* addr */) {
-	R_RETURN_IF_FAIL (core && str);
-	if (!core->anal->arch->session) {
+static void core_anal_esil(RCore *core, const char *str, const char *target, RefSearch *listing, RefSearchDecoder *decoder, RInterval bounds, bool only_strings) {
+	RAnal *anal = decoder? &decoder->anal: core->anal;
+	if (!anal->arch->session) {
 		return;
 	}
-	bool cfg_anal_strings = r_config_get_b (core->config, "anal.strings");
+	bool cfg_anal_strings = !listing && r_config_get_b (core->config, "anal.strings");
 	bool emu_lazy = r_config_get_b (core->config, "emu.lazy");
 	const bool gp_fixed = r_config_get_b (core->config, "anal.fixed.gp");
-	const bool newstack = core->anal->opt.var_newstack;
-	REsil *ESIL = core->anal->esil;
+	const bool newstack = anal->opt.var_newstack;
+	REsil *ESIL = anal->esil;
 	ut64 refptr = 0LL;
 	ut64 ntarget = UT64_MAX;
 	RAnalOp op = {0};
 	int iend;
 	int minopsize = 4; // XXX this depends on asm->mininstrsize
-	bool archIsArm = false;
-	const bool archIsX86 = r_str_startswith (core->anal->config->arch, "x86");
+	bool archIsArm = !strcmp (anal->config->arch, "arm");
+	bool archIsX86 = r_str_startswith (anal->config->arch, "x86");
 	// ut64 addr = core->addr;
-	ut64 start = core->addr;
+	ut64 start = listing? bounds.addr: core->addr;
 	ut64 end = 0LL;
-	core->esil_anal_stop = false;
+	if (!listing) {
+		core->esil_anal_stop = false;
+	}
 
-	const bool strings_only = target && r_str_startswith (target, "+s");
-	bool xrefs_only = target && (!strcmp (target, "+x") || strings_only);
-	if (strings_only) {
+	const bool strings_only = listing? only_strings: target && r_str_startswith (target, "+s");
+	const bool xrefs_only = listing || (target && (!strcmp (target, "+x") || strings_only));
+	if (!listing && strings_only) {
 		target = r_str_trim_head_ro (target + 2);
 	} else if (xrefs_only) {
 		target = NULL;
@@ -921,15 +924,17 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 	} else if (!strings_only && !target) {
 		ntarget = start;
 	}
-#define CHECKREF(x) (!refptr || (x) == refptr)
-	if (R_STR_ISNOTEMPTY (str)) {
+#define CHECKREF(x) (listing? refsearch_matches (listing, (x)): !refptr || (x) == refptr)
+	if (listing) {
+		end = r_itv_end (bounds);
+	} else if (R_STR_ISNOTEMPTY (str)) {
 		end = start + r_num_math (core->num, str);
 	} else {
 		RIOMap *map = r_io_map_get_at (core->io, start);
 		end = map? r_io_map_end (map): start + core->blocksize;
 	}
 	RAnalFunction *fcn = NULL;
-	if (!strcmp (str, "f")) {
+	if (!listing && !strcmp (str, "f")) {
 		fcn = r_anal_get_fcn_in (core->anal, core->addr, 0);
 		if (fcn) {
 			ut64 ls = r_anal_function_linear_size (fcn);
@@ -941,6 +946,7 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 				// (not r_core_anal_esil_function which uses simpler hooks and misses some xrefs)
 				bool (*old_write_at)(RIO *io, ut64 addr, const ut8 *buf, int len) = core->anal->iob.write_at;
 				core->anal->iob.write_at = r_io_vwrite_to_overlay_at;
+				const ut64 fcn_addr = fcn->addr;
 				size_t i;
 				for (i = 0; i < RVecAnalBlockPtr_length (&fcn->bbs); i++) {
 					RAnalBlock *bb = *RVecAnalBlockPtr_at (&fcn->bbs, i);
@@ -948,6 +954,11 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 					snprintf (szbuf, sizeof (szbuf), "%"PFMT64u, (ut64)bb->size);
 					r_core_seek (core, bb->addr, true);
 					r_core_anal_esil (core, szbuf, NULL);
+					// commands run by the emulation can delete the function
+					fcn = r_anal_get_function_at (core->anal, fcn_addr);
+					if (!fcn) {
+						break;
+					}
 				}
 				core->anal->iob.write_at = old_write_at;
 				return;
@@ -966,6 +977,11 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 		R_LOG_DEBUG ("end < start");
 		return;
 	}
+	if (listing && end - start > ST32_MAX) {
+		R_LOG_ERROR ("ESIL reference search range is too large");
+		listing->failed = true;
+		return;
+	}
 	iend = end - start;
 	if (iend < 1) {
 		return;
@@ -978,28 +994,31 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 	}
 	ut8 *buf = NULL;
 	// maybe r_core_call (core, "aeim");
-	const char *kspname = r_reg_alias_getname (core->anal->reg, R_REG_ALIAS_SP);
+	const char *kspname = r_reg_alias_getname (anal->reg, R_REG_ALIAS_SP);
 	if (R_STR_ISEMPTY (kspname)) {
 		R_LOG_ERROR ("No =SP defined in the reg profile");
 		return;
 	}
+	RVecAnalRef listed = {0};
 	char *spname = strdup (kspname);
 	EsilCallClobbers call_clobbers = {0};
 	EsilBreakCtx ctx = {
 		.op = &op,
-		.anal = core->anal,
-		.fcn = fcn,
+		.anal = anal,
+		.fcn_addr = fcn? fcn->addr: UT64_MAX,
 		.spname = spname,
-		.initial_sp = r_reg_getv (core->anal->reg, spname),
+		.initial_sp = r_reg_getv (anal->reg, spname),
 		.last_read = UT64_MAX,
 		.last_data = UT64_MAX,
 		.ntarget = ntarget,
 		.strings_only = strings_only,
+		.listing = listing,
+		.listed = &listed,
 		.clob.enabled = r_config_get_b (core->config, "anal.vars.clobber"),
 		.call_clobbers = &call_clobbers,
 	};
 	RVecEsilRegTaint_init (&ctx.clob.reg_taints);
-	esil_reg_pc_span (core->anal, &ctx.clob.pc_span);
+	esil_reg_pc_span (anal, &ctx.clob.pc_span);
 	if (ctx.clob.enabled) {
 		ESIL->cb.hook_reg_read = &esilbreak_reg_read;
 	}
@@ -1008,71 +1027,65 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 	ESIL->user = &ctx;
 	ESIL->cb.hook_mem_read = &esilbreak_mem_read;
 	ESIL->cb.hook_mem_write = &esilbreak_mem_write;
+	ctx.util_if = ESIL->util_if;
+	ESIL->util_if = (REsilUtilInterface){ .user = &ctx, .set_bits = esilbreak_set_bits };
+	// cmd.fcn.new runs for the functions found below and must not replace the vm
+	(void)r_ref (ESIL);
 	// r_core_cmd0 (core, "e io.cache=true;wc++");
 
 	if (fcn && fcn->reg_save_area) {
 		ut64 v = newstack?  fcn->reg_save_area: ctx.initial_sp - fcn->reg_save_area;
-		r_reg_setv (core->anal->reg, ctx.spname, v);
+		r_reg_setv (anal->reg, ctx.spname, v);
 	}
 	//eprintf ("Analyzing ESIL refs from 0x%"PFMT64x" - 0x%"PFMT64x"\n", addr, end);
 	// TODO: backup/restore register state before/after analysis
-	core->esil_anal_stop = false;
-	r_cons_break_push (core->cons, cccb, core);
-
-	int arch = -1;
-	if (!strcmp (core->anal->config->arch, "arm")) {
-		switch (core->anal->config->bits) {
-		case 64: arch = R2_ARCH_ARM64; break;
-		case 32: arch = R2_ARCH_ARM32; break;
-		case 16: arch = R2_ARCH_THUMB; break;
-		}
-		archIsArm = true;
+	if (!listing) {
+		core->esil_anal_stop = false;
 	}
+	r_cons_break_push (core->cons, listing? NULL: cccb, core);
+
+	int arch = esil_arch_kind (anal->config);
 
 	const ut64 gp = r_config_get_i (core->config, "anal.gp");
 	const char *gp_reg = NULL;
-	if (!strcmp (core->anal->config->arch, "mips")) {
+	if (arch == R2_ARCH_MIPS) {
 		gp_reg = "gp";
-		arch = R2_ARCH_MIPS;
 	} else if (arch == R2_ARCH_ARM64) {
 		RBinInfo *info = r_bin_get_info (core->bin);
 		if (info && info->lang && !strcmp (info->lang, "dart")) {
 			gp_reg = "x27";
 		}
 	}
-	const bool archIsMips32 = (core->anal->config->bits == 32 && arch == R2_ARCH_MIPS);
-	const bool is_thumb = arch == R2_ARCH_THUMB;
-	bool needOpVals = false;
-	if (archIsMips32 || archIsArm) {
-		needOpVals = true;
-	}
+	bool archIsMips32 = anal->config->bits == 32 && arch == R2_ARCH_MIPS;
+	const bool needOpVals = archIsMips32 || archIsArm || listing;
 
-	r_reg_arena_push (core->anal->reg);
+	if (!listing) {
+		r_reg_arena_push (anal->reg);
+	}
 	// PIC base register (e.g. PPC32 r30): seeded once at entry, then mutated locally, so unlike gp it is never re-fixed
 	const char *gpseed = r_config_get (core->config, "anal.gpseed");
 	if (R_STR_ISNOTEMPTY (gpseed)) {
-		r_reg_setv (core->anal->reg, gpseed, gp);
+		r_reg_setv (anal->reg, gpseed, gp);
 	}
-	char *sn = (char *)r_reg_alias_getname (core->anal->reg, R_REG_ALIAS_SN);
-	if (sn) {
-		sn = strdup (sn);
-	} else {
-		R_LOG_WARN ("No SN reg alias for '%s'", r_config_get (core->config, "asm.arch"));
-	}
+	char *sn = r_str_new (r_reg_alias_getname (anal->reg, R_REG_ALIAS_SN));
 	IterCtx ictx = { .start_addr = start, .end_addr = end, .state = &ctx };
 	RVecEsilBlock_init (&ictx.blocks);
 	RVecEsilState_init (&ictx.path);
 	size_t i = 0; // addr - start;
 	size_t i_old = 0;
 	size_t buf_size = 128 * 1024;
-	const size_t maxopsz = r_arch_info (core->anal->arch, R_ARCH_INFO_MAXOP_SIZE);
+	const size_t maxopsz = r_arch_info (anal->arch, R_ARCH_INFO_MAXOP_SIZE);
 	ut64 buf_addr = UT64_MAX;
 	buf = malloc (buf_size);
 	if (!buf) {
 		free (sn);
 		esilbreak_ctx_fini (ESIL, &ctx);
+		if (listing) {
+			listing->failed = true;
+		} else {
+			r_reg_arena_pop (anal->reg);
+		}
 		r_cons_break_pop (core->cons);
-		r_reg_arena_pop (core->anal->reg);
 		return;
 	}
 	ictx.visited = strings_only? r_bitset_new (): NULL;
@@ -1085,7 +1098,8 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 	opflags |= R_ARCH_OP_MASK_DISASM;
 
 	while (get_next_i (&ictx, &i)) {
-		if (core->esil_anal_stop || r_cons_is_breaked (core->cons)) {
+		if ((!listing && core->esil_anal_stop) || r_cons_is_breaked (core->cons)
+				|| (listing && refsearch_stopped (listing))) {
 			break;
 		}
 		buf_i = pulldata (core,
@@ -1098,28 +1112,46 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 			break;
 		}
 		/* realign address if needed */
-		r_core_seek_arch_bits (core, cur);
-		if (!core->anal->arch->session) {
-			break;
-		}
-		int opalign = core->anal->config->codealign;
-		if (opalign > 0) {
-			cur -= (cur % opalign);
+		if (decoder) {
+			const int changed = refsearch_decoder_at (decoder, core, cur, ESIL);
+			if (changed < 0) {
+				listing->failed = true;
+				break;
+			}
+			if (changed) {
+				arch = esil_arch_kind (anal->config);
+				archIsArm = !strcmp (anal->config->arch, "arm");
+				archIsX86 = r_str_startswith (anal->config->arch, "x86");
+				archIsMips32 = anal->config->bits == 32 && arch == R2_ARCH_MIPS;
+				esil_clear_flow_taint (&ctx);
+				ctx.clob.pc_span = (EsilRegTaint){0};
+				esil_reg_pc_span (anal, &ctx.clob.pc_span);
+			}
+		} else {
+			r_core_seek_arch_bits (core, cur);
+			if (!anal->arch->session) {
+				break;
+			}
+			int opalign = anal->config->codealign;
+			if (opalign > 0) {
+				cur -= (cur % opalign);
+			}
 		}
 		i_old = i;
 		if (buf_i >= buf_size) {
 			break;
 		}
-		size_t opsz = R_MIN (R_MIN (buf_size - buf_i, end - cur), maxopsz);
-		if (!r_anal_op (core->anal, &op, cur, buf + buf_i, opsz, opflags)) {
-			i += minopsize;
+		size_t opsz = R_MIN (R_MIN (buf_size - buf_i, end - cur), decoder? decoder->maxop: maxopsz);
+		const int decoded = r_anal_op (anal, &op, cur, buf + buf_i, opsz, opflags);
+		if (!decoded || (decoder && (decoded < 0 || decoded > opsz))) {
+			i += decoder? R_MAX (op.size, 1): minopsize;
 			goto repeat;
 		}
 		switch (op.type) {
 		case R_ANAL_OP_TYPE_ILL:
 		case R_ANAL_OP_TYPE_UNK:
 		case R_ANAL_OP_TYPE_NULL:
-			if (is_thumb) {
+			if (arch == R2_ARCH_THUMB) {
 				R_LOG_DEBUG ("thumb unaligned or invalid instructions at 0x%08"PFMT64x, cur);
 				i += 2;
 				goto repeat;
@@ -1169,11 +1201,11 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 				goto repeat;
 			}
 		}
-		if (!strings_only && sn && op.type == R_ANAL_OP_TYPE_SWI) {
+		if (!listing && !strings_only && sn && op.type == R_ANAL_OP_TYPE_SWI) {
 			// check if aligned
 			// check if conditional (done by R_ANAL_OP_MASK_COND) CSWI exists but its not used properly on arm16
 			r_strf_buffer (64);
-			int snv = (arch == R2_ARCH_THUMB)? op.val: (int)r_reg_getv (core->anal->reg, sn);
+			int snv = (arch == R2_ARCH_THUMB)? op.val: (int)r_reg_getv (anal->reg, sn);
 			if (snv > 0 && snv < 0xFFFF) {
 				r_flag_space_set (core->flags, R_FLAGS_FS_SYSCALLS);
 				RSyscallItem *si = r_syscall_get (core->anal->syscall, snv, -1);
@@ -1193,11 +1225,14 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 		}
 		r_esil_set_pc (ESIL, cur);
 		// R2_590 - if roregs is set we dont need to set that value everytime
-		r_reg_setv (core->anal->reg, "PC", cur + op.size);
+		r_reg_setv (anal->reg, "PC", cur + op.size);
 		if (gp_fixed && gp_reg) {
-			r_reg_setv (core->anal->reg, gp_reg, gp);
+			r_reg_setv (anal->reg, gp_reg, gp);
 		}
+		RVecAnalRef_clear (&listed);
 		ctx.last_read = ctx.last_data = UT64_MAX;
+		ctx.target_bits = 0;
+		ctx.pair_base = esil_pair_base (&ctx);
 		(void)r_esil_parse (ESIL, esilstr);
 		const bool skip_ref = clob_op_end (&ctx, &op);
 		if (skip_ref && esilbreak_skip_ref_op (op.type)) {
@@ -1205,10 +1240,6 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 			goto repeat;
 		}
 		if (strings_only) {
-			if (iscall (&op)) {
-				ESIL->old = cur + op.size;
-				getpcfromstack (core, ESIL);
-			}
 			r_esil_stack_free (ESIL);
 			goto repeat;
 		}
@@ -1225,25 +1256,25 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 					} else {
 						type |= R_ANAL_REF_TYPE_READ;
 					}
-					r_anal_xrefs_setf (core->anal, fcn, cur, ESIL->cur, type);
+					esil_search_ref (&ctx, cur, ESIL->cur, type);
 				}
 			} else if (archIsX86) {
 				const ut64 dst = op.ptr? op.ptr: ESIL->cur;
 				if ((target && dst == ctx.ntarget) || !target) {
 					if (CHECKREF (dst)) {
-						if (dst && r_io_is_valid_offset (core->io, dst, !core->anal->opt.noncode)) {
-							r_anal_xrefs_setf (core->anal, fcn, cur, dst, R_ANAL_REF_TYPE_STRN | R_ANAL_REF_TYPE_READ);
+						if (dst && r_io_is_valid_offset (core->io, dst, !anal->opt.noncode)) {
+							esil_search_ref (&ctx, cur, dst, R_ANAL_REF_TYPE_STRN | R_ANAL_REF_TYPE_READ);
 						} else {
-							r_anal_xrefs_setf (core->anal, fcn, cur, ESIL->cur, R_ANAL_REF_TYPE_STRN | R_ANAL_REF_TYPE_READ);
+							esil_search_ref (&ctx, cur, ESIL->cur, R_ANAL_REF_TYPE_STRN | R_ANAL_REF_TYPE_READ);
 						}
 					}
 				}
 			} else if ((target && op.ptr == ctx.ntarget) || !target) {
 				if (CHECKREF (ESIL->cur)) {
-					if (op.ptr && r_io_is_valid_offset (core->io, op.ptr, !core->anal->opt.noncode)) {
-						r_anal_xrefs_setf (core->anal, fcn, cur, op.ptr, R_ANAL_REF_TYPE_STRN | R_ANAL_REF_TYPE_READ);
+					if (op.ptr && r_io_is_valid_offset (core->io, op.ptr, !anal->opt.noncode)) {
+						esil_search_ref (&ctx, cur, op.ptr, R_ANAL_REF_TYPE_STRN | R_ANAL_REF_TYPE_READ);
 					} else {
-						r_anal_xrefs_setf (core->anal, fcn, cur, ESIL->cur, R_ANAL_REF_TYPE_STRN | R_ANAL_REF_TYPE_READ);
+						esil_search_ref (&ctx, cur, ESIL->cur, R_ANAL_REF_TYPE_STRN | R_ANAL_REF_TYPE_READ);
 					}
 				}
 			}
@@ -1252,7 +1283,7 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 			}
 			break;
 		case R_ANAL_OP_TYPE_SUB:
-			if (newstack && core->anal->cur && archIsArm) {
+			if (newstack && anal->cur && archIsArm) {
 				if (strstr (op.mnemonic, " sp,")) {
 					ctx.initial_sp -= op.val;
 				}
@@ -1269,7 +1300,7 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 						const int type = core_type_by_addr (core, dst);
 						RAnalRefType ref_type = (type == -1)? R_ANAL_REF_TYPE_CODE : type;
 						ref_type |= R_ANAL_REF_TYPE_READ; // maybe ICOD instead of CODE
-						r_anal_xrefs_setf (core->anal, fcn, cur, dst, ref_type);
+						esil_search_ref (&ctx, cur, dst, ref_type);
 					}
 				}
 				if (cfg_anal_strings) {
@@ -1297,9 +1328,12 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 						RFlagItem *f;
 						char str[STRSZ] = {0};
 						if (CHECKREF (dst) || CHECKREF (cur)) {
-							r_anal_xrefs_setf (core->anal, fcn, cur, dst, R_ANAL_REF_TYPE_DATA);
+							esil_search_ref (&ctx, cur, dst, R_ANAL_REF_TYPE_DATA);
 							if (cfg_anal_strings) {
 								add_string_ref (core, op.addr, dst);
+							}
+							if (listing) {
+								break;
 							}
 							if ((f = r_core_flag_get_by_spaces (core->flags, false, dst))) {
 								r_meta_set_string (core->anal, R_META_TYPE_COMMENT, cur, f->name);
@@ -1322,7 +1356,7 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 				ut64 dst = ctx.last_read;
 				if (dst != UT64_MAX && CHECKREF (dst)) {
 					if (myvalid (core, dst)) {
-						r_anal_xrefs_setf (core->anal, fcn, cur, dst, R_ANAL_REF_TYPE_DATA | R_ANAL_REF_TYPE_READ);
+						esil_search_ref (&ctx, cur, dst, R_ANAL_REF_TYPE_DATA | R_ANAL_REF_TYPE_READ);
 						if (cfg_anal_strings) {
 							add_string_ref (core, op.addr, dst);
 						}
@@ -1331,7 +1365,7 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 				dst = ctx.last_data;
 				if (dst != UT64_MAX && CHECKREF (dst)) {
 					if (myvalid (core, dst)) {
-						r_anal_xrefs_setf (core->anal, fcn, cur, dst, R_ANAL_REF_TYPE_DATA | R_ANAL_REF_TYPE_READ);
+						esil_search_ref (&ctx, cur, dst, R_ANAL_REF_TYPE_DATA | R_ANAL_REF_TYPE_READ);
 						if (cfg_anal_strings) {
 							add_string_ref (core, op.addr, dst);
 						}
@@ -1344,7 +1378,7 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 				ut64 dst = op.jump;
 				if (CHECKREF (dst)) {
 					if (myvalid (core, dst)) {
-						r_anal_xrefs_setf (core->anal, fcn, cur, dst, R_ANAL_REF_TYPE_CODE | R_ANAL_REF_TYPE_EXEC);
+						esil_search_ref (&ctx, cur, dst, R_ANAL_REF_TYPE_CODE | R_ANAL_REF_TYPE_EXEC);
 					}
 				}
 			}
@@ -1355,10 +1389,8 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 				ut64 dst = op.jump;
 				if (CHECKREF (dst) || (target && dst == ctx.ntarget)) {
 					if (myvalid (core, dst)) {
-						r_anal_xrefs_setf (core->anal, fcn, cur, dst, R_ANAL_REF_TYPE_CALL | R_ANAL_REF_TYPE_EXEC);
+						esil_search_ref (&ctx, cur, dst, R_ANAL_REF_TYPE_CALL | R_ANAL_REF_TYPE_EXEC);
 					}
-					ESIL->old = cur + op.size;
-					getpcfromstack (core, ESIL);
 				}
 			}
 			break;
@@ -1370,14 +1402,17 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 		case R_ANAL_OP_TYPE_MJMP:
 		case R_ANAL_OP_TYPE_UCCALL:
 			{
-				ut64 dst = core->anal->esil->jump_target;
+				ut64 dst = ESIL->jump_target;
 				if (dst == 0 || dst == UT64_MAX) {
-					dst = r_reg_getv (core->anal->reg, "PC");
+					dst = r_reg_getv (anal->reg, "PC");
 				}
+				const int bits = ctx.target_bits;
+				const ut64 entry = bits == 16? dst & ~1ULL: dst;
+				const bool follow = !xrefs_only && esil_target_mode (core, entry, bits);
 				// the type mask preserves the COND bit, strip it too so
 				// conditional variants like UCCALL are handled as calls
 				const int utype = op.type & R_ANAL_OP_TYPE_MASK & ~R_ANAL_OP_TYPE_COND;
-				const ut64 to = (!skip_ref && (arch == R2_ARCH_ARM32 || is_thumb)
+				const ut64 to = (!skip_ref && (arch == R2_ARCH_ARM32 || arch == R2_ARCH_THUMB)
 						&& op.type == R_ANAL_OP_TYPE_MJMP && (dst & 1))
 					? thumb_slot_target (core, ctx.last_read, dst): dst;
 				if (!skip_ref && (CHECKREF (dst) || CHECKREF (to))) {
@@ -1386,9 +1421,13 @@ R_API void r_core_anal_esil(RCore *core, const char *str /* len */, const char *
 						RAnalRefType ref = utype == R_ANAL_OP_TYPE_UCALL
 							? R_ANAL_REF_TYPE_CALL
 							: R_ANAL_REF_TYPE_CODE;
-						r_anal_xrefs_setf (core->anal, fcn, cur, to, ref | R_ANAL_REF_TYPE_EXEC);
-						if (!xrefs_only) {
-							r_core_anal_fcn (core, dst, UT64_MAX, R_ANAL_REF_TYPE_NULL, 1);
+						esil_search_ref (&ctx, cur, to, ref | R_ANAL_REF_TYPE_EXEC);
+						if (follow) {
+							const int source_bits = anal->config->bits;
+							r_core_anal_fcn (core, entry, UT64_MAX, R_ANAL_REF_TYPE_NULL, 1);
+							if (anal->config->bits != source_bits) {
+								r_config_set_i (core->config, "asm.bits", source_bits);
+							}
 						}
 					}
 				}
@@ -1419,7 +1458,37 @@ repeat:
 	r_bitset_free (ictx.visited);
 	free (buf);
 	esilbreak_ctx_fini (ESIL, &ctx);
+	RVecAnalRef_fini (&listed);
 	r_anal_op_fini (&op);
 	r_cons_break_pop (core->cons);
-	r_reg_arena_pop (core->anal->reg);
+	if (!listing) {
+		r_reg_arena_pop (anal->reg);
+	}
+}
+#undef CHECKREF
+
+R_API void r_core_anal_esil(RCore *core, const char *str, const char *target) {
+	R_RETURN_IF_FAIL (core && str);
+	core_anal_esil (core, str, target, NULL, NULL, (RInterval){0}, false);
+}
+
+R_IPI void r_core_esil_ref_search(RCore *core, RefSearch *search, ut64 from, ut64 to, bool strings) {
+	RefSearchDecoder decoder;
+	if (refsearch_decoder_init (&decoder, core, true)) {
+		REsilOptions opt = r_esil_options (NULL, NULL);
+		opt.stacksize = R_MAX (16, r_config_get_i (core->config, "esil.stack.size"));
+		opt.iotrap = r_config_get_b (core->config, "esil.iotrap");
+		REsil *esil = r_core_esil_new (core, &decoder.arch, &opt);
+		decoder.anal.esil = esil;
+		if (esil && r_esil_setup (esil, &decoder.anal, true, false, r_config_get_b (core->config, "esil.nonull"))) {
+			core_anal_esil (core, "", NULL, search, &decoder, (RInterval){from, to - from}, strings);
+			r_arch_esilcb (&decoder.arch, esil, R_ARCH_ESIL_ACTION_FINI);
+		} else {
+			search->failed = true;
+		}
+		r_esil_free (esil);
+	} else {
+		search->failed = true;
+	}
+	refsearch_decoder_fini (&decoder);
 }

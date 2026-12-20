@@ -143,12 +143,16 @@ static void GH(jemalloc_get_chunks)(RCore *core, RStrBuf *sb, const char *input)
 				if (head->en_addr) {
 					hprint (sb, "   Chunk - start: 0x%08"PFMT64x", end: 0x%08"PFMT64x", size: 0x%08"PFMT64x"\n",
 						(ut64)(size_t)head->en_addr, (ut64)(size_t)((char *)head->en_addr + cnksz), (ut64)cnksz);
-					r_io_read_at (core->io, (ut64)(size_t)head->ql_link.qre_next, (ut8 *)node, sizeof (extent_node_t));
-					while (node && node->en_addr != head->en_addr) {
+					ut64 addr = (ut64)(size_t)head->ql_link.qre_next;
+					SetU *visited = set_u_new ();
+					r_io_read_at (core->io, addr, (ut8 *)node, sizeof (extent_node_t));
+					while (node && node->en_addr != head->en_addr && hvisit (core, visited, addr)) {
 						hprint (sb, "   Chunk - start: 0x%08"PFMT64x", end: 0x%"PFMT64x", size: 0x%08"PFMT64x"\n",
 							(ut64)(size_t)node->en_addr, (ut64)(size_t)((char *)node->en_addr + cnksz), cnksz);
-						r_io_read_at (core->io, (ut64)(size_t)node->ql_link.qre_next, (ut8 *)node, sizeof (extent_node_t));
+						addr = (ut64)(size_t)node->ql_link.qre_next;
+						r_io_read_at (core->io, addr, (ut8 *)node, sizeof (extent_node_t));
 					}
+					set_u_free (visited);
 				}
 			}
 			free (ar);
@@ -169,7 +173,7 @@ static void GH(jemalloc_get_chunks)(RCore *core, RStrBuf *sb, const char *input)
 				r_io_read_at (core->io, sym, (ut8 *)&arenas, sizeof (GHT));
 				for (;;) {
 					r_io_read_at (core->io, arenas + i * sizeof (GHT), (ut8 *)&arena, sizeof (GHT));
-					if (!arena) {
+					if (!arena || r_cons_is_breaked (core->cons)) {
 						break;
 					}
 					hprint (sb, "arenas[%d]: @ 0x%"PFMTx" { \n", i++, (GHT)arena);
@@ -179,12 +183,15 @@ static void GH(jemalloc_get_chunks)(RCore *core, RStrBuf *sb, const char *input)
 						hprint (sb, "   Chunk - start: 0x%08"PFMT64x", end: 0x%"PFMT64x", size: 0x%08"PFMT64x"\n",
 							(ut64)(size_t)head->en_addr, (ut64)(size_t)((char *)head->en_addr + cnksz), (ut64)cnksz);
 						ut64 addr = (ut64) (size_t)head->ql_link.qre_next;
+						SetU *visited = set_u_new ();
 						r_io_read_at (core->io, addr, (ut8 *)node, sizeof (extent_node_t));
-						while (node && head && node->en_addr != head->en_addr) {
+						while (node && head && node->en_addr != head->en_addr && hvisit (core, visited, addr)) {
 							hprint (sb, "   Chunk - start: 0x%08"PFMT64x", end: 0x%"PFMT64x", size: 0x%"PFMT64x"\n",
 								(ut64)(size_t)node->en_addr, (ut64)(size_t)((char *)node->en_addr + cnksz), cnksz);
-							r_io_read_at (core->io, (GHT)(size_t)node->ql_link.qre_next, (ut8 *)node, sizeof (extent_node_t));
+							addr = (GHT)(size_t)node->ql_link.qre_next;
+							r_io_read_at (core->io, addr, (ut8 *)node, sizeof (extent_node_t));
 						}
+						set_u_free (visited);
 					}
 					hprint (sb, " }\n");
 				}
@@ -357,10 +364,6 @@ static void GH(jemalloc_get_runs)(RCore *core, const char *input) {
 			ut64 npages, chunksize_mask, map_bias, map_misc_offset, chunk, mapbits;
 			arena_chunk_t *c = R_NEW0 (arena_chunk_t);
 
-			if (!c) {
-				return;
-			}
-
 			input += 1;
 			chunk = r_num_math (core->num, input);
 
@@ -399,10 +402,6 @@ static void GH(jemalloc_get_runs)(RCore *core, const char *input) {
 			eprintf ("map_bits @ 0x%08"PFMT64x"\n", (ut64)(chunk + offset));
 
 			arena_run_t *r = R_NEW0 (arena_run_t);
-			if (!r) {
-				R_LOG_ERROR ("calling calloc");
-				return;
-			}
 			for (pageind = map_bias; pageind < npages; pageind++) {
 				arena_chunk_map_bits_t mapelm = dwords[pageind-map_bias];
 				if (mapelm.bits & CHUNK_MAP_ALLOCATED) {
@@ -410,16 +409,14 @@ static void GH(jemalloc_get_runs)(RCore *core, const char *input) {
 					ut64 elm = chunk + map_misc_offset + pageind-map_bias;
 					eprintf ("\nelm: 0x%"PFMT64x"\n", elm);
 					arena_chunk_map_misc_t *m = R_NEW0 (arena_chunk_map_misc_t);
-					if (m) {
-						ut64 run = elm + r_offsetof (arena_chunk_map_misc_t, run);
-						r_io_read_at (core->io, elm, (ut8*)m, sizeof (arena_chunk_map_misc_t));
-						eprintf ("Small run @ 0x%08"PFMT64x"\n", (ut64)elm);
-						r_io_read_at (core->io, run, (ut8*)r, sizeof (arena_run_t));
-						eprintf ("binind: 0x%08"PFMT64x"\n", (ut64)r->binind);
-						eprintf ("nfree: 0x%08"PFMT64x"\n", (ut64)r->nfree);
-						eprintf ("bitmap: 0x%08"PFMT64x"\n\n", (ut64)*(GHT*)r->bitmap);
-						free (m);
-					}
+					ut64 run = elm + r_offsetof (arena_chunk_map_misc_t, run);
+					r_io_read_at (core->io, elm, (ut8*)m, sizeof (arena_chunk_map_misc_t));
+					eprintf ("Small run @ 0x%08"PFMT64x"\n", (ut64)elm);
+					r_io_read_at (core->io, run, (ut8*)r, sizeof (arena_run_t));
+					eprintf ("binind: 0x%08"PFMT64x"\n", (ut64)r->binind);
+					eprintf ("nfree: 0x%08"PFMT64x"\n", (ut64)r->nfree);
+					eprintf ("bitmap: 0x%08"PFMT64x"\n\n", (ut64)*(GHT*)r->bitmap);
+					free (m);
 				} else if (mapelm.bits & CHUNK_MAP_LARGE) {
 					ut64 run = (ut64) (size_t) chunk + (pageind << LG_PAGE);
 					eprintf ("Large run @ 0x%08"PFMT64x"\n", run);

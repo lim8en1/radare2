@@ -243,7 +243,7 @@ e asm.bytes=0
 e asm.lines=0
 e asm.cmt.col=50
 e emu.str=true
-e scr.strconv=raw
+e scr.str.conv=raw
 e anal.cc=arm64
 e anal.vars.clobber=true
 af
@@ -316,5 +316,115 @@ EOF
 EXPECT=<<EOF
 0x00000104 1 syscall.sd_ble_gap_device_name_set
 svc 0x7c
+EOF
+RUN
+
+NAME=aae with a cmd.fcn.new hook that runs aei
+FILE=malloc://0x4000
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx b800200000ffd0ffc0 @ 0x3000
+wx c3 @ 0x2000
+e cmd.fcn.new=aei
+aae 9 @ 0x3000
+afl~?
+axt @ 0x2000~?
+aei
+EOF
+EXPECT=<<EOF
+1
+1
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Cannot reinitialize the ESIL VM while it is in use
+EOF
+RUN
+
+NAME=aae resolves get-pc thunk ending in ret imm16
+FILE=malloc://64
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx e80b0000008d431b90909090909090908b1c24c20000
+w hello world @ 0x20
+af @ 0x10
+af
+aae 8
+axf @ 5
+EOF
+EXPECT=<<EOF
+STRN 0x20 str.hello_world
+EOF
+RUN
+
+NAME=aae resolves get-pc thunk ending in repz ret
+FILE=malloc://64
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx e80b0000008d431b90909090909090908b1c24f3c3
+w hello world @ 0x20
+af @ 0x10
+af
+aae 8
+axf @ 5
+EOF
+EXPECT=<<EOF
+STRN 0x20 str.hello_world
+EOF
+RUN
+
+NAME=aae ignores thunk loading from a non stack register
+FILE=malloc://64
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx e80b0000008d431b90909090909090908b18c3
+w hello world @ 0x20
+af @ 0x10
+af
+aae 8
+axf @ 5~[1]
+EOF
+EXPECT=<<EOF
+0x1b
+EOF
+RUN
+
+NAME=aae resolves pic string through __x86.get_pc_thunk.si
+FILE=bins/elf/abcde-qt32
+CMDS=<<EOF
+af @ main
+af @ sym.__x86.get_pc_thunk.si
+aae $FS @ main
+axf @ 0x08049254~[0,1]
+EOF
+EXPECT=<<EOF
+STRN 0x804a02c
+EOF
+RUN
+
+NAME=aae uses the tagged destination mode for function discovery
+FILE=malloc://0x400
+ARGS=-a arm -b 32
+CMDS=<<EOF
+e anal.vars.clobber=false
+wx 33ff2fe1 @ 0x100
+wx 07207047 @ 0x202
+ar r3=0x203
+aei
+aae 4 @ 0x100
+axq
+afl
+e asm.bits
+e anal.fixed.thumb=false
+aae 4 @ 0x100
+ah
+afl
+e asm.bits
+EOF
+EXPECT=<<EOF
+0x00000100 -> 0x00000203  CALL:--x
+32
+ 0x00000202 => bits=16
+0x00000202    1      4 fcn.00000202
+32
 EOF
 RUN

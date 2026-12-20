@@ -24,7 +24,7 @@ EOF
 RUN
 
 NAME=aav reports every hit once when the ranges overlap
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -53,5 +53,23 @@ ax~?
 EOF
 EXPECT=<<EOF
 5341
+EOF
+RUN
+
+NAME=aavq quietly skips zero-based ranges
+FILE=hex://0400000090909090
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+aav
+aavq
+axtq @ 4
+aav0q
+axtq @ 4
+EOF
+EXPECT=<<EOF
+0x0
+EOF
+EXPECT_ERR=<<EOF
+WARN: skipping zero-based range (use aav0 to include it)
 EOF
 RUN

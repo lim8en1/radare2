@@ -162,9 +162,6 @@ static RBinMdtPart *load_segment_part(ELFOBJ *header, int idx) {
 
 	// Create map for this part
 	RBinMap *map = R_NEW0 (RBinMap);
-	if (!map) {
-		goto error;
-	}
 	map->offset = 0;
 	map->size = segment->p_filesz;
 	map->addr = segment->p_vaddr;
@@ -191,7 +188,7 @@ static RBinMdtPart *load_segment_part(ELFOBJ *header, int idx) {
 		part->format = R_BIN_MDT_PART_MBN;
 		// Load MBN header
 		SblHeader *mbn = R_NEW0 (SblHeader);
-		if (mbn && r_buf_fread_at (vfile_buffer, 0, (ut8*)mbn, "10i", 1) == 10) {
+		if (mbn && r_buf_fread_at (vfile_buffer, 0, (ut8*)mbn, "10i", 1) == sizeof (SblHeader)) {
 			part->obj.mbn = mbn;
 		} else {
 			free (mbn);
@@ -217,7 +214,7 @@ static bool check(RBinFile *bf, RBuffer *b) {
 }
 
 static bool load(RBinFile *bf, RBuffer *b, ut64 loadaddr) {
-	r_return_val_if_fail (bf && b, false);
+	R_RETURN_VAL_IF_FAIL (bf && b, false);
 
 	if (!r_bin_mdt_check_buffer (b)) {
 		return false;
@@ -258,12 +255,12 @@ error:
 }
 
 static void destroy(RBinFile *bf) {
-	r_return_if_fail (bf && bf->bo && bf->bo->bin_obj);
+	R_RETURN_IF_FAIL (bf && bf->bo && bf->bo->bin_obj);
 	r_bin_mdt_obj_free (bf->bo->bin_obj);
 }
 
 static RList *maps(RBinFile *bf) {
-	r_return_val_if_fail (bf && bf->bo && bf->bo->bin_obj, NULL);
+	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
 	const RBinMdtObj *mdt = bf->bo->bin_obj;
 	RList *maps = r_list_newf ((RListFree)mdt_map_free);
 	if (!maps) {
@@ -275,11 +272,9 @@ static RList *maps(RBinFile *bf) {
 	r_list_foreach (mdt->parts, iter, part) {
 		if (part->map) {
 			RBinMap *clone = R_NEW0 (RBinMap);
-			if (clone) {
-				*clone = *part->map;
-				clone->file = strdup (part->map->file);
-				r_list_append (maps, clone);
-			}
+			*clone = *part->map;
+			clone->file = strdup (part->map->file);
+			r_list_append (maps, clone);
 		}
 	}
 
@@ -287,7 +282,7 @@ static RList *maps(RBinFile *bf) {
 }
 
 static RList *entries(RBinFile *bf) {
-	r_return_val_if_fail (bf && bf->bo && bf->bo->bin_obj, NULL);
+	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
 	const RBinMdtObj *mdt = bf->bo->bin_obj;
 	RList *entries = r_list_newf ((RListFree)free);
 	if (!entries) {
@@ -295,10 +290,6 @@ static RList *entries(RBinFile *bf) {
 	}
 
 	RBinAddr *entry = R_NEW0 (RBinAddr);
-	if (!entry) {
-		r_list_free (entries);
-		return NULL;
-	}
 
 	// Get entry from header
 	entry->vaddr = mdt->header->ehdr.e_entry;
@@ -324,7 +315,7 @@ static RList *entries(RBinFile *bf) {
 }
 
 static bool symbols_vec(RBinFile *bf) {
-	r_return_val_if_fail (bf && bf->bo && bf->bo->bin_obj, false);
+	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, false);
 	const RBinMdtObj *mdt = bf->bo->bin_obj;
 	RVecRBinSymbol *ret = &bf->bo->symbols_vec;
 
@@ -345,7 +336,7 @@ static bool symbols_vec(RBinFile *bf) {
 			clone->name = r_bin_name_clone (sym->name);
 			clone->vaddr = sym->vaddr + part->map->addr;
 			clone->paddr = sym->paddr;
-			clone->size = sym->size;
+			clone->hsize = sym->hsize;
 			clone->ordinal = sym->ordinal;
 			clone->bind = sym->bind;
 			clone->type = sym->type;
@@ -356,7 +347,7 @@ static bool symbols_vec(RBinFile *bf) {
 }
 
 static bool sections_vec(RBinFile *bf) {
-	r_return_val_if_fail (bf && bf->bo && bf->bo->bin_obj, false);
+	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, false);
 	const RBinMdtObj *mdt = bf->bo->bin_obj;
 	RVecRBinSection_clear (&bf->bo->sections_vec);
 
@@ -378,7 +369,7 @@ static bool sections_vec(RBinFile *bf) {
 }
 
 static RVecRBinReloc *relocs(RBinFile *bf) {
-	r_return_val_if_fail (bf && bf->bo && bf->bo->bin_obj, NULL);
+	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
 	const RBinMdtObj *mdt = bf->bo->bin_obj;
 	RVecRBinReloc *relocs = RVecRBinReloc_new ();
 	if (!relocs) {
@@ -416,13 +407,10 @@ static ut64 baddr(RBinFile *bf) {
 }
 
 static RBinInfo *info(RBinFile *bf) {
-	r_return_val_if_fail (bf && bf->bo && bf->bo->bin_obj, NULL);
+	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
 	const RBinMdtObj *mdt = bf->bo->bin_obj;
 
 	RBinInfo *ret = R_NEW0 (RBinInfo);
-	if (!ret) {
-		return NULL;
-	}
 
 	ret->file = strdup (bf->file);
 	ret->type = strdup ("MDT");

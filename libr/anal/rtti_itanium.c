@@ -1,9 +1,9 @@
 /* radare - LGPL - Copyright 2018 - pancake, r00tus3r */
 
 #include <r_anal.h>
-#include <r_core.h>
 #include <r_flag.h>
-#include <r_cons.h>
+
+R_IPI char *r_anal_rtti_itanium_demangle_class_name(RVTableContext *context, const char *name);
 
 #define VMI_CLASS_TYPE_INFO_NAME "__vmi_class_type_info"
 #define SI_CLASS_TYPE_INFO_NAME "__si_class_type_info"
@@ -142,9 +142,6 @@ static bool rtti_itanium_class_type_info_init(RVTableContext *context, ut64 addr
 
 static class_type_info *rtti_itanium_class_type_info_new(RVTableContext *context, ut64 addr, ut64 source_vtable) {
 	class_type_info *result = R_NEW0 (class_type_info);
-	if (!result) {
-		return NULL;
-	}
 
 	if (!rtti_itanium_class_type_info_init (context, addr, result)) {
 		rtti_itanium_class_type_info_free (result);
@@ -225,9 +222,6 @@ static bool rtti_itanium_vmi_class_type_info_init(RVTableContext *context, ut64 
 
 static vmi_class_type_info *rtti_itanium_vmi_class_type_info_new(RVTableContext *context, ut64 addr, ut64 source_vtable) {
 	vmi_class_type_info *result = R_NEW0 (vmi_class_type_info);
-	if (!result) {
-		return NULL;
-	}
 
 	if (!rtti_itanium_vmi_class_type_info_init (context, addr, result)) {
 		rtti_itanium_vmi_class_type_info_free (result);
@@ -277,9 +271,6 @@ static bool rtti_itanium_si_class_type_info_init(RVTableContext *context, ut64 a
 
 static si_class_type_info *rtti_itanium_si_class_type_info_new(RVTableContext *context, ut64 addr, ut64 source_vtable) {
 	si_class_type_info *result = R_NEW0 (si_class_type_info);
-	if (!result) {
-		return NULL;
-	}
 
 	if (!rtti_itanium_si_class_type_info_init (context, addr, result)) {
 		rtti_itanium_si_class_type_info_free (result);
@@ -305,30 +296,32 @@ static const char *type_tostring(RTypeInfoType type) {
 	}
 	return NULL;
 }
-static void rtti_itanium_print_class_type_info(class_type_info *cti, const char *prefix) {
-	RCons *cons = r_cons_singleton ();
-	r_cons_printf (cons, "%sType Info at 0x%08" PFMT64x ":\n"
-			"%s  Type Info type: %s\n"
-			"%s  Belongs to class vtable: 0x%08" PFMT64x "\n"
-			"%s  Reference to RTTI's type class: 0x%08" PFMT64x "\n"
-			"%s  Reference to type's name: 0x%08" PFMT64x "\n"
-			"%s  Type Name: %s\n"
-			"%s  Name unique: %s\n",
-			prefix, cti->typeinfo_addr,
-			prefix, type_tostring (cti->type),
-			prefix, cti->class_vtable_addr,
-			prefix, cti->vtable_addr,
-			prefix, cti->name_addr,
-			prefix, cti->name,
-			prefix, cti->name_unique ? "true" : "false");
+static void rtti_itanium_print_type_info(RStrBuf *sb, class_type_info *cti) {
+	r_strbuf_appendf (sb, "Type Info at 0x%08"PFMT64x":\n"
+		"  Type Info type: %s\n"
+		"  Belongs to class vtable: 0x%08"PFMT64x"\n"
+		"  Reference to RTTI's type class: 0x%08"PFMT64x"\n"
+		"  Reference to type's name: 0x%08"PFMT64x"\n"
+		"  Type Name: %s\n"
+		"  Name unique: %s\n",
+		cti->typeinfo_addr, type_tostring (cti->type), cti->class_vtable_addr,
+		cti->vtable_addr, cti->name_addr, cti->name, r_str_bool (cti->name_unique));
+	if (cti->type == R_TYPEINFO_TYPE_SI_CLASS) {
+		si_class_type_info *si = (si_class_type_info *)cti;
+		r_strbuf_appendf (sb, "  Reference to parent's type info: 0x%08"PFMT64x"\n", si->base_class_addr);
+	} else if (cti->type == R_TYPEINFO_TYPE_VMI_CLASS) {
+		vmi_class_type_info *vmi = (vmi_class_type_info *)cti;
+		r_strbuf_appendf (sb, "  Flags: 0x%x\n  Count of base classes: 0x%x\n", vmi->vmi_flags, vmi->vmi_base_count);
+		int i;
+		for (i = 0; i < vmi->vmi_base_count; i++) {
+			r_strbuf_appendf (sb, "    Base class type descriptor address: 0x%08"PFMT64x"\n"
+				"    Base class flags: 0x%"PFMT64x"\n",
+				vmi->vmi_bases[i].base_class_addr, vmi->vmi_bases[i].flags);
+		}
+	}
 }
 
-static void rtti_itanium_print_class_type_info_json(class_type_info *cti) {
-	PJ *pj = pj_new ();
-	if (!pj) {
-		return;
-	}
-
+static void rtti_itanium_print_type_info_json(PJ *pj, class_type_info *cti) {
 	pj_o (pj);
 	pj_ks (pj, "type", type_tostring (cti->type));
 	pj_kn (pj, "found_at", cti->typeinfo_addr);
@@ -337,125 +330,28 @@ static void rtti_itanium_print_class_type_info_json(class_type_info *cti) {
 	pj_kn (pj, "ref_to_type_name", cti->name_addr);
 	pj_ks (pj, "name", cti->name);
 	pj_kb (pj, "name_unique", cti->name_unique);
-	pj_end (pj);
-
-	RCons *cons = r_cons_singleton ();
-	r_cons_print (cons, pj_string (pj));
-	pj_free (pj);
-}
-
-static void rtti_itanium_print_vmi_class_type_info(vmi_class_type_info *vmi_cti, const char *prefix) {
-	RCons *cons = r_cons_singleton ();
-	r_cons_printf (cons, "%sType Info at 0x%08" PFMT64x ":\n"
-			"%s  Type Info type: %s\n"
-			"%s  Belongs to class vtable: 0x%08" PFMT64x "\n"
-			"%s  Reference to RTTI's type class: 0x%08" PFMT64x "\n"
-			"%s  Reference to type's name: 0x%08" PFMT64x "\n"
-			"%s  Type Name: %s\n"
-			"%s  Name unique: %s\n"
-			"%s  Flags: 0x%x\n"
-			"%s  Count of base classes: 0x%x"
-			"\n",
-			prefix, vmi_cti->typeinfo_addr,
-			prefix, type_tostring (vmi_cti->type),
-			prefix, vmi_cti->class_vtable_addr,
-			prefix, vmi_cti->vtable_addr,
-			prefix, vmi_cti->name_addr,
-			prefix, vmi_cti->name,
-			prefix, vmi_cti->name_unique ? "true" : "false",
-			prefix, vmi_cti->vmi_flags,
-			prefix, vmi_cti->vmi_base_count);
-
-	int i;
-	for (i = 0; i < vmi_cti->vmi_base_count; i++) {
-		r_cons_printf (cons, "%s    Base class type descriptor address: 0x%08" PFMT64x "\n"
-			       "%s    Base class flags: 0x%" PFMT64x
-			       "\n",
-			prefix, vmi_cti->vmi_bases[i].base_class_addr,
-			prefix, vmi_cti->vmi_bases[i].flags);
-	}
-}
-
-static void rtti_itanium_print_vmi_class_type_info_json(vmi_class_type_info *vmi_cti) {
-	PJ *pj = pj_new ();
-	if (!pj) {
-		return;
-	}
-
-	pj_o (pj);
-	pj_ks (pj, "type", type_tostring (vmi_cti->type));
-	pj_kn (pj, "found_at", vmi_cti->typeinfo_addr);
-	pj_kn (pj, "class_vtable", vmi_cti->class_vtable_addr);
-	pj_kn (pj, "ref_to_type_class", vmi_cti->vtable_addr);
-	pj_kn (pj, "ref_to_type_name", vmi_cti->name_addr);
-	pj_ks (pj, "name", vmi_cti->name);
-	pj_kb (pj, "name_unique", vmi_cti->name_unique);
-	pj_kn (pj, "flags", vmi_cti->vmi_flags);
-	pj_k (pj, "base_classes");
-	pj_a (pj);
-	int i;
-	for (i = 0; i < vmi_cti->vmi_base_count; i++) {
-		pj_o (pj);
-		pj_kn (pj, "type_desc_addr", vmi_cti->vmi_bases[i].base_class_addr);
-		pj_kN (pj, "flags", vmi_cti->vmi_bases[i].flags);
+	if (cti->type == R_TYPEINFO_TYPE_SI_CLASS) {
+		si_class_type_info *si = (si_class_type_info *)cti;
+		pj_kn (pj, "ref_to_parent_type", si->base_class_addr);
+	} else if (cti->type == R_TYPEINFO_TYPE_VMI_CLASS) {
+		vmi_class_type_info *vmi = (vmi_class_type_info *)cti;
+		pj_kn (pj, "flags", vmi->vmi_flags);
+		pj_ka (pj, "base_classes");
+		int i;
+		for (i = 0; i < vmi->vmi_base_count; i++) {
+			pj_o (pj);
+			pj_kn (pj, "type_desc_addr", vmi->vmi_bases[i].base_class_addr);
+			pj_kN (pj, "flags", vmi->vmi_bases[i].flags);
+			pj_end (pj);
+		}
 		pj_end (pj);
 	}
 	pj_end (pj);
-	pj_end (pj);
-
-	RCons *cons = r_cons_singleton ();
-	r_cons_print (cons, pj_string (pj));
-	pj_free (pj);
-}
-
-static void rtti_itanium_print_si_class_type_info(si_class_type_info *si_cti, const char *prefix) {
-	RCons *cons = r_cons_singleton ();
-	r_cons_printf (cons, "%sType Info at 0x%08" PFMT64x ":\n"
-			"%s  Type Info type: %s\n"
-			"%s  Belongs to class vtable: 0x%08" PFMT64x "\n"
-			"%s  Reference to RTTI's type class: 0x%08" PFMT64x "\n"
-			"%s  Reference to type's name: 0x%08" PFMT64x "\n"
-			"%s  Type Name: %s\n"
-			"%s  Name unique: %s\n"
-			"%s  Reference to parent's type info: 0x%08" PFMT64x "\n",
-			prefix, si_cti->typeinfo_addr,
-			prefix, type_tostring (si_cti->type),
-			prefix, si_cti->class_vtable_addr,
-			prefix, si_cti->vtable_addr,
-			prefix, si_cti->name_addr,
-			prefix, si_cti->name,
-			prefix, si_cti->name_unique ? "true" : "false",
-			prefix, si_cti->base_class_addr);
-}
-
-static void rtti_itanium_print_si_class_type_info_json(si_class_type_info *si_cti) {
-	PJ *pj = pj_new ();
-	if (!pj) {
-		return;
-	}
-
-	pj_o (pj);
-	pj_ks (pj, "type", type_tostring (si_cti->type));
-	pj_kn (pj, "found_at", si_cti->typeinfo_addr);
-	pj_kn (pj, "class_vtable", si_cti->class_vtable_addr);
-	pj_kn (pj, "ref_to_type_class", si_cti->vtable_addr);
-	pj_kn (pj, "ref_to_type_name", si_cti->name_addr);
-	pj_ks (pj, "name", si_cti->name);
-	pj_kb (pj, "name_unique", si_cti->name_unique);
-	pj_kn (pj, "ref_to_parent_type", si_cti->base_class_addr);
-	pj_end (pj);
-
-	RCons *cons = r_cons_singleton ();
-	r_cons_print (cons, pj_string (pj));
-	pj_free (pj);
 }
 
 static RTypeInfoType rtti_itanium_type_info_type_from_flag(RVTableContext *context, ut64 atAddress) {
-	RCore *core = context->anal->coreb.core;
-	R_RETURN_VAL_IF_FAIL (core, R_TYPEINFO_TYPE_CLASS);
-
-	// get the reloc flags
-	const RVecFlagItemPtr *flags = context->anal->flb.get_vec (core->flags, atAddress);
+	RFlagBind *flb = &context->anal->flb;
+	const RVecFlagItemPtr *flags = flb->get_vec? flb->get_vec (flb->f, atAddress): NULL;
 	if (!flags) {
 		return R_TYPEINFO_TYPE_UNKNOWN;
 	}
@@ -490,9 +386,6 @@ static bool can_section_contain_rtti_vpointer(RBinSection *section) {
 
 static class_type_info *create_class_type(ut64 vtable_addr, char *name, ut64 name_addr, bool unique_name, ut64 typeinfo_addr, ut64 source_vtable) {
 	class_type_info *result = R_NEW0 (class_type_info);
-	if (!result) {
-		return NULL;
-	}
 	result->type = R_TYPEINFO_TYPE_CLASS;
 
 	result->vtable_addr = vtable_addr;
@@ -506,9 +399,6 @@ static class_type_info *create_class_type(ut64 vtable_addr, char *name, ut64 nam
 
 static si_class_type_info *create_si_class_type(ut64 vtable_addr, char *name, ut64 name_addr, bool unique_name, ut64 basetype_addr, ut64 typeinfo_addr, ut64 source_vtable) {
 	si_class_type_info *result = R_NEW0 (si_class_type_info);
-	if (!result) {
-		return NULL;
-	}
 	result->type = R_TYPEINFO_TYPE_SI_CLASS;
 	result->base_class_addr = basetype_addr;
 	result->vtable_addr = vtable_addr;
@@ -522,9 +412,6 @@ static si_class_type_info *create_si_class_type(ut64 vtable_addr, char *name, ut
 
 static vmi_class_type_info *create_vmi_class_type(ut64 vtable_addr, char *name, ut64 name_addr, bool unique_name, ut32 flags, ut32 base_count, base_class_type_info *bases, ut64 typeinfo_addr, ut64 source_vtable) {
 	vmi_class_type_info *result = R_NEW0 (vmi_class_type_info);
-	if (!result) {
-		return NULL;
-	}
 	result->type = R_TYPEINFO_TYPE_VMI_CLASS;
 	result->vmi_bases = bases;
 	result->vmi_base_count = base_count;
@@ -708,51 +595,21 @@ static void rtti_itanium_type_info_free(void *info) {
 	}
 }
 
-R_API bool r_anal_rtti_itanium_print_at_vtable(RVTableContext *context, ut64 addr, int mode) {
-	bool use_json = mode == 'j';
+R_IPI bool r_anal_rtti_itanium_print_at_vtable(RVTableContext *context, ut64 addr, RStrBuf *sb, PJ *pj) {
 	class_type_info *cti = rtti_itanium_type_info_new (context, addr);
 	if (!cti) {
 		return false;
 	}
-
-	switch (cti->type) {
-	case R_TYPEINFO_TYPE_VMI_CLASS: {
-		vmi_class_type_info *vmi_cti = (vmi_class_type_info *)cti;
-		if (use_json) {
-			rtti_itanium_print_vmi_class_type_info_json (vmi_cti);
-		} else {
-			rtti_itanium_print_vmi_class_type_info (vmi_cti, "");
-		}
-		rtti_itanium_vmi_class_type_info_free (vmi_cti);
+	if (pj) {
+		rtti_itanium_print_type_info_json (pj, cti);
+	} else {
+		rtti_itanium_print_type_info (sb, cti);
 	}
-		return true;
-	case R_TYPEINFO_TYPE_SI_CLASS: {
-		si_class_type_info *si_cti = (si_class_type_info *)cti;
-		if (use_json) {
-			rtti_itanium_print_si_class_type_info_json (si_cti);
-		} else {
-			rtti_itanium_print_si_class_type_info (si_cti, "");
-		}
-		rtti_itanium_si_class_type_info_free (si_cti);
-	}
-		return true;
-	case R_TYPEINFO_TYPE_CLASS: {
-		if (use_json) {
-			rtti_itanium_print_class_type_info_json (cti);
-		} else {
-			rtti_itanium_print_class_type_info (cti, "");
-		}
-		rtti_itanium_class_type_info_free (cti);
-	}
-		return true;
-	default:
-		rtti_itanium_class_type_info_free (cti);
-		R_RETURN_VAL_IF_REACHED (false);
-	}
-	return false;
+	rtti_itanium_type_info_free (cti);
+	return true;
 }
 
-R_API char *r_anal_rtti_itanium_demangle_class_name(RVTableContext *context, const char *name) {
+R_IPI char *r_anal_rtti_itanium_demangle_class_name(RVTableContext *context, const char *name) {
 	if (R_STR_ISEMPTY (name)) {
 		return NULL;
 	}
@@ -800,55 +657,42 @@ static void recovery_apply_vtable(RVTableContext *context, const char *class_nam
 	}
 }
 
-/**
- * @brief Add any base class information about the type into anal/classes
- *
- * @param context
- * @param cti
- */
-static void add_class_bases(RVTableContext *context, const class_type_info *cti) {
-	class_type_info base_info;
-	int i;
-
-	switch (cti->type) {
-	case R_TYPEINFO_TYPE_SI_CLASS: {
-		si_class_type_info *si_class = (void *)cti;
-		ut64 base_addr = si_class->base_class_addr;
-		base_addr += VT_WORD_SIZE (context); // offset to name
-		if (rtti_itanium_read_type_name (context, base_addr, &base_info)) {
-			// TODO in future, store the RTTI offset from vtable and use it
-			RAnalBaseClass base = { .class_name = base_info.name, .offset = 0 };
-			r_anal_class_base_set (context->anal, cti->name, &base);
-			r_anal_class_base_fini (&base);
-		}
-		break;
+static void add_class_base(RVTableContext *context, const class_type_info *cti, ut64 addr, ut64 offset) {
+	class_type_info info;
+	if (!addr || addr == cti->typeinfo_addr || addr > UT64_MAX - context->word_size ||
+			!rtti_itanium_read_type_name (context, addr + context->word_size, &info)) {
+		return;
 	}
-	case R_TYPEINFO_TYPE_VMI_CLASS: {
-		vmi_class_type_info *vmi_class = (void *)cti;
-		for (i = 0; i < vmi_class->vmi_base_count; i++) {
-			base_class_type_info *base_class_info = vmi_class->vmi_bases + i;
-			ut64 base_addr = base_class_info->base_class_addr + VT_WORD_SIZE (context); // offset to name
-			if (rtti_itanium_read_type_name (context, base_addr, &base_info)) {
-				const st64 offset = (st64)(base_class_info->flags >> 8);
-				const bool is_virtual = base_class_info->flags & base_is_virtual;
-				RAnalBaseClass base = {
-					.class_name = base_info.name,
-					// A virtual base stores a vtable displacement here rather than a
-					// fixed object offset, which RAnalBaseClass cannot represent.
-					.offset = !is_virtual && offset >= 0? offset: 0,
-				};
-				r_anal_class_base_set (context->anal, cti->name, &base);
-				r_anal_class_base_fini (&base);
-			}
+	// Abstract bases can have RTTI without a discoverable vtable of their own.
+	if (strcmp (info.name, cti->name)) {
+		if (!r_anal_class_exists (context->anal, info.name)) {
+			r_anal_class_create (context->anal, info.name);
 		}
-		break;
-	}
-	default: // other types have no parent classes
-		break;
+		RAnalBaseClass base = { .class_name = info.name, .offset = offset };
+		r_anal_class_base_set (context->anal, cti->name, &base);
+		r_anal_class_base_fini (&base);
+	} else {
+		free (info.name);
 	}
 }
 
-R_API void r_anal_rtti_itanium_recover_all(RVTableContext *context, RList *vtables) {
+static void add_class_bases(RVTableContext *context, const class_type_info *cti) {
+	if (cti->type == R_TYPEINFO_TYPE_SI_CLASS) {
+		const si_class_type_info *si = (const si_class_type_info *)cti;
+		add_class_base (context, cti, si->base_class_addr, 0);
+	} else if (cti->type == R_TYPEINFO_TYPE_VMI_CLASS) {
+		const vmi_class_type_info *vmi = (const vmi_class_type_info *)cti;
+		int i;
+		for (i = 0; i < vmi->vmi_base_count; i++) {
+			const base_class_type_info *base = &vmi->vmi_bases[i];
+			// A virtual base encodes a vtable displacement, not a fixed object offset.
+			ut64 offset = (base->flags & base_is_virtual)? 0: base->flags >> 8;
+			add_class_base (context, cti, base->base_class_addr, offset);
+		}
+	}
+}
+
+R_IPI void r_anal_rtti_itanium_recover_all(RVTableContext *context, RList *vtables) {
 	RList /*<class_type_info>*/ *rtti_list = r_list_new ();
 	rtti_list->free = rtti_itanium_type_info_free;
 	// to escape multiple same infos from multiple inheritance

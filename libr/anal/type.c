@@ -1,4 +1,4 @@
-/* radare - LGPL - Copyright 2019-2023 - pancake, oddcoder, Anton Kochkov */
+/* radare - LGPL - Copyright 2019-2026 - pancake, oddcoder, Anton Kochkov */
 
 #include <r_anal.h>
 #include <r_anal_priv.h>
@@ -7,20 +7,6 @@
 #include <sdb/sdb.h>
 
 #define KSZ 256
-
-// XXX this function needs to be rewritten
-static char *is_type(char *type) {
-	char *name = NULL;
-	if ((name = strstr (type, "=type")) ||
-			(name = strstr (type, "=struct")) ||
-			(name = strstr (type, "=union")) ||
-			(name = strstr (type, "=enum")) ||
-			(name = strstr (type, "=typedef")) ||
-			(name = strstr (type, "=func"))) {
-		return name;
-	}
-	return NULL;
-}
 
 static char *get_type_data(Sdb *sdb_types, const char *type, const char *sname) {
 	const char *value = sdb_const_getf (sdb_types, NULL, "%s.%s", type, sname);
@@ -182,7 +168,6 @@ R_API void r_anal_types_prepare(RAnal *anal) {
 	load_types_from (anal, "types-%s-%s-%d", arch, os, bits);
 	priv->types_dirty = false;
 	priv->types_loaded_bits = bits;
-	r_anal_types_bump_dirty_epoch (anal);
 }
 
 R_API void r_anal_types_reload(RAnal *anal, const char *dir_prefix, const char *os, const char *subsystem) {
@@ -235,7 +220,6 @@ R_API void r_anal_types_reload(RAnal *anal, const char *dir_prefix, const char *
 	load_types_from (anal, "types-%s-%s-%d", arch, os, bits);
 	priv->types_dirty = false;
 	priv->types_loaded_bits = bits;
-	r_anal_types_bump_dirty_epoch (anal);
 }
 
 R_API void r_anal_types_load_sdb(RAnal *anal, const char *name) {
@@ -249,7 +233,6 @@ R_API void r_anal_types_load_sdb(RAnal *anal, const char *name) {
 	} else {
 		load_types_from (anal, "%s", name);
 	}
-	r_anal_types_bump_dirty_epoch (anal);
 }
 
 // Measure pointer elements using the current target word size.
@@ -285,42 +268,74 @@ R_API ut64 r_anal_type_bitsize(RAnal *anal, const char *type) {
 
 R_API void r_anal_remove_parsed_type(RAnal *anal, const char *name) {
 	R_RETURN_IF_FAIL (anal && name);
-	Sdb *TDB = anal->sdb_types;
-	if (!sdb_const_get (TDB, name, 0)) {
-		return;
-	}
-	// r_type_del drops the subkeys of the type, sweeping the whole database for them was quadratic
-	r_type_del (TDB, name);
-	r_anal_types_bump_dirty_epoch (anal);
+	r_type_del (anal->sdb_types, name);
 }
 
-// RENAME TO r_anal_types_save(); // parses the string and imports the types
+// Metadata can precede its definition, so remove old types while packing key\0value\0 pairs.
+static char *prepare_type_rows(Sdb *types, char *data) {
+	char *out = data;
+	char *line = data;
+	while (line && *line) {
+		char *row = line;
+		char *eq = row + strcspn (row, "=\r\n");
+		line = r_str_nextword (eq, '\n');
+		if (*eq != '=') {
+			continue;
+		}
+		*eq = 0;
+		const bool append = *row == '[';
+		const char *key = append? r_str_skip_prefix (row, "[+]"): row;
+		char *value = eq + 1;
+		char *end = line? line - 1: value + strlen (value);
+		if (line && end > value && end[-1] == '\r') {
+			end--;
+			*end = 0;
+		}
+		const size_t len = end - value;
+		if (!*key || *key == '[' || eq - key >= SDB_KSZ || len >= SDB_VSZ) {
+			continue;
+		}
+		if (!append && len >= 4 && len <= 7
+				&& R_STR_CMP_ANY (value, "type", "struct", "union", "enum", "typedef", "func")) {
+			r_type_del (types, key);
+		}
+		const size_t size = end - row + 1;
+		if (out != row) {
+			memmove (out, row, size);
+		}
+		out += size;
+	}
+	return out;
+}
+
+R_IPI bool r_anal_types_save(RAnal *anal, R_OWNED char *data) {
+	if (!data) {
+		return false;
+	}
+	r_anal_types_prepare (anal);
+	Sdb *types = anal->sdb_types;
+	const char *end = prepare_type_rows (types, data);
+	bool success = true;
+	char *row = data;
+	while (row < end && success) {
+		char *value = r_str_tok_next (row);
+		if (*row == '[') {
+			// TCC emits one [+] row per member, including duplicates.
+			const char *key = row + strlen ("[+]");
+			success = sdb_array_contains (types, key, value, NULL)
+				|| sdb_array_insert (types, key, -1, value, 0);
+		} else {
+			success = sdb_set (types, row, value, 0);
+		}
+		row = r_str_tok_next (value);
+	}
+	free (data);
+	return success;
+}
+
 R_API void r_anal_save_parsed_type(RAnal *anal, const char *parsed) {
 	R_RETURN_IF_FAIL (anal && parsed);
-	r_anal_types_prepare (anal);
-
-	// First, if any parsed types exist, let's remove them.
-	char *type = strdup (parsed);
-	if (type) {
-		char *cur = type;
-		while (1) {
-			cur = is_type (cur);
-			if (!cur) {
-				break;
-			}
-			char *name = cur++;
-			*name = 0;
-			while (name > type && *(name - 1) != '\n') {
-				name--;
-			}
-			r_anal_remove_parsed_type (anal, name);
-		}
-		free (type);
-	}
-
-	// Now add the type to sdb.
-	sdb_query_lines (anal->sdb_types, parsed);
-	r_anal_types_bump_dirty_epoch (anal);
+	r_anal_types_save (anal, strdup (parsed));
 }
 
 R_API bool r_anal_import_c_decls(RAnal *anal, const char *decls, char **errmsg) {
@@ -335,19 +350,7 @@ R_API bool r_anal_import_c_decls(RAnal *anal, const char *decls, char **errmsg) 
 		}
 		return false;
 	}
-	char *error_msg = NULL;
-	char *out = r_anal_cparse (anal, decls, &error_msg);
-	if (out) {
-		r_anal_save_parsed_type (anal, out);
-	}
-	if (errmsg) {
-		*errmsg = error_msg;
-	} else {
-		free (error_msg);
-	}
-	bool success = out != NULL;
-	free (out);
-	return success;
+	return r_anal_types_save (anal, r_anal_cparse (anal, decls, errmsg));
 }
 
 static ut64 typecmp_val(const void *a) {
@@ -569,7 +572,7 @@ static char *member_value_kv(const char *type, size_t offset, size_t count) {
  *   name=struct
  *   struct.name.member=type,offset,arraycount
  *   struct.name=member1,member2
- * The returned string can be applied with sdb_query_lines() and is the
+ * The returned string can be applied with r_anal_save_parsed_type() and is the
  * canonical schema shared with the C parser (c2/kv.c). */
 R_API char *r_anal_base_type_to_kv(const RAnalBaseType *type) {
 	R_RETURN_VAL_IF_FAIL (type && type->name, NULL);
@@ -679,45 +682,19 @@ static void save_composite(const RAnal *anal, const RAnalBaseType *type) {
 	free (sname);
 }
 
-R_API ut64 r_anal_types_dirty_epoch(const RAnal *anal) {
-	R_RETURN_VAL_IF_FAIL (anal, 0);
-	return anal->type_dirty_epoch;
-}
-
-R_API ut64 r_anal_types_bump_dirty_epoch(RAnal *anal) {
-	R_RETURN_VAL_IF_FAIL (anal, 0);
-	anal->type_dirty_epoch++;
-	if (!anal->type_dirty_epoch) {
-		anal->type_dirty_epoch++;
-	}
-	return anal->type_dirty_epoch;
-}
-
 R_API bool r_anal_types_set_link(RAnal *anal, const char *type, ut64 addr) {
 	R_RETURN_VAL_IF_FAIL (anal && anal->sdb_types && R_STR_ISNOTEMPTY (type), false);
-	if (r_type_set_link (anal->sdb_types, type, addr) <= 0) {
-		return false;
-	}
-	r_anal_types_bump_dirty_epoch (anal);
-	return true;
+	return r_type_set_link (anal->sdb_types, type, addr) > 0;
 }
 
 R_API bool r_anal_types_set_link_offset(RAnal *anal, const char *type, ut64 addr) {
 	R_RETURN_VAL_IF_FAIL (anal && anal->sdb_types && R_STR_ISNOTEMPTY (type), false);
-	if (r_type_link_offset (anal->sdb_types, type, addr) <= 0) {
-		return false;
-	}
-	r_anal_types_bump_dirty_epoch (anal);
-	return true;
+	return r_type_link_offset (anal->sdb_types, type, addr) > 0;
 }
 
 R_API bool r_anal_types_unlink(RAnal *anal, ut64 addr) {
 	R_RETURN_VAL_IF_FAIL (anal && anal->sdb_types, false);
-	if (r_type_unlink (anal->sdb_types, addr) <= 0) {
-		return false;
-	}
-	r_anal_types_bump_dirty_epoch (anal);
-	return true;
+	return r_type_unlink (anal->sdb_types, addr) > 0;
 }
 
 static void save_enum(const RAnal *anal, const RAnalBaseType *type) {
@@ -846,19 +823,17 @@ R_API void r_anal_base_type_free(RAnalBaseType *type) {
 
 R_API RAnalBaseType *r_anal_base_type_new(RAnalBaseTypeKind kind) {
 	RAnalBaseType *type = R_NEW0 (RAnalBaseType);
-	if (type) {
-		type->kind = kind;
-		switch (type->kind) {
-		case R_ANAL_BASE_TYPE_KIND_STRUCT:
-		case R_ANAL_BASE_TYPE_KIND_UNION:
-			RVecAnalTypeMember_init (r_anal_base_type_members (type));
-			break;
-		case R_ANAL_BASE_TYPE_KIND_ENUM:
-			RVecAnalEnumCase_init (&type->enum_data.cases);
-			break;
-		default:
-			break;
-		}
+	type->kind = kind;
+	switch (type->kind) {
+	case R_ANAL_BASE_TYPE_KIND_STRUCT:
+	case R_ANAL_BASE_TYPE_KIND_UNION:
+		RVecAnalTypeMember_init (r_anal_base_type_members (type));
+		break;
+	case R_ANAL_BASE_TYPE_KIND_ENUM:
+		RVecAnalEnumCase_init (&type->enum_data.cases);
+		break;
+	default:
+		break;
 	}
 	return type;
 }
@@ -892,5 +867,4 @@ R_API void r_anal_save_base_type(const RAnal *anal, const RAnalBaseType *type) {
 	default:
 		break;
 	}
-	r_anal_types_bump_dirty_epoch ((RAnal *)anal);
 }

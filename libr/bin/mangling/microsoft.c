@@ -66,6 +66,7 @@ typedef struct STypeCodeStr {
 	char *type_str;
 	size_t type_str_len;
 	size_t curr_pos;
+	size_t declarator_pos; // 0 when there is no function pointer declarator
 	bool overflow;
 } STypeCodeStr;
 
@@ -167,7 +168,7 @@ static state_func const state_table[eTCStateMax] = {
 ///////////////////////////////////////////////////////////////////////////////
 
 static void init_state_struct(SStateInfo *state, const char *buff_for_parsing);
-static EDemanglerErr get_type_code_string(SDemangler *sd, const char *sym, size_t *amount_of_read_chars, char **str_type_code);
+static EDemanglerErr get_type_code_string(SDemangler *sd, const char *sym, size_t *amount_of_read_chars, char **str_type_code, size_t *declarator_pos);
 static bool init_type_code_str_struct(STypeCodeStr *type_coder_str);
 static void free_type_code_str_struct(STypeCodeStr *type_code_str);
 static size_t get_template(SDemangler *sd, const char *buf, SStrInfo *str_info, bool memorize);
@@ -179,6 +180,7 @@ static inline size_t get_ptr_modifier(const char encoded, SDataType *ptr_modifie
 static EDemanglerErr parse_function(SDemangler *sd, const char *sym, STypeCodeStr *type_code_str, char **demangled_function, size_t *chars_read);
 static EDemanglerErr parse_microsoft_mangled_name(SDemangler *sd, const char *sym, char **demangled_name, size_t *chars_read);
 static EDemanglerErr parse_microsoft_rtti_mangled_name(SDemangler *sd, const char *sym, char **demangled_name, size_t *chars_read);
+static void pf(SDemangler *sd, SStateInfo *state, STypeCodeStr *type_code_str, const char *pointer_str);
 
 static const char *str_skip_report(const char *s, size_t * R_NULLABLE len, size_t n) {
 	size_t i;
@@ -471,33 +473,43 @@ static size_t get_operator_code(SDemangler *sd, const char *buf, RList *names_l,
 		case '4': SET_OPERATOR_CODE ("operator&="); break;
 		case '5': SET_OPERATOR_CODE ("operator|="); break;
 		case '6': SET_OPERATOR_CODE ("operator^="); break;
-		case '7': SET_OPERATOR_CODE ("vftable"); break;
-		case '8': SET_OPERATOR_CODE ("vbtable"); break;
-		case '9': SET_OPERATOR_CODE ("vcall"); break;
+		case '7': SET_OPERATOR_CODE ("`vftable'"); break;
+		case '8': SET_OPERATOR_CODE ("`vbtable'"); break;
+		case '9': SET_OPERATOR_CODE ("`vcall'"); break;
 		case 'A': SET_OPERATOR_CODE ("typeof"); break;
-		case 'B': SET_OPERATOR_CODE ("local_static_guard"); break;
+		case 'B': SET_OPERATOR_CODE ("`local static guard'"); break;
 		case 'C': SET_OPERATOR_CODE ("string"); break;
-		case 'D': SET_OPERATOR_CODE ("vbase_dtor"); break;
-		case 'E': SET_OPERATOR_CODE ("vector_dtor"); break;
-		case 'G': SET_OPERATOR_CODE ("scalar_dtor"); break;
-		case 'H': SET_OPERATOR_CODE ("vector_ctor_iter"); break;
-		case 'I': SET_OPERATOR_CODE ("vector_dtor_iter"); break;
-		case 'J': SET_OPERATOR_CODE ("vector_vbase_ctor_iter"); break;
-		case 'L': SET_OPERATOR_CODE ("eh_vector_ctor_iter"); break;
-		case 'M': SET_OPERATOR_CODE ("eh_vector_dtor_iter"); break;
-		case 'N': SET_OPERATOR_CODE ("eh_vector_vbase_ctor_iter"); break;
-		case 'O': SET_OPERATOR_CODE ("copy_ctor_closure"); break;
+		case 'D': SET_OPERATOR_CODE ("`vbase dtor'"); break;
+		case 'E': SET_OPERATOR_CODE ("`vector deleting dtor'"); break;
+		case 'G': SET_OPERATOR_CODE ("`scalar deleting dtor'"); break;
+		case 'H': SET_OPERATOR_CODE ("`vector ctor iterator'"); break;
+		case 'I': SET_OPERATOR_CODE ("`vector dtor iterator'"); break;
+		case 'J': SET_OPERATOR_CODE ("`vector vbase ctor iterator'"); break;
+		case 'L': SET_OPERATOR_CODE ("`eh vector ctor iterator'"); break;
+		case 'M': SET_OPERATOR_CODE ("`eh vector dtor iterator'"); break;
+		case 'N': SET_OPERATOR_CODE ("`eh vector vbase ctor iterator'"); break;
+		case 'O': SET_OPERATOR_CODE ("`copy ctor closure'"); break;
 		case 'R':
 			buf++;
 			switch (*buf) {
 			case '0': {
-				size_t len;
+				size_t len = 0;
 				char *str = NULL;
-				if (parse_microsoft_rtti_mangled_name (sd, str_skip_n (buf, 2), &str, &len) != eDemanglerErrOK) {
-					return 0;
+				if (buf[1] == '?') {
+					if (parse_microsoft_rtti_mangled_name (sd, str_skip_n (buf, 2), &str, &len) != eDemanglerErrOK) {
+						return 0;
+					}
+					read_len += len + 2;
+				} else {
+					// the types that are not classes, like the char * of a catch, come without ?A
+					if (get_type_code_string (sd, buf + 1, &len, &str, NULL) != eDemanglerErrOK) {
+						return 0;
+					}
+					read_len += len + 1;
 				}
-				read_len += len + 2;
-				str = r_str_append (str, " `RTTI Type Descriptor'");
+				const size_t str_len = strlen (str);
+				const bool glued = str_len > 0 && (str[str_len - 1] == '*' || str[str_len - 1] == '&');
+				str = r_str_append (str, glued? "`RTTI Type Descriptor'": " `RTTI Type Descriptor'");
 				SET_OPERATOR_CODE (str);
 				free (str);
 				break;
@@ -517,7 +529,7 @@ static size_t get_operator_code(SDemangler *sd, const char *buf, RList *names_l,
 					return 0;
 				}
 				read_len += state.amount_of_read_chars + 1;
-				char *str = r_str_newf ("`RTTI Base Class Descriptor at (%s,%s,%s,%s)'", a, b, c, d);
+				char *str = r_str_newf ("`RTTI Base Class Descriptor at (%s, %s, %s, %s)'", a, b, c, d);
 				free (a);
 				free (b);
 				free (c);
@@ -526,18 +538,30 @@ static size_t get_operator_code(SDemangler *sd, const char *buf, RList *names_l,
 				free (str);
 				break;
 			}
-			case '2': SET_OPERATOR_CODE ("`RTTI Base Class Array'"); break;
-			case '3': SET_OPERATOR_CODE ("`RTTI Class Hierarchy Descriptor'"); break;
-			case '4': SET_OPERATOR_CODE ("`RTTI Complete Object Locator'"); break;
+			case '2': SET_OPERATOR_CODE ("`RTTI Base Class Array'"); read_len++; break;
+			case '3': SET_OPERATOR_CODE ("`RTTI Class Hierarchy Descriptor'"); read_len++; break;
+			case '4': SET_OPERATOR_CODE ("`RTTI Complete Object Locator'"); read_len++; break;
 			default: return 0;
 			}
 			break;
-		case 'S': SET_OPERATOR_CODE ("local_vftable"); break;
-		case 'T': SET_OPERATOR_CODE ("local_vftable_ctor_closure"); break;
+		case 'S': SET_OPERATOR_CODE ("`local vftable'"); break;
+		case 'T': SET_OPERATOR_CODE ("`local vftable ctor closure'"); break;
 		case 'U': SET_OPERATOR_CODE ("operator new[]"); break;
 		case 'V': SET_OPERATOR_CODE ("operator delete[]"); break;
-		case 'X': SET_OPERATOR_CODE ("placement_new_closure"); break;
-		case 'Y': SET_OPERATOR_CODE ("placement_delete_closure"); break;
+		case 'X': SET_OPERATOR_CODE ("`placement delete closure'"); break;
+		case 'Y': SET_OPERATOR_CODE ("`placement delete[] closure'"); break;
+		case '_': {
+			// user-defined literal operators, ?__K and the suffix
+			const char *end = (buf[1] == 'K')? strchr (buf + 2, '@'): NULL;
+			if (!end) {
+				return 0;
+			}
+			char *str = r_str_newf ("operator \"\"%.*s", (int)(end - buf - 2), buf + 2);
+			SET_OPERATOR_CODE (str);
+			free (str);
+			read_len += end - buf;
+			break;
+		}
 		default:
 			return 0;
 		}
@@ -563,6 +587,8 @@ static size_t get_template(SDemangler *sd, const char *buf, SStrInfo *str_info, 
 	sd->depth++;
 	RList *saved_abbr_names = sd->abbr_names;
 	RList *new_abbr_names = r_list_newf (free);
+	RList *saved_abbr_types = sd->abbr_types;
+	RList *new_abbr_types = NULL;
 
 	if (!init_type_code_str_struct(&type_code_str)) {
 		goto get_template_err;
@@ -605,21 +631,29 @@ static size_t get_template(SDemangler *sd, const char *buf, SStrInfo *str_info, 
 		copy_string (&type_code_str, "<", 0);
 	}
 
+	// the template arguments have their own back references, for names and for argument types
 	sd->abbr_names = new_abbr_names;
+	new_abbr_types = r_list_newf (free);
+	sd->abbr_types = new_abbr_types;
 
 	// get identifier
 	size_t i = 0;
+	bool first = true;
 	while (*buf != '@') {
-		if (i) {
-			copy_string (&type_code_str, ", ", 0);
-		}
-		if (get_type_code_string (sd, buf, &i, &str_type_code) != eDemanglerErrOK) {
+		if (get_type_code_string (sd, buf, &i, &str_type_code, NULL) != eDemanglerErrOK) {
 			if (get_template_params (sd, buf, &i, &str_type_code) != eDemanglerErrOK) {
 				len = 0;
 				goto get_template_err;
 			}
 		}
-		copy_string (&type_code_str, str_type_code, 0);
+		// the empty parameter packs $$V and $$Z print nothing
+		if (*str_type_code) {
+			if (!first) {
+				copy_string (&type_code_str, ", ", 0);
+			}
+			copy_string (&type_code_str, str_type_code, 0);
+			first = false;
+		}
 		buf = str_skip_report (buf, &len, i);
 		R_FREE (str_type_code);
 	}
@@ -638,6 +672,8 @@ static size_t get_template(SDemangler *sd, const char *buf, SStrInfo *str_info, 
 get_template_err:
 	r_list_free (new_abbr_names);
 	sd->abbr_names = saved_abbr_names; // restore global list with name abbr.
+	r_list_free (new_abbr_types);
+	sd->abbr_types = saved_abbr_types;
 
 	if (memorize && type_code_str.type_str) {
 		char *s = strdup (type_code_str.type_str);
@@ -668,6 +704,9 @@ static size_t get_namespace_and_name(SDemangler *sd, const char *buf, STypeCodeS
 	sd->depth++;
 	RList *names_l = r_list_newf ((RListFree)sstrinfo_free);
 
+	// ?0 and ?1 are the constructor and destructor, named after their class; ?$?0 is a template constructor
+	const char *code = r_str_startswith (buf, "?$?")? buf + 2: buf;
+	const char structor = (code[0] == '?' && (code[1] == '0' || code[1] == '1'))? code[1]: 0;
 	if (*buf == '?') {
 		size_t res = get_operator_code (sd, buf, names_l, memorize);
 		if (!res) {
@@ -705,9 +744,6 @@ static size_t get_namespace_and_name(SDemangler *sd, const char *buf, STypeCodeS
 		}
 
 		str_info = R_NEW (SStrInfo);
-		if (!str_info) {
-			goto beach;
-		}
 
 		// check is it teamplate???
 		if ((*tmp == '?') && (*(tmp + 1) == '$')) {
@@ -822,6 +858,20 @@ static size_t get_namespace_and_name(SDemangler *sd, const char *buf, STypeCodeS
 	}
 
 get_namespace_and_name_err:
+	if (structor && r_list_length (names_l) > 1) {
+		SStrInfo *op = r_list_first (names_l);
+		const SStrInfo *klass = r_list_get_n (names_l, 1);
+		const char *placeholder = structor == '1'? "~destructor": "constructor";
+		if (r_str_startswith (op->str_ptr, placeholder)) {
+			// keep the template arguments that follow the placeholder
+			char *name = r_str_newf ("%s%s%s", structor == '1'? "~": "", klass->str_ptr, op->str_ptr + strlen (placeholder));
+			if (name) {
+				free (op->str_ptr);
+				op->str_ptr = name;
+				op->len = strlen (name);
+			}
+		}
+	}
 	tmp_len = r_list_length (names_l);
 	if (amount_of_names) {
 		*amount_of_names = tmp_len;
@@ -890,12 +940,12 @@ beach:
 ONE_LETTER_ACTIION(C, "signed char")
 ONE_LETTER_ACTIION(D, "char")
 ONE_LETTER_ACTIION(E, "unsigned char")
-ONE_LETTER_ACTIION(F, "short int")
-ONE_LETTER_ACTIION(G, "unsigned short int")
+ONE_LETTER_ACTIION(F, "short")
+ONE_LETTER_ACTIION(G, "unsigned short")
 ONE_LETTER_ACTIION(H, "int")
 ONE_LETTER_ACTIION(I, "unsigned int")
-ONE_LETTER_ACTIION(J, "long int")
-ONE_LETTER_ACTIION(K, "unsigned long int")
+ONE_LETTER_ACTIION(J, "long")
+ONE_LETTER_ACTIION(K, "unsigned long")
 ONE_LETTER_ACTIION(M, "float")
 ONE_LETTER_ACTIION(N, "double")
 ONE_LETTER_ACTIION(O, "long double")
@@ -909,12 +959,16 @@ DEF_STATE_ACTION(_) {
 		break;
 
 	switch(*(state->buff_for_parsing)) {
-		PROCESS_CASE (J, "long long(__int64)")
-		PROCESS_CASE (K, "unsigned long long(unsigned __int64)")
-		PROCESS_CASE (T, "long double(80 bit precision)")
+		PROCESS_CASE (J, "__int64")
+		PROCESS_CASE (K, "unsigned __int64")
+		PROCESS_CASE (P, "auto")
+		PROCESS_CASE (T, "decltype(auto)")
 		PROCESS_CASE (Z, "long double(64 bit precision)")
 		PROCESS_CASE (W, "wchar_t")
 		PROCESS_CASE (N, "bool")
+		PROCESS_CASE (Q, "char8_t")
+		PROCESS_CASE (S, "char16_t")
+		PROCESS_CASE (U, "char32_t")
 		default:
 			state->err = eTCStateMachineErrUncorrectTypeCode;
 			break;
@@ -941,58 +995,17 @@ DEF_STATE_ACTION(_) {
 	} \
 }
 
+// the __m64, __m128... SIMD types are unions and structs like any other, also for the back references
 DEF_STATE_ACTION(T) {
-#define PROCESS_CASE(case_string, type_str) { \
-	check_len = strlen (case_string); \
-	if ((check_len < buff_len) && \
-		(strncmp (state->buff_for_parsing, case_string, check_len) == 0)) { \
-		copy_string (type_code_str, type_str, 0); \
-		state->buff_for_parsing += check_len; \
-		state->amount_of_read_chars += check_len; \
-		return; \
-	} \
-}
-
-	size_t buff_len = strlen (state->buff_for_parsing);
 	size_t check_len = 0;
-
 	state->state = eTCStateEnd;
-
-	PROCESS_CASE ("__m64@@", "__m64");
-	PROCESS_CASE ("__m128@@", "__m128");
-	PROCESS_CASE ("__m128i@@", "__m128i");
-	PROCESS_CASE ("__m256@@", "__m256");
-	PROCESS_CASE ("__m256i@@", "__m256i");
-	PROCESS_CASE ("__m512@@", "__m512");
-	PROCESS_CASE ("__m512i@@", "__m512i");
-
 	GET_USER_DEF_TYPE_NAME ("union ");
-#undef PROCESS_CASE
 }
 
 DEF_STATE_ACTION(U) {
-#define PROCESS_CASE(case_string, type_str) { \
-	check_len = strlen (case_string); \
-	if ((check_len < buff_len) && \
-		(strncmp (state->buff_for_parsing, case_string, check_len) == 0)) { \
-		copy_string (type_code_str, type_str, 0); \
-		state->amount_of_read_chars += check_len; \
-		state->buff_for_parsing += check_len; \
-		return; \
-	} \
-}
-
-	const size_t buff_len = strlen (state->buff_for_parsing);
 	size_t check_len = 0;
-
 	state->state = eTCStateEnd;
-
-	PROCESS_CASE ("__m128d@@", "__m128d");
-	PROCESS_CASE ("__m256d@@", "__m256d");
-	PROCESS_CASE ("__m512d@@", "__m512d");
-
 	GET_USER_DEF_TYPE_NAME ("struct ");
-#undef PROCESS_CASE
 }
 
 DEF_STATE_ACTION(W) {
@@ -1018,6 +1031,18 @@ DEF_STATE_ACTION(V) {
 
 static char *get_num(SStateInfo *state) {
 	char *ptr = NULL;
+	if (*state->buff_for_parsing == '?' && state->buff_for_parsing[1] != '?') {
+		// negative number
+		state->buff_for_parsing++;
+		state->amount_of_read_chars++;
+		char *num = get_num (state);
+		if (!num) {
+			return NULL;
+		}
+		ptr = r_str_newf ("-%s", num);
+		free (num);
+		return ptr;
+	}
 	if (*state->buff_for_parsing >= '0' && *state->buff_for_parsing <= '8') {
 		ptr = malloc (2);
 		if (!ptr) {
@@ -1051,6 +1076,30 @@ static char *get_num(SStateInfo *state) {
 	}
 
 	return ptr;
+}
+
+// const is 1 and volatile is 2, like the A, B, C and D storage classes
+static int cv_bits(const char *cv) {
+	if (!cv) {
+		return 0;
+	}
+	return (strstr (cv, "const")? 1: 0) | (strstr (cv, "volatile")? 2: 0);
+}
+
+static const char *cv_string(int bits) {
+	static const char *const cv[] = { NULL, "const", "volatile", "const volatile" };
+	return cv[bits & 3];
+}
+
+// qualifiers of the pointer itself in the * const of Q, the * volatile of R...
+static int pointer_cv_bits(char code) {
+	switch (code) {
+	case 'Q': return 1;
+	case 'R': return 2;
+	case 'S': return 3;
+	case 'B': return 2;
+	default: return 0;
+	}
 }
 
 static inline void parse_type_modifier(SDemangler *sd, SStateInfo *state, STypeCodeStr *type_code_str, const char *modifier_str) {
@@ -1114,6 +1163,10 @@ static inline void parse_type_modifier(SDemangler *sd, SStateInfo *state, STypeC
 		goto MODIFIER_err;
 	}
 	if (storage_class) {
+		// a pointer pointee carries its own qualifiers, do not repeat them
+		storage_class = cv_string (cv_bits (storage_class) & ~pointer_cv_bits (state->buff_for_parsing[1]));
+	}
+	if (storage_class) {
 		copy_string (&modifier, storage_class, 0);
 		copy_string (&modifier, " ", 1);
 	}
@@ -1122,7 +1175,8 @@ static inline void parse_type_modifier(SDemangler *sd, SStateInfo *state, STypeC
 	state->buff_for_parsing++;
 	state->amount_of_read_chars++;
 
-	if (*state->buff_for_parsing == 'Y') {
+	const bool is_array = *state->buff_for_parsing == 'Y';
+	if (is_array) {
 		char *n1;
 		int num;
 
@@ -1175,13 +1229,21 @@ static inline void parse_type_modifier(SDemangler *sd, SStateInfo *state, STypeC
 		copy_string (&tmp_str, mod2.right, 0);
 	}
 
+	if (!*modifier_str) {
+		// the cv-qualified types like $$CBH have no pointer after the qualifiers
+		while (tmp_str.curr_pos > 0 && tmp_str.type_str[tmp_str.curr_pos - 1] == ' ') {
+			tmp_str.type_str[--tmp_str.curr_pos] = '\0';
+		}
+	}
+
 	if (r_str_startswith (state->buff_for_parsing, "__Z")) {
 		// TODO: no idea what this means
 		state->buff_for_parsing += 3;
 		state->amount_of_read_chars += 3;
 	}
 
-	err = get_type_code_string (sd, state->buff_for_parsing, &i, &tmp);
+	size_t declarator_pos = 0;
+	err = get_type_code_string (sd, state->buff_for_parsing, &i, &tmp, &declarator_pos);
 	if (err != eDemanglerErrOK) {
 		state->err = eTCStateMachineErrUnsupportedTypeCode;
 		goto MODIFIER_err;
@@ -1192,21 +1254,31 @@ static inline void parse_type_modifier(SDemangler *sd, SStateInfo *state, STypeC
 	if (is_pin_ptr) {
 		copy_string (type_code_str, "cli::pin_ptr<", 0);
 	}
-	copy_string (type_code_str, tmp, 0);
-	copy_string (type_code_str, tmp_str.type_str, tmp_str.curr_pos);
+	const bool function_pointer = declarator_pos && !is_array && !clr_type && !is_pin_ptr;
+	const size_t prefix_len = function_pointer? declarator_pos: strlen (tmp);
+	const char *suffix = tmp_str.type_str;
+	size_t suffix_len = tmp_str.curr_pos;
+	if (suffix_len > 0 && *suffix == ' ' && prefix_len > 0 && (tmp[prefix_len - 1] == '*' || tmp[prefix_len - 1] == '&')) {
+		// pointers to pointers are int ** and int *const *, like llvm-undname prints them
+		suffix++;
+		suffix_len--;
+	}
+	copy_string (type_code_str, tmp, prefix_len);
+	copy_string (type_code_str, suffix, suffix_len);
 	if (is_pin_ptr) {
 		copy_string (type_code_str, ">", 0);
 	}
 	copy_string (type_code_str, mod.right, 0);
+	if (function_pointer) {
+		// keep each outer pointer or reference inside the function declarator
+		type_code_str->declarator_pos = type_code_str->curr_pos;
+		copy_string (type_code_str, tmp + declarator_pos, 0);
+	}
 
 MODIFIER_err:
 	R_FREE (tmp);
 	free_type_code_str_struct (&tmp_str);
 	free_type_code_str_struct (&modifier);
-}
-
-DEF_STATE_ACTION(S) {
-	parse_type_modifier (sd, state, type_code_str, "* const volatile");
 }
 
 static inline const char *get_calling_convention(char calling_convention) {
@@ -1248,7 +1320,7 @@ static EDemanglerErr parse_function_args(SDemangler *sd, const char *sym, char *
 			if (len) {
 				copy_string (&func_str, ", ", 0);
 			}
-			err = get_type_code_string (sd, curr_pos, &len, &tmp);
+			err = get_type_code_string (sd, curr_pos, &len, &tmp, NULL);
 			if (err != eDemanglerErrOK) {
 				// abbreviation of type processing
 				if ((*curr_pos >= '0') && (*curr_pos <= '9')) {
@@ -1343,7 +1415,7 @@ static void pf(SDemangler *sd, SStateInfo *state, STypeCodeStr *type_code_str, c
 		state->buff_for_parsing++;
 		state->amount_of_read_chars += 2;
 	}
-	err = get_type_code_string (sd, state->buff_for_parsing, &i, &ret_type);
+	err = get_type_code_string (sd, state->buff_for_parsing, &i, &ret_type, NULL);
 	if (err != eDemanglerErrOK) {
 		state->err = eTCStateMachineErrUnsupportedTypeCode;
 		return;
@@ -1354,13 +1426,19 @@ static void pf(SDemangler *sd, SStateInfo *state, STypeCodeStr *type_code_str, c
 		copy_string (type_code_str, " ", 1);
 		copy_string (type_code_str, storage, 0);
 	}
-	copy_string (type_code_str, " (", 0);
 	R_FREE (ret_type);
-
-	copy_string (type_code_str, call_conv, 0);
-	copy_string (type_code_str, " ", 1);
-	copy_string (type_code_str, pointer_str, 0);
-	copy_string (type_code_str, ")", 1);
+	if (pointer_str) {
+		copy_string (type_code_str, " (", 0);
+		copy_string (type_code_str, call_conv, 0);
+		copy_string (type_code_str, " ", 1);
+		copy_string (type_code_str, pointer_str, 0);
+		type_code_str->declarator_pos = type_code_str->curr_pos;
+		copy_string (type_code_str, ")", 1);
+	} else {
+		// function types, like the $$A6AHH@Z of std::function<int __cdecl(int)>
+		copy_string (type_code_str, " ", 1);
+		copy_string (type_code_str, call_conv, 0);
+	}
 
 	state->amount_of_read_chars += i;
 	state->buff_for_parsing += i;
@@ -1415,11 +1493,15 @@ DEF_STATE_ACTION(P) {
 }
 
 DEF_STATE_ACTION(R) {
-	PARSE_POINTER ("* volatile");
+	PARSE_POINTER ("*volatile");
 }
 
 DEF_STATE_ACTION(Q) {
-	PARSE_POINTER ("* const");
+	PARSE_POINTER ("*const");
+}
+
+DEF_STATE_ACTION(S) {
+	PARSE_POINTER ("*const volatile");
 }
 
 DEF_STATE_ACTION(A) {
@@ -1438,7 +1520,13 @@ DEF_STATE_ACTION(Dollar) {
 	state->amount_of_read_chars += 2;
 	switch (*state->buff_for_parsing++) {
 	case 'A':
-		state->state = eTCStateP;
+		if (*state->buff_for_parsing == '6') {
+			// a function type, not a pointer to it
+			state->buff_for_parsing++;
+			pf (sd, state, type_code_str, NULL);
+		} else {
+			state->state = eTCStateP;
+		}
 		break;
 	case 'B':
 		parse_type_modifier (sd, state, type_code_str, "");
@@ -1546,6 +1634,7 @@ static bool init_type_code_str_struct(STypeCodeStr *type_code_str) {
 	type_code_str->type_str = calloc (len, 1);
 	type_code_str->type_str_len = type_code_str->type_str? len: 0;
 	type_code_str->curr_pos = 0;
+	type_code_str->declarator_pos = 0;
 	type_code_str->overflow = false;
 	return type_code_str->type_str != NULL;
 }
@@ -1561,11 +1650,14 @@ static void free_type_code_str_struct(STypeCodeStr *type_code_str) {
 // End of machine functions for parsing type codes
 ///////////////////////////////////////////////////////////////////////////////
 
-static EDemanglerErr get_type_code_string(SDemangler *sd, const char *sym, size_t *amount_of_read_chars, char **str_type_code) {
+static EDemanglerErr get_type_code_string(SDemangler *sd, const char *sym, size_t *amount_of_read_chars, char **str_type_code, size_t *declarator_pos) {
 	EDemanglerErr err = eDemanglerErrOK;
 	STypeCodeStr type_code_str;
 	SStateInfo state;
 
+	if (declarator_pos) {
+		*declarator_pos = 0;
+	}
 	if (sd->depth > MICROSOFT_MAX_DEPTH) {
 		*str_type_code = NULL;
 		*amount_of_read_chars = 0;
@@ -1603,6 +1695,8 @@ static EDemanglerErr get_type_code_string(SDemangler *sd, const char *sym, size_
 	*amount_of_read_chars = state.amount_of_read_chars;
 	if (!*str_type_code) {
 		err = eDemanglerErrMemoryAllocation;
+	} else if (declarator_pos) {
+		*declarator_pos = type_code_str.declarator_pos;
 	}
 
 get_type_code_string_err:
@@ -1621,7 +1715,7 @@ static inline size_t get_ptr_modifier(const char encoded, SDataType *ptr_modifie
 		break;
 
 	switch (encoded) {
-	SET_PTR_MODIFIER ('E', "", " __ptr64")
+	SET_PTR_MODIFIER ('E', "", "") // __ptr64, hidden like llvm-undname does
 	SET_PTR_MODIFIER ('F', "__unaligned ", "")
 	SET_PTR_MODIFIER ('G', "", " &")
 	SET_PTR_MODIFIER ('H', "", " &&")
@@ -1679,7 +1773,7 @@ static EDemanglerErr parse_data_type(SDemangler *sd, const char *sym, SDataType 
 	case '4': // Normal variable
 	case '5': // Normal variable
 		i = 0;
-		err = get_type_code_string (sd, curr_pos, &i, &tmp);
+		err = get_type_code_string (sd, curr_pos, &i, &tmp, NULL);
 		if (err != eDemanglerErrOK) {
 			return err;
 		}
@@ -1689,6 +1783,34 @@ static EDemanglerErr parse_data_type(SDemangler *sd, const char *sym, SDataType 
 		if (get_storage_class (*curr_pos, &storage_class) != eDemanglerErrOK) {
 			free (tmp);
 			return eDemanglerErrUncorrectMangledSymbol;
+		}
+		if (sym[1] && strchr ("PQRSAB", sym[1])) {
+			// the qualifiers after a pointer variable are the ones of its pointee
+			const char *type = sym + 1;
+			size_t pos = 1;
+			while (type[pos] == 'E' || type[pos] == 'F' || type[pos] == 'I') {
+				pos++;
+			}
+			const char *pointee_cv = NULL;
+			// array element qualifiers are encoded after their dimensions
+			if (storage_class && pos < i && type[pos] >= 'A' && type[pos] <= 'D' && type[pos + 1] != 'Y') {
+				get_storage_class (type[pos], &pointee_cv);
+				const char merged = 'A' + (cv_bits (pointee_cv) | cv_bits (storage_class));
+				if (merged != type[pos]) {
+					char *patched = r_str_ndup (type, i);
+					char *patched_type = NULL;
+					size_t patched_len = 0;
+					if (patched) {
+						patched[pos] = merged;
+						if (get_type_code_string (sd, patched, &patched_len, &patched_type, NULL) == eDemanglerErrOK) {
+							free (tmp);
+							tmp = patched_type;
+						}
+						free (patched);
+					}
+				}
+			}
+			storage_class = NULL;
 		}
 		curr_pos++;
 
@@ -1783,30 +1905,65 @@ static EDemanglerErr parse_function_type(const char *sym, SDataType *data_type, 
 
 	/* Functions */
 	switch (*curr_pos++) {
-	SET_ACCESS_MODIFIER ('A', implicit_this, "private");
-	SET_ACCESS_MODIFIER ('B', implicit_this, "private");
+	SET_ACCESS_MODIFIER ('A', implicit_this, "private:");
+	SET_ACCESS_MODIFIER ('B', implicit_this, "private:");
 	SET_ACCESS_MODIFIER ('C', is_static, "private: static");
 	SET_ACCESS_MODIFIER ('D', is_static, "private: static");
-	SET_ACCESS_MODIFIER ('E', implicit_this, "private virtual");
-	SET_ACCESS_MODIFIER ('F', implicit_this, "private virtual");
-	SET_THUNK_MODIFIER ('G', "[thunk]:private virtual");
-	SET_THUNK_MODIFIER ('H', "[thunk]:private virtual");
-	SET_ACCESS_MODIFIER ('I', implicit_this, "protected");
-	SET_ACCESS_MODIFIER ('J', implicit_this, "protected");
+	SET_ACCESS_MODIFIER ('E', implicit_this, "private: virtual");
+	SET_ACCESS_MODIFIER ('F', implicit_this, "private: virtual");
+	SET_THUNK_MODIFIER ('G', "[thunk]: private: virtual");
+	SET_THUNK_MODIFIER ('H', "[thunk]: private: virtual");
+	SET_ACCESS_MODIFIER ('I', implicit_this, "protected:");
+	SET_ACCESS_MODIFIER ('J', implicit_this, "protected:");
 	SET_ACCESS_MODIFIER ('K', is_static, "protected: static");
 	SET_ACCESS_MODIFIER ('L', is_static, "protected: static");
-	SET_ACCESS_MODIFIER ('M', implicit_this, "protected virtual");
-	SET_ACCESS_MODIFIER ('N', implicit_this, "protected virtual");
-	SET_THUNK_MODIFIER ('O', "[thunk]:protected virtual");
-	SET_THUNK_MODIFIER ('P', "[thunk]:protected virtual");
-	SET_ACCESS_MODIFIER ('Q', implicit_this, "public");
-	SET_ACCESS_MODIFIER ('R', implicit_this, "public");
+	SET_ACCESS_MODIFIER ('M', implicit_this, "protected: virtual");
+	SET_ACCESS_MODIFIER ('N', implicit_this, "protected: virtual");
+	SET_THUNK_MODIFIER ('O', "[thunk]: protected: virtual");
+	SET_THUNK_MODIFIER ('P', "[thunk]: protected: virtual");
+	SET_ACCESS_MODIFIER ('Q', implicit_this, "public:");
+	SET_ACCESS_MODIFIER ('R', implicit_this, "public:");
 	SET_ACCESS_MODIFIER ('S', is_static, "public: static");
 	SET_ACCESS_MODIFIER ('T', is_static, "public: static");
-	SET_ACCESS_MODIFIER ('U', implicit_this, "public virtual");
-	SET_ACCESS_MODIFIER ('V', implicit_this, "public virtual");
-	SET_THUNK_MODIFIER ('W', "[thunk]:public virtual");
-	SET_THUNK_MODIFIER ('X', "[thunk]:public virtual");
+	SET_ACCESS_MODIFIER ('U', implicit_this, "public: virtual");
+	SET_ACCESS_MODIFIER ('V', implicit_this, "public: virtual");
+	SET_THUNK_MODIFIER ('W', "[thunk]: public: virtual");
+	SET_THUNK_MODIFIER ('X', "[thunk]: public: virtual");
+	case '$': {
+		// vtordisp thunks: $0-$5 {vtordisp, adjustor}, $R0-$R5 {vbptr, vbindex, vtordisp, adjustor}
+		const bool ex = *curr_pos == 'R';
+		if (ex) {
+			curr_pos++;
+		}
+		if (*curr_pos < '0' || *curr_pos > '5') {
+			return eDemanglerErrUncorrectMangledSymbol;
+		}
+		static char *const access[] = { "[thunk]: private: virtual", "[thunk]: protected: virtual", "[thunk]: public: virtual" };
+		data_type->left = access[(*curr_pos++ - '0') / 2];
+		RStrBuf *sb = r_strbuf_new (ex? "`vtordispex{": "`vtordisp{");
+		if (!sb) {
+			return eDemanglerErrMemoryAllocation;
+		}
+		int i;
+		for (i = 0; i < (ex? 4: 2); i++) {
+			SStateInfo state;
+			init_state_struct (&state, curr_pos);
+			char *num = get_num (&state);
+			if (!num) {
+				r_strbuf_free (sb);
+				data_type->right = "";
+				return eDemanglerErrUncorrectMangledSymbol;
+			}
+			// the offsets are signed 32-bit values
+			r_strbuf_appendf (sb, "%s%d", i? ", ": "", (int)(ut32)strtoul (num, NULL, 10));
+			free (num);
+			curr_pos += state.amount_of_read_chars;
+		}
+		r_strbuf_append (sb, "}'");
+		data_type->right = r_strbuf_drain (sb);
+		*implicit_this = true;
+		break;
+	}
 	case 'Y': // near
 	case 'Z': // far
 		break;
@@ -1831,7 +1988,6 @@ static EDemanglerErr parse_function(SDemangler *sd, const char *sym, STypeCodeSt
 	char *ret_type = NULL;
 	const char *curr_pos = sym;
 	SDataType data_type = { "", "" };
-	const char *__64ptr = NULL;
 	size_t len;
 
 	STypeCodeStr func_str;
@@ -1845,6 +2001,24 @@ static EDemanglerErr parse_function(SDemangler *sd, const char *sym, STypeCodeSt
 		curr_pos += 3;
 	}
 
+	if (r_str_startswith (curr_pos, "$B")) {
+		// vcall thunks: $B, the vftable offset, A for the flat model and the calling convention
+		SStateInfo state;
+		init_state_struct (&state, curr_pos + 2);
+		char *num = get_num (&state);
+		curr_pos += 2 + state.amount_of_read_chars;
+		call_conv = (num && *curr_pos == 'A')? get_calling_convention (curr_pos[1]): NULL;
+		if (!call_conv) {
+			free (num);
+			err = eDemanglerErrUncorrectMangledSymbol;
+			goto parse_function_err;
+		}
+		curr_pos += 2;
+		*demangled_function = r_str_newf ("[thunk]: %s %s{%s, {flat}}", call_conv, type_code_str->type_str, num);
+		free (num);
+		goto parse_function_err;
+	}
+
 	err = parse_function_type (curr_pos, &data_type, &len, &is_static, &implicit_this);
 	if (err != eDemanglerErrOK) {
 		goto parse_function_err;
@@ -1852,8 +2026,8 @@ static EDemanglerErr parse_function(SDemangler *sd, const char *sym, STypeCodeSt
 
 	curr_pos += len;
 
+	// the __ptr64 this pointer of the x64 member functions, hidden like llvm-undname does
 	if (*curr_pos == 'E') {
-		__64ptr = "__ptr64";
 		curr_pos++;
 	}
 
@@ -1886,19 +2060,18 @@ static EDemanglerErr parse_function(SDemangler *sd, const char *sym, STypeCodeSt
 
 	// get storage class code for return
 	if (*curr_pos == '?') {
-		err = get_storage_class (*++curr_pos, &memb_func_access_code);
+		err = get_storage_class (*++curr_pos, &storage_class_code_for_ret);
 		if (err != eDemanglerErrOK) {
 			goto parse_function_err;
 		}
 		curr_pos++;
 	}
 
-	// Return type, or @ if 'void'
+	// Return type, or @ if there is none (constructors and destructors)
 	if (*curr_pos == '@') {
-		ret_type = strdup ("void");
 		curr_pos++;
 	} else {
-		err = get_type_code_string (sd, curr_pos, &len, &ret_type);
+		err = get_type_code_string (sd, curr_pos, &len, &ret_type, NULL);
 		if (err != eDemanglerErrOK) {
 			err = eDemanglerErrUncorrectMangledSymbol;
 			goto parse_function_err;
@@ -1916,20 +2089,17 @@ static EDemanglerErr parse_function(SDemangler *sd, const char *sym, STypeCodeSt
 
 	if (*data_type.left) {
 		copy_string (&func_str, data_type.left, 0);
-		if (!strstr (data_type.left, "static")) {
-			copy_string (&func_str, ": ", 0);
-		} else {
-			copy_string (&func_str, " ", 0);
-		}
-	}
-
-	if (storage_class_code_for_ret) {
-		copy_string (&func_str, storage_class_code_for_ret, 0);
 		copy_string (&func_str, " ", 0);
 	}
 
 	if (ret_type) {
 		copy_string (&func_str, ret_type, 0);
+		copy_string (&func_str, " ", 0);
+	}
+
+	// the qualifiers of the returned type go after it, like in the arguments
+	if (storage_class_code_for_ret) {
+		copy_string (&func_str, storage_class_code_for_ret, 0);
 		copy_string (&func_str, " ", 0);
 	}
 
@@ -1950,12 +2120,8 @@ static EDemanglerErr parse_function(SDemangler *sd, const char *sym, STypeCodeSt
 	free (demangled_args);
 
 	if (memb_func_access_code) {
-		copy_string (&func_str, memb_func_access_code, 0);
-	}
-
-	if (__64ptr) {
 		copy_string (&func_str, " ", 0);
-		copy_string (&func_str, __64ptr, 0);
+		copy_string (&func_str, memb_func_access_code, 0);
 	}
 
 	if (func_str.overflow) {
@@ -2018,7 +2184,14 @@ static EDemanglerErr parse_microsoft_mangled_name(SDemangler *sd, const char *sy
 	// TODO: __based()
 	curr_pos = r_str_skip_prefix (curr_pos, "_");
 
-	if (isdigit ((unsigned char)*curr_pos)) {
+	if (*curr_pos == '9') {
+		// the extern "C" functions, that only get a mangled name for their local static variables
+		*demangled_name = r_str_newf ("extern \"C\" %s", type_code_str.type_str);
+		curr_pos++;
+	} else if (isdigit ((unsigned char)*curr_pos)) {
+		// 0, 1 and 2 are the private, protected and public static data members
+		static const char *const access[] = { "private: static ", "protected: static ", "public: static " };
+		const char *member_access = (*curr_pos <= '2')? access[*curr_pos - '0']: "";
 		err = parse_data_type (sd, curr_pos, &data_type, &len);
 		if (err != eDemanglerErrOK) {
 			goto parse_microsoft_mangled_name_err;
@@ -2026,13 +2199,17 @@ static EDemanglerErr parse_microsoft_mangled_name(SDemangler *sd, const char *sy
 		curr_pos += len;
 		*demangled_name = NULL;
 		if (data_type.left) {
-			*demangled_name = r_str_newf ("%s ", data_type.left);
+			// pointer variables are int *x, like llvm-undname prints them
+			const char *left = data_type.left;
+			const size_t left_len = strlen (left);
+			const bool glued = left_len > 0 && (left[left_len - 1] == '*' || left[left_len - 1] == '&');
+			*demangled_name = r_str_newf ("%s%s%s", member_access, left, glued? "": " ");
 		}
 		*demangled_name = r_str_append (*demangled_name, type_code_str.type_str);
 		*demangled_name = r_str_append (*demangled_name, data_type.right);
 		free (data_type.left);
 		free (data_type.right);
-	} else if (isalpha ((ut8)*curr_pos)) {
+	} else if (isalpha ((ut8)*curr_pos) || *curr_pos == '$') {
 		err = parse_function (sd, curr_pos, &type_code_str, demangled_name, &len);
 		curr_pos += len;
 	} else {
@@ -2058,7 +2235,7 @@ static EDemanglerErr parse_microsoft_rtti_mangled_name(SDemangler *sd, const cha
 		return err;
 	}
 	size_t len;
-	err = get_type_code_string (sd, sym, &len, &type);
+	err = get_type_code_string (sd, sym, &len, &type, NULL);
 	if (err != eDemanglerErrOK) {
 		return err;
 	}
@@ -2074,12 +2251,184 @@ static EDemanglerErr parse_microsoft_rtti_mangled_name(SDemangler *sd, const cha
 	return err;
 }
 
+// one byte of a string literal: itself, ?$ and two hex digits from A to P,
+// ?0 to ?9 for punctuation, or ?a to ?z and ?A to ?Z for accented letters
+static int string_literal_byte(const char **s) {
+	const char *p = *s;
+	if (*p != '?') {
+		if (!*p) {
+			return -1;
+		}
+		*s = p + 1;
+		return (ut8)*p;
+	}
+	p++;
+	if (*p == '$') {
+		if (p[1] < 'A' || p[1] > 'P' || p[2] < 'A' || p[2] > 'P') {
+			return -1;
+		}
+		*s = p + 3;
+		return ((p[1] - 'A') << 4) | (p[2] - 'A');
+	}
+	if (isdigit ((ut8)*p)) {
+		*s = p + 1;
+		return (ut8)",/\\:. \n\t'-"[*p - '0'];
+	}
+	if (*p >= 'a' && *p <= 'z') {
+		*s = p + 1;
+		return 0xe1 + *p - 'a';
+	}
+	if (*p >= 'A' && *p <= 'Z') {
+		*s = p + 1;
+		return 0xc1 + *p - 'A';
+	}
+	return -1;
+}
+
+static void string_literal_char(RStrBuf *sb, ut32 c) {
+	switch (c) {
+	case '\0': r_strbuf_append (sb, "\\0"); return;
+	case '\'': r_strbuf_append (sb, "\\'"); return;
+	case '"': r_strbuf_append (sb, "\\\""); return;
+	case '\\': r_strbuf_append (sb, "\\\\"); return;
+	case '\a': r_strbuf_append (sb, "\\a"); return;
+	case '\b': r_strbuf_append (sb, "\\b"); return;
+	case '\f': r_strbuf_append (sb, "\\f"); return;
+	case '\n': r_strbuf_append (sb, "\\n"); return;
+	case '\r': r_strbuf_append (sb, "\\r"); return;
+	case '\t': r_strbuf_append (sb, "\\t"); return;
+	case '\v': r_strbuf_append (sb, "\\v"); return;
+	}
+	if (c > 0x1f && c < 0x7f) {
+		r_strbuf_appendf (sb, "%c", (char)c);
+		return;
+	}
+	// pairs of uppercase hex digits, like llvm-undname
+	char hex[9];
+	int pos = sizeof (hex) - 1;
+	hex[pos] = '\0';
+	while (c && pos > 1) {
+		hex[--pos] = "0123456789ABCDEF"[c % 16];
+		c /= 16;
+		hex[--pos] = "0123456789ABCDEF"[c % 16];
+		c /= 16;
+	}
+	r_strbuf_appendf (sb, "\\x%s", hex + pos);
+}
+
+// the mangled narrow literals do not say their char size, guess it from the nulls like llvm-undname
+static size_t string_literal_char_size(const ut8 *bytes, size_t n, ut64 size) {
+	size_t i, nulls = 0;
+	if (size % 2) {
+		return 1;
+	}
+	if (size < 32) {
+		// the whole string is there, look at its terminator
+		while (nulls < n && !bytes[n - 1 - nulls]) {
+			nulls++;
+		}
+		if (nulls >= 4 && size % 4 == 0) {
+			return 4;
+		}
+		return (nulls >= 2)? 2: 1;
+	}
+	for (i = 0; i < n; i++) {
+		if (!bytes[i]) {
+			nulls++;
+		}
+	}
+	if (nulls >= 2 * n / 3 && size % 4 == 0) {
+		return 4;
+	}
+	return (nulls >= n / 3)? 2: 1;
+}
+
+// ??_C@_ <0 for char, 1 for wchar_t> <length in bytes> <crc> @ <bytes> @
+static EDemanglerErr parse_microsoft_string_literal(const char *sym, char **demangled_name) {
+	const bool wide = *sym == '1';
+	if (*sym != '0' && !wide) {
+		return eDemanglerErrUncorrectMangledSymbol;
+	}
+	SStateInfo state;
+	init_state_struct (&state, sym + 1);
+	char *num = get_num (&state);
+	if (!num || *num == '-') {
+		free (num);
+		return eDemanglerErrUncorrectMangledSymbol;
+	}
+	ut64 size = strtoull (num, NULL, 10);
+	free (num);
+	const char *p = strchr (state.buff_for_parsing, '@');
+	if (size < (wide? 2: 1) || !p || !p[1]) {
+		return eDemanglerErrUncorrectMangledSymbol;
+	}
+	p++;
+	RStrBuf *sb = r_strbuf_new (NULL);
+	if (!sb) {
+		return eDemanglerErrMemoryAllocation;
+	}
+	const char *prefix = "";
+	bool truncated = false;
+	if (wide) {
+		prefix = "L";
+		truncated = size > 64;
+		while (*p != '@') {
+			const int hi = string_literal_byte (&p);
+			const int lo = (hi < 0)? -1: string_literal_byte (&p);
+			if (lo < 0) {
+				goto fail;
+			}
+			// the last two bytes are the terminator of a complete string
+			if (size != 2 || truncated) {
+				string_literal_char (sb, (hi << 8) | lo);
+			}
+			size -= 2;
+		}
+	} else {
+		ut8 bytes[128];
+		size_t i, k, n = 0;
+		while (*p != '@') {
+			const int b = string_literal_byte (&p);
+			if (b < 0 || n >= sizeof (bytes)) {
+				goto fail;
+			}
+			bytes[n++] = b;
+		}
+		truncated = size > n;
+		const size_t char_size = string_literal_char_size (bytes, n, size);
+		prefix = (char_size == 4)? "U": (char_size == 2)? "u": "";
+		const size_t nchars = n / char_size;
+		for (i = 0; i < nchars; i++) {
+			ut32 c = 0;
+			for (k = 0; k < char_size; k++) {
+				c |= (ut32)bytes[i * char_size + k] << (8 * k);
+			}
+			// the last char is the terminator of a complete string
+			if (i + 1 < nchars || truncated) {
+				string_literal_char (sb, c);
+			}
+		}
+	}
+	if (p[1]) {
+		goto fail;
+	}
+	*demangled_name = r_str_newf ("%s\"%s\"%s", prefix, r_strbuf_get (sb), truncated? "...": "");
+	r_strbuf_free (sb);
+	return eDemanglerErrOK;
+fail:
+	r_strbuf_free (sb);
+	return eDemanglerErrUncorrectMangledSymbol;
+}
+
 EDemanglerErr microsoft_demangle(SDemangler *sd, char **demangled_name) {
 	if (!sd || !demangled_name) {
 		return eDemanglerErrMemoryAllocation;
 	}
 	if (r_str_startswith (sd->symbol, ".?")) {
 		return parse_microsoft_rtti_mangled_name (sd, sd->symbol + 2, demangled_name, NULL);
+	}
+	if (r_str_startswith (sd->symbol, "??_C@_")) {
+		return parse_microsoft_string_literal (sd->symbol + 6, demangled_name);
 	}
 	return parse_microsoft_mangled_name (sd, sd->symbol + 1, demangled_name, NULL);
 }

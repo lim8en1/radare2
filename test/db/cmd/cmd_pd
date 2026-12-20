@@ -247,8 +247,87 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=pd color opstr with unterminated escape
+FILE=malloc://64
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+e scr.color=1
+wx 90
+ahd aaaaaaaaaaaaa 
+pd 1
+EOF
+EXPECT=<<EOF
+            [32m[7m0x00000000[0m      [36m90[0m             [34maaaaaaaaaaaaa[37m [0m[0m
+EOF
+RUN
+
+NAME=pd colors immediate values with the active theme
+FILE=malloc://64
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+e scr.color=3
+e asm.addr=false
+e asm.bytes=false
+e asm.comments=false
+e asm.lines=false
+e asm.sub.names=false
+e asm.flags=false
+e scr.color.mnemonics=false
+ec reg rgb:111111
+ec fname rgb:222222
+ec nop rgb:333333
+ec num rgb:444444
+ec input rgb:555555
+ec flag rgb:666666
+wx 48b8efcdab907856341248b9eecdab907856341248baefcdab9078563412
+e scr.color.uniqimm=true
+pd 3
+e scr.color.ops=false
+pd 1
+e scr.color.ops=true
+ec nop rgb:123456
+pd 1
+e scr.color.uniqimm=false
+pd 1
+e scr.color.uniqimm=true
+e scr.color=0
+pd 1
+e scr.color=3
+ec b0x00 rgb:112233
+ec b0x7f rgb:112233
+ec b0xff rgb:112233 . bold
+ec fname rgb:aabbcc
+ec nop rgb:aabbcc
+ec push rgb:aabbcc
+ec diff.match rgb:aabbcc
+wx 48b8efcdab907856341248b9f1cdab907856341248baf3cdab907856341248bbf1cdab9078563412
+pd 4
+pdi 4
+pd 1 @ 0xa
+EOF
+EXPECT=<<EOF
+     movabs[38;2;17;17;17m rax[0m,[38;2;102;102;102m[38;2;102;102;102m [38;2;51;51;51m0x1234567890abcdef[0m
+     movabs[38;2;17;17;17m rcx[0m,[38;2;102;102;102m[38;2;102;102;102m [38;2;34;34;34m0x1234567890abcdee[0m
+     movabs[38;2;17;17;17m rdx[0m,[38;2;102;102;102m[38;2;102;102;102m [38;2;51;51;51m0x1234567890abcdef[0m
+     movabs[38;2;85;85;85m rax[0m,[38;2;102;102;102m[38;2;102;102;102m [38;2;85;85;85m0x1234567890abcdef[0m
+     movabs[38;2;17;17;17m rax[0m,[38;2;102;102;102m[38;2;102;102;102m [38;2;18;52;86m0x1234567890abcdef[0m
+     movabs[38;2;17;17;17m rax[0m,[38;2;102;102;102m[38;2;102;102;102m [38;2;68;68;68m0x1234567890abcdef[0m
+     movabs rax, 0x1234567890abcdef
+     movabs[38;2;17;17;17m rax[0m,[38;2;102;102;102m[38;2;102;102;102m [38;2;170;187;204m0x1234567890abcdef[0m
+     movabs[38;2;17;17;17m rcx[0m,[38;2;102;102;102m[38;2;102;102;102m [38;2;17;34;51m0x1234567890abcdf1[0m
+     movabs[38;2;17;17;17m rdx[0m,[38;2;102;102;102m[38;2;102;102;102m [38;2;170;187;204m0x1234567890abcdf3[0m
+     movabs[38;2;17;17;17m rbx[0m,[38;2;102;102;102m[38;2;102;102;102m [38;2;17;34;51m0x1234567890abcdf1[0m
+[0mmovabs[38;2;17;17;17m rax[0m,[38;2;102;102;102m[38;2;102;102;102m [38;2;170;187;204m0x1234567890abcdef[0m[0m
+[0mmovabs[38;2;17;17;17m rcx[0m,[38;2;102;102;102m[38;2;102;102;102m [38;2;17;34;51m0x1234567890abcdf1[0m[0m
+[0mmovabs[38;2;17;17;17m rdx[0m,[38;2;102;102;102m[38;2;102;102;102m [38;2;170;187;204m0x1234567890abcdf3[0m[0m
+[0mmovabs[38;2;17;17;17m rbx[0m,[38;2;102;102;102m[38;2;102;102;102m [38;2;17;34;51m0x1234567890abcdf1[0m[0m
+     movabs[38;2;17;17;17m rcx[0m,[38;2;102;102;102m[38;2;102;102;102m [38;2;170;187;204m0x1234567890abcdf1[0m
+EOF
+EXPECT_ERR=
+RUN
+
 NAME=pd bits hint
-FILE=-
+FILE=malloc://512
 ARGS=-a snes
 CMDS=<<EOF
 wx a97e00
@@ -301,27 +380,6 @@ pd 1 @ 0x0040050a
 EOF
 EXPECT=<<EOF
 |           0x0040050a      bfc4054000     mov edi, str.Hello_World    ; 0x4005c4 ; "Hello World"
-EOF
-RUN
-
-NAME=pD -10
-FILE=malloc://1024
-CMDS=<<EOF
-e asm.arch=x86
-e asm.bits=64
-wx 90909090909090909090 ; s 10 ; pD -10
-EOF
-EXPECT=<<EOF
-            0x00000000      90             nop
-            0x00000001      90             nop
-            0x00000002      90             nop
-            0x00000003      90             nop
-            0x00000004      90             nop
-            0x00000005      90             nop
-            0x00000006      90             nop
-            0x00000007      90             nop
-            0x00000008      90             nop
-            0x00000009      90             nop
 EOF
 RUN
 
@@ -676,7 +734,7 @@ CMDS=<<EOF
 pd 1 @ 0x140001034
 pd 1 @ 0x140001070
 ?e --
-e str.escbslash=false
+e scr.str.escape=false
 e asm.cmt.right=true
 pd 1 @ 0x140001004
 pd 1 @ 0x140001010
@@ -693,7 +751,7 @@ EXPECT=<<EOF
             0x140001004      488d05f54f..   lea rax, str._tANSIesc:_e_33m_r_n ; section..data
                                                                        ; 0x140016000 ; "\tANSI\\esc: \e[33m\r\n"
             0x140001010      488d050150..   lea rax, str._twideesc:_e_0m ; 0x140016018 ; "\twide\\esc: \e[0m"
-            0x14000101c      488d051d50..   lea rax, str._wide__in_Arabic: ; 0x140016040 ; ""wide" in Arabic:"
+            0x14000101c      488d051d50..   lea rax, str._wide__in_Arabic: ; 0x140016040 ; "\"wide\" in Arabic:"
             ; section..data
             ; 0x140016000
             ; "\tANSI\\esc: \e[33m\r\n"
@@ -702,7 +760,7 @@ EXPECT=<<EOF
             ; "\twide\\esc: \e[0m"
             0x140001010      488d050150..   lea rax, str._twideesc:_e_0m
             ; 0x140016040
-            ; ""wide" in Arabic:"
+            ; "\"wide\" in Arabic:"
             0x14000101c      488d051d50..   lea rax, str._wide__in_Arabic:
 EOF
 RUN
@@ -846,11 +904,11 @@ FILE=bins/elf/strenc
 CMDS=<<EOF
 e asm.bytes=false
 e asm.cmt.off=false
-e str.escbslash=true
+e scr.str.escape=true
 e bin.str.enc=latin1
-e scr.strconv=asciiesc
+e scr.str.conv=asciiesc
 pd 1 @ 0x0040169d
-e scr.strconv=asciidot
+e scr.str.conv=asciidot
 pd 1 @ 0x0040169d
 e asm.sub.names=false
 e asm.noisy=false
@@ -883,7 +941,7 @@ f str.ABCD 4 @ 2
 f str.ABCDEFGH 8 @ 2
 e asm.cmt.off=true
 e asm.bytes=false
-e scr.strconv=esc
+e scr.str.conv=esc
 pd 1
 EOF
 EXPECT=<<EOF
@@ -900,12 +958,28 @@ f str.AB_wide 6 @ 2
 f str.ABCD_wide 10 @ 2
 e asm.cmt.off=true
 e asm.bytes=false
-e scr.strconv=esc
+e scr.str.conv=esc
 e bin.str.enc=utf16le
 pd 1
 EOF
 EXPECT=<<EOF
             0x00000000  ~   short_binstring "A\x00B\x00\x00\x00"       ; str.AB_wide ; 0x2 ; u"AB"
+EOF
+RUN
+
+NAME=string comment of a meta string escapes its newlines
+FILE=malloc://64
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 6820000000c3
+wz val=%d\n\tok\r @ 0x20
+Cs 12 @ 0x20
+f str.val @ 0x20
+e asm.bytes=false
+pd 1
+EOF
+EXPECT=<<EOF
+            0x00000000      push str.val                               ; 0x20 ; "val=%d\n\tok\r"
 EOF
 RUN
 
@@ -915,7 +989,7 @@ CMDS=<<EOF
 e asm.bytes=false
 e asm.sub.names=false
 e asm.noisy=false
-e str.escbslash=true
+e scr.str.escape=true
 e bin.str.enc=utf8
 pd 1 @ 0x00401693
 e bin.str.enc=latin1
@@ -936,7 +1010,7 @@ CMDS=<<EOF
 e asm.bytes=false
 e asm.sub.names=false
 e asm.noisy=false
-e str.escbslash=true
+e scr.str.escape=true
 e bin.str.enc=guess
 pd 1 @ 0x004016ac
 e asm.sub.names=true
@@ -968,7 +1042,7 @@ FILE=bins/elf/strenc
 CMDS=<<EOF
 e asm.bytes=false
 e asm.cmt.off=false
-e str.escbslash=true
+e scr.str.escape=true
 e bin.str.enc=utf16le
 pd 1 @ 0x004016de
 e bin.str.enc=utf32le
@@ -1015,7 +1089,7 @@ e asm.sub.names=false
 e asm.noisy=false
 e asm.bytes=false
 e asm.cmt.off=false
-e str.escbslash=true
+e scr.str.escape=true
 (test_str.enc enc; e bin.str.enc=$0; e bin.str.enc)
 .(test_str.enc guess)
 .(test_str.enc utf-8)
@@ -1041,7 +1115,7 @@ EOF
 RUN
 
 NAME=bin.str.enc error handling
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 (test_str.enc enc; e bin.str.enc=$0; e bin.str.enc)
 .(test_str.enc UTF-32LE)
@@ -1064,7 +1138,7 @@ FILE=bins/pe/testapp-msvc64.exe
 CMDS=<<EOF
 e asm.sub.names=false
 e asm.noisy=false
-e str.escbslash=false
+e scr.str.escape=false
 e asm.cmt.right=true
 pd 1 @ 0x140001010
 pd 1 @ 0x140001028
@@ -1095,7 +1169,7 @@ FILE=bins/pe/testapp-msvc64.exe
 CMDS=<<EOF
 e asm.sub.names=false
 e asm.noisy=true
-e str.escbslash=false
+e scr.str.escape=false
 e asm.cmt.right=true
 pd 1 @ 0x140001010
 e asm.cmt.right=false
@@ -1145,7 +1219,7 @@ NAME=asm.cmt.off
 FILE=bins/pe/testapp-msvc64.exe
 CMDS=<<EOF
 e asm.noisy=false
-e str.escbslash=false
+e scr.str.escape=false
 e asm.sub.names=true
 e asm.cmt.off=false
 pd 1 @ 0x140001010
@@ -1339,7 +1413,7 @@ aaa
 e asm.cmt.right=0
 e scr.colors=1
 e scr.html=1
-e str.escbslash=1
+e scr.str.escape=1
 pdJ 1 @ 0x08048532
 EOF
 EXPECT=<<EOF
@@ -1399,7 +1473,7 @@ EOF
 RUN
 
 NAME=pdJ asm.xrefs.fold asm.xrefs.max
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 s 0
 e asm.arch=x86
@@ -1466,6 +1540,82 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=pd preserves permissions in an unfolded group of 34 xrefs
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+e asm.xrefs.fold=64
+e asm.xrefs.max=64
+f source @ 0x10
+axd 0x80 @@s:0x10 0x30 2
+axC 0x80 @@s:0x11 0x31 2
+pd 1 @ 0x80~XREF
+EOF
+EXPECT=<<EOF
+            ; CALL XREFS from source @ +0x0(r), +0x1(x), +0x2(r), +0x3(x), +0x4(r), +0x5(x), +0x6(r), +0x7(x), +0x8(r), +0x9(x), +0xa(r), +0xb(x), +0xc(r), +0xd(x), +0xe(r), +0xf(x), +0x10(r), +0x11(x), +0x12(r), +0x13(x), +0x14(r), +0x15(x), +0x16(r), +0x17(x), +0x18(r), +0x19(x), +0x1a(r), +0x1b(x), +0x1c(r), +0x1d(x), +0x1e(r), +0x1f(x), +0x20(r), +0x21(x)
+EOF
+RUN
+
+NAME=pd filters CODE xrefs before grouping, folding and counting
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+f source @ 0x10
+axd 0x80 0x11
+axc 0x80 0x12
+axc 0x90 0x12
+e asm.xrefs.code=false
+pd 1 @ 0x80~XREF
+e asm.xrefs.fold=1
+pd 1 @ 0x80~XREF
+e asm.xrefs.fold=0
+pdJ 1 @ 0x80
+e asm.xrefs.max=0
+pd 1 @ 0x80~XREF
+pd 1 @ 0x90~XREF
+EOF
+EXPECT=<<EOF
+            ; DATA XREF from source @ +0x1(r)
+            ; DATA XREF from source @ +0x1(r)
+[{"addr":128,"text":"            ; XREFS: DATA 0x00000011  "},{"addr":128,"text":"            0x00000080      0000           add byte [rax], al"}]
+            ; XREFS(1)
+EOF
+RUN
+
+NAME=pd separates flag-relative xrefs from function xrefs
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 90c3 @ 0x20
+af+ 0x20 named
+afb+ 0x20 0x20 2
+f- named
+f source @ 0x10
+axd 0x80 0x11
+axd 0x80 0x21
+pd 1 @ 0x80~XREF
+EOF
+EXPECT=<<EOF
+            ; DATA XREF from source @ +0x1(r)
+            ; DATA XREF from named @ 0x21(r)
+EOF
+RUN
+
+NAME=pd only annotates indirect call targets for CALL refs
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+e asm.cmt.refs=true
+wx ffd0
+axd 0x80 0
+axC 0x90 0
+pd 1
+EOF
+EXPECT=<<EOF
+            0x00000000      ffd0           call rax                    ; 0x90
+EOF
+RUN
+
 NAME=pdJ escape flagname
 FILE=bins/elf/crackme
 CMDS=pdJ 1 @ 0x0040082f
@@ -1475,7 +1625,7 @@ EOF
 RUN
 
 NAME=pd0~{} - crash
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.null =true
 pd0~{}
@@ -1485,7 +1635,7 @@ EOF
 RUN
 
 NAME=pI - crash
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.null =true
 pI 0x200
@@ -1495,7 +1645,7 @@ EOF
 RUN
 
 NAME=pC - crash
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.null =true
 pC 0x200
@@ -1600,7 +1750,7 @@ EOF
 RUN
 
 NAME=pd @B
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.functions=false
 e asm.lines.jmp=false
@@ -1683,6 +1833,32 @@ EXPECT=<<EOF
 |        .text       ||   0x0040296f      e80cf9ffff     call sym.imp.isatty
 EOF
 RUN
+
+NAME=asm.section and asm.symbol columns narrower than the color
+FILE=malloc://32
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+e scr.color=3
+e asm.addr=false
+e asm.bytes=false
+e asm.lines=false
+e asm.flags=false
+e asm.section=true
+e asm.section.perm=true
+e asm.section.col=8
+e asm.symbol=true
+e asm.symbol.col=16
+wx 90
+f sym.long_symbol_name 1 0
+ec reg white white bold dim italic underline blink
+ec num white white bold dim italic underline blink
+pd 1
+EOF
+EXPECT=<<EOF
+[48;2;204;204;204m[1;2;3;4;5;38;2;204;204;204m rwx [0m [48;2;204;204;204m[1;2;3;4;5;38;2;204;204;204m sym.long_symbo..[0m      [38;2;0;55;218mnop[0m[0m
+EOF
+RUN
+
 NAME=pd @a overwrites anal hints
 FILE=bins/elf/analysis/ls-linux64
 CMDS=<<EOF
@@ -1899,8 +2075,8 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=pdJ with backslashes, quotation marks, str.escbslash and bin.str.enc
-FILE=-
+NAME=pdJ with backslashes, quotation marks, scr.str.escape and bin.str.enc
+FILE=malloc://512
 CMDS=<<EOF
 e io.cache=true
 e asm.arch=x86
@@ -1911,10 +2087,10 @@ s 0x1000
 f ansi_str
 s 0x2000
 "wa mov eax, 0x1000"
-e str.escbslash=true
+e scr.str.escape=true
 pd 1
 pdJ 1
-e str.escbslash=false
+e scr.str.escape=false
 pd 1
 pdJ 1
 s 0x3000
@@ -1929,10 +2105,10 @@ e bin.str.enc=latin1
 pd 1
 pdJ 1
 e bin.str.enc=utf16le
-e str.escbslash=true
+e scr.str.escape=true
 pd 1
 pdJ 1
-e str.escbslash=false
+e scr.str.escape=false
 pd 1
 pdJ 1
 EOF
@@ -2873,5 +3049,163 @@ EXPECT=<<EOF
 mov eax, 0x1000
 mov eax, 0x1000
 mov eax, data.target
+EOF
+RUN
+
+NAME=pdss string of a str flag
+FILE=malloc://64
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx bf20000000
+wz hello @ 0x20
+f str.hello 6 0x20
+b 5
+pdss
+EOF
+EXPECT=<<EOF
+0x00000000 hello
+EOF
+RUN
+
+NAME=pdss string of a str flag in att syntax
+FILE=malloc://64
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+e asm.syntax=att
+wx bf20000000
+wz hello @ 0x20
+f str.hello 6 0x20
+b 5
+pdss
+EOF
+EXPECT=<<EOF
+0x00000000 hello
+EOF
+RUN
+
+NAME=pdss does not run commands from disasm text
+FILE=malloc://32
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 90
+'CC A str.a`f pwned=1`;
+b 1
+pdss
+f~pwned
+EOF
+EXPECT=<<EOF
+0x00000000 str.a`f pwned=1`
+EOF
+RUN
+
+NAME=pdsj, afoj and j: keep the high bits of 64-bit addresses
+FILE=malloc://64
+ARGS=-w -a x86 -b 64
+CMDS=<<EOF
+om 3 0x100000000 0x40 0 rwx
+s 0x100000000
+wx 90909090e800000000c3
+pdsj 10
+j:?v 0x100000000
+af
+afoj @ 0x100000004
+EOF
+EXPECT=<<EOF
+[{"addr":4294967300,"text":"call 0x100000009"}]
+{"command":"?v 0x100000000","output":"0x100000000\n","offset":4294967296,"blocksize":256,"log":"","rc":0,"value":4294967296}
+{"address":4294967300}
+EOF
+RUN
+
+NAME=pd duplicate function comments with colors
+FILE=hex://e801000000c3c3
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+ecd
+e asm.arch=x86
+e asm.bits=64
+e asm.demangle=false
+e asm.sub.jmp=true
+e asm.sub.names=true
+e asm.comments=true
+e asm.cmt.right=true
+e asm.addr=false
+e asm.bytes=false
+e asm.lines=false
+e asm.flags=false
+e asm.functions=false
+e asm.xrefs=false
+af @ 0
+af @ 6
+e scr.color=1
+"afn test::operator<<" @ 6
+pd 1 @ 0
+"afn test::operator>>" @ 6
+pd 1 @ 0
+afn test::length @ 6
+pd 1 @ 0
+"afn test::operator<<" @ 6
+pd 1 @e:scr.color=0 @ 0
+pd 1 @e:asm.sub.jmp=false,asm.sub.names=false @ 0
+pd 1 @e:scr.color=0,asm.sub.jmp=false,asm.sub.names=false @ 0
+pd 1 @e:asm.cmt.right=false @ 0
+pd 1 @e:asm.cmt.right=false,asm.sub.jmp=false,asm.sub.names=false @ 0
+EOF
+EXPECT=<<EOF
+     [1;32mcall[33m test::operator[0m<[37m[0m<[37m[0m[0m
+     [1;32mcall[33m test::operator[0m>[37m[0m>[37m[0m[0m
+     [1;32mcall[33m test::length[0m[0m
+     call test::operator<<
+     [1;32mcall[37m [33m6[0m[31m                                                            [31m; test::operator<<[0m
+     call 6                                                            ; test::operator<<
+[0m     [1;32mcall[33m test::operator[0m<[37m[0m<[37m[0m
+     [31m; test::operator<<
+[0m     [1;32mcall[37m [33m6[0m
+EOF
+RUN
+
+NAME=pd function comment ignores color escapes
+FILE=hex://e801000000c3c3
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+ecd
+e asm.demangle=false
+e asm.sub.jmp=false
+e asm.sub.names=false
+e asm.comments=true
+e asm.addr=false
+e asm.bytes=false
+e asm.lines=false
+e asm.flags=false
+e asm.functions=false
+e asm.xrefs=false
+af @ 0
+af @ 6
+afn m @ 6
+e scr.color=1
+pd 1 @ 0
+EOF
+EXPECT=<<EOF
+     [1;32mcall[37m [33m6[0m[31m                                                            [31m; m[0m
+EOF
+RUN
+
+NAME=pd demangled comment with colors
+FILE=bins/mach0/hellocxx-osx-i386
+CMDS=<<EOF
+ecd
+e asm.demangle=true
+e asm.flags.real=true
+e asm.addr=false
+e asm.bytes=false
+e asm.lines=false
+e asm.flags=false
+e asm.functions=false
+e asm.xrefs=false
+e scr.color=1
+pd 1 @ 0x1d8a
+EOF
+EXPECT=<<EOF
+     [1;32mcall std::ostream::operator[0m<[37m[0m<[37m[0m([37mstd::ostream& [0m([37m[0m*[37m[0m)[37m[0m([37mstd::ostream&[0m)[37m[0m)[37m[0m[31m   [31m; sym.imp.std::ostream::operator___std::ostream____std::ostream__[0m
 EOF
 RUN

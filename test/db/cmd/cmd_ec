@@ -18,7 +18,7 @@ EOF
 RUN
 
 NAME=ec* fgbg
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 eco sepia
 ec*
@@ -95,11 +95,12 @@ ec gui.background2 rgb:ffffff
 ec gui.border rgb:000000
 ec wordhl rgb:ff0000
 ec linehl rgb:201000
+ec fcnbg rgb:281d13
 EOF
 RUN
 
 NAME=ansicon ecs
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.color=1
 e scr.ansicon=true
@@ -113,6 +114,7 @@ EXPECT=<<EOF
 [35m[45m__[0m magenta
 [33m[43m__[0m yellow
 [31m[41m__[0m orange
+[33m[43m__[0m brown
 [36m[46m__[0m cyan
 [34m[44m__[0m blue
 [90m[100m__[0m gray
@@ -128,8 +130,23 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=brown palette foreground and background
+FILE=malloc://512
+CMDS=<<EOF
+ec str brown
+ec widget.sel rgb:123456 brown
+ec*~^ec str
+ec*~^ec widget.sel
+EOF
+EXPECT=<<EOF
+ec str rgb:a52a2a
+ec widget.sel rgb:123456 rgb:a52a2a
+EOF
+EXPECT_ERR=
+RUN
+
 NAME=ecd and eco bright
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.color=1
 ecd
@@ -210,6 +227,7 @@ EXPECT=<<EOF
  [30m##[0m  gui.border
  [41m##[0m  wordhl
  [44m##[0m  linehl
+ [0m##[0m  fcnbg
 
  [91m##[0m  comment
  [97m##[0m  usrcmt
@@ -282,11 +300,12 @@ EXPECT=<<EOF
  [37m##[0m  gui.border
  [101m##[0m  wordhl
  [44m##[0m  linehl
+ [40m##[0m  fcnbg
 EOF
 RUN
 
 NAME=ec* and attributes
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 eco bright
 ec*~pop
@@ -306,7 +325,7 @@ EOF
 RUN
 
 NAME=ecHi
-FILE=-
+FILE=malloc://512
 CMDS=ecHi xxxx
 EXPECT_ERR=<<EOF
 ERROR: Invalid color code (bgonly xxxx)
@@ -315,7 +334,7 @@ EOF
 RUN
 
 NAME=eco filters raw commands and preserves allowed colors
-FILE=-
+FILE=malloc://512
 ENV=XDG_DATA_HOME=scripts
 CMDS=<<EOF
 eco cmdfilter
@@ -335,7 +354,7 @@ EXPECT_ERR=
 RUN
 
 NAME=eco rejects encoded palette commands and command separators
-FILE=-
+FILE=malloc://512
 ENV=XDG_DATA_HOME=scripts
 CMDS=<<EOF
 eco cmdfilter-encoded
@@ -349,7 +368,7 @@ EXPECT_ERR=
 RUN
 
 NAME=eco repeated loads preserve unfiltered raw commands and temporary seeks
-FILE=-
+FILE=malloc://512
 ENV=XDG_DATA_HOME=scripts
 CMDS=<<EOF
 eco cmdfilter
@@ -376,8 +395,53 @@ EOF
 EXPECT_ERR=
 RUN
 
+NAME=hook palette reload during pd keeps colors valid (no UAF)
+FILE=malloc://64
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 909090
+CC one @ 0
+CC two @ 1
+CC three @ 2
+ahe 1 @ 0
+ahe 2,1,TRAP @ 1
+ahe 1 @ 2
+e asm.emu=true
+e cmd.esil.trap=e scr.color=2
+e scr.color=3
+e scr.html=true
+pd 3
+EOF
+EXPECT=<<EOF
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style='color:#13a10e;text-decoration:underline overline'>0x00000000</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style='color:#3a96dd'>90</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style='color:#0037da'>nop</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style='color:#cccccc'>;&nbsp;one</span><br />
+
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style='color:#13a10e'>0x00000001</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style='color:#3a96dd'>90</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style='color:#0037da'>nop</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style='color:#cccccc'>;&nbsp;two</span><br />
+
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style='color:#00af00'>0x00000002</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style='color:#5fafff'>90</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style='color:#005fff'>nop</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style='color:#c6c6c6'>;&nbsp;three</span><br />
+
+EOF
+RUN
+
+NAME=hook palette reload during aor keeps colors valid (no UAF)
+FILE=malloc://64
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 909090
+ahe 1 @ 0
+ahe 2,1,TRAP @ 1
+ahe 1 @ 2
+e cmd.esil.trap=ec label rgb:010203
+e scr.color=3
+e scr.html=true
+aor 3
+EOF
+EXPECT=<<EOF
+<span style='color:#3a96dd'>0x0</span>&nbsp;1<br />1<br /><span style='color:#3a96dd'>0x1</span>&nbsp;2,1,TRAP<br /><span style='color:#010203'>0x2</span>&nbsp;1<br />1
+EOF
+RUN
+
 NAME=str palette key and deprecated ai.ascii alias color code strings
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.color=3
 ec str rgb:123456

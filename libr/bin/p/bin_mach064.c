@@ -1,5 +1,7 @@
 /* radare - LGPL - Copyright 2009-2023 - nibble, pancake, alvaro_fe */
 
+#include <r_hash.h>
+
 #define R_BIN_MACH064 1
 #include "bin_mach0.c"
 
@@ -22,7 +24,16 @@ static bool check(RBinFile *bf, RBuffer *b) {
 	return false;
 }
 
+#include "../bin_link_mach064.inc.c"
+
 static RBuffer* create(RBin* bin, const ut8 *code, int codelen, const ut8 *data, int datalen, RBinArchOptions *opt) {
+	if (opt->arch && !strcmp (opt->arch, "arm")) {
+		if (opt->bits != 64) {
+			R_LOG_ERROR ("Mach-O ARM64 creation requires 64-bit code");
+			return NULL;
+		}
+		return mach064_create_arm64 (code, codelen, data, datalen, NULL, NULL);
+	}
 	const bool use_pagezero = true;
 	const bool use_main = true;
 	const bool use_dylinker = true;
@@ -267,25 +278,6 @@ static RBuffer* create(RBin* bin, const ut8 *code, int codelen, const ut8 *data,
 	return buf;
 }
 
-static RBinAddr* binsym(RBinFile *bf, int sym) {
-	RBinAddr *ret = NULL;
-	switch (sym) {
-	case R_BIN_SYM_MAIN:
-		{
-			struct MACH0_(obj_t) *mo = R_UNWRAP3 (bf, bo, bin_obj);
-			ut64 addr = MACH0_(get_main) (mo);
-			if (addr != UT64_MAX && addr) {
-				ret = R_NEW0 (RBinAddr);
-				if (ret) {
-					ret->paddr = ret->vaddr = addr;
-				}
-			}
-		}
-		break;
-	}
-	return ret;
-}
-
 RBinPlugin r_bin_plugin_mach064 = {
 	.meta = {
 		.name = "mach064",
@@ -299,7 +291,7 @@ RBinPlugin r_bin_plugin_mach064 = {
 	.baddr = &baddr,
 	.binsym = binsym,
 	.entries = &entries,
-	.sections_vec = &sections_vec,
+	.sections_vec = &MACH0_(load_sections_vec),
 	.signature = &entitlements,
 	.load_resources = &load_resources,
 	.symbols_vec = &symbols_vec,
@@ -313,6 +305,7 @@ RBinPlugin r_bin_plugin_mach064 = {
 	.create = &create,
 	.classes = &classes,
 	.trycatch = &trycatch,
+	.cmd = &mach0_cmd,
 	.write = &r_bin_write_mach064,
 };
 

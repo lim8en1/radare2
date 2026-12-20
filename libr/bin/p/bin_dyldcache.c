@@ -614,13 +614,17 @@ static void create_cache_bins(RBinFile *bf, RDyldCache *cache) {
 			HtSU *path_to_idx = NULL;
 			const ut32 depListCount = (cache->accel)? cache->accel->depListCount: 0;
 			if (cache->accel && depListCount > 0) {
+				const ut64 depListSize = sizeof (ut16) * (ut64)depListCount;
+				if (depListSize > r_buf_size (cache->buf)) {
+					goto next;
+				}
 				depArray = R_NEWS0 (ut16, depListCount);
 				if (!depArray) {
 					goto next;
 				}
 
 				if (r_buf_fread_at (cache->buf, cache->accel->depListOffset,
-					(ut8*) depArray, "s", depListCount) != depListCount * 2) {
+					(ut8*) depArray, "s", depListCount) != depListSize) {
 					goto next;
 				}
 
@@ -1598,9 +1602,6 @@ static char *header(RBinFile *bf, int mode) {
 	ut64 slide = rebase_infos_get_slide (cache);
 
 	PJ *pj = pj_new ();
-	if (!pj) {
-		return NULL;
-	}
 
 	pj_o (pj);
 	pj_k (pj, "header");

@@ -80,10 +80,6 @@ static bool _add_ref(AdjacencyList *adj_list, ut64 from, ut64 to, RAnalRefType t
 	if (!edges) {
 		// optionally add a hashtable if missing
 		edges = R_NEW0 (Edges);
-		if (!edges) {
-			R_LOG_WARN ("failed to allocate hashtable for xrefs");
-			return false;
-		}
 
 		*edges = Edges_new (INITIAL_CAPACITY);
 		AdjacencyList_Entry new_entry = { .key = from, .val = edges };
@@ -126,13 +122,27 @@ static bool _delete_ref(AdjacencyList *adj_list, ut64 from, ut64 to) {
 	return true;
 }
 
-// TODO add extra R_API call for deleting all refs, can be implemented in a more performant way
-static void ref_manager_remove_entry(RefManager *rm, ut64 from, ut64 to) {
+static bool ref_manager_remove_entry(RefManager *rm, ut64 from, ut64 to) {
 	const bool fwd = _delete_ref (&rm->refs, from, to);
 	const bool bwd = _delete_ref (&rm->xrefs, to, from);
-	if (fwd || bwd) {
-		rm->gen++;
+	return fwd || bwd;
+}
+
+static bool adjacency_list_remove_all(AdjacencyList *list, AdjacencyList *reverse, ut64 addr) {
+	AdjacencyList_Iter bucket_iter = AdjacencyList_find (list, &addr);
+	AdjacencyList_Entry *entry = AdjacencyList_Iter_get (&bucket_iter);
+	if (!entry) {
+		return false;
 	}
+	Edges *edges = entry->val;
+	const Edges_Entry *edge;
+	R_EDGES_FOREACH (edges, edge) {
+		_delete_ref (reverse, edge->key, addr);
+	}
+	AdjacencyList_erase_at (bucket_iter);
+	Edges_destroy (edges);
+	free (edges);
+	return true;
 }
 
 static ut64 ref_manager_count_xrefs(RefManager *rm) {
@@ -298,11 +308,39 @@ R_API bool r_anal_xrefs_set(RAnal *anal, ut64 from, ut64 to, const RAnalRefType 
 }
 
 R_API bool r_anal_xref_del(RAnal *anal, ut64 from, ut64 to) {
-	R_RETURN_VAL_IF_FAIL (anal, false);
-	ref_manager_remove_entry (anal->rm, from, to);
+	R_RETURN_VAL_IF_FAIL (anal && anal->rm, false);
+	if (ref_manager_remove_entry (anal->rm, from, to)) {
+		anal->rm->gen++;
+	}
 	R_DIRTY_SET (anal);
 
 	return true;
+}
+
+R_API bool r_anal_xrefs_del(RAnal *anal, ut64 from, ut64 to) {
+	R_RETURN_VAL_IF_FAIL (anal && anal->rm, false);
+	RefManager *rm = anal->rm;
+	if (from == UT64_MAX && to == UT64_MAX) {
+		if (!AdjacencyList_size (&rm->xrefs) || !r_anal_xrefs_init (anal)) {
+			return false;
+		}
+		R_DIRTY_SET (anal);
+		return true;
+	}
+
+	bool removed;
+	if (from == UT64_MAX) {
+		removed = adjacency_list_remove_all (&rm->xrefs, &rm->refs, to);
+	} else if (to == UT64_MAX) {
+		removed = adjacency_list_remove_all (&rm->refs, &rm->xrefs, from);
+	} else {
+		removed = ref_manager_remove_entry (rm, from, to);
+	}
+	if (removed) {
+		rm->gen++;
+		R_DIRTY_SET (anal);
+	}
+	return removed;
 }
 
 R_API RVecAnalRef *r_anal_refs_get(RAnal *anal, ut64 from) {
@@ -604,27 +642,8 @@ R_API RVecAnalRef *r_anal_function_get_all_xrefs(RAnalFunction *fcn) {
 	return fcn_get_all_refs (fcn, fcn->anal->rm, ref_manager_get_xrefs);
 }
 
-// Helper function to count refs without allocating
-typedef ut64 (*CountFn)(RefManager *rm, ut64 addr, RAnalRefType type_filter);
-
 static inline bool ref_matches_type(const RAnalRef *ref, RAnalRefType type_filter) {
 	return type_filter == R_ANAL_REF_TYPE_ANY || R_ANAL_REF_TYPE_MASK (ref->type) == type_filter;
-}
-
-static ut64 ref_manager_count_refs_filtered(RefManager *rm, ut64 addr, RAnalRefType type_filter) {
-	RVecAnalRef *refs = ref_manager_get_refs (rm, addr);
-	if (!refs) {
-		return 0;
-	}
-	ut64 count = 0;
-	RAnalRef *ref;
-	R_VEC_FOREACH (refs, ref) {
-		if (ref_matches_type (ref, type_filter)) {
-			count++;
-		}
-	}
-	RVecAnalRef_free (refs);
-	return count;
 }
 
 static ut64 ref_manager_count_xrefs_filtered(RefManager *rm, ut64 addr, RAnalRefType type_filter) {
@@ -643,8 +662,9 @@ static ut64 ref_manager_count_xrefs_filtered(RefManager *rm, ut64 addr, RAnalRef
 	return count;
 }
 
-static ut64 fcn_count_refs(RAnalFunction *fcn, RefManager *rm, CountFn count_refs, RAnalRefType type_filter) {
+static ut64 fcn_count_refs(RAnalFunction *fcn, RefManager *rm, RAnalRefType type_filter) {
 	ut64 total = 0;
+	bool recursive = false;
 	RAnalBlock **iter;
 	RAnalBlock *bb;
 	R_VEC_FOREACH (&fcn->bbs, iter) {
@@ -652,9 +672,24 @@ static ut64 fcn_count_refs(RAnalFunction *fcn, RefManager *rm, CountFn count_ref
 		int i;
 		for (i = 0; i < bb->ninstr; i++) {
 			ut64 addr = bb->addr + r_anal_bb_offset_inst (bb, i);
-			total += count_refs (rm, addr, type_filter);
+			AdjacencyList_CIter refs = AdjacencyList_cfind (&rm->refs, &addr);
+			const AdjacencyList_Entry *entry = AdjacencyList_CIter_get (&refs);
+			if (!entry) {
+				continue;
+			}
+			const Edges_Entry *edge;
+			R_EDGES_FOREACH (entry->val, edge) {
+				const RAnalRefType type = R_ANAL_REF_TYPE_MASK (edge->val);
+				if (type_filter == R_ANAL_REF_TYPE_ANY || type == type_filter) {
+					total++;
+				}
+				if (type == R_ANAL_REF_TYPE_CALL && edge->key == fcn->addr) {
+					recursive = true;
+				}
+			}
 		}
 	}
+	R_MASK_SET (fcn->attrs, R_ANAL_FCN_ATTR_RECURSIVE, recursive);
 	return total;
 }
 
@@ -675,7 +710,7 @@ R_API ut64 r_anal_function_count_refs(RAnalFunction *fcn, RAnalRefType type) {
 	if (type == R_ANAL_REF_TYPE_CALL && fcn->meta.numcallrefs != -1) {
 		return fcn->meta.numcallrefs;
 	}
-	ut64 count = fcn_count_refs (fcn, fcn->anal->rm, ref_manager_count_refs_filtered, type);
+	ut64 count = fcn_count_refs (fcn, fcn->anal->rm, type);
 	if (type == R_ANAL_REF_TYPE_CALL) {
 		fcn->meta.numcallrefs = count;
 	}

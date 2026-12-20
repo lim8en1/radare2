@@ -1,4 +1,4 @@
-/* radare - LGPL - Copyright 2007-2025 - pancake, thestr4ng3r */
+/* radare - LGPL - Copyright 2007-2026 - pancake, thestr4ng3r */
 
 #if defined(__sun)
 #define _POSIX_PTHREAD_SEMANTICS
@@ -7,9 +7,7 @@
 #include <r_util.h>
 #include <r_util/r_print.h>
 
-#if __linux__
-#include <time.h>
-#elif __APPLE__ && !defined(MAC_OS_X_VERSION_10_12)
+#if defined(__APPLE__)
 #include <mach/mach_time.h>
 #endif
 
@@ -44,12 +42,12 @@ R_API ut64 r_time_now_mono(void) {
 	v.QuadPart *= 1000000;
 	v.QuadPart /= f.QuadPart;
 	return v.QuadPart;
-#elif __APPLE__ && !defined(MAC_OS_X_VERSION_10_12)
+#elif defined(__APPLE__)
 	ut64 ticks = mach_absolute_time ();
 	mach_timebase_info_data_t tb;
 	mach_timebase_info (&tb);
 	return ((ticks * tb.numer) / tb.denom) / R_NSEC_PER_USEC;
-#elif HAS_CLOCK_MONOTONIC
+#elif !R2_UEFI && (HAS_CLOCK_MONOTONIC || (defined(__linux__) && defined(CLOCK_MONOTONIC)))
 	struct timespec now;
 	clock_gettime (CLOCK_MONOTONIC, &now);
 	return now.tv_sec * R_USEC_PER_SEC
@@ -60,13 +58,12 @@ R_API ut64 r_time_now_mono(void) {
 }
 
 R_API R_MUSTUSE char *r_time_secs_tostring(time_t ts) {
-#if R2__WINDOWS__
-	time_t rawtime = (time_t)ts;
-	struct tm *tminfo = localtime (&rawtime);
-	// struct tm *tminfo = gmtime (&rawtime);
 	char buf[ASCTIME_BUF_MAXLEN];
-	errno_t err = asctime_s (buf, ASCTIME_BUF_MAXLEN, tminfo);
-	return err? NULL: strdup (buf);
+#if R2__WINDOWS__
+	struct tm *tminfo = localtime (&ts);
+	if (!tminfo || asctime_s (buf, sizeof (buf), tminfo)) {
+		return NULL;
+	}
 #else
 	struct my_timezone {
 		int tz_minuteswest;     /* minutes west of Greenwich */
@@ -76,15 +73,15 @@ R_API R_MUSTUSE char *r_time_secs_tostring(time_t ts) {
 	if (gettimeofday (&tv, (void*) &tz) == -1) {
 		return NULL;
 	}
-	int gmtoff = (int) (tz.tz_minuteswest * 60); // in seconds
-	ts += (time_t)gmtoff;
-	char *res = malloc (ASCTIME_BUF_MAXLEN);
-	if (res) {
-		ctime_r (&ts, res);
-		r_str_trim (res);
+	// signed: tz_minuteswest is negative east of Greenwich
+	ts += (time_t)tz.tz_minuteswest * 60;
+	// Dates past year 9999 make ctime_r fail without writing to buf.
+	if (!ctime_r (&ts, buf)) {
+		return NULL;
 	}
-	return res;
 #endif
+	// asctime and ctime append a newline that callers do not expect
+	return r_str_trim_dup (buf);
 }
 
 // TODO: honor timezone instead of depending on mktime
@@ -201,7 +198,11 @@ R_API int r_print_date_w32(RPrint *p, const ut8 *buf, int len) {
 		l = (l > L ? l-L : 0); // isValidUnixTime?
 		time_t t = (time_t) l; // TODO limit above!
 		if (p->datefmt[0]) {
-			r_print_printf (p, "%s\n", r_time_secs_tostring (t));
+			char *datestr = r_time_secs_tostring (t);
+			if (datestr) {
+				r_print_printf (p, "%s\n", datestr);
+				free (datestr);
+			}
 			ret = sizeof (time_t);
 		}
 	}

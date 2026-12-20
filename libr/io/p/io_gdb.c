@@ -5,7 +5,7 @@
 #define IRAPI static inline
 #include <libgdbr.h>
 #include <gdbclient/commands.h>
-#include <gdbclient/responses.h>
+#include <gdbclient/core.h>
 
 typedef struct {
 	libgdbr_t desc;
@@ -46,23 +46,10 @@ static int debug_gdb_read_at(libgdbr_t *desc, ut8 *buf, int sz, ut64 addr) {
 }
 
 static int debug_gdb_write_at(libgdbr_t *desc, const ut8 *buf, int sz, ut64 addr) {
-	ut32 x, size_max;
-	ut32 packets;
-	ut32 last;
-	if (sz < 1 || addr >= UT64_MAX || !desc) {
+	if (!desc || sz < 1) {
 		return -1;
 	}
-	size_max = desc->read_max;
-	packets = sz / size_max;
-	last = sz % size_max;
-	ut64 offset = 0;
-	for (x = 0; x < packets; x++, offset += size_max) {
-		gdbr_write_memory (desc, addr + offset, buf + offset, size_max);
-	}
-	if (last) {
-		gdbr_write_memory (desc, addr + offset, buf + offset, last);
-	}
-	return sz;
+	return gdbr_write_memory (desc, addr, buf, sz) < 0? -1: sz;
 }
 
 static RIODesc *__open(RIO *io, const char *file, int rw, int mode) {
@@ -118,33 +105,32 @@ static RIODesc *__open(RIO *io, const char *file, int rw, int mode) {
 		i_port = atoi (port);
 	}
 
-	if (!(riog = R_NEW0 (RIOGdb))) {
-		return NULL;
+	riog = R_NEW0 (RIOGdb);
+	libgdbr_t *g = &riog->desc;
+	if (gdbr_init (g, false) < 0 || gdbr_connect (g, host, i_port) < 0) {
+		R_LOG_ERROR ("Cannot connect to the GDB remote target");
+		goto fail;
 	}
-	gdbr_init (&riog->desc, false);
-
-	if (gdbr_connect (&riog->desc, host, i_port) == 0) {
-		__close (NULL);
-		if (pid > 0) { // FIXME this is here for now because RDebug's pid and libgdbr's aren't properly synced.
-			riog->desc.pid = i_pid;
-			if (gdbr_attach (&riog->desc, i_pid) < 0) {
-				R_LOG_ERROR ("gdbr: Failed to attach to PID %i", i_pid);
-				R_FREE (riog);
-				return NULL;
-			}
-		} else if ((i_pid = riog->desc.pid) < 0) {
-			i_pid = -1;
+	if (pid && (i_pid <= 0 || gdbr_attach (g, i_pid) < 0)) {
+		R_LOG_ERROR ("Cannot attach to GDB process %d", i_pid);
+		goto fail;
+	}
+	riogdb = r_io_desc_new (io, &r_io_plugin_gdb, file, R_PERM_RWX, mode, riog);
+	if (!riogdb) {
+		goto fail;
+	}
+	if (g->stub_features.qXfer_exec_file_read) {
+		char *name = gdbr_exec_file_read (g, g->pid);
+		if (name) {
+			free (riogdb->name);
+			riogdb->name = name;
 		}
-		riogdb = r_io_desc_new (io, &r_io_plugin_gdb, file, R_PERM_RWX, mode, riog);
-	}
-	// Get name
-	if (riogdb) {
-		riogdb->name = gdbr_exec_file_read (&riog->desc, i_pid);
-	} else {
-		R_LOG_ERROR ("gdb.io.open: Cannot connect to host");
-		free (riog);
 	}
 	return riogdb;
+fail:
+	gdbr_cleanup (g);
+	free (riog);
+	return NULL;
 }
 
 static int __write(RIO *io, RIODesc *fd, const ut8 *buf, int count) {
@@ -197,6 +183,36 @@ static int __gettid(RIODesc *fd) {
 extern int send_msg(libgdbr_t *g, const char *command);
 extern int read_packet(libgdbr_t *instance, bool vcont);
 
+static bool set_syscall_catchpoints(libgdbr_t *desc, const char *args) {
+	int argc = 0;
+	char **argv = r_str_argv (args, &argc);
+	if (!argv || argc < 1 || (ut32)argc > desc->stub_features.pkt_sz / 2) {
+		r_str_argv_free (argv);
+		return false;
+	}
+	bool ok = false;
+	if (argc == 1 && (!strcmp (argv[0], "all") || !strcmp (argv[0], "off"))) {
+		ok = gdbr_catch_syscalls (desc, !strcmp (argv[0], "all"), NULL, 0);
+	} else {
+		ut32 *numbers = R_NEWS (ut32, argc);
+		if (numbers) {
+			int i;
+			for (i = 0; i < argc; i++) {
+				const char *error = NULL;
+				ut64 value = r_num_math_err (NULL, argv[i], &error);
+				if (error || value > UT32_MAX) {
+					break;
+				}
+				numbers[i] = value;
+			}
+			ok = i == argc && gdbr_catch_syscalls (desc, true, numbers, argc);
+			free (numbers);
+		}
+	}
+	r_str_argv_free (argv);
+	return ok;
+}
+
 static char *__system(RIO *io, RIODesc *fd, const char *cmd) {
 	libgdbr_t *desc = get_desc_from_fd (fd);
 	if (!desc || !*cmd) {
@@ -205,6 +221,11 @@ static char *__system(RIO *io, RIODesc *fd, const char *cmd) {
 	if (cmd[0] == '?' || !strcmp (cmd, "help")) {
 		eprintf ("Usage: :cmd args\n"
 			 " :pid             - show targeted pid\n"
+			 " :osabi           - show the target XML OS ABI\n"
+			 " :tls lm offset   - resolve TLS for the selected thread and load module\n"
+			 " :tib             - resolve the selected Windows thread's TIB address\n"
+			 " :catch-syscalls <all|off|number ...> - configure remote syscall stops\n"
+			 " :nonstop [on|off|wait] - inspect, change, or wait in non-stop mode\n"
 			 " :pkt s           - send packet 's'\n"
 			 " :rd              - show reverse debugging availability\n"
 			 " :dsb             - step backwards\n"
@@ -214,7 +235,7 @@ static char *__system(RIO *io, RIODesc *fd, const char *cmd) {
 			 " :detach [pid]    - detach from remote/detach specific pid\n"
 			 " :inv.reg         - invalidate reg cache\n"
 			 " :pktsz           - get max packet size used\n"
-			 " :pktsz bytes     - set max. packet size as 'bytes' bytes\n"
+			 " :pktsz bytes     - lower max. packet size to 'bytes' bytes\n"
 			 " :exec_file [pid] - get file which was executed for"
 			                     " current/specified pid\n");
 		return NULL;
@@ -226,7 +247,7 @@ static char *__system(RIO *io, RIODesc *fd, const char *cmd) {
 		}
 		ut64 pktsz = r_num_get (NULL, ptr);
 		if (pktsz) {
-			desc->stub_features.pkt_sz = R_MAX (pktsz, 8); // min = 64
+			desc->stub_features.pkt_sz = R_MIN (pktsz, desc->stub_features.pkt_sz);
 		}
 		return NULL;
 	}
@@ -248,14 +269,8 @@ static char *__system(RIO *io, RIODesc *fd, const char *cmd) {
 	}
 	if (r_str_startswith (cmd, "pkt ")) {
 		char *res = NULL;
-		gdbr_lock_enter (desc);
-		if (send_msg (desc, cmd + 4) >= 0) {
-			(void)read_packet (desc, false);
-			desc->data[desc->data_len] = '\0';
+		if (gdbr_lock_enter (desc) && send_msg (desc, cmd + 4) >= 0 && read_packet (desc, false) >= 0) {
 			res = r_str_newf ("reply:\n%s\n", desc->data);
-			if (!desc->no_ack) {
-				R_LOG_INFO ("waiting for the ack");
-			}
 		}
 		gdbr_lock_leave (desc);
 		return res;
@@ -263,59 +278,79 @@ static char *__system(RIO *io, RIODesc *fd, const char *cmd) {
 	if (r_str_startswith (cmd, "rd")) {
 		PJ *pj = pj_new ();
 		pj_o (pj);
-		pj_kb (pj, "reverse-continue", desc->stub_features.ReverseStep);
-		pj_kb (pj, "reverse-step", desc->stub_features.ReverseContinue);
+		pj_kb (pj, "reverse-continue", desc->stub_features.ReverseContinue);
+		pj_kb (pj, "reverse-step", desc->stub_features.ReverseStep);
 		pj_end (pj);
 		return pj_drain (pj);
 	}
-	if (r_str_startswith (cmd, "dsb")) {
-		if (!desc->stub_features.ReverseStep) {
-			R_LOG_ERROR ("Stepping backwards is not supported in this gdbserver implementation");
-			return NULL;
+	const bool reverse_step = !strcmp (cmd, "dsb");
+	if (reverse_step || !strcmp (cmd, "dcb")) {
+		bool supported = reverse_step? desc->stub_features.ReverseStep: desc->stub_features.ReverseContinue;
+		if (!supported) {
+			R_LOG_ERROR ("Reverse %s is not supported by the GDB stub", reverse_step? "step": "continue");
+		} else if (send_vcont (desc, reverse_step? "bs": "bc", NULL) < 0) {
+			R_LOG_ERROR ("Reverse %s failed", reverse_step? "step": "continue");
 		}
-		gdbr_lock_enter (desc);
-		if (send_msg (desc, "bs") >= 0) {
-			(void)read_packet (desc, false);
-			desc->data[desc->data_len] = '\0';
-			if (!desc->no_ack) {
-				R_LOG_INFO ("waiting for ack");
-			} else {
-				handle_stop_reason (desc);
-				if (desc->stop_reason.is_valid == false) {
-					R_LOG_INFO ("Thread (%d) stopped for an invalid reason: %d",
-						desc->stop_reason.thread.tid, desc->stop_reason.reason);
-				}
-			}
-			gdbr_invalidate_reg_cache (desc);
-		}
-		gdbr_lock_leave (desc);
-		return NULL;
-	}
-	if (r_str_startswith (cmd, "dcb")) {
-		if (!desc->stub_features.ReverseContinue) {
-			R_LOG_ERROR ("Continue backwards is not supported in this gdbserver implementation");
-			return NULL;
-		}
-		gdbr_lock_enter (desc);
-		if (send_msg (desc, "bc") >= 0) {
-			(void)read_packet (desc, false);
-			desc->data[desc->data_len] = '\0';
-			if (!desc->no_ack) {
-				R_LOG_INFO ("waiting for the ACK");
-			} else {
-				handle_stop_reason (desc);
-				if (desc->stop_reason.is_valid == false) {
-					R_LOG_INFO ("Thread (%d) stopped for an invalid reason: %d",
-						desc->stop_reason.thread.tid, desc->stop_reason.reason);
-				}
-			}
-			gdbr_invalidate_reg_cache (desc);
-		}
-		gdbr_lock_leave (desc);
 		return NULL;
 	}
 	if (r_str_startswith (cmd, "pid")) {
 		return r_str_newf ("%d\n", desc->pid);
+	}
+	if (!strcmp (cmd, "osabi")) {
+		return r_str_newf ("%s\n", r_str_get_fail (desc->target.osabi, "unknown"));
+	}
+	if (!strcmp (cmd, "nonstop") || r_str_startswith (cmd, "nonstop ")) {
+		const char *action = r_str_trim_head_ro (cmd + strlen ("nonstop"));
+		if (!*action) {
+			return strdup (desc->non_stop? "on\n": "off\n");
+		}
+		if (!strcmp (action, "wait")) {
+			if (gdbr_wait_nonstop (desc) >= 0) {
+				return r_str_newf ("thread %d: %d\n", desc->stop_reason.thread.tid, desc->stop_reason.reason);
+			}
+		} else if ((!strcmp (action, "on") || !strcmp (action, "off"))
+		    && gdbr_set_nonstop (desc, !strcmp (action, "on"))) {
+			return strdup ("OK\n");
+		}
+		R_LOG_ERROR ("Cannot complete GDB non-stop operation");
+		return NULL;
+	}
+	if (!strcmp (cmd, "catch-syscalls") || r_str_startswith (cmd, "catch-syscalls ")) {
+		if (!set_syscall_catchpoints (desc, r_str_trim_head_ro (cmd + strlen ("catch-syscalls")))) {
+			R_LOG_ERROR ("Cannot configure syscall stops. Usage: :catch-syscalls <all|off|number ...>");
+			return NULL;
+		}
+		return strdup ("OK\n");
+	}
+	if (!strcmp (cmd, "tib")) {
+		ut64 address;
+		if (gdbr_get_tib_addr (desc, &address)) {
+			return r_str_newf ("0x%"PFMT64x"\n", address);
+		}
+		R_LOG_ERROR ("The GDB stub did not provide a TIB address");
+		return NULL;
+	}
+	if (!strcmp (cmd, "tls") || r_str_startswith (cmd, "tls ")) {
+		int argc;
+		char **argv = r_str_argv (cmd, &argc);
+		const char *module_error = NULL, *offset_error = NULL;
+		ut64 module = 0, offset = 0;
+		if (argv && argc == 3) {
+			module = r_num_math_err (NULL, argv[1], &module_error);
+			offset = r_num_math_err (NULL, argv[2], &offset_error);
+		}
+		bool valid = argv && argc == 3 && !module_error && !offset_error;
+		r_str_argv_free (argv);
+		if (!valid) {
+			R_LOG_ERROR ("Usage: :tls lm offset");
+			return NULL;
+		}
+		ut64 address;
+		if (gdbr_get_tls_addr (desc, module, offset, &address)) {
+			return r_str_newf ("0x%"PFMT64x"\n", address);
+		}
+		R_LOG_ERROR ("The GDB stub did not resolve the TLS address");
+		return NULL;
 	}
 	if (r_str_startswith (cmd, "monitor")) {
 		const char *qrcmd = cmd + 8;

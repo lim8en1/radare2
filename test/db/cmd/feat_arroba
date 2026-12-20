@@ -132,7 +132,7 @@ EOF
 RUN
 
 NAME=@e:
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.color=false
 e scr.color @e:scr.color=true
@@ -143,7 +143,7 @@ EOF
 RUN
 
 NAME=@a:
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.arch @a:arm
@@ -154,7 +154,7 @@ EOF
 RUN
 
 NAME=@e: @ addr
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.color=false
 s 0
@@ -168,7 +168,7 @@ EOF
 RUN
 
 NAME=@ addr @e
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.color @ 0x42 @e:scr.color=false 
 e scr.color @ 0x1337 @e:scr.color=true
@@ -184,7 +184,7 @@ EOF
 RUN
 
 NAME=@a: @ addr @e:
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch @a:x86 @ 0x42 @e:scr.color=false
 e asm.arch @a:arm @ 0x1337 @e:scr.color=true
@@ -204,7 +204,7 @@ EOF
 RUN
 
 NAME=@e:a=b,c=d with a==c
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.pseudo=false
 e asm.pseudo @e:asm.pseudo=true,asm.pseudo=true
@@ -217,7 +217,7 @@ EOF
 RUN
 
 NAME=@e:a=b @e:c=d with a==c
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.pseudo=false
 e asm.pseudo @e:asm.pseudo=true @e:asm.pseudo=true
@@ -227,4 +227,182 @@ EXPECT=<<EOF
 true
 false
 EOF
+RUN
+
+NAME=@%VAR=value frees the temporary envvar once
+FILE=-
+CMDS=<<EOF
+?e ok @%1=0+0
+?e x @%AAAA=1
+?e ok
+%R2_TEST_TMPENV
+%R2_TEST_TMPENV=0x20
+?v $$ @%R2_TEST_TMPENV
+e asm.pseudo=false
+e asm.pseudo @e:asm.pseudo=true @%R2_TEST_TMPENV
+e asm.pseudo
+EOF
+EXPECT=<<EOF
+ok
+ok
+0x20
+true
+false
+EOF
+RUN
+
+NAME=Chained @a: and @b: restore the original architecture, bits and hints
+FILE=malloc://256
+ARGS=-a x86 -b 16
+CMDS=<<EOF
+e anal.ignbithints=false
+e asm.arch @a:arm:32@a:mips:64
+e asm.bits @a:arm:32@a:mips:64
+e asm.arch
+e asm.bits
+e anal.ignbithints
+e asm.bits @b:32@b:64
+e asm.bits
+e anal.ignbithints
+EOF
+EXPECT=<<EOF
+mips
+64
+x86
+16
+false
+64
+16
+false
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Mixed @a:, @b: and @e: restore configuration in reverse order
+FILE=malloc://256
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+e asm.bits @b:32 @e:asm.bits=16
+e asm.bits
+e asm.bits @e:asm.bits=16 @b:32
+e asm.bits
+e asm.arch @a:6502 @e:asm.arch=x86
+e asm.arch
+e asm.bits
+e asm.bits @e:asm.arch=6502,asm.bits=8
+e asm.arch
+e asm.bits
+EOF
+EXPECT=<<EOF
+16
+64
+32
+64
+x86
+x86
+64
+8
+x86
+64
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Invalid @ address restores temporary settings and block size
+FILE=malloc://256
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+b 64
+e asm.pseudo=false
+e anal.ignbithints=false
+?e skipped @a:arm:32 @e:asm.pseudo=true @missing_tmpseek_address!16
+b
+e asm.arch
+e asm.bits
+e asm.pseudo
+e anal.ignbithints
+EOF
+EXPECT=<<EOF
+0x40
+x86
+64
+false
+false
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid tmpseek address 'missing_tmpseek_address'
+ERROR: Invalid command '?e skipped @a:arm:32 @e:asm.pseudo=true @missing_tmpseek_address!16' (0x3f)
+EOF
+RUN
+
+NAME=Invalid @{ range restores temporary settings
+FILE=malloc://256
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+e asm.pseudo=false
+e anal.ignbithints=false
+?e skipped @a:arm:32 @e:asm.pseudo=true @{0x10}
+e asm.arch
+e asm.bits
+e asm.pseudo
+e anal.ignbithints
+EOF
+EXPECT=<<EOF
+| @{from to}  temporary set from and to for commands supporting ranges
+x86
+64
+false
+false
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid command '?e skipped @a:arm:32 @e:asm.pseudo=true @{0x10}' (0x3f)
+EOF
+RUN
+
+NAME=@f: reads a temporary block and leaves the original file intact
+FILE=malloc://64
+CMDS=<<EOF
+p8 4 @f:bins/README
+p8 4 @f:bins/README @x:deadbeef
+p8 4
+e cfg.sandbox.grain=disk
+e cfg.sandbox=true
+p8 4 @f:bins/README
+EOF
+EXPECT=<<EOF
+52454144
+deadbeef
+00000000
+00000000
+EOF
+EXPECT_ERR=<<EOF
+ERROR: rbuf:// doesnt work with sandbox enabled
+EOF
+RUN
+
+NAME=@m: scopes the filesystem directory and composes with other modifiers
+FILE=malloc://64
+CMDS=<<EOF
+e fs.cwd=/base
+e fs.cwd @m:child
+e fs.cwd @m:"/mount/with @ sign" @e:scr.color=0
+e fs.cwd @m:/mount/subdir @m:..
+e fs.cwd @e:fs.cwd=/other @m:child
+b 64
+b @m:"/mount/with!mark" @0x10!8
+b
+e log.level=0
+?e skipped @m:/mount @missing_tmpseek_address
+e fs.cwd
+EOF
+EXPECT=<<EOF
+/base/child
+/mount/with @ sign
+/mount
+/other/child
+0x8
+0x40
+/base
+EOF
+EXPECT_ERR=
 RUN

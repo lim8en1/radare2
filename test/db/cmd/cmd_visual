@@ -1,5 +1,142 @@
+NAME=visual variable deletion clears recovered operand comments
+FILE=malloc://64
+ARGS=-a x86 -b 64 -e anal.cc=amd64
+TIMEOUT=10
+CMDS=<<EOF
+e scr.wheel=false
+e scr.feedback=0
+e scr.cols=80
+e scr.rows=12
+wx 89f8c3
+af
+CCu user-note @ 0
+Ct. @ 0
+<v-qqq
+Vv @e:scr.interactive=true > /dev/null
+afvr
+Ct. @ 0
+pd 1~arg1~?
+pd 1~user-note~?
+EOF
+EXPECT=<<EOF
+arg1
+0
+1
+EOF
+RUN
+
+NAME=visual variables page and delete within the selected function
+FILE=malloc://256
+ARGS=-a x86 -b 64
+TIMEOUT=10
+CMDS=<<EOF
+e scr.wheel=false
+e scr.feedback=0
+e scr.cols=100
+e scr.rows=8
+af+ 0x20 fcn.first
+afb+ 0x20 0x20 8
+af+ 0x40 fcn.second
+afb+ 0x40 0x40 8
+afvb -8 keep int @ 0x20
+afvb -8 one int @ 0x40
+afvb -16 two int @ 0x40
+afvb -24 three int @ 0x40
+afvs -32 four int @ 0x40
+s 0x20
+<jvJ-qqq
+Vv @e:scr.interactive=true > /dev/null
+afv* @ 0x40
+<jvJK-j--jkr-tqqq
+Vv @e:scr.interactive=true > /dev/null
+afv* @ 0x40
+afv* @ 0x20
+aflc
+s
+EOF
+EXPECT=<<EOF
+'afvb -8 one int
+'afvb -16 two int
+'afvs -32 four int
+'afvb -8 keep int
+2
+0x20
+EOF
+RUN
+
+NAME=visual variables add edit and sign the selected function away from the seek
+FILE=malloc://256
+ARGS=-a x86 -b 64
+TIMEOUT=10
+CMDS=<<EOF
+e scr.wheel=false
+e scr.feedback=0
+e scr.cols=60
+e scr.rows=14
+af+ 0x20 fcn.first
+afb+ 0x20 0x20 8
+af+ 0x40 fcn.second
+afb+ 0x40 0x40 8
+afvb -8 keep int @ 0x20
+s 0x20
+"<jvarno_such_register\n.ab-8\nnew_bp\n\nas-16\nnew_sp\n\narrax\nnew_reg\n\n\tj\tr\x15renamed\nt\x15unsigned long\nr\x15\nqqq"
+Vv @e:scr.interactive=true > /dev/null
+afv* @ 0x20
+afv* @ 0x40
+"<jvs\x15long fcn.second(void)\nqqq"
+Vv @e:scr.interactive=true > /dev/null
+afs @ 0x20
+afs @ 0x40
+EOF
+EXPECT=<<EOF
+'afvb -8 keep int
+'afvr rax renamed unsigned long
+'afvb -8 new_bp int32_t
+'afvs -16 new_sp int32_t
+void fcn.first ();
+long fcn.second ();
+EOF
+RUN
+
+NAME=visual variables follow selected accesses and go to a containing function
+FILE=malloc://256
+ARGS=-a x86 -b 64
+TIMEOUT=10
+CMDS=<<EOF
+e scr.wheel=false
+e scr.feedback=0
+e scr.cols=100
+e scr.rows=14
+af+ 0x20 fcn.first
+afb+ 0x20 0x20 8
+af+ 0x40 fcn.second
+afb+ 0x40 0x40 8
+afvb -8 a_var int @ 0x40
+afvb -16 b_var int @ 0x40
+afvb -24 no_access int @ 0x40
+afvbg -8 0x42 @ 0x40
+afvbs -16 0x45 @ 0x40
+e cmd.vprompt=f picked=$$
+s 0x20
+"<jvx\x03qqq"
+Vv @e:scr.interactive=true > /dev/null
+?v picked
+"<jvjjx.kx\nq"
+Vv @e:scr.interactive=true > /dev/null
+?v picked
+"<vg0x42\n\nq"
+Vv @e:scr.interactive=true > /dev/null
+?v picked
+EOF
+EXPECT=<<EOF
+0x20
+0x45
+0x40
+EOF
+RUN
+
 NAME=visual marks scroll with arrows page keys and mouse wheel before deletion
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.wheel=false
 e scr.wheel.speed=2
@@ -37,7 +174,7 @@ EOF
 RUN
 
 NAME=visual marks preserve letter shortcuts and seek after scrolling
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.wheel=false
 e scr.feedback=0
@@ -75,7 +212,7 @@ EOF
 RUN
 
 NAME=visual marks crop narrow and one-row terminals
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.wheel=false
 e scr.cols=24
@@ -163,7 +300,7 @@ EOF
 RUN
 
 NAME=visual_dw
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 Vc10dwq @e:scr.interactive=true > /dev/null
 pd 20~dword?
@@ -174,7 +311,7 @@ EOF
 RUN
 
 NAME=Vc+cq
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.interactive=true
 Vc+cq
@@ -186,7 +323,7 @@ EOF
 RUN
 
 NAME=visual hex scroll
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.interactive=true
 e asm.arch=x86
@@ -201,7 +338,7 @@ EOF
 RUN
 
 NAME=visual op scroll
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -216,7 +353,7 @@ EOF
 RUN
 
 NAME=visual arm64 op scroll up aligns
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 e scr.interactive=true
@@ -231,7 +368,7 @@ EOF
 RUN
 
 NAME=visual invalid arm64 instructions keep scrolling
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 e scr.interactive=true
@@ -246,7 +383,7 @@ EOF
 RUN
 
 NAME=visual short instructions respect code alignment
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 e scr.interactive=true
@@ -261,7 +398,7 @@ EOF
 RUN
 
 NAME=visual folded function scrolls to its end
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 e scr.interactive=true
@@ -278,7 +415,7 @@ EOF
 RUN
 
 NAME=panels invalid arm64 instructions keep scrolling
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 "$capture=v @e:scr.interactive=true > $panel"
@@ -296,7 +433,7 @@ EOF
 RUN
 
 NAME=visual arm64 string meta scroll down aligns after end
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 e scr.interactive=true
@@ -322,7 +459,7 @@ EOF
 RUN
 
 NAME=visual arm64 string meta scroll up from aligned code
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 e scr.interactive=true
@@ -348,7 +485,7 @@ EOF
 RUN
 
 NAME=visual cmd.visual disasm scroll aligns
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 e scr.interactive=true
@@ -364,7 +501,7 @@ EOF
 RUN
 
 NAME=visual arm32 middle flag disasm scroll
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 32
 CMDS=<<EOF
 e scr.interactive=true
@@ -389,7 +526,7 @@ EOF
 RUN
 
 NAME=visual arm32 middle bb disasm scroll
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 32
 CMDS=<<EOF
 e scr.interactive=true
@@ -417,7 +554,7 @@ EOF
 RUN
 
 NAME=visual arm32 metadata and middle flag scroll up
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 32
 CMDS=<<EOF
 e scr.interactive=true
@@ -439,7 +576,7 @@ EOF
 RUN
 
 NAME=visual string meta scroll up rows
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.interactive=true
 e asm.arch=x86
@@ -462,7 +599,7 @@ EOF
 RUN
 
 NAME=visual hex pP scroll
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -477,7 +614,7 @@ EOF
 RUN
 
 NAME=visual noninteractive
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.interactive=false
 V
@@ -490,7 +627,7 @@ EOF
 RUN
 
 NAME=panels edit menu skips separator and toggles io.cache
-FILE=-
+FILE=malloc://512
 TIMEOUT=10
 CMDS=<<EOF
 e scr.wheel=false
@@ -509,7 +646,7 @@ EOF
 RUN
 
 NAME=panels settings submenu preserves order and callbacks
-FILE=-
+FILE=malloc://512
 TIMEOUT=10
 CMDS=<<EOF
 e scr.wheel=false
@@ -524,7 +661,7 @@ EOF
 RUN
 
 NAME=panels graph analysis recovers missing function and switches to tiny
-FILE=-
+FILE=malloc://512
 TIMEOUT=10
 ARGS=-a x86 -b 64
 CMDS=<<EOF
@@ -571,7 +708,7 @@ EOF
 RUN
 
 NAME=panels graph options refresh cached output and preserve cache preference
-FILE=-
+FILE=malloc://512
 TIMEOUT=10
 ARGS=-a x86 -b 64
 CMDS=<<EOF
@@ -600,6 +737,10 @@ e graph.layout
 <=jqQ
 $capture > /dev/null
 cat $panel~Cache (on)~?
+"<\x1b[<2;10;6Mjljjjjjlj Q"
+v @e:scr.interactive=true > /dev/null
+e cmd.bbgraph
+e graph.body
 EOF
 EXPECT=<<EOF
 1
@@ -607,11 +748,64 @@ false
 0
 1
 1
+pdcb
+true
+EOF
+RUN
+
+NAME=panels graph contents submenu selects named renderers and Empty
+FILE=malloc://512
+TIMEOUT=10
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+"$capture=v @e:scr.interactive=true > $panel"
+e scr.wheel=false
+e scr.cols=100
+e scr.rows=30
+e scr.utf8=false
+wx 85c0740290c3c3
+af
+CCu menu-note @ 0
+"<Mlljljjjjj Q"
+$capture > /dev/null
+"<\x1b[<2;10;6MjljjjjjlqqqQ"
+$capture > /dev/null
+cat $panel~* Disassembly~?
+e cmd.bbgraph=echo custom
+"<\x1b[<2;10;6Mjljjjjjljjjjjj Q"
+$capture > /dev/null
+e graph.body
+e cmd.bbgraph
+"<\x1b[<2;10;6Mjljjjjjljj Q"
+$capture > /dev/null
+e graph.body
+e cmd.bbgraph
+<Q
+$capture > /dev/null
+cat $panel~menu-note~?
+"<\x1b[<2;10;6MjljjjjjlqqqQ"
+$capture > /dev/null
+cat $panel~* Comments~?
+"<\x1b[<2;10;6Mjljjjjjljjjjj Q"
+$capture > /dev/null
+e cmd.bbgraph
+e asm.esil
+EOF
+EXPECT=<<EOF
+1
+false
+echo custom
+true
+CCb
+1
+1
+pdb @e:asm.esil=true
+false
 EOF
 RUN
 
 NAME=panels custom graph command keeps its explicit address
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 "$capture=v @e:scr.interactive=true > $panel"
@@ -637,7 +831,7 @@ EOF
 RUN
 
 NAME=panels refresh reruns a cached command once without changing cache mode
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 "$capture=v @e:scr.interactive=true > $panel"
 e scr.wheel=false
@@ -678,7 +872,7 @@ EOF
 RUN
 
 NAME=panels functions menu analyzes program and refreshes cached functions
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 "$capture=v @e:scr.interactive=true > $panel"
@@ -703,7 +897,7 @@ EOF
 RUN
 
 NAME=panels graph follows selected block and preserves manual scrolling
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 "$capture=v @e:scr.interactive=true > $panel"
@@ -758,7 +952,7 @@ EOF
 RUN
 
 NAME=panels hexdump mouse selects ASCII and hexadecimal editing columns
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.wheel=false
 e scr.utf8=false
@@ -783,7 +977,7 @@ EOF
 RUN
 
 NAME=panels hexdump context preserves selected range when cancelled and copied
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.wheel=false
 e scr.utf8=false
@@ -807,7 +1001,7 @@ EOF
 RUN
 
 NAME=panels hexdump context Insert preserves ASCII selection
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.wheel=false
 e scr.utf8=false
@@ -827,7 +1021,7 @@ EOF
 RUN
 
 NAME=panels opening a new panel clears the previous byte selection
-FILE=-
+FILE=malloc://512
 TIMEOUT=10
 CMDS=<<EOF
 e scr.wheel=false
@@ -844,5 +1038,48 @@ p8 8
 EOF
 EXPECT=<<EOF
 5a42434445464748
+EOF
+RUN
+
+NAME=visual graph print cycle reaches pdcb in both directions
+FILE=malloc://64
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 31c0c3
+af
+$backendj=base64:eyJjb2RlIjoiY3ljbGVfZGVjb21waWxlZCgpO1xuIiwiYW5ub3RhdGlvbnMiOlt7InR5cGUiOiJvZmZzZXQiLCJvZmZzZXQiOjAsInN0YXJ0IjowLCJlbmQiOjE5fV19
+e cmd.pdc=$backend
+e cmd.bbgraph=echo configured-renderer
+"$capture=agfv @e:scr.interactive=true > $frame"
+<Pq
+$capture > /dev/null
+$frame~cycle_decompiled~?
+<ppppppq
+$capture > /dev/null
+$frame~cycle_decompiled~?
+e cmd.bbgraph
+EOF
+EXPECT=<<EOF
+1
+1
+echo configured-renderer
+EOF
+RUN
+
+NAME=visual matrix with and without entries
+FILE=-
+TIMEOUT=10
+CMDS=<<EOF
+e scr.cols=80
+e scr.rows=24
+"<#\nqqq"
+V @e:scr.interactive=true > /dev/null
+f one_flag=0
+"<#\nqqq"
+V @e:scr.interactive=true > /dev/null
+?e matrix_closed
+EOF
+EXPECT=<<EOF
+matrix_closed
 EOF
 RUN

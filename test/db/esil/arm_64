@@ -168,7 +168,7 @@ EOF
 RUN
 
 NAME=flutter refs
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 71334091314640f9
@@ -218,20 +218,30 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=ldr x25, [sp, 0x28]
+NAME=ARM64 LDR and LDUR from the same SP-relative address
 FILE=malloc://0x200
 CMDS=<<EOF
 e asm.arch=arm
 e asm.bits=64
 ar > /dev/null
 ar sp=4
-wx f91740f9
 w0 0x28@4
 wx 8877665544332211cacacacacaca@0x2c
+?e LDR
+wx f91740f9
+aes
+ar x25
+?e LDUR
+s 0; aeip
+ar x25=0
+wx f98342f8
 aes
 ar x25
 EOF
 EXPECT=<<EOF
+LDR
+0x1122334455667788
+LDUR
 0x1122334455667788
 EOF
 RUN
@@ -332,24 +342,6 @@ ar sp=0x2c
 wx f9835df8
 w0 0x28@4
 wx 8877665544332211cacacacacaca@4
-aes
-ar x25
-EOF
-EXPECT=<<EOF
-0x1122334455667788
-EOF
-RUN
-
-NAME=ldur x25, [sp, 0x28]
-FILE=malloc://0x200
-CMDS=<<EOF
-e asm.arch=arm
-e asm.bits=64
-ar > /dev/null
-ar sp=4
-wx f91740f9
-w0 0x28@4
-wx 8877665544332211cacacacacaca@0x2c
 aes
 ar x25
 EOF
@@ -2193,7 +2185,7 @@ EOF
 RUN
 
 NAME=ccmp emits a balanced conditional
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 000041fa
@@ -2205,7 +2197,7 @@ EOF
 RUN
 
 NAME=ccmp with an always condition has no else arm
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 07e041fa
@@ -2217,7 +2209,7 @@ EOF
 RUN
 
 NAME=ccmn emits a balanced conditional
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 000041ba
@@ -2229,7 +2221,7 @@ EOF
 RUN
 
 NAME=ccmn with an always condition has no else arm
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 07e041ba
@@ -2241,7 +2233,7 @@ EOF
 RUN
 
 NAME=fccmp guards the compare with its condition
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 0044611e
@@ -2253,7 +2245,7 @@ EOF
 RUN
 
 NAME=fccmp with an always condition has no else arm
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 07e4611e
@@ -2265,7 +2257,7 @@ EOF
 RUN
 
 NAME=fcmp against the zero immediate uses the register width
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 0820201e
@@ -2280,7 +2272,7 @@ EOF
 RUN
 
 NAME=conditional compares encode the nzcv immediate
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 0a0041fa
@@ -2455,7 +2447,7 @@ RUN
 
 
 NAME=csel with an always condition has no else arm
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 20e0829a
@@ -2467,7 +2459,7 @@ EOF
 RUN
 
 NAME=csel with a condition keeps both arms
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 2000829a
@@ -2479,7 +2471,7 @@ EOF
 RUN
 
 NAME=csinv selects the inverted register
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 2000825a
@@ -2499,7 +2491,7 @@ EOF
 RUN
 
 NAME=csneg selects the negated register
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 2004825a
@@ -2511,7 +2503,7 @@ EOF
 RUN
 
 NAME=csinv selects the first register when the condition holds
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 2000825a
@@ -2530,7 +2522,7 @@ EOF
 RUN
 
 NAME=cinv inverts the register when the condition holds
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 2010815a
@@ -2554,7 +2546,7 @@ EOF
 RUN
 
 NAME=cneg negates the register when the condition holds
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 201481da
@@ -2578,7 +2570,7 @@ EOF
 RUN
 
 NAME=csetm w0 sets all 32 bits and clears the upper half
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx e0139f5a
@@ -2602,7 +2594,7 @@ EOF
 RUN
 
 NAME=csetm x0 sets all 64 bits
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx e0139fda
@@ -2625,7 +2617,7 @@ EOF
 RUN
 
 NAME=fcsel with an always condition has no else arm
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 20ec621e
@@ -2637,7 +2629,7 @@ EOF
 RUN
 
 NAME=fcsel selects by the condition
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 200c621e
@@ -2662,7 +2654,7 @@ EOF
 RUN
 
 NAME=csneg executes both arms
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 2004825a
@@ -4459,7 +4451,7 @@ EOF
 RUN
 
 NAME=ARM64 literal load from a signed high virtual address
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 e io.va=true
@@ -6350,5 +6342,191 @@ EXPECT=<<EOF
 0x000000000000000000000000ff800001
 0x0000000000000000fff0000000000001
 0xfff12345800000007ff0000000000001
+EOF
+RUN
+
+NAME=stp with a negative offset stores below the base register
+FILE=malloc://0x200
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx a88339a9
+aoeq 1
+aei
+aer x29=0x100
+aer x8=0x1122334455667788
+aer x0=0x99
+aes
+pxq 16 @ 0x98
+EOF
+EXPECT=<<EOF
+x8,104,fp,-,=[8],x0,104,fp,-,8,+,=[8]
+0x00000098  0x1122334455667788  0x0000000000000099   .wfUD3".........
+EOF
+RUN
+
+NAME=fsqrt, fminnm and fmaxnm have ESIL
+FILE=malloc://0x200
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 00c0611e0078621e0068621e
+aoeq 3
+EOF
+EXPECT=<<EOF
+64,DUP,d0,F2D,SQRT,D2F,d0,=,0,v0h,=
+64,d2,F2D,64,d0,F2D,F<,?{,d0,}{,d2,},d0,=,0,v0h,=
+64,d2,F2D,64,d0,F2D,F<,!,?{,d0,}{,d2,},d0,=,0,v0h,=
+EOF
+RUN
+
+NAME=fcvt rounding modes
+FILE=malloc://0x200
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 0000781e0100681e0200641e
+aei
+aer d0=0x4004000000000000
+aeip
+3aes
+aer x0
+aer x1
+aer x2
+EOF
+EXPECT=<<EOF
+0x00000002
+0x00000003
+0x00000003
+EOF
+RUN
+
+NAME=arm 64-bit high multiply consumes the low half and preserves signedness
+FILE=hex://087dc99b087d499b
+ARGS=-a arm -b 64
+CMDS=<<EOF
+aei
+aer x8=0x8000000000000001
+aer x9=2
+ae `aoeq 1`
+aer x8
+aer x8=0x8000000000000001
+aer pc=4
+aes
+aer x8
+EOF
+EXPECT=<<EOF
+0x00000001
+0xffffffffffffffff
+EOF
+RUN
+
+NAME=arm.v35 64-bit high multiply consumes the low half and preserves signedness
+FILE=hex://087dc99b087d499b
+REQUIRE=arm.v35
+ARGS=-a arm.v35 -b 64
+CMDS=<<EOF
+aei
+aer x8=0x8000000000000001
+aer x9=2
+ae `aoeq 1`
+aer x8
+aer x8=0x8000000000000001
+aer pc=4
+aes
+aer x8
+EOF
+EXPECT=<<EOF
+0x00000001
+0xffffffffffffffff
+EOF
+RUN
+
+NAME=ARM64e ldraa and ldrab preserve 64-bit loads and pre-index writeback
+FILE=malloc://128
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 232420f844fcfff8e51f20f8e604a0f8
+wx 8877665544332211 @0x30
+wx 0807060504030201 @0x38
+aoj~{0.family}
+aoj~{0.ptrsize}
+aoj~{0.refptr}
+aoj 3~{2.stackptr}
+aei
+ar x1=0x20
+ar x2=0x40
+ar sp=0x28
+ar x7=0x38
+aes
+ar x3
+ar x1
+aes
+ar x4
+ar x2
+aes
+ar x5
+ar sp
+aes
+ar x6
+ar x7
+EOF
+EXPECT=<<EOF
+sec
+8
+8
+-8
+0x1122334455667788
+0x00000020
+0x102030405060708
+0x00000038
+0x1122334455667788
+0x00000030
+0x102030405060708
+0x00000038
+EOF
+RUN
+
+NAME=arm.v35 ldraa and ldrab preserve 64-bit loads and pre-index writeback
+REQUIRE=arm.v35
+FILE=malloc://128
+ARGS=-a arm -b 64
+CMDS=<<EOF
+e asm.arch=arm.v35
+wx 232420f844fcfff8e51f20f8e604a0f8
+wx 8877665544332211 @0x30
+wx 0807060504030201 @0x38
+aoj~{0.family}
+aoj~{0.ptrsize}
+aoj~{0.refptr}
+aoj 3~{2.stackptr}
+aei
+ar x1=0x20
+ar x2=0x40
+ar sp=0x28
+ar x7=0x38
+aes
+ar x3
+ar x1
+aes
+ar x4
+ar x2
+aes
+ar x5
+ar sp
+aes
+ar x6
+ar x7
+EOF
+EXPECT=<<EOF
+sec
+8
+8
+-8
+0x1122334455667788
+0x00000020
+0x102030405060708
+0x00000038
+0x1122334455667788
+0x00000030
+0x102030405060708
+0x00000038
 EOF
 RUN

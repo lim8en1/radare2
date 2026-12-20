@@ -378,7 +378,7 @@ static RCons *cons_new(RConsContext *context) {
 		init_cons_context (cons);
 	}
 	cons->input_state.bufactive = true;
-	cons->rgbstr = r_cons_rgb_str_off; // XXX maybe we can kill that
+	cons->rgbstr = r_cons_rgb_str_off;
 	cons->enable_highlight = true;
 	cons->is_wine = -1;
 	cons->blankline = true;
@@ -565,13 +565,20 @@ R_API void r_cons_break_clear(RCons *cons) {
 	ctx->breaked = false;
 }
 
-R_API void r_cons_context_break_push(RCons *cons, RConsContext *context, RConsBreak cb, void *user, bool sig) {
+static bool cons_context_break_push(RCons *cons, RConsContext *context, RConsBreak cb, void *user, bool sig) {
 	if (!context || !context->break_stack) {
-		return;
+		return false;
 	}
-	// if we don't have any element in the stack start the signal
+	const bool first = r_stack_is_empty (context->break_stack);
 	RConsBreakStack *b = R_NEW0 (RConsBreakStack);
-	if (r_stack_is_empty (context->break_stack)) {
+	b->event_interrupt = context->event_interrupt;
+	b->event_interrupt_data = context->event_interrupt_data;
+	if (!r_stack_push (context->break_stack, b)) {
+		break_stack_free (b);
+		return false;
+	}
+	if (first) {
+		context->breaked = false;
 #if R2__UNIX__
 		if (!context->unbreakable && !cons->is_embedded) {
 			if (sig && r_cons_context_is_main (cons, context)) {
@@ -579,19 +586,17 @@ R_API void r_cons_context_break_push(RCons *cons, RConsContext *context, RConsBr
 			}
 		}
 #endif
-		context->breaked = false;
 	}
-	// save the actual state
-	b->event_interrupt = context->event_interrupt;
-	b->event_interrupt_data = context->event_interrupt_data;
-	r_stack_push (context->break_stack, b);
-	// configure break
 	context->event_interrupt = cb;
 	context->event_interrupt_data = user;
+	return true;
+}
+
+R_API void r_cons_context_break_push(RCons *cons, RConsContext *context, RConsBreak cb, void *user, bool sig) {
+	cons_context_break_push (cons, context, cb, user, sig);
 }
 
 R_API void r_cons_context_break_pop(RCons *cons, RConsContext *context, bool sig) {
-#if WANT_DEBUGSTUFF
 	if (!context || !context->break_stack) {
 		return;
 	}
@@ -613,7 +618,6 @@ R_API void r_cons_context_break_pop(RCons *cons, RConsContext *context, bool sig
 		context->was_breaked = context->breaked;
 		context->breaked = false;
 	}
-#endif
 }
 
 R_API bool r_cons_is_interactive(RCons *cons) {
@@ -621,35 +625,45 @@ R_API bool r_cons_is_interactive(RCons *cons) {
 }
 
 R_API bool r_cons_was_breaked(RCons *cons) {
-#if WANT_DEBUGSTUFF
-	const bool res = r_cons_is_breaked (cons) || cons->context->was_breaked;
-	cons->context->breaked = false;
-	cons->context->was_breaked = false;
-	return res;
-#else
+	// Only clear an observed break so a concurrent SIGINT survives a negative poll.
+	if (r_cons_is_breaked (cons) || cons->context->was_breaked) {
+		r_cons_break_clear (cons);
+		return true;
+	}
 	return false;
+}
+
+static inline bool cons_timeout_check_due(ut64 deadline) {
+	ut64 now = 0;
+#if defined(__linux__) && !R2_UEFI && defined(CLOCK_MONOTONIC_COARSE) && defined(CLOCK_MONOTONIC)
+	struct timespec ts;
+	if (!clock_gettime (CLOCK_MONOTONIC_COARSE, &ts)) {
+		now = ts.tv_sec * R_USEC_PER_SEC + ts.tv_nsec / R_NSEC_PER_USEC;
+	}
 #endif
+	// Allow for coarse clock lag by using the exact clock near expiration.
+	return !now || now + 10 * R_USEC_PER_MSEC >= deadline;
 }
 
 R_API bool r_cons_is_breaked(RCons *cons) {
-#if WANT_DEBUGSTUFF
 	RConsContext *C = cons->context;
 	if (R_UNLIKELY (cons->cb_break)) {
 		cons->cb_break (cons->user);
 	}
-	if (R_UNLIKELY (cons->timeout)) {
+	const ut64 deadline = cons->timeout;
+	if (R_UNLIKELY (deadline) && cons_timeout_check_due (deadline)) {
 		const ut64 now = r_time_now_mono ();
-		if (now > cons->timeout) {
+		if (now > deadline) {
 			if (!cons->timeout_break) {
-				R_LOG_INFO ("Timeout interruption after %"PFMT64u"s", (ut64)((now - cons->timeout) / R_USEC_PER_SEC));
+				R_LOG_INFO ("Timeout interruption after %"PFMT64u"s", (ut64)((now - deadline) / R_USEC_PER_SEC));
 			}
 			C->breaked = true;
 			C->was_breaked = true;
 			cons->timeout_break = true;
 		}
 	}
-	if (R_UNLIKELY (!C->was_breaked)) {
-		C->was_breaked = C->breaked;
+	if (R_UNLIKELY (C->breaked && !C->was_breaked)) {
+		C->was_breaked = true;
 	}
 	if (cons->timeout_break && !cons->timeout_warned) {
 		R_LOG_WARN ("Stopped because of timeout");
@@ -658,9 +672,6 @@ R_API bool r_cons_is_breaked(RCons *cons) {
 		cons->timeout_warned = true;
 	}
 	return R_UNLIKELY (C && C->breaked);
-#else
-	return false;
-#endif
 }
 
 // UNUSED. but maybe fancy for visual magic imho
@@ -786,12 +797,9 @@ R_API bool r_cons_enable_mouse(RCons *cons, const bool enable) {
 		cons->mouse = enable;
 	}
 #else
-	if (cons->vtmode == 2) {
-		if (!enable && !cons->mouse) {
-			// nothing to undo. dietline calls this around every prompt read,
-			// so writing here floods stderr once per r2pipe command
-			return false;
-		}
+	// the line editor restores the mouse state on every line it reads: only
+	// a change is written, or each command printed escapes into pipes and logs
+	if (cons->vtmode == 2 && enable != cons->mouse) {
 		// 1002 reports motion events while a button is pressed (click+drag)
 		const char *click = enable
 			? (cons->drag_enabled? "\x1b[?1000;1002;1006h": "\x1b[?1000;1006h")
@@ -1663,6 +1671,7 @@ R_API RConsContext *r_cons_context_clone(RConsContext *ctx) {
 		c->lastLength = c->lastOutput? ctx->lastLength: 0;
 	}
 	c->noflush = true;
+	c->pal_dirty = false;
 	c->pal.rainbow = NULL;
 	c->pal.rainbow_sz = 0;
 	pal_clone (c);
@@ -1729,6 +1738,33 @@ R_API void r_cons_break_pop(RCons *cons) {
 	r_th_lock_leave (cons->lock);
 }
 
+static bool cons_break_bind_begin(void *user) {
+	RCons *cons = user;
+	r_th_lock_enter (cons->lock);
+	RConsContext *ctx = cons->context;
+	const bool ok = cons_context_break_push (cons, ctx, ctx->event_interrupt, ctx->event_interrupt_data, true);
+	r_th_lock_leave (cons->lock);
+	return ok;
+}
+
+static bool cons_break_bind_check(void *user) {
+	return r_cons_is_breaked (user);
+}
+
+static void cons_break_bind_end(void *user) {
+	r_cons_break_pop (user);
+}
+
+R_API RBreakBind r_cons_break_bind(RCons *cons) {
+	R_RETURN_VAL_IF_FAIL (cons, ((RBreakBind){0}));
+	return (RBreakBind) {
+		.user = cons,
+		.begin = cons_break_bind_begin,
+		.check = cons_break_bind_check,
+		.end = cons_break_bind_end,
+	};
+}
+
 R_API void *r_cons_sleep_begin(RCons *cons) {
 	R_CRITICAL_ENTER (cons);
 	if (cons->cb_sleep_begin) {
@@ -1791,8 +1827,23 @@ static void cons_pop_frame(RCons *cons, RListIter *iter) {
 	RConsContext *child = frame->child;
 	RConsContext *parent = frame->parent;
 	// Propagate child presentation changes before freeing it.
+	const bool mode_changed = parent->color_mode != child->color_mode;
 	if (child->pal_dirty) {
 		memcpy (&parent->cpal, &child->cpal, sizeof (parent->cpal));
+		parent->pal_dirty = true;
+		r_cons_context_rainbow_free (parent);
+	}
+	if ((mode_changed || child->pal_dirty) && !parent->pal_batch) {
+		if (parent->pal.rainbow && !child->pal.rainbow) {
+			child->pal.rainbow = parent->pal.rainbow;
+			child->pal.rainbow_sz = parent->pal.rainbow_sz;
+			parent->pal.rainbow = NULL;
+			parent->pal.rainbow_sz = 0;
+		}
+		RConsPrintablePalette previous = parent->pal;
+		parent->pal = child->pal;
+		child->pal = previous;
+	} else if (mode_changed) {
 		parent->pal_dirty = true;
 	}
 	parent->color_mode = child->color_mode;

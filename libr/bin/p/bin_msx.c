@@ -62,9 +62,6 @@ static bool load(RBinFile *bf, RBuffer *b, ut64 loadaddr) {
 
 static RBinInfo *info(RBinFile *bf) {
 	RBinInfo *ret = R_NEW0 (RBinInfo);
-	if (!ret) {
-		return NULL;
-	}
 	ret->file = strdup (bf->file);
 	ret->machine = strdup ("MSX");
 	ut8 tmp[16] = {0};
@@ -152,7 +149,7 @@ static bool sections_vec(RBinFile *bf) {
 }
 
 static RList *entries(RBinFile *bf) {
-	RList *ret = r_list_new ();
+	RList *ret = r_list_newf (free);
 	RBinAddr *ptr = R_NEW0 (RBinAddr);
 	ut8 gbuf[32];
 	int left = r_buf_read_at (bf->buf, 0, (ut8*)&gbuf, sizeof (gbuf));

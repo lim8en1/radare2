@@ -50,10 +50,6 @@ enum {
 #define RPRJ_SIGNAL_SIZE 8
 #define RPRJ_SDB_ADDR_SIZE (8 + RPRJ_ADDR_SIZE)
 
-enum {
-	RPRJ_FUNC_ATTR_NORETURN = 1 << 0,
-	RPRJ_FUNC_ATTR_INLINE = 1 << 1,
-};
 
 enum {
 	RPRJ_BREAKPOINT_TRACE = 1 << 0,
@@ -208,7 +204,7 @@ typedef struct {
 	ut32 cc;
 	ut32 type;
 	ut32 bits;
-	ut32 flags;
+	ut32 attrs;
 	ut64 stack;
 } R2ProjectFunctionAttr;
 
@@ -239,6 +235,7 @@ typedef struct {
 	RVecPrjMod mods;
 	RVecPrjMap *maps;
 	bool run_cmds;
+	bool sandbox;
 } RPrjCursor;
 
 typedef struct {
@@ -271,10 +268,6 @@ typedef struct {
 } R2ProjectDiffBlock;
 
 typedef struct {
-	ut64 addr;
-} R2ProjectDiffAddr;
-
-typedef struct {
 	ut64 from;
 	ut64 to;
 	ut32 type;
@@ -283,7 +276,7 @@ typedef struct {
 
 typedef struct {
 	RPrjCursor *cur;
-	RList *seen;
+	HtUU *seen;
 } R2ProjectDiffCtx;
 
 static const char *rprj_entry_type_tostring(int type);

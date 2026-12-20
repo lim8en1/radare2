@@ -1,10 +1,10 @@
 /* radare - LGPL - Copyright 2009-2026 - pancake, maijin, thestr4ng3r */
 
-#include <r_core.h>
+#include <r_anal.h>
 #include <r_vec.h>
 
-#define NAME_BUF_SIZE    64
-#define NAME_LEN_MAX     4096
+#define NAME_BUF_SIZE 64
+#define NAME_LEN_MAX 4096
 #define BASE_CLASSES_MAX 32
 
 typedef struct rtti_complete_object_locator_t {
@@ -13,7 +13,7 @@ typedef struct rtti_complete_object_locator_t {
 	ut32 cd_offset;             // constructor displacement offset
 	ut32 type_descriptor_addr;  // only a relative offset for 64bit
 	ut32 class_descriptor_addr; // only a relative offset for 64bit
-	ut32 object_base;           // only for 64bit, see rtti_msvc_read_complete_object_locator()
+	ut32 object_base;           // only for 64bit, see read_col()
 } rtti_complete_object_locator;
 
 typedef struct rtti_class_hierarchy_descriptor_t {
@@ -24,6 +24,7 @@ typedef struct rtti_class_hierarchy_descriptor_t {
 } rtti_class_hierarchy_descriptor;
 
 typedef struct rtti_base_class_descriptor_t {
+	ut64 addr;                  // where the descriptor was read from
 	ut32 type_descriptor_addr;  // only a relative offset for 64bit
 	ut32 num_contained_bases;
 	struct {
@@ -53,6 +54,7 @@ typedef struct recovery_complete_object_locator_t {
 	ut64 addr;
 	bool valid;
 	RVTableInfo *vtable;
+	bool vtable_applied; // the vtable was already added to its class
 	rtti_complete_object_locator col;
 	RecoveryTypeDescriptor *td;
 	rtti_class_hierarchy_descriptor chd;
@@ -63,30 +65,32 @@ typedef struct recovery_complete_object_locator_t {
 static void recovery_complete_object_locator_free(RecoveryCompleteObjectLocator *col);
 static void recovery_type_descriptor_free(RecoveryTypeDescriptor *td);
 
-static void rtti_msvc_vtable_info_fini(RVTableInfo **info) {
+static void vtable_info_fini(RVTableInfo **info) {
 	r_anal_vtable_info_free (*info);
 }
 
-static void rtti_msvc_col_fini(RecoveryCompleteObjectLocator **col) {
+static void col_fini(RecoveryCompleteObjectLocator **col) {
 	recovery_complete_object_locator_free (*col);
 }
 
-static void rtti_msvc_td_fini(RecoveryTypeDescriptor **td) {
+static void td_fini(RecoveryTypeDescriptor **td) {
 	recovery_type_descriptor_free (*td);
 }
 
-R_VEC_TYPE_WITH_FINI (RVecVTableInfo, RVTableInfo *, rtti_msvc_vtable_info_fini);
-R_VEC_TYPE_WITH_FINI (RVecRecoveryCompleteObjectLocator, RecoveryCompleteObjectLocator *, rtti_msvc_col_fini);
-R_VEC_TYPE_WITH_FINI (RVecRecoveryTypeDescriptor, RecoveryTypeDescriptor *, rtti_msvc_td_fini);
+R_VEC_TYPE_WITH_FINI (RVecVTableInfo, RVTableInfo *, vtable_info_fini);
+R_VEC_TYPE_WITH_FINI (RVecRecoveryCompleteObjectLocator, RecoveryCompleteObjectLocator *, col_fini);
+R_VEC_TYPE_WITH_FINI (RVecRecoveryTypeDescriptor, RecoveryTypeDescriptor *, td_fini);
 
 typedef struct rtti_msvc_anal_context_t {
 	RVTableContext *vt_context;
 	RVecVTableInfo vtables; // <RVTableInfo>
 	RVecRecoveryCompleteObjectLocator complete_object_locators; // <RecoveryCompleteObjectLocator>
 	HtUP *addr_col; // <ut64, RecoveryCompleteObjectLocator *>
+	HtUP *vtable_col; // <ut64, RecoveryCompleteObjectLocator *> by vtable address
 	RVecRecoveryTypeDescriptor type_descriptors; // <RecoveryTypeDescriptor>
 	HtUP *addr_td; // <ut64, RecoveryTypeDescriptor *>
 	HtUP *col_td_classes; // <ut64, char *> contains already recovered classes for col (or td) addresses
+	HtUP *td_classes; // <ut64, char *> classes holding a vtable of the td, recovered by a previous avrr
 } RRTTIMSVCAnalContext;
 
 RecoveryTypeDescriptor *recovery_anal_type_descriptor(RRTTIMSVCAnalContext *context, ut64 addr, RecoveryCompleteObjectLocator *col);
@@ -98,14 +102,16 @@ static void rtti_type_descriptor_fini(rtti_type_descriptor *td) {
 	td->name = NULL;
 }
 
-static inline ut64 rtti_msvc_addr(RVTableContext *context, ut64 col_addr, ut64 col_base, ut32 addr) {
-	if (context->word_size != 8) {
-		return addr;
-	}
-	return addr + (col_addr - col_base);
+// 64bit descriptors hold offsets from the image base, 32bit ones absolute addresses
+static inline ut64 image_base(RVTableContext *context, ut64 col_addr, ut32 object_base) {
+	return context->word_size == 8? col_addr - object_base: 0;
 }
 
-static bool rtti_msvc_read_complete_object_locator(RVTableContext *context, ut64 addr, rtti_complete_object_locator *col) {
+static inline ut64 resolve_addr(RVTableContext *context, ut64 col_addr, ut32 object_base, ut32 addr) {
+	return addr + image_base (context, col_addr, object_base);
+}
+
+static bool read_col(RVTableContext *context, ut64 addr, rtti_complete_object_locator *col) {
 	if (addr == UT64_MAX) {
 		return false;
 	}
@@ -145,7 +151,7 @@ static bool rtti_msvc_read_complete_object_locator(RVTableContext *context, ut64
 	return true;
 }
 
-static bool rtti_msvc_read_class_hierarchy_descriptor(RVTableContext *context, ut64 addr, rtti_class_hierarchy_descriptor *chd) {
+static bool read_chd(RVTableContext *context, ut64 addr, rtti_class_hierarchy_descriptor *chd) {
 	if (addr == UT64_MAX) {
 		return false;
 	}
@@ -176,17 +182,17 @@ static bool rtti_msvc_read_class_hierarchy_descriptor(RVTableContext *context, u
 	return true;
 }
 
-static ut64 rtti_msvc_base_class_descriptor_size(RVTableContext *context) {
+static ut64 bcd_size(RVTableContext *context) {
 	return context->word_size + 5 * sizeof (ut32);
 }
 
-static bool rtti_msvc_read_base_class_descriptor(RVTableContext *context, ut64 addr, rtti_base_class_descriptor *bcd) {
+static bool read_bcd(RVTableContext *context, ut64 addr, rtti_base_class_descriptor *bcd) {
 	if (addr == UT64_MAX) {
 		return false;
 	}
 
 	ut8 buf[sizeof (ut64) + 5 * sizeof (ut32)];
-	int bcdSize = (int) rtti_msvc_base_class_descriptor_size (context);
+	int bcdSize = (int) bcd_size (context);
 	if (bcdSize > sizeof (buf)) {
 		return false;
 	}
@@ -195,6 +201,7 @@ static bool rtti_msvc_read_base_class_descriptor(RVTableContext *context, ut64 a
 		return false;
 	}
 	const bool be = R_ARCH_CONFIG_IS_BIG_ENDIAN (context->anal->config);
+	bcd->addr = addr;
 	ut32 (*read_at_32)(const void *src, size_t offset) = be? r_read_at_be32 : r_read_at_le32;
 	int typeDescriptorAddrSize = R_MIN (context->word_size, 4);
 	bcd->type_descriptor_addr = (ut32) r_read_ble (buf, be, typeDescriptorAddrSize * 8);
@@ -207,14 +214,12 @@ static bool rtti_msvc_read_base_class_descriptor(RVTableContext *context, ut64 a
 	return true;
 }
 
-static RList *rtti_msvc_read_base_class_array(RVTableContext *context, ut32 num_base_classes, ut64 base, ut32 offset) {
+static RList *read_base_classes(RVTableContext *context, ut32 num_base_classes, ut64 base, ut32 offset) {
 	if (base == UT64_MAX || offset == UT32_MAX || num_base_classes == UT32_MAX) {
 		return NULL;
 	}
 
 	RList *ret = r_list_newf (free);
-	RCore *core = context->anal->coreb.core;
-	RCons *cons = core->cons;
 
 	ut64 addr = base + offset;
 	ut64 stride = R_MIN (context->word_size, 4);
@@ -226,9 +231,8 @@ static RList *rtti_msvc_read_base_class_array(RVTableContext *context, ut32 num_
 		num_base_classes = BASE_CLASSES_MAX;
 	}
 
-	r_cons_break_push (cons, NULL, NULL);
 	while (num_base_classes > 0) {
-		if (r_cons_is_breaked (cons)) {
+		if (r_print_is_interrupted (context->anal->print)) {
 			break;
 		}
 
@@ -258,7 +262,7 @@ static RList *rtti_msvc_read_base_class_array(RVTableContext *context, ut32 num_
 		if (!bcd) {
 			break;
 		}
-		if (!rtti_msvc_read_base_class_descriptor (context, bcdAddr, bcd)) {
+		if (!read_bcd (context, bcdAddr, bcd)) {
 			free (bcd);
 			break;
 		}
@@ -266,7 +270,6 @@ static RList *rtti_msvc_read_base_class_array(RVTableContext *context, ut32 num_
 		addr += stride;
 		num_base_classes--;
 	}
-	r_cons_break_pop (cons);
 
 	if (num_base_classes > 0) {
 		// there was an error in the loop above
@@ -277,7 +280,7 @@ static RList *rtti_msvc_read_base_class_array(RVTableContext *context, ut32 num_
 	return ret;
 }
 
-static char *rtti_msvc_read_name(RVTableContext *context, ut64 addr) {
+static char *read_name(RVTableContext *context, ut64 addr) {
 	RStrBuf sb;
 	r_strbuf_init (&sb);
 	ut8 buf[NAME_BUF_SIZE];
@@ -304,7 +307,7 @@ err:
 	return NULL;
 }
 
-static bool rtti_msvc_read_type_descriptor(RVTableContext *context, ut64 addr, rtti_type_descriptor *td) {
+static bool read_td(RVTableContext *context, ut64 addr, rtti_type_descriptor *td) {
 	if (addr == UT64_MAX) {
 		return false;
 	}
@@ -314,94 +317,105 @@ static bool rtti_msvc_read_type_descriptor(RVTableContext *context, ut64 addr, r
 	if (!context->read_addr (context->anal, addr + context->word_size, &td->spare)) {
 		return false;
 	}
-	td->name = rtti_msvc_read_name (context, addr + 2 * context->word_size);
+	td->name = read_name (context, addr + 2 * context->word_size);
 	return td->name != NULL;
 }
 
-static void rtti_msvc_print_complete_object_locator(rtti_complete_object_locator *col, ut64 addr, const char *prefix) {
-	RCons *cons = r_cons_singleton ();
-	r_cons_printf (cons, "%sComplete Object Locator at 0x%08"PFMT64x":\n"
-				   "%s\tsignature: %#x\n"
-				   "%s\tvftableOffset: %#x\n"
-				   "%s\tcdOffset: %#x\n"
-				   "%s\ttypeDescriptorAddr: 0x%08"PFMT32x"\n"
-				   "%s\tclassDescriptorAddr: 0x%08"PFMT32x"\n",
+static void addr_sb(RStrBuf *sb, const char *prefix, const char *name, ut32 field, ut64 base) {
+	if (!base) {
+		r_strbuf_appendf (sb, "%s    %s: 0x%08"PFMT32x"\n", prefix, name, field);
+	} else {
+		r_strbuf_appendf (sb, "%s    %s: 0x%08"PFMT64x" (+0x%"PFMT32x")\n", prefix, name, base + field, field);
+	}
+}
+
+// keep the raw field (an RVA for 64bit) and add the resolved virtual address
+static void addr_pj(PJ *pj, const char *name, const char *vaddr_name, ut32 field, ut64 base) {
+	pj_kn (pj, name, field);
+	if (base) {
+		pj_kn (pj, vaddr_name, base + field);
+	}
+}
+
+static void print_col(RStrBuf *sb, rtti_complete_object_locator *col, ut64 addr, ut64 base, const char *prefix) {
+	r_strbuf_appendf (sb, "%sComplete Object Locator at 0x%08"PFMT64x":\n"
+				   "%s    signature: %#x\n"
+				   "%s    vftableOffset: %#x\n"
+				   "%s    cdOffset: %#x\n",
 				   prefix, addr,
 				   prefix, col->signature,
 				   prefix, col->vtable_offset,
-				   prefix, col->cd_offset,
-				   prefix, col->type_descriptor_addr,
-				   prefix, col->class_descriptor_addr);
-	r_cons_printf (cons, "%s\tobjectBase: 0x%08"PFMT32x"\n\n",
-				   prefix, col->object_base);
+				   prefix, col->cd_offset);
+	addr_sb (sb, prefix, "typeDescriptorAddr", col->type_descriptor_addr, base);
+	addr_sb (sb, prefix, "classDescriptorAddr", col->class_descriptor_addr, base);
+	addr_sb (sb, prefix, "objectBase", col->object_base, base);
+	r_strbuf_append (sb, "\n");
 }
 
-static void rtti_msvc_print_complete_object_locator_json(PJ *pj, rtti_complete_object_locator *col) {
+static void print_col_json(PJ *pj, rtti_complete_object_locator *col, ut64 addr, ut64 base) {
 	pj_o (pj);
+	pj_kn (pj, "addr", addr);
 	pj_kn (pj, "signature", col->signature);
 	pj_kn (pj, "vftable_offset", col->vtable_offset);
 	pj_kn (pj, "cd_offset", col->cd_offset);
-	pj_kn (pj, "type_desc_addr", col->type_descriptor_addr);
-	pj_kn (pj, "class_desc_addr", col->class_descriptor_addr);
-	pj_kn (pj, "object_base", col->object_base);
+	addr_pj (pj, "type_desc_addr", "type_vaddr", col->type_descriptor_addr, base);
+	addr_pj (pj, "class_desc_addr", "class_vaddr", col->class_descriptor_addr, base);
+	addr_pj (pj, "object_base", "object_base_vaddr", col->object_base, base);
 	pj_end (pj);
 }
 
-static void rtti_msvc_print_type_descriptor(rtti_type_descriptor *td, ut64 addr, const char *prefix) {
-	RCons *cons = r_cons_singleton ();
-	r_cons_printf (cons, "%sType Descriptor at 0x%08"PFMT64x":\n"
-				   "%s\tvtableAddr: 0x%08"PFMT64x"\n"
-				   "%s\tspare: 0x%08"PFMT64x"\n"
-				   "%s\tname: %s\n\n",
+static void print_td(RStrBuf *sb, rtti_type_descriptor *td, ut64 addr, const char *prefix) {
+	r_strbuf_appendf (sb, "%sType Descriptor at 0x%08"PFMT64x":\n"
+				   "%s    vtableAddr: 0x%08"PFMT64x"\n"
+				   "%s    spare: 0x%08"PFMT64x"\n"
+				   "%s    name: %s\n\n",
 				   prefix, addr,
 				   prefix, td->vtable_addr,
 				   prefix, td->spare,
 				   prefix, td->name);
 }
 
-static void rtti_msvc_print_type_descriptor_json(PJ *pj, rtti_type_descriptor *td) {
+static void print_td_json(PJ *pj, rtti_type_descriptor *td, ut64 addr) {
 	pj_o (pj);
+	pj_kn (pj, "addr", addr);
 	pj_kn (pj, "vtable_addr", td->vtable_addr);
 	pj_kn (pj, "spare", td->spare);
 	pj_ks (pj, "name", td->name);
 	pj_end (pj);
 }
 
-static void rtti_msvc_print_class_hierarchy_descriptor(rtti_class_hierarchy_descriptor *chd, ut64 addr, const char *prefix) {
-	RCons *cons = r_cons_singleton ();
-	r_cons_printf (cons, "%sClass Hierarchy Descriptor at 0x%08"PFMT64x":\n"
-				   "%s\tsignature: %#x\n"
-				   "%s\tattributes: %#x\n"
-				   "%s\tnumBaseClasses: %#x\n"
-				   "%s\tbaseClassArrayAddr: 0x%08"PFMT32x"\n\n",
+static void print_chd(RStrBuf *sb, rtti_class_hierarchy_descriptor *chd, ut64 addr, ut64 base, const char *prefix) {
+	r_strbuf_appendf (sb, "%sClass Hierarchy Descriptor at 0x%08"PFMT64x":\n"
+				   "%s    signature: %#x\n"
+				   "%s    attributes: %#x\n"
+				   "%s    numBaseClasses: %#x\n",
 				   prefix, addr,
 				   prefix, chd->signature,
 				   prefix, chd->attributes,
-				   prefix, chd->num_base_classes,
-				   prefix, chd->base_class_array_addr);
+				   prefix, chd->num_base_classes);
+	addr_sb (sb, prefix, "baseClassArrayAddr", chd->base_class_array_addr, base);
+	r_strbuf_append (sb, "\n");
 }
 
-static void rtti_msvc_print_class_hierarchy_descriptor_json(PJ *pj, rtti_class_hierarchy_descriptor *chd) {
+static void print_chd_json(PJ *pj, rtti_class_hierarchy_descriptor *chd, ut64 addr, ut64 base) {
 	pj_o (pj);
+	pj_kn (pj, "addr", addr);
 	pj_kn (pj, "signature", chd->signature);
 	pj_kn (pj, "attributes", chd->attributes);
 	pj_kn (pj, "num_base_classes", chd->num_base_classes);
-	pj_kn (pj, "base_class_array_addr", chd->base_class_array_addr);
+	addr_pj (pj, "base_class_array_addr", "base_class_array_vaddr", chd->base_class_array_addr, base);
 	pj_end (pj);
 }
 
-static void rtti_msvc_print_base_class_descriptor(rtti_base_class_descriptor *bcd, const char *prefix) {
-	RCons *cons = r_cons_singleton ();
-	r_cons_printf (cons, "%sBase Class Descriptor:\n"
-				   "%s\ttypeDescriptorAddr: 0x%08"PFMT32x"\n"
-				   "%s\tnumContainedBases: %#x\n"
-				   "%s\twhere:\n"
-				   "%s\t\tmdisp: %d\n"
-				   "%s\t\tpdisp: %d\n"
-				   "%s\t\tvdisp: %d\n"
-				   "%s\tattributes: %#x\n\n",
-				   prefix,
-				   prefix, bcd->type_descriptor_addr,
+static void print_bcd(RStrBuf *sb, rtti_base_class_descriptor *bcd, ut64 base, const char *prefix) {
+	r_strbuf_appendf (sb, "%sBase Class Descriptor at 0x%08"PFMT64x":\n", prefix, bcd->addr);
+	addr_sb (sb, prefix, "typeDescriptorAddr", bcd->type_descriptor_addr, base);
+	r_strbuf_appendf (sb, "%s    numContainedBases: %#x\n"
+				   "%s    where:\n"
+				   "%s        mdisp: %d\n"
+				   "%s        pdisp: %d\n"
+				   "%s        vdisp: %d\n"
+				   "%s    attributes: %#x\n\n",
 				   prefix, bcd->num_contained_bases,
 				   prefix,
 				   prefix, bcd->where.mdisp,
@@ -410,9 +424,10 @@ static void rtti_msvc_print_base_class_descriptor(rtti_base_class_descriptor *bc
 				   prefix, bcd->attributes);
 }
 
-static void rtti_msvc_print_base_class_descriptor_json(PJ *pj, rtti_base_class_descriptor *bcd) {
+static void print_bcd_json(PJ *pj, rtti_base_class_descriptor *bcd, ut64 base) {
 	pj_o (pj);
-	pj_kn (pj, "type_desc_addr", bcd->type_descriptor_addr);
+	pj_kn (pj, "addr", bcd->addr);
+	addr_pj (pj, "type_desc_addr", "type_vaddr", bcd->type_descriptor_addr, base);
 	pj_kn (pj, "num_contained_bases", bcd->num_contained_bases);
 	pj_ko (pj, "where");
 	pj_ki (pj, "mdisp", bcd->where.mdisp);
@@ -433,7 +448,7 @@ static void rtti_msvc_print_base_class_descriptor_json(PJ *pj, rtti_base_class_d
  * .?AVClassInInnerNamespace@InnerNamespace@OuterNamespace@@
  * => OuterNamespace::InnerNamespace::AVClassInInnerNamespace
  */
-R_API char *r_anal_rtti_msvc_demangle_class_name(RVTableContext *context, const char *name) {
+R_IPI char *r_anal_rtti_msvc_demangle_class_name(RVTableContext *context, const char *name) {
 	if (!name) {
 		return NULL;
 	}
@@ -455,95 +470,8 @@ R_API char *r_anal_rtti_msvc_demangle_class_name(RVTableContext *context, const 
 	return ret;
 }
 
-R_API void r_anal_rtti_msvc_print_complete_object_locator(RVTableContext *context, ut64 addr, int mode) {
-	rtti_complete_object_locator col;
-	if (!rtti_msvc_read_complete_object_locator (context, addr, &col)) {
-		R_LOG_ERROR ("Failed to parse Complete Object Locator at 0x%08"PFMT64x, addr);
-		return;
-	}
-
-	if (mode == 'j') {
-		PJ *pj = pj_new ();
-		if (!pj) {
-			return;
-		}
-		rtti_msvc_print_complete_object_locator_json (pj, &col);
-		RCons *cons = r_cons_singleton ();
-		r_cons_print (cons, pj_string (pj));
-		pj_free (pj);
-	} else {
-		rtti_msvc_print_complete_object_locator (&col, addr, "");
-	}
-}
-
-R_API void r_anal_rtti_msvc_print_type_descriptor(RVTableContext *context, ut64 addr, int mode) {
-	rtti_type_descriptor td = {0};
-	if (!rtti_msvc_read_type_descriptor (context, addr, &td)) {
-		R_LOG_ERROR ("Failed to parse Type Descriptor at 0x%08"PFMT64x, addr);
-		return;
-	}
-
-	if (mode == 'j') {
-		PJ *pj = pj_new ();
-		if (!pj) {
-			return;
-		}
-		RCons *cons = r_cons_singleton ();
-		rtti_msvc_print_type_descriptor_json (pj, &td);
-		r_cons_print (cons, pj_string (pj));
-		pj_free (pj);
-	} else {
-		rtti_msvc_print_type_descriptor (&td, addr, "");
-	}
-
-	rtti_type_descriptor_fini (&td);
-}
-
-R_API void r_anal_rtti_msvc_print_class_hierarchy_descriptor(RVTableContext *context, ut64 addr, int mode) {
-	rtti_class_hierarchy_descriptor chd;
-	if (!rtti_msvc_read_class_hierarchy_descriptor (context, addr, &chd)) {
-		R_LOG_ERROR ("Failed to parse Class Hierarchy Descriptor at 0x%08"PFMT64x, addr);
-		return;
-	}
-
-	if (mode == 'j') {
-		PJ *pj = pj_new ();
-		if (!pj) {
-			return;
-		}
-		rtti_msvc_print_class_hierarchy_descriptor_json (pj, &chd);
-		RCons *cons = r_cons_singleton ();
-		r_cons_print (cons, pj_string (pj));
-		pj_free (pj);
-	} else {
-		rtti_msvc_print_class_hierarchy_descriptor (&chd, addr, "");
-	}
-}
-
-R_API void r_anal_rtti_msvc_print_base_class_descriptor(RVTableContext *context, ut64 addr, int mode) {
-	rtti_base_class_descriptor bcd;
-	if (!rtti_msvc_read_base_class_descriptor (context, addr, &bcd)) {
-		R_LOG_ERROR ("Failed to parse Base Class Descriptor at 0x%08"PFMT64x, addr);
-		return;
-	}
-
-	if (mode == 'j') {
-		PJ *pj = pj_new ();
-		if (!pj) {
-			return;
-		}
-		RCons *cons = r_cons_singleton ();
-		rtti_msvc_print_base_class_descriptor_json (pj, &bcd);
-		r_cons_print (cons, pj_string (pj));
-		pj_free (pj);
-	} else {
-		rtti_msvc_print_base_class_descriptor (&bcd, "");
-	}
-}
-
-static bool rtti_msvc_print_complete_object_locator_recurse(RVTableContext *context, ut64 atAddress, int mode, bool strict) {
-	bool use_json = mode == 'j';
-	PJ *pj = NULL;
+R_IPI bool r_anal_rtti_msvc_print_at_vtable(RVTableContext *context, ut64 atAddress, RStrBuf *sb, PJ *pj, bool strict) {
+	R_RETURN_VAL_IF_FAIL (context && context->anal && (sb || pj), false);
 
 	ut64 colRefAddr = atAddress - context->word_size;
 	ut64 colAddr;
@@ -553,7 +481,7 @@ static bool rtti_msvc_print_complete_object_locator_recurse(RVTableContext *cont
 
 	// complete object locator
 	rtti_complete_object_locator col;
-	if (!rtti_msvc_read_complete_object_locator (context, colAddr, &col)) {
+	if (!read_col (context, colAddr, &col)) {
 		if (!strict) {
 			R_LOG_ERROR ("Failed to parse Complete Object Locator at 0x%08"PFMT64x" (referenced from 0x%08"PFMT64x")", colAddr, colRefAddr);
 		}
@@ -561,9 +489,9 @@ static bool rtti_msvc_print_complete_object_locator_recurse(RVTableContext *cont
 	}
 
 	// type descriptor
-	ut64 typeDescriptorAddr = rtti_msvc_addr (context, colAddr, col.object_base, col.type_descriptor_addr);
+	ut64 typeDescriptorAddr = resolve_addr (context, colAddr, col.object_base, col.type_descriptor_addr);
 	rtti_type_descriptor td = {0};
-	if (!rtti_msvc_read_type_descriptor (context, typeDescriptorAddr, &td)) {
+	if (!read_td (context, typeDescriptorAddr, &td)) {
 		if (!strict) {
 			R_LOG_ERROR ("Failed to parse Type Descriptor at 0x%08"PFMT64x, typeDescriptorAddr);
 		}
@@ -571,9 +499,9 @@ static bool rtti_msvc_print_complete_object_locator_recurse(RVTableContext *cont
 	}
 
 	// class hierarchy descriptor
-	ut64 classHierarchyDescriptorAddr = rtti_msvc_addr (context, colAddr, col.object_base, col.class_descriptor_addr);
+	ut64 classHierarchyDescriptorAddr = resolve_addr (context, colAddr, col.object_base, col.class_descriptor_addr);
 	rtti_class_hierarchy_descriptor chd;
-	if (!rtti_msvc_read_class_hierarchy_descriptor (context, classHierarchyDescriptorAddr, &chd)) {
+	if (!read_chd (context, classHierarchyDescriptorAddr, &chd)) {
 		if (!strict) {
 			R_LOG_ERROR ("Failed to parse Class Hierarchy Descriptor at 0x%08"PFMT64x, classHierarchyDescriptorAddr);
 		}
@@ -581,41 +509,30 @@ static bool rtti_msvc_print_complete_object_locator_recurse(RVTableContext *cont
 		return false;
 	}
 
-	ut64 base = chd.base_class_array_addr;
-	ut32 baseClassArrayOffset = 0;
-	if (context->word_size == 8) {
-		base = colAddr - col.object_base;
-		baseClassArrayOffset = chd.base_class_array_addr;
-	}
-
-	RList *baseClassArray = rtti_msvc_read_base_class_array (context, chd.num_base_classes, base, baseClassArrayOffset);
+	const ut64 imageBase = image_base (context, colAddr, col.object_base);
+	RList *baseClassArray = read_base_classes (context, chd.num_base_classes, imageBase, chd.base_class_array_addr);
 	if (!baseClassArray) {
 		if (!strict) {
-			R_LOG_ERROR ("Failed to parse Base Class Array starting at 0x%08"PFMT64x, base + baseClassArrayOffset);
+			R_LOG_ERROR ("Failed to parse Base Class Array starting at 0x%08"PFMT64x, imageBase + chd.base_class_array_addr);
 		}
 		rtti_type_descriptor_fini (&td);
 		return false;
 	}
 
 
-	// print
-	if (use_json) {
-		pj = pj_new ();
-		if (!pj) {
-			return false;
-		}
+	if (pj) {
 		pj_o (pj);
 		pj_k (pj, "complete_object_locator");
-		rtti_msvc_print_complete_object_locator_json (pj, &col);
+		print_col_json (pj, &col, colAddr, imageBase);
 		pj_k (pj, "type_desc");
-		rtti_msvc_print_type_descriptor_json (pj, &td);
+		print_td_json (pj, &td, typeDescriptorAddr);
 		pj_k (pj, "class_hierarchy_desc");
-		rtti_msvc_print_class_hierarchy_descriptor_json (pj, &chd);
+		print_chd_json (pj, &chd, classHierarchyDescriptorAddr, imageBase);
 		pj_ka (pj, "base_classes");
 	} else {
-		rtti_msvc_print_complete_object_locator (&col, colAddr, "");
-		rtti_msvc_print_type_descriptor (&td, typeDescriptorAddr, "\t");
-		rtti_msvc_print_class_hierarchy_descriptor (&chd, classHierarchyDescriptorAddr, "\t");
+		print_col (sb, &col, colAddr, imageBase, "");
+		print_td (sb, &td, typeDescriptorAddr, "    ");
+		print_chd (sb, &chd, classHierarchyDescriptorAddr, imageBase, "    ");
 	}
 
 
@@ -623,22 +540,22 @@ static bool rtti_msvc_print_complete_object_locator_recurse(RVTableContext *cont
 	RListIter *bcdIter;
 	rtti_base_class_descriptor *bcd;
 	r_list_foreach (baseClassArray, bcdIter, bcd) {
-		if (use_json) {
+		if (pj) {
 			pj_o (pj);
 			pj_k (pj, "desc");
-			rtti_msvc_print_base_class_descriptor_json (pj, bcd);
+			print_bcd_json (pj, bcd, imageBase);
 		} else {
-			rtti_msvc_print_base_class_descriptor (bcd, "\t\t");
+			print_bcd (sb, bcd, imageBase, "        ");
 		}
 
-		ut64 baseTypeDescriptorAddr = rtti_msvc_addr (context, colAddr, col.object_base, bcd->type_descriptor_addr);
+		ut64 baseTypeDescriptorAddr = resolve_addr (context, colAddr, col.object_base, bcd->type_descriptor_addr);
 		rtti_type_descriptor btd = {0};
-		if (rtti_msvc_read_type_descriptor (context, baseTypeDescriptorAddr, &btd)) {
-			if (use_json) {
+		if (read_td (context, baseTypeDescriptorAddr, &btd)) {
+			if (pj) {
 				pj_k (pj, "type_desc");
-				rtti_msvc_print_type_descriptor_json (pj, &btd);
+				print_td_json (pj, &btd, baseTypeDescriptorAddr);
 			} else {
-				rtti_msvc_print_type_descriptor (&btd, baseTypeDescriptorAddr, "\t\t\t");
+				print_td (sb, &btd, baseTypeDescriptorAddr, "            ");
 			}
 			rtti_type_descriptor_fini (&btd);
 		} else {
@@ -647,24 +564,18 @@ static bool rtti_msvc_print_complete_object_locator_recurse(RVTableContext *cont
 			}
 		}
 
-		if (use_json) {
+		if (pj) {
 			pj_end (pj);
 		}
 	}
-	if (use_json) {
+	if (pj) {
 		pj_end (pj);
 		pj_end (pj);
-		RCons *cons = r_cons_singleton ();
-		r_cons_print (cons, pj_string (pj));
-		pj_free (pj);
 	}
 
+	r_list_free (baseClassArray);
 	rtti_type_descriptor_fini (&td);
 	return true;
-}
-
-R_API bool r_anal_rtti_msvc_print_at_vtable(RVTableContext *context, ut64 addr, int mode, bool strict) {
-	return rtti_msvc_print_complete_object_locator_recurse (context, addr, mode, strict);
 }
 
 static RecoveryCompleteObjectLocator *recovery_complete_object_locator_new(void) {
@@ -688,9 +599,6 @@ struct recovery_type_descriptor_t {
 
 RecoveryTypeDescriptor *recovery_type_descriptor_new() {
 	RecoveryTypeDescriptor *td = R_NEW (RecoveryTypeDescriptor);
-	if (!td) {
-		return NULL;
-	}
 
 	td->addr = 0;
 	td->valid = false;
@@ -719,14 +627,14 @@ RecoveryCompleteObjectLocator *recovery_anal_complete_object_locator(RRTTIMSVCAn
 	RVecRecoveryCompleteObjectLocator_push_back (&context->complete_object_locators, &col);
 	ht_up_insert (context->addr_col, addr, col);
 	col->addr = addr;
-	col->valid = rtti_msvc_read_complete_object_locator (context->vt_context, addr, &col->col);
+	col->valid = read_col (context->vt_context, addr, &col->col);
 	if (!col->valid) {
 		return col;
 	}
 	col->vtable = vtable;
 
 
-	ut64 td_addr = rtti_msvc_addr (context->vt_context, col->addr, col->col.object_base, col->col.type_descriptor_addr);
+	ut64 td_addr = resolve_addr (context->vt_context, col->addr, col->col.object_base, col->col.type_descriptor_addr);
 	col->td = recovery_anal_type_descriptor (context, td_addr, col);
 	if (!col->td->valid) {
 		col->valid = false;
@@ -735,21 +643,15 @@ RecoveryCompleteObjectLocator *recovery_anal_complete_object_locator(RRTTIMSVCAn
 	col->td->col = col;
 
 
-	ut64 chd_addr = rtti_msvc_addr (context->vt_context, col->addr, col->col.object_base, col->col.class_descriptor_addr);
-	col->valid &= rtti_msvc_read_class_hierarchy_descriptor (context->vt_context, chd_addr, &col->chd);
+	ut64 chd_addr = resolve_addr (context->vt_context, col->addr, col->col.object_base, col->col.class_descriptor_addr);
+	col->valid &= read_chd (context->vt_context, chd_addr, &col->chd);
 	if (!col->valid) {
 		return col;
 	}
 
 
-	ut64 base = col->chd.base_class_array_addr;
-	ut32 baseClassArrayOffset = 0;
-	if (context->vt_context->word_size == 8) {
-		base = col->addr - col->col.object_base;
-		baseClassArrayOffset = col->chd.base_class_array_addr;
-	}
-
-	col->bcd = rtti_msvc_read_base_class_array (context->vt_context, col->chd.num_base_classes, base, baseClassArrayOffset);
+	ut64 base = image_base (context->vt_context, col->addr, col->col.object_base);
+	col->bcd = read_base_classes (context->vt_context, col->chd.num_base_classes, base, col->chd.base_class_array_addr);
 	if (!col->bcd) {
 		col->valid = false;
 		return col;
@@ -763,7 +665,7 @@ RecoveryCompleteObjectLocator *recovery_anal_complete_object_locator(RRTTIMSVCAn
 	RListIter *bcdIter;
 	rtti_base_class_descriptor *bcd;
 	r_list_foreach (col->bcd, bcdIter, bcd) {
-		ut64 base_td_addr = rtti_msvc_addr (context->vt_context, col->addr, col->col.object_base, bcd->type_descriptor_addr);
+		ut64 base_td_addr = resolve_addr (context->vt_context, col->addr, col->col.object_base, bcd->type_descriptor_addr);
 		RecoveryTypeDescriptor *td = recovery_anal_type_descriptor (context, base_td_addr, NULL);
 		if (td == col->td) {
 			continue;
@@ -798,7 +700,7 @@ RecoveryTypeDescriptor *recovery_anal_type_descriptor(RRTTIMSVCAnalContext *cont
 	RVecRecoveryTypeDescriptor_push_back (&context->type_descriptors, &td);
 	ht_up_insert (context->addr_td, addr, td);
 	td->addr = addr;
-	td->valid = rtti_msvc_read_type_descriptor (context->vt_context, addr, &td->td);
+	td->valid = read_td (context->vt_context, addr, &td->td);
 	if (!td->valid) {
 		return td;
 	}
@@ -808,56 +710,112 @@ RecoveryTypeDescriptor *recovery_anal_type_descriptor(RRTTIMSVCAnalContext *cont
 	return td;
 }
 
-static char *unique_class_name(RAnal *anal, const char *original_name) {
-	if (!r_anal_class_exists (anal, original_name)) {
-		return strdup (original_name);
+// index the classes of a previous avrr by the td of their vtables, so renamed classes are reused
+static bool collect_td_class(void *user, const char *class_name, const char *value) {
+	RRTTIMSVCAnalContext *context = user;
+	RVecAnalVTable *vtables = r_anal_class_vtable_get_all (context->vt_context->anal, class_name);
+	if (!vtables) {
+		return true;
 	}
+	RAnalVTable *vtable;
+	R_VEC_FOREACH (vtables, vtable) {
+		RecoveryCompleteObjectLocator *col = ht_up_find (context->vtable_col, vtable->addr, NULL);
+		if (col && col->td && !ht_up_find (context->td_classes, col->td->addr, NULL)) {
+			ht_up_insert (context->td_classes, col->td->addr, strdup (class_name));
+		}
+	}
+	RVecAnalVTable_free (vtables);
+	return true;
+}
 
-	char *name = NULL;
-	if (anal->verbose) {
-		R_LOG_WARN ("class name %s already taken!", original_name);
+// the class already recovered for the type descriptor, or a new unique class name
+static char *recovery_class_name(RRTTIMSVCAnalContext *context, const char *original_name, RecoveryTypeDescriptor *td) {
+	const char *recovered = ht_up_find (context->td_classes, td->addr, NULL);
+	if (recovered) {
+		return strdup (recovered);
 	}
+	RAnal *anal = context->vt_context->anal;
+	char *name = strdup (original_name);
 	int i = 1;
-
-	do {
+	while (name && r_anal_class_exists (anal, name)) {
+		if (anal->verbose) {
+			R_LOG_WARN ("class name %s already taken!", name);
+		}
 		free (name);
 		name = r_str_newf ("%s.%d", original_name, i++);
-		if (!name) {
-			return NULL;
-		}
-	} while (r_anal_class_exists (anal, name));
-
+	}
 	return name;
 }
 
-static void recovery_apply_vtable(RAnal *anal, const char *class_name, RVTableInfo *vtable_info, ut64 class_offset) {
-	if (!vtable_info) {
-		return;
-	}
-
-	RAnalVTable vtable = {0};
-	vtable.addr = vtable_info->saddr;
-	vtable.offset = class_offset;
-	const size_t vtable_len = RVecRVTableMethodInfo_length (&vtable_info->methods);
-	const ut32 word_size = anal->config->bits / 8;
-	if (vtable_len && word_size) {
-		vtable.size = vtable_len * word_size;
-		r_anal_class_vtable_set (anal, class_name, &vtable);
-		r_anal_class_vtable_fini (&vtable);
-
-		RVTableMethodInfo *vmeth;
-		R_VEC_FOREACH (&vtable_info->methods, vmeth) {
-			RAnalMethod meth;
-			meth.addr = vmeth->addr;
-			meth.vtable_offset = vmeth->vtable_offset;
-			meth.vtable_addr = vtable_info->saddr;
-			meth.name = class_offset
-				? r_str_newf ("virtual_%"PFMT64u"_%"PFMT64d, class_offset, meth.vtable_offset)
-				: r_str_newf ("virtual_%"PFMT64d, meth.vtable_offset);
-			r_anal_class_method_set (anal, class_name, &meth);
-			r_anal_class_method_fini (&meth);
+static bool class_has_vtable_method(RVecAnalMethod *methods, ut64 vtable_addr, RVTableMethodInfo *vmeth) {
+	RAnalMethod *meth;
+	R_VEC_FOREACH (methods, meth) {
+		if (meth->addr == vmeth->addr && meth->vtable_offset == (st64)vmeth->vtable_offset
+				&& (!R_ANAL_CLASS_METHOD_HAS_VTABLE_ADDR (meth) || meth->vtable_addr == vtable_addr)) {
+			return true;
 		}
 	}
+	return false;
+}
+
+static void recovery_apply_vtable(RAnal *anal, const char *class_name, RecoveryCompleteObjectLocator *col) {
+	if (!col || !col->vtable || col->vtable_applied) {
+		return;
+	}
+	col->vtable_applied = true;
+	RVTableInfo *vtable_info = col->vtable;
+	const ut64 class_offset = col->col.vtable_offset;
+	const size_t vtable_len = RVecRVTableMethodInfo_length (&vtable_info->methods);
+	const ut32 word_size = anal->config->bits / 8;
+	if (!vtable_len || !word_size) {
+		return;
+	}
+	const ut64 vtable_size = vtable_len * word_size;
+
+	// a class restored from a project or a script may hold the vtable already: fill in what is missing
+	bool reused = false;
+	RVecAnalVTable *vtables = r_anal_class_vtable_get_all (anal, class_name);
+	if (vtables) {
+		RAnalVTable *existing;
+		R_VEC_FOREACH (vtables, existing) {
+			if (existing->addr == vtable_info->saddr) {
+				reused = true;
+				if (!existing->size) {
+					existing->size = vtable_size;
+					r_anal_class_vtable_set (anal, class_name, existing);
+				}
+				break;
+			}
+		}
+		RVecAnalVTable_free (vtables);
+	}
+	if (!reused) {
+		RAnalVTable vtable = {0};
+		vtable.addr = vtable_info->saddr;
+		vtable.offset = class_offset;
+		vtable.size = vtable_size;
+		r_anal_class_vtable_set (anal, class_name, &vtable);
+		r_anal_class_vtable_fini (&vtable);
+	}
+
+	// keep the methods of a reused vtable, even if they were renamed
+	RVecAnalMethod *methods = reused? r_anal_class_method_get_all (anal, class_name): NULL;
+	RVTableMethodInfo *vmeth;
+	R_VEC_FOREACH (&vtable_info->methods, vmeth) {
+		if (methods && class_has_vtable_method (methods, vtable_info->saddr, vmeth)) {
+			continue;
+		}
+		RAnalMethod meth;
+		meth.addr = vmeth->addr;
+		meth.vtable_offset = vmeth->vtable_offset;
+		meth.vtable_addr = vtable_info->saddr;
+		meth.name = class_offset
+			? r_str_newf ("virtual_%"PFMT64u"_%"PFMT64d, class_offset, meth.vtable_offset)
+			: r_str_newf ("virtual_%"PFMT64d, meth.vtable_offset);
+		r_anal_class_method_set (anal, class_name, &meth);
+		r_anal_class_method_fini (&meth);
+	}
+	RVecAnalMethod_free (methods);
 }
 
 static void recovery_apply_bases(RRTTIMSVCAnalContext *context, const char *class_name, RVecRecoveryBaseDescriptor *base_descs) {
@@ -909,8 +867,11 @@ static const char *recovery_apply_complete_object_locator(RRTTIMSVCAnalContext *
 
 	RAnal *anal = context->vt_context->anal;
 
-	const char *existing = ht_up_find (context->col_td_classes, col->addr, NULL);
+	// every complete object locator of a class points to its type descriptor:
+	// the secondary vtables (multiple inheritance) belong to the same class
+	const char *existing = ht_up_find (context->col_td_classes, col->td->addr, NULL);
 	if (existing) {
+		recovery_apply_vtable (anal, existing, col);
 		return existing;
 	}
 
@@ -926,16 +887,16 @@ static const char *recovery_apply_complete_object_locator(RRTTIMSVCAnalContext *
 	}
 
 	char *tmp = name;
-	name = unique_class_name (anal, name);
+	name = recovery_class_name (context, name, col->td);
 	free (tmp);
 	if (!name) {
 		return NULL;
 	}
 
 	r_anal_class_create (anal, name);
-	ht_up_insert (context->col_td_classes, col->addr, name);
+	ht_up_insert (context->col_td_classes, col->td->addr, name);
 
-	recovery_apply_vtable (anal, name, col->vtable, col->col.vtable_offset);
+	recovery_apply_vtable (anal, name, col);
 	recovery_apply_bases (context, name, &col->base_td);
 
 	return name;
@@ -971,7 +932,7 @@ static const char *recovery_apply_type_descriptor(RRTTIMSVCAnalContext *context,
 		return name;
 	}
 
-	recovery_apply_vtable (anal, name, td->col->vtable, td->col->col.vtable_offset);
+	recovery_apply_vtable (anal, name, td->col);
 	recovery_apply_bases (context, name, &td->col->base_td);
 
 	return name;
@@ -984,17 +945,19 @@ static inline void str_value_free(HtUPKv *kv) {
 	}
 }
 
-R_API void r_anal_rtti_msvc_recover_all(RVTableContext *vt_context, RList *vtables) {
+R_IPI void r_anal_rtti_msvc_recover_all(RVTableContext *vt_context, RList *vtables) {
 	RRTTIMSVCAnalContext context;
 	context.vt_context = vt_context;
 	RVecVTableInfo_init (&context.vtables);
 
 	RVecRecoveryCompleteObjectLocator_init (&context.complete_object_locators);
 	context.addr_col = ht_up_new0 ();
+	context.vtable_col = ht_up_new0 ();
 	RVecRecoveryTypeDescriptor_init (&context.type_descriptors);
 	context.addr_td = ht_up_new0 ();
 
 	context.col_td_classes = ht_up_new (NULL, (HtUPKvFreeFunc)str_value_free, (HtUPCalcSizeV)strlen);
+	context.td_classes = ht_up_new (NULL, (HtUPKvFreeFunc)str_value_free, (HtUPCalcSizeV)strlen);
 
 	RListIter *vtableIter;
 	RVTableInfo *table;
@@ -1004,8 +967,12 @@ R_API void r_anal_rtti_msvc_recover_all(RVTableContext *vt_context, RList *vtabl
 		if (!vt_context->read_addr (vt_context->anal, colRefAddr, &colAddr)) {
 			continue;
 		}
-		recovery_anal_complete_object_locator (&context, colAddr, table);
+		RecoveryCompleteObjectLocator *col = recovery_anal_complete_object_locator (&context, colAddr, table);
+		if (col) {
+			ht_up_insert (context.vtable_col, table->saddr, col);
+		}
 	}
+	r_anal_class_foreach (vt_context->anal, collect_td_class, &context);
 
 #if USE_TD_RECOVERY
 	RecoveryTypeDescriptor **td_it;
@@ -1029,7 +996,9 @@ R_API void r_anal_rtti_msvc_recover_all(RVTableContext *vt_context, RList *vtabl
 	RVecVTableInfo_fini (&context.vtables);
 	RVecRecoveryCompleteObjectLocator_fini (&context.complete_object_locators);
 	ht_up_free (context.addr_col);
+	ht_up_free (context.vtable_col);
 	RVecRecoveryTypeDescriptor_fini (&context.type_descriptors);
 	ht_up_free (context.addr_td);
 	ht_up_free (context.col_td_classes);
+	ht_up_free (context.td_classes);
 }

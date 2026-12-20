@@ -446,9 +446,8 @@ int linux_handle_signals(RDebug *dbg, int tid) {
 			break;
 		}
 		if (dbg->reason.signum != SIGTRAP && (dbg->reason.signum != SIGINT || !r_cons_is_breaked (core->cons))) {
-			const char *name = r_signal_tostring (dbg->reason.signum);
-			eprintf ("[+] SIGNAL %d (aka %s) errno=%d addr=0x%08"PFMT64x " code=%d si_pid=%d ret=%d\n",
-				siginfo.si_signo, name, siginfo.si_errno,
+			R_LOG_DEBUG ("SIGNAL %d (aka %s) errno=%d addr=0x%08"PFMT64x " code=%d si_pid=%d ret=%d",
+				siginfo.si_signo, r_signal_tostring (dbg->reason.signum), siginfo.si_errno,
 				(ut64) (size_t)siginfo.si_addr, siginfo.si_code, siginfo.si_pid, ret);
 		}
 		return true;
@@ -1043,9 +1042,6 @@ static char *read_link(int pid, const char *file) {
 RDebugInfo *linux_info(RDebug *dbg, const char *arg) {
 	char proc_buff[1024];
 	RDebugInfo *rdi = R_NEW0 (RDebugInfo);
-	if (!rdi) {
-		return NULL;
-	}
 
 	RList *th_list;
 	bool list_alloc = false;
@@ -1208,9 +1204,9 @@ RList *linux_thread_list(RDebug *dbg, int pid, RList *list) {
 				if (ptr) {
 					uid = atoi (ptr + 4);
 				}
-				ptr = strstr (info, "Tgid:");
+				ptr = strstr (info, "\nTgid:");
 				if (ptr) {
-					int tgid = atoi (ptr + 5);
+					int tgid = atoi (ptr + 6);
 					if (tgid != pid) {
 						/* Ignore threads that aren't in the pid's thread group */
 						continue;
@@ -1258,9 +1254,9 @@ RList *linux_thread_list(RDebug *dbg, int pid, RList *list) {
 			if (ptr) {
 				uid = atoi (ptr + 4);
 			}
-			ptr = strstr (buf, "Tgid:");
+			ptr = strstr (buf, "\nTgid:");
 			if (ptr) {
-				int tgid = atoi (ptr + 5);
+				int tgid = atoi (ptr + 6);
 
 				/* if it is not in our thread group, we don't want it */
 				if (tgid != pid) {

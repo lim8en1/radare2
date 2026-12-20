@@ -3,6 +3,7 @@
 
 #define _R_LIST_C
 #include <r_util.h>
+#include <r_vec.h>
 
 #define READ_PAGE_FAIL 0x01
 
@@ -92,6 +93,7 @@ typedef enum {
 	PDB_WIDE_CHAR = 0x0071, // wide char
 	PDB_CHAR16 = 0x007a, // char16_t
 	PDB_CHAR32 = 0x007b, // char32_t
+	PDB_CHAR8 = 0x007c, // char8_t
 
 	PDB_SBYTE = 0x0068, // 8 bit signed int
 	PDB_BYTE = 0x0069, // 8 bit unsigned int
@@ -191,6 +193,30 @@ typedef enum {
 	eT_32PWCHAR =             0x00000471,
 	eT_32PFWCHAR =            0x00000571,
 	eT_64PWCHAR =             0x00000671,
+
+	eT_CHAR16 =               0x0000007a, // char16_t
+	eT_PCHAR16 =              0x0000017a,
+	eT_PFCHAR16 =             0x0000027a,
+	eT_PHCHAR16 =             0x0000037a,
+	eT_32PCHAR16 =            0x0000047a,
+	eT_32PFCHAR16 =           0x0000057a,
+	eT_64PCHAR16 =            0x0000067a,
+
+	eT_CHAR32 =               0x0000007b, // char32_t
+	eT_PCHAR32 =              0x0000017b,
+	eT_PFCHAR32 =             0x0000027b,
+	eT_PHCHAR32 =             0x0000037b,
+	eT_32PCHAR32 =            0x0000047b,
+	eT_32PFCHAR32 =           0x0000057b,
+	eT_64PCHAR32 =            0x0000067b,
+
+	eT_CHAR8 =                0x0000007c, // char8_t
+	eT_PCHAR8 =               0x0000017c,
+	eT_PFCHAR8 =              0x0000027c,
+	eT_PHCHAR8 =              0x0000037c,
+	eT_32PCHAR8 =             0x0000047c,
+	eT_32PFCHAR8 =            0x0000057c,
+	eT_64PCHAR8 =             0x0000067c,
 
 	eT_BYTE =                 0x00000068,
 	eT_PBYTE =                0x00000168,
@@ -686,9 +712,21 @@ typedef enum EStream_{
 	ePDB_STREAM_XDATA,
 	ePDB_STREAM_PDATA,
 	ePDB_STREAM_TOKEN_RID_MAP,
-	ePDB_STREAM_MODSYM, // per-module private symbol stream (S_GPROC32/S_LPROC32/S_THUNK32)
+	ePDB_STREAM_MODULE,
 	ePDB_STREAM_MAX
 } EStream;
+
+static inline void *pdb_stream_at(const RList *streams, EStream index) {
+	RListIter *it;
+	ut32 i = 0;
+	// Absent streams occupy slots in the MSF directory.
+	r_list_foreach_iter (streams, it) {
+		if (i++ == index) {
+			return r_list_iter_get (it);
+		}
+	}
+	return NULL;
+}
 
 typedef void (*f_load)(void *parsed_pdb_stream, R_STREAM_FILE *stream);
 
@@ -811,8 +849,10 @@ typedef struct {
 }) SLF_ONEMETHOD;
 
 typedef struct {
-//	ELeafType leaf_type;
 	RList *substructs;
+	RList *members; // borrowed entries from this list and its continuations
+	ut32 continuation;
+	bool unsupported_layout;
 } SLF_FIELDLIST;
 
 typedef struct {
@@ -1005,38 +1045,8 @@ typedef enum {
 	eLF_MAX                  = 0xFFFFFFFF
 } ELeafType;
 
-R_PACKED(
+// one constant table per leaf kind, shared by all its records
 typedef struct {
-	ELeafType leaf_type;
-	void *type_info;
-
-	// XXX move all those function pointers into a struct and name it 'cb'
-	// STypeInfoCallbacks cb;
-	free_func free_;
-	get_value_name get_name;
-	get_value get_val;
-	get_value_name_len get_name_len;
-	get_member_list get_members;
-	get_arg_type_ get_arg_type;
-	get_element_type_ get_element_type;
-	get_index_type_ get_index_type;
-	get_base_type_ get_base_type;
-	get_derived_ get_derived;
-	get_vshape_ get_vshape;
-	get_utype_ get_utype;
-	get_return_type_ get_return_type;
-	get_class_type_ get_class_type;
-	get_this_type_ get_this_type;
-	get_arglist_ get_arglist;
-	get_index_ get_index;
-	get_mlist_ get_mlist;
-	get_modified_type_ get_modified_type;
-	get_value is_fwdref;
-	get_print_type_ get_print_type;
-}) STypeInfo;
-
-typedef struct {
-	// XXX move all those function pointers into a struct and name it 'cb'
 	free_func free_;
 	get_value_name get_name;
 	get_value get_val;
@@ -1060,26 +1070,31 @@ typedef struct {
 	get_print_type_ get_print_type;
 } STypeInfoCallbacks;
 
-R_PACKED(
+typedef struct {
+	ELeafType leaf_type;
+	void *type_info;
+	const STypeInfoCallbacks *cb; // never NULL
+} STypeInfo;
+
 typedef struct {
 	ut16 length;
 	ut32 tpi_idx;
 	STypeInfo type_data;
+} SType;
 
-//	free_func free_;
-}) SType;
-
+R_VEC_TYPE (RVecPdbType, SType);
 
 // TPI context structure
 typedef struct {
 	unsigned int base_idx;
-	RList *types_list;
 	int print_depth; // nested get_print_type calls
 } STpiContext;
 
 typedef struct stpi_stream_t {
 	STPIHeader header;
-	RList *types;
+	RVecPdbType types;
+	SLF_FIELDLIST empty_fields;
+	RList empty_members;
 	STpiContext ctx;
 
 	free_func free_;
@@ -1256,24 +1271,41 @@ typedef struct {
 	ut16 segment;
 	SCString name;
 }) SGlobal;
-// end GDATA structures
+#define PDB_PUBSYM_FUNCTION 2 // CV_PUBSYMFLAGS.fFunction in S_PUB32 symtype
 
-// module private symbol stream structures (S_GPROC32/S_LPROC32/S_THUNK32)
+// symbols of the module streams listed in the DBI stream
+#define PDB_S_LABEL32 0x1105
+#define PDB_S_LPROC32 0x110F
+#define PDB_S_GPROC32 0x1110
+#define PDB_S_TRAMPOLINE 0x112C
+#define PDB_S_LPROC32_ID 0x1146
+#define PDB_S_GPROC32_ID 0x1147
+#define PDB_TRAMP_INCREMENTAL 0 // trampIncremental in S_TRAMPOLINE
+
+// procedures (S_*PROC32) and code labels (S_LABEL32)
 typedef struct {
-	ut16 leaf_type;
-	ut32 offset; // segment-relative offset of the procedure/thunk
+	ut32 offset;
+	ut32 size;
 	ut16 segment;
-	ut32 len; // byte length of the procedure, from the CV record itself
-	bool is_thunk;
-	SCString name;
-} SProc32;
+	bool nested; // label inside the scope of a procedure
+	char *name;
+} SModuleProc;
+
+// incremental linking thunks (S_TRAMPOLINE): a jmp at the thunk to the target
+typedef struct {
+	ut32 thunk_offset;
+	ut32 target_offset;
+	ut16 thunk_segment;
+	ut16 target_segment;
+} SModuleTrampoline;
 
 typedef struct {
-	RList *procs_list;
-	ut32 sym_size; // SDBIExHeader.symSize: symbol records end here, line-number data follows
-	char *mod_name;
-} SModSymStream;
-// end module symbol structures
+	ut32 sym_size;
+	RList *procs;
+	RList *labels;
+	RList *trampolines;
+} SModuleStream;
+// end GDATA structures
 
 // PE stream structures
 // TODO: Support 64bit addressing!
@@ -1297,6 +1329,7 @@ typedef struct {
 	ut16 number_of_line_numbers;
 	ut32 charactestics;
 }) SIMAGE_SECTION_HEADER;
+#define PDB_SCN_MEM_EXECUTE 0x20000000 // IMAGE_SCN_MEM_EXECUTE in charactestics
 
 typedef struct {
 	SIMAGE_SECTION_HEADER *sections_hdrs;

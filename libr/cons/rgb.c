@@ -1,6 +1,7 @@
 /* radare - LGPL - Copyright 2013-2025 - pancake, xarkes */
 
 #include <r_cons.h>
+#include "private.h"
 #include <r_th.h>
 
 static int rgb_cube_index(int value) {
@@ -136,7 +137,7 @@ static void rgb_gen(RCons *cons, RConsColorMode mode, char *outstr, size_t sz, u
 	}
 }
 
-static st8 rgb_ansi16(ut8 r, ut8 g, ut8 b) {
+R_IPI st8 r_cons_rgb_ansi16(ut8 r, ut8 g, ut8 b) {
 	static const RColor colors[] = {
 		RColor_BLACK, RColor_RED, RColor_GREEN, RColor_YELLOW,
 		RColor_BLUE, RColor_MAGENTA, RColor_CYAN, RColor_WHITE,
@@ -181,8 +182,8 @@ R_API char *r_cons_rgb_str_mode(RCons *cons, char *outstr, size_t sz, RColor *rc
 	if (rcolor->a == ALPHA_FGBG) {
 		st8 background_id = rcolor->id16;
 		if (mode == COLOR_MODE_16) {
-			foreground_id = rgb_ansi16 (rcolor->r, rcolor->g, rcolor->b);
-			background_id = rgb_ansi16 (rcolor->r2, rcolor->g2, rcolor->b2);
+			foreground_id = r_cons_rgb_ansi16 (rcolor->r, rcolor->g, rcolor->b);
+			background_id = r_cons_rgb_ansi16 (rcolor->r2, rcolor->g2, rcolor->b2);
 		}
 		rgb_gen (cons, mode, outstr, sz, 0, ALPHA_BG, rcolor->r2, rcolor->g2, rcolor->b2, background_id);
 	}
@@ -200,6 +201,7 @@ R_API char *r_cons_rgb_str(RCons *cons, char *outstr, size_t sz, RColor *rcolor)
 }
 
 R_API char *r_cons_rgb_tostring(ut8 r, ut8 g, ut8 b) {
+	const RColor brown = RColor_BROWN;
 	const char *str = NULL;
 	if (r == 0x00 && g == b && g == 0) {
 		str = "black";
@@ -209,6 +211,8 @@ R_API char *r_cons_rgb_tostring(ut8 r, ut8 g, ut8 b) {
 		str = "red";
 	} else if (g == 0xff && r == 0x80 && b == 0) {
 		str = "orange";
+	} else if (r == brown.r && g == brown.g && b == brown.b) {
+		str = "brown";
 	} else if (g == 0xff && r == b && r == 0) {
 		str = "green";
 	} else if (b == 0xff && r == g && r == 0) {

@@ -462,12 +462,14 @@ static void dex_parse_debug_item(RBinFile *bf, RBinDexClass *c, int MI, int MA, 
 	if (!debug_locals) {
 		return;
 	}
+	char *this_descriptor = NULL;
 	RList *debug_positions = r_list_newf ((RListFree)free);
 	RList *emitted_debug_locals = r_list_newf ((RListFree)free);
 
 	if (!(MA & R_DEX_METH_STATIC)) {
 		debug_locals[argReg].name = "this";
-		debug_locals[argReg].descriptor = r_str_newf ("%s;", class_name);
+		this_descriptor = r_str_newf ("%s;", class_name);
+		debug_locals[argReg].descriptor = this_descriptor;
 		debug_locals[argReg].startAddress = 0;
 		debug_locals[argReg].signature = NULL;
 		debug_locals[argReg].live = true;
@@ -763,6 +765,7 @@ beach:
 	r_list_free (emitted_debug_locals);
 	r_list_free (params);
 	free (debug_locals);
+	free (this_descriptor);
 }
 
 static Sdb *get_sdb(RBinFile *bf) {
@@ -842,8 +845,8 @@ static RBinInfo *info(RBinFile *bf) {
 	h->type = "sha1";
 	h->len = 20;
 	h->addr = 12;
-	h->from = 12;
-	h->to = r_buf_size (bf->buf) - 32;
+	h->from = 32;
+	h->to = r_buf_size (bf->buf) - h->from;
 	r_buf_read_at (bf->buf, 12, h->buf, 20);
 	h = &ret->sum[1];
 	h->type = "adler32";
@@ -851,9 +854,6 @@ static RBinInfo *info(RBinFile *bf) {
 	h->addr = 8;
 	h->from = 12;
 	h->to = r_buf_size (bf->buf) - h->from;
-	r_buf_read_at (bf->buf, 8, h->buf, 12);
-	h = &ret->sum[2];
-	h->type = 0;
 	r_buf_read_at (bf->buf, 8, h->buf, 4);
 	ret->arch = strdup ("dalvik");
 	ret->lang = "dalvik";
@@ -1798,6 +1798,18 @@ static RVecRBinTrycatch *trycatch(RBinFile *bf) {
 	if (!bin->trycatch_loaded) {
 		dex_loadcode (bf);
 	}
+	// symbols follow the address the DEX is loaded at
+	// so the regions must too
+	const ut64 base = bf->bo->baddr;
+	if (base) {
+		RBinTrycatch *tc;
+		R_VEC_FOREACH (&bin->trycatch, tc) {
+			tc->source += base;
+			tc->from += base;
+			tc->to += base;
+			tc->handler += base;
+		}
+	}
 	RVecRBinTrycatch_shrink_to_fit (&bin->trycatch);
 	return &bin->trycatch;
 }
@@ -2055,10 +2067,8 @@ static RList *entries(RBinFile *bf) {
 	if (r_list_empty (ret)) {
 		if (!already_entry (ret, bin->code_from)) {
 			ptr = R_NEW0 (RBinAddr);
-			if (ptr) {
-				ptr->paddr = ptr->vaddr = bin->code_from;
-				r_list_append (ret, ptr);
-			}
+			ptr->paddr = ptr->vaddr = bin->code_from;
+			r_list_append (ret, ptr);
 		}
 	}
 #endif
@@ -2131,17 +2141,24 @@ static const char *get_cc(RBinFile *bf, ut64 vaddr) {
 static const char *getname(RBinFile *bf, int type, int idx, bool sd) {
 	RBinDexObj *dex = bf->bo->bin_obj;
 	dex->simplifiedDemangling = sd;
+	char *name = NULL;
 	switch (type) {
 	case 'm': // methods
-		return dex_method_fullname (dex, idx);
+		name = dex_method_fullname (dex, idx);
+		break;
 	case 'c': // classes
-		return dex_class_name_byid (dex, idx);
+		name = dex_class_name_byid (dex, idx);
+		break;
 	case 'f': // fields
-		return dex_field_name (dex, idx);
+		name = dex_field_name (dex, idx);
+		break;
 	case 'p': // proto
 		return dex_get_proto (dex, idx);
 	}
-	return NULL;
+	// the caller borrows the name, like the proto names above
+	const char *res = r_str_constpool_get (&dex->names, name);
+	free (name);
+	return res;
 }
 
 typedef struct {
@@ -2254,6 +2271,15 @@ static bool sections_vec(RBinFile *bf) {
 	if (!bin->code_from || !bin->code_to) {
 		fast_code_size (bf);
 	}
+	// no code: constpool ends where data starts
+	if (!bin->code_to) {
+		if (bin->header.data_offset < sizeof (struct dex_header_t) || bin->header.data_offset > bs) {
+			R_LOG_WARN ("Invalid DEX data offset");
+			return false;
+		}
+		bin->code_from = bin->header.data_offset;
+		bin->code_to = bin->header.data_offset;
+	}
 	RVecRBinSection_clear (&bf->bo->sections_vec);
 
 	/* initial section boundary assumptions */
@@ -2268,17 +2294,17 @@ static bool sections_vec(RBinFile *bf) {
 	if (validate_section ("header", NULL, &s_head, NULL, &s_file)) {
 		add_limited_section (bf, limit, baddr, "header", s_head, R_PERM_R, NULL);
 	}
-	if (validate_section ("constpool", &s_head, &s_pool, &s_code, &s_file)) {
+	if (s_pool.size > 0 && validate_section ("constpool", &s_head, &s_pool, &s_code, &s_file)) {
 		// only the string_ids and type_ids tables are dword arrays, the rest are structs
 		const ut64 dwords = R_MIN ((ut64)bin->header.strings_size + bin->header.types_size, s_pool.size / 4);
 		char *s_pool_format = dwords? r_str_newf ("Cd 4[%" PFMT64u "]", dwords): NULL;
 		add_limited_section (bf, limit, baddr, "constpool", s_pool, R_PERM_R, s_pool_format);
 	}
-	if (validate_section ("code", &s_pool, &s_code, &s_data, &s_file)) {
+	if (s_code.size > 0 && validate_section ("code", &s_pool, &s_code, &s_data, &s_file)) {
 		add_limited_section (bf, limit, baddr, "code", s_code, R_PERM_RX, NULL);
 	}
-	if (validate_section ("data", &s_code, &s_data, NULL, &s_file)) {
-		add_limited_section (bf, limit, baddr, "data", s_data, R_PERM_RX, NULL);
+	if (s_data.size > 0 && validate_section ("data", &s_code, &s_data, NULL, &s_file)) {
+		add_limited_section (bf, limit, baddr, "data", s_data, R_PERM_R, NULL);
 	}
 	add_limited_section (bf, limit, baddr, "file", s_file, R_PERM_R, NULL);
 
@@ -2337,53 +2363,31 @@ static char *dex_header(RBinFile *bf, int mode) {
 }
 
 static ut64 size(RBinFile *bf) {
-	ut8 u32s[sizeof (ut32)] = {0};
-
-	int ret = r_buf_read_at (bf->buf, 108, u32s, 4);
-	if (ret != 4) {
-		return 0;
-	}
-	ut32 off = r_read_le32 (u32s);
-	ret = r_buf_read_at (bf->buf, 104, u32s, 4);
-	if (ret != 4) {
-		return 0;
-	}
-	return off + r_read_le32 (u32s);
+	const RBinDexObj *dex = bf->bo->bin_obj;
+	return (ut64)dex->raw_header.data_offset + dex->raw_header.data_size;
 }
 
 // iH*
 static RList *dex_fields(RBinFile *bf) {
-	RList *ret = r_list_new ();
+	const RBinDexObj *dex = bf->bo->bin_obj;
+	const DexHeader *hdr = &dex->raw_header;
+	RList *ret = r_list_newf (r_bin_field_free);
 	if (!ret) {
 		return NULL;
 	}
-	ret->free = free;
-	ut64 addr = 0;
-
-#define ROW(nam,siz,val,fmt) \
-	r_list_append (ret, r_bin_field_new (addr, addr, val, siz, nam, NULL, fmt, false)); \
-	addr += siz;
-
-	r_buf_seek (bf->buf, 0, R_BUF_SET);
-	ut64 magic = r_buf_read_le64 (bf->buf);
-	ROW ("dex_magic", 8, magic, "[8]c");
-	ut32 checksum = r_buf_read_le32 (bf->buf);
-	ROW ("dex_checksum", 4, checksum, "x");
-	ROW ("dex_signature", 20, 0, "[20]c");
-	r_buf_seek (bf->buf, addr, R_BUF_SET);
-	ut32 size = r_buf_read_le32 (bf->buf);
-	ROW ("dex_size", 4, size, "x");
-	ut32 header_size = r_buf_read_le32 (bf->buf);
-	ROW ("dex_header_size", 4, header_size, "x");
-	ut32 endian = r_buf_read_le32 (bf->buf);
-	ROW ("dex_endian", 4, endian, "x");
-/*
-	ROW ("hdr.cputype", 4, mh->cputype, "x");
-	ROW ("hdr.cpusubtype", 4, mh->cpusubtype, "x");
-	ROW ("hdr.filetype", 4, mh->filetype, "x");
-	ROW ("hdr.nbcmds", 4, mh->ncmds, "x");
-	ROW ("hdr.sizeofcmds", 4, mh->sizeofcmds, "x");
-*/
+#define DEX_FIELD(member, name, value, cmt, fmt) \
+	r_list_append (ret, r_bin_field_new (offsetof (DexHeader, member), offsetof (DexHeader, member), \
+		value, sizeof (hdr->member), "dex_" #name, cmt, fmt, false))
+	DEX_FIELD (magic, magic, r_read_le64 (hdr->magic), NULL, "[8]c");
+	DEX_FIELD (checksum, checksum, hdr->checksum, NULL, "x");
+	// SHA-1 is 20 bytes
+	char sig[sizeof (hdr->signature) * 2 + 1];
+	r_hex_bin2str (hdr->signature, sizeof (hdr->signature), sig);
+	DEX_FIELD (signature, signature, 0, sig, "[20]c");
+#define DEX_WORD_FIELD(member, name) DEX_FIELD (member, name, hdr->member, NULL, "x");
+	DEX_HEADER_WORDS (DEX_WORD_FIELD)
+#undef DEX_WORD_FIELD
+#undef DEX_FIELD
 	return ret;
 }
 
@@ -2447,6 +2451,36 @@ static ut64 baddr(RBinFile *bf) {
 	return 0;
 }
 
+static int checksum(RBinFile *bf, RStrBuf *report, bool fix) {
+	RMutaBind *mb = &bf->rbin->mb;
+	ut64 size = 0;
+	const ut8 *data = r_buf_data (bf->buf, &size);
+	if (!data || size <= 32 || size - 12 > ST32_MAX || !mb->hash) {
+		return -1;
+	}
+	int digest_len = 0;
+	ut8 *sha1 = mb->hash (mb, "sha1", data + 32, size - 32, &digest_len);
+	if (!sha1 || digest_len != 20) {
+		free (sha1);
+		return -1;
+	}
+	int mismatches = !r_bin_wr_checksum_update (bf->buf, report, "sha1", 12, sha1, 20, fix);
+	free (sha1);
+	// the adler32 covers the sha1 field, so it must be computed after fixing it
+	data = r_buf_data (bf->buf, &size);
+	if (!data || size <= 32) {
+		return -1;
+	}
+	ut8 adler32[4];
+	r_write_le32 (adler32, __adler32 (data + 12, size - 12));
+	mismatches += !r_bin_wr_checksum_update (bf->buf, report, "adler32", 8, adler32, sizeof (adler32), fix);
+	return mismatches;
+}
+
+static RBinWrite r_bin_write_dex = {
+	.checksum = &checksum,
+};
+
 RBinPlugin r_bin_plugin_dex = {
 	.meta = {
 		.name = "dex",
@@ -2474,6 +2508,7 @@ RBinPlugin r_bin_plugin_dex = {
 	.get_name = &getname,
 	.get_cc = &get_cc,
 	.cmd = &dex_cmd,
+	.write = &r_bin_write_dex,
 //	.dbginfo = &r_bin_dbginfo_dex,
 };
 

@@ -296,6 +296,7 @@ static const char *dwarf_langs[] = {
 	[DW_LANG_C_plus_plus_14] = "C++14",
 	[DW_LANG_Fortran03] = "Fortran03",
 	[DW_LANG_Fortran08] = "Fortran08",
+	[DW_LANG_Go] = "Go",
 	[DW_LANG_Modula3] = "Modula3",
 	[DW_LANG_OpenCL] = "OpenCL",
 	[DW_LANG_Kotlin] = "Kotlin",
@@ -403,6 +404,7 @@ static void print_attr_value(const RBinDwarfAttrValue *val, RStrBuf *sb) {
 	case DW_FORM_block1:
 	case DW_FORM_block2:
 	case DW_FORM_block4:
+	case DW_FORM_data16:
 	case DW_FORM_exprloc:
 		if (val->kind == DW_AT_KIND_ADDRESS) {
 			r_strbuf_appendf (sb, "0x%" PFMT64x, val->address);
@@ -417,7 +419,6 @@ static void print_attr_value(const RBinDwarfAttrValue *val, RStrBuf *sb) {
 	case DW_FORM_data2:
 	case DW_FORM_data4:
 	case DW_FORM_data8:
-	case DW_FORM_data16:
 		r_strbuf_appendf (sb, "%" PFMT64u, val->uconstant);
 		if (val->attr_name == DW_AT_language) {
 			if (is_printable_lang (val->uconstant)) {

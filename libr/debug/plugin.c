@@ -63,8 +63,7 @@ R_API bool r_debug_use(RDebug *dbg, const char *str) {
 				R_LOG_ERROR ("Cannot set the register profile once");
 			} else {
 				if (dbg->anal && dbg->reg != dbg->anal->reg) {
-					r_reg_free (dbg->anal->reg);
-					dbg->anal->reg = dbg->reg;
+					r_ref_set (dbg->anal->reg, dbg->reg);
 				}
 				if (plugin && plugin->init_debugger) {
 					plugin->init_debugger (dbg);
@@ -129,9 +128,6 @@ R_API bool r_debug_plugin_add(RDebug *dbg, RDebugPlugin *plugin) {
 		return false;
 	}
 	RDebugPluginSession *ds = R_NEW0 (RDebugPluginSession);
-	if (!ds) {
-		return false;
-	}
 	ds->dbg = dbg;
 	ds->plugin = plugin;
 	ds->plugin_data = NULL;

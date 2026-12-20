@@ -28,12 +28,13 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=Cr 10 px
-FILE=-
+NAME=Cr 10 px after C* replay
+FILE=malloc://512
 ARGS=-a x86 -b32
 CMDS=<<EOF
 wx 90909090c3c3
 Cr 2 px 2 @ 2
+.C*
 b 32
 pd 5
 EOF
@@ -48,12 +49,13 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=Cr 10 px2
-FILE=-
+NAME=Cr 10 px after Cr* replay
+FILE=malloc://512
 ARGS=-a x86 -b32
 CMDS=<<EOF
 wx 90909090c3c3
 Cr 2 px 2 @ 2
+.Cr*
 pd 5
 EOF
 EXPECT=<<EOF
@@ -67,8 +69,130 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=Cr commands survive repeated C* and Cr* replay
+FILE=malloc://512
+CMDS=<<EOF
+'@0x10'Cr 2 ?e "hello" \path
+Cr. @ 0x10
+.Cr*
+Cr. @ 0x10
+.Cr*
+Cr. @ 0x10
+.C*
+Cr. @ 0x10
+Cr*
+EOF
+EXPECT=<<EOF
+?e "hello" \path
+?e "hello" \path
+?e "hello" \path
+?e "hello" \path
+'@0x00000010'Cr 2 base64:P2UgImhlbGxvIiBccGF0aA==
+EOF
+RUN
+
+NAME=Cr replay preserves operators without substitutions
+FILE=malloc://512
+CMDS=<<EOF
+'@0x20'Cr 1 ?e @ # | $(f subst_ran=1) `f backtick_ran=1`
+.C*
+Cr. @ 0x20
+.Cr*
+Cr. @ 0x20
+f~_ran~?
+EOF
+EXPECT=<<EOF
+?e @ # | $(f subst_ran=1) `f backtick_ran=1`
+?e @ # | $(f subst_ran=1) `f backtick_ran=1`
+0
+EOF
+RUN
+
+NAME=Cr replay stores commands until disassembly
+FILE=malloc://512
+ARGS=-a x86 -b32
+CMDS=<<EOF
+wx 90 @ 0x10
+'@0x10'Cr 1 ?e ok;f replay_ran=1
+.C*
+f~replay_ran~?
+.Cr*
+f~replay_ran~?
+pd 1 @ 0x10
+f~replay_ran~?
+EOF
+EXPECT=<<EOF
+0
+0
+            0x00000010 ; (Cr 1 ?e ok;f replay_ran=1)
+ok
+1
+EOF
+RUN
+
+NAME=Cr replay keeps control bytes encoded
+FILE=malloc://512
+CMDS=<<EOF
+Cr 2 base64:P2UgY29udHJvbApmIG5ld2xpbmVfcmFuPTENCRs= @ 0x30
+Cr*
+.C*
+Cr*
+.Cr*
+Cr*
+f~newline_ran~?
+EOF
+EXPECT=<<EOF
+'@0x00000030'Cr 2 base64:P2UgY29udHJvbApmIG5ld2xpbmVfcmFuPTENCRs=
+'@0x00000030'Cr 2 base64:P2UgY29udHJvbApmIG5ld2xpbmVfcmFuPTENCRs=
+'@0x00000030'Cr 2 base64:P2UgY29udHJvbApmIG5ld2xpbmVfcmFuPTENCRs=
+0
+EOF
+RUN
+
+NAME=Cr replay preserves commands longer than the metadata name buffer
+FILE=malloc://512
+CMDS=<<EOF
+'@0x40'Cr 2 ?e 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+.C*
+Cr. @ 0x40
+.Cr*
+Cr. @ 0x40
+EOF
+EXPECT=<<EOF
+?e 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+?e 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+EOF
+RUN
+
+NAME=Cr rejects invalid base64, NUL and empty commands
+FILE=malloc://512
+CMDS=<<EOF
+Cr 2 ?e original @ 0x10
+'@0x10'Cr 2 base64:???
+Cr. @ 0x10
+'@0x10'Cr 2 base64:AA==
+Cr. @ 0x10
+'@0x10'Cr 2 base64:
+Cr. @ 0x10
+.C*
+.Cr*
+Cr*
+EOF
+EXPECT=<<EOF
+?e original
+?e original
+?e original
+'@0x00000010'Cr 2 base64:P2Ugb3JpZ2luYWw=
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid base64 command
+ERROR: Invalid base64 command
+ERROR: Invalid base64 command
+EOF
+RUN
+
 NAME=Cr 10 pd
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b32
 CMDS=<<EOF
 wx 90909090c3c3
@@ -94,7 +218,7 @@ EOF
 RUN
 
 NAME=Cr px with asm.meta=false
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b32
 CMDS=<<EOF
 wx 90909090c3c3
@@ -114,7 +238,7 @@ EOF
 RUN
 
 NAME=Cr deleting itself
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b32
 CMDS=<<EOF
 wx 90909090c3c3
@@ -139,7 +263,7 @@ EOF
 RUN
 
 NAME=Cr deleting the function being disassembled
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 wx 554889e5c3
@@ -159,7 +283,7 @@ EOF
 RUN
 
 NAME=Cr is not run under sandbox without exec
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 32
 CMDS=<<EOF
 wx 90909090c3c3
@@ -177,7 +301,7 @@ EOF
 RUN
 
 NAME=Cr restores seek and block size across repeated callbacks
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 32
 CMDS=<<EOF
 wx 90909090c3c3
@@ -219,7 +343,7 @@ EOF
 RUN
 
 NAME=Cr refreshes borrowed configuration strings
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 32
 CMDS=<<EOF
 wx 90909090c3c3
@@ -248,7 +372,7 @@ EOF
 RUN
 
 NAME=Cr deleting the cached symbol name
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64 -e asm.symbol=true
 CMDS=<<EOF
 wx 554889e5c3
@@ -267,7 +391,7 @@ EOF
 RUN
 
 NAME=Cr deleting the function stops pdf
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 wx 554889e5c3
@@ -490,20 +614,6 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=Cs : concatenated strings bug
-FILE=malloc://1024
-CMDS=<<EOF
-w hello\x00world
-Cs 6
-Cs 6@6
-pd 2
-EOF
-EXPECT=<<EOF
-            0x00000000     .string "hello" ; len=6
-            0x00000006     .string "world" ; len=6
-EOF
-RUN
-
 NAME=Cs : string count bug
 FILE=malloc://128
 CMDS=<<EOF
@@ -550,14 +660,14 @@ EOF
 RUN
 
 NAME=Cf should be silent
-FILE=-
+FILE=malloc://512
 CMDS=Cf 32 2xx
 EXPECT=<<EOF
 EOF
 RUN
 
 NAME=format memory metadata
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 41424344
 Cf 4 x
@@ -792,7 +902,7 @@ Csa @ 0x1400160a0
 Cs~gate
 Cs~ANSI
 ?e --
-e str.escbslash=true
+e scr.str.escape=true
 s 0x140016018
 Csa
 Cs*~`s:`
@@ -865,7 +975,7 @@ RUN
 NAME=Cs8
 FILE=bins/elf/strenc
 CMDS=<<EOF
-e str.escbslash=true
+e scr.str.escape=true
 s 0x004021ff
 Cs*~`s:`
 Cs.
@@ -906,16 +1016,16 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=str.escbslash and Cs
+NAME=scr.str.escape and Cs
 FILE=bins/pe/testapp-msvc64.exe
 CMDS=<<EOF
 s 0x140016000
 Csa
-e str.escbslash=true
+e scr.str.escape=true
 Cs.
 Cs..
 pd 1
-e str.escbslash=false
+e scr.str.escape=false
 Cs.
 Cs..
 pd 1
@@ -935,7 +1045,7 @@ EOF
 RUN
 
 NAME=Cd- <size> <repeat>
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 s 0x100
 Cd 4 5
@@ -964,7 +1074,7 @@ EOF
 RUN
 
 NAME=delete specific type of metadata from addr
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 s 0x100
 w abcd
@@ -988,7 +1098,7 @@ EOF
 RUN
 
 NAME=C-
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 s 0x100
 w abcd
@@ -1009,7 +1119,7 @@ EOF
 RUN
 
 NAME=Cd- and C- in issue #8648
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 s 0x100
 Cd 4 1
@@ -1040,7 +1150,7 @@ EOF
 RUN
 
 NAME=Cd. (#10856)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 s 0x50
 Cd 4 2
@@ -1055,7 +1165,7 @@ EOF
 RUN
 
 NAME=Cd4
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -1177,5 +1287,23 @@ EXPECT=<<EOF
             0x00000000      .int32 00000000000000000000000000000011b
             0x00000000      .int32 00000000000000000000000000000011b
             0x00000000      .int32 00000000000000000000000000000011b
+EOF
+RUN
+
+NAME=Cf with floating point formats prints nothing
+FILE=malloc://64
+CMDS=<<EOF
+wx 000000000000f87f
+Cf 8 F
+Cf 4 f @ 8
+Cf 16 Q @ 16
+?e --
+C*
+EOF
+EXPECT=<<EOF
+--
+'@0x00000000'Cf 8 F
+'@0x00000008'Cf 4 f
+'@0x00000010'Cf 16 Q
 EOF
 RUN

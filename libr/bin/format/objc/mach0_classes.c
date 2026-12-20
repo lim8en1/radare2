@@ -3,6 +3,7 @@
 #define R_LOG_ORIGIN "bin"
 
 #include "../../i/private.h"
+#include "../../i/read_cache.h"
 #include "mach0_classes.h"
 
 #define RO_META (1 << 0)
@@ -34,6 +35,15 @@ typedef struct {
 	MetaSection types;
 	MetaSection fieldmd;
 	MetaSection protos;
+	MetaSection swift_const;
+	MetaSection swift_auth;
+	MetaSection swift_text;
+	MetaSection swift_data;
+	MetaSection conformances;
+	MetaSection captures;
+	MetaSection typeref;
+	MetaSection associated;
+	MetaSection reflstr;
 	// objc
 	MetaSection clslist;
 	MetaSection catlist;
@@ -66,6 +76,15 @@ static bool load_unnamed(RBinFile *bf) {
 
 static bool class_names_only(RBinFile *bf) {
 	return bf && bf->rbin && bf->rbin->options.classes_names_only;
+}
+
+static int read_class_page(void *buffer, ut64 pa, ut8 *buf, int len) {
+	return r_buf_read_at (buffer, pa, buf, len);
+}
+
+static int read_class_at(RBinFile *bf, ut64 pa, ut8 *buf, int len) {
+	struct MACH0_(obj_t) *mo = bf->bo->bin_obj;
+	return r_bin_cached_read_at (mo->class_cache, read_class_page, bf->buf, pa, buf, len);
 }
 
 static bool adjust_bounds(RBinFile *bf, MetaSection *ms, const char *sname) {
@@ -113,6 +132,23 @@ static MetaSections metadata_sections_init(RBinFile *bf) {
 			PARSECTION (&ms.types, "swift5_types");
 			PARSECTION (&ms.fieldmd, "swift5_fieldmd");
 			PARSECTION (&ms.protos, "swift5_protos");
+			PARSECTION (&ms.captures, "swift5_capture");
+			PARSECTION (&ms.typeref, "swift5_typeref");
+			PARSECTION (&ms.associated, "swift5_assocty");
+			PARSECTION (&ms.reflstr, "swift5_reflstr");
+			if (sizeof (mach0_ut) == 8) {
+				if (r_str_endswith (section->name, ".__DATA_CONST.__const")) {
+					PARSECTION (&ms.swift_const, ".__DATA_CONST.__const");
+				} else if (r_str_endswith (section->name, ".__AUTH_CONST.__const")) {
+					PARSECTION (&ms.swift_auth, ".__AUTH_CONST.__const");
+				} else if (r_str_endswith (section->name, ".__DATA.__data")) {
+					PARSECTION (&ms.swift_data, ".__DATA.__data");
+				} else if (r_str_endswith (section->name, ".__TEXT.__text")) {
+					PARSECTION (&ms.swift_text, ".__TEXT.__text");
+				} else if (r_str_endswith (section->name, ".__TEXT.__swift5_proto")) {
+					PARSECTION (&ms.conformances, ".__TEXT.__swift5_proto");
+				}
+			}
 		}
 	}
 	return ms;
@@ -225,54 +261,51 @@ static inline bool is_thumb(RBinFile *bf) {
 static mach0_ut va2pa(RBinFile *bf, mach0_ut p, ut32 *offset, ut32 *left) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, 0);
 
-	mach0_ut r = 0;
-	RBinObject *obj = bf->bo;
-
 	if (offset) {
 		*offset = 0;
 	}
 	if (left) {
 		*left = 0;
 	}
-	// rename bin to 'mo'
-	struct MACH0_(obj_t) *bin = (struct MACH0_(obj_t)*) obj->bin_obj;
-	if (bin->va2pa) {
+	struct MACH0_(obj_t) *mo = bf->bo->bin_obj;
+	if (mo->va2pa) {
 		// TODO: bf must be first
-		return bin->va2pa (p, offset, left, bf);
+		return mo->va2pa (p, offset, left, bf);
 	}
-	mach0_ut addr = p;
-	if (bin->lastrange.addr) {
-		// memoizatiooon
-		RInterval itv = bin->lastrange;
-		if (addr >= itv.addr && addr < itv.addr + itv.size) {
-			if (offset) {
-				*offset = addr - itv.addr;
-			}
-			if (left) {
-				*left = itv.size - (addr - itv.addr);
-			}
-			return bin->lastrange_pa - obj->boffset + (addr - itv.addr);
+	RInterval range = mo->lastrange;
+	ut64 paddr = mo->lastrange_pa;
+	if (range.addr && p >= range.addr && p - range.addr < range.size) {
+		goto translate;
+	}
+	int i;
+	for (i = 0; i < mo->nsegs; i++) {
+		const struct MACH0_(segment_command) *seg = &mo->segs[i];
+		if (seg->initprot && p >= seg->vmaddr && p - seg->vmaddr < seg->vmsize) {
+			range = (RInterval){ seg->vmaddr, seg->vmsize };
+			paddr = seg->fileoff;
+			goto found;
 		}
 	}
-	RBinSection *s;
-	RVecSegment *sections = MACH0_(get_segments_vec) (bf, bin);  // don't free, cached by bin
-	R_VEC_FOREACH (sections, s) {
-		if (addr >= s->vaddr && addr < s->vaddr + s->vsize) {
-			// XXX range should be with psize, otherwise the bound can be wrong on pa
-			bin->lastrange.addr = s->vaddr;
-			bin->lastrange.size = s->vsize;
-			bin->lastrange_pa = s->paddr;
-			if (offset) {
-				*offset = addr - s->vaddr;
-			}
-			if (left) {
-				*left = s->vsize - (addr - s->vaddr);
-			}
-			r = s->paddr - obj->boffset + (addr - s->vaddr);
-			break;
+	for (i = 0; i < mo->nsects; i++) {
+		const struct MACH0_(section) *sect = &mo->sects[i];
+		if (p >= sect->addr && p - sect->addr < sect->size) {
+			range = (RInterval){ sect->addr, sect->size };
+			paddr = sect->offset;
+			goto found;
 		}
 	}
-	return r;
+	return 0;
+found:
+	mo->lastrange = range;
+	mo->lastrange_pa = paddr;
+translate:
+	if (offset) {
+		*offset = p - range.addr;
+	}
+	if (left) {
+		*left = range.size - (p - range.addr);
+	}
+	return paddr + (p - range.addr);
 }
 
 // every list fits in its segment, but lists can be shared or overlap, so bound what all the walks add up to
@@ -335,7 +368,7 @@ static void get_ivar_list(RBinFile *bf, RBinClass *klass, mach0_ut p) {
 	if (left < sizeof (il)) {
 		return;
 	}
-	len = r_buf_read_at (bf->buf, r, sivarlist, sizeof (il));
+	len = read_class_at (bf, r, sivarlist, sizeof (il));
 	if (len != sizeof (il)) {
 		return;
 	}
@@ -372,11 +405,11 @@ static void get_ivar_list(RBinFile *bf, RBinClass *klass, mach0_ut p) {
 			goto error;
 		}
 		if (left < sizeof (struct MACH0_(SIVar))) {
-			if (r_buf_read_at (bf->buf, r, sivar, left) != left) {
+			if (read_class_at (bf, r, sivar, left) != left) {
 				goto error;
 			}
 		} else {
-			len = r_buf_read_at (bf->buf, r, sivar, sizeof (struct MACH0_(SIVar)));
+			len = read_class_at (bf, r, sivar, sizeof (struct MACH0_(SIVar)));
 			if (len != sizeof (struct MACH0_(SIVar))) {
 				goto error;
 			}
@@ -404,7 +437,7 @@ static void get_ivar_list(RBinFile *bf, RBinClass *klass, mach0_ut p) {
 			goto error;
 		}
 		if (offset_at != 0 && left >= sizeof (mach0_ut)) {
-			len = r_buf_read_at (bf->buf, offset_at, offs, sizeof (mach0_ut));
+			len = read_class_at (bf, offset_at, offs, sizeof (mach0_ut));
 			if (len != sizeof (mach0_ut)) {
 				R_LOG_ERROR ("reading");
 				goto error;
@@ -428,7 +461,7 @@ static void get_ivar_list(RBinFile *bf, RBinClass *klass, mach0_ut p) {
 			} else {
 				const int name_len = R_MIN (MAX_CLASS_NAME_LEN, left);
 				name = malloc (name_len + 1);
-				len = r_buf_read_at (bf->buf, r, (ut8 *)name, name_len);
+				len = read_class_at (bf, r, (ut8 *)name, name_len);
 				if (len < 1) {
 					R_LOG_ERROR ("reading2");
 					R_FREE (name);
@@ -457,7 +490,7 @@ static void get_ivar_list(RBinFile *bf, RBinClass *klass, mach0_ut p) {
 			int type_len = R_MIN (MAX_CLASS_NAME_LEN, left);
 			type = calloc (1, type_len + 1);
 			if (type) {
-				r_buf_read_at (bf->buf, r, (ut8 *)type, type_len);
+				read_class_at (bf, r, (ut8 *)type, type_len);
 				type[type_len] = 0;
 			}
 		}
@@ -527,7 +560,7 @@ static void get_objc_property_list(RBinFile *bf, RBinClass *klass, mach0_ut p) {
 	if (left < sizeof (opl)) {
 		return;
 	}
-	len = r_buf_read_at (bf->buf, r, sopl, sizeof (opl));
+	len = read_class_at (bf, r, sopl, sizeof (opl));
 	if (len != sizeof (opl)) {
 		return;
 	}
@@ -565,11 +598,11 @@ static void get_objc_property_list(RBinFile *bf, RBinClass *klass, mach0_ut p) {
 		}
 
 		if (left < sizeof (struct MACH0_(SObjcProperty))) {
-			if (r_buf_read_at (bf->buf, r, sop, left) != left) {
+			if (read_class_at (bf, r, sop, left) != left) {
 				goto error;
 			}
 		} else {
-			len = r_buf_read_at (bf->buf, r, sop, sizeof (struct MACH0_(SObjcProperty)));
+			len = read_class_at (bf, r, sop, sizeof (struct MACH0_(SObjcProperty)));
 			if (len != sizeof (struct MACH0_(SObjcProperty))) {
 				goto error;
 			}
@@ -588,7 +621,7 @@ static void get_objc_property_list(RBinFile *bf, RBinClass *klass, mach0_ut p) {
 			} else {
 				char lname[MAX_CLASS_NAME_LEN] = {0};
 				size_t name_len = R_MIN (MAX_CLASS_NAME_LEN - 1, left);
-				if (r_buf_read_at (bf->buf, r, (ut8 *)lname, name_len) != name_len) {
+				if (read_class_at (bf, r, (ut8 *)lname, name_len) != name_len) {
 					goto error;
 				}
 				if (*lname) {
@@ -639,7 +672,7 @@ static void iterate_list_of_lists(RBinFile *bf, OnList cb, void * ctx, mach0_ut 
 		return;
 	}
 
-	if (r_buf_read_at (bf->buf, r, tmp, sizeof (tmp)) != sizeof (tmp)) {
+	if (read_class_at (bf, r, tmp, sizeof (tmp)) != sizeof (tmp)) {
 		return;
 	}
 
@@ -683,7 +716,7 @@ static void iterate_list_of_lists(RBinFile *bf, OnList cb, void * ctx, mach0_ut 
 		} else if (entsize != sizeof (entry)) {
 			R_LOG_WARN ("wrong lole size. fuzzed blob?");
 		}
-		if (r_buf_read_at (bf->buf, r, entry, sizeof (entry)) != sizeof (entry)) {
+		if (read_class_at (bf, r, entry, sizeof (entry)) != sizeof (entry)) {
 			break;
 		}
 
@@ -727,7 +760,7 @@ static void get_method_list(RBinFile *bf, RBinClass *klass, const char *class_na
 	if (left < sizeof (ml)) {
 		return;
 	}
-	len = r_buf_read_at (bf->buf, r, sml, sizeof (ml));
+	len = read_class_at (bf, r, sml, sizeof (ml));
 	if (len != sizeof (ml)) {
 		return;
 	}
@@ -770,11 +803,11 @@ static void get_method_list(RBinFile *bf, RBinClass *klass, const char *class_na
 			goto error;
 		}
 		if (left < read_size) {
-			if (r_buf_read_at (bf->buf, r, sm, left) != left) {
+			if (read_class_at (bf, r, sm, left) != left) {
 				goto error;
 			}
 		} else {
-			len = r_buf_read_at (bf->buf, r, sm, read_size);
+			len = read_class_at (bf, r, sm, read_size);
 			if (len != read_size) {
 				goto error;
 			}
@@ -797,7 +830,7 @@ static void get_method_list(RBinFile *bf, RBinClass *klass, const char *class_na
 					goto error;
 				}
 				ut8 tmp[8];
-				if (r_buf_read_at (bf->buf, r, tmp, sizeof (mach0_ut)) != sizeof (mach0_ut)) {
+				if (read_class_at (bf, r, tmp, sizeof (mach0_ut)) != sizeof (mach0_ut)) {
 					goto error;
 				}
 				m.name = r_read_ble (tmp, bigendian, 8 * sizeof (mach0_ut));
@@ -822,7 +855,7 @@ static void get_method_list(RBinFile *bf, RBinClass *klass, const char *class_na
 			} else {
 				int name_len = R_MIN (MAX_CLASS_NAME_LEN, left);
 				name = malloc (name_len + 1);
-				len = r_buf_read_at (bf->buf, r, (ut8 *)name, name_len);
+				len = read_class_at (bf, r, (ut8 *)name, name_len);
 				name[name_len] = 0;
 				// eprintf ("%d %d\n", name_len, strlen (name));
 				if (len < 1) {
@@ -866,7 +899,7 @@ static void get_method_list(RBinFile *bf, RBinClass *klass, const char *class_na
 				if (!rtype) {
 					goto error;
 				}
-				if (r_buf_read_at (bf->buf, r, (ut8 *)rtype, left) != left) {
+				if (read_class_at (bf, r, (ut8 *)rtype, left) != left) {
 					R_FREE (rtype);
 					goto error;
 				}
@@ -937,7 +970,7 @@ static void get_protocol_list(RBinFile *bf, RBinClass *klass, objc_cache_opt_inf
 	if (left < sizeof (pl)) {
 		return;
 	}
-	len = r_buf_read_at (bf->buf, r, spl, sizeof (pl));
+	len = read_class_at (bf, r, spl, sizeof (pl));
 	if (len != sizeof (pl)) {
 		return;
 	}
@@ -967,7 +1000,7 @@ static void get_protocol_list(RBinFile *bf, RBinClass *klass, objc_cache_opt_inf
 		if (left < ptr_size) {
 			return;
 		}
-		len = r_buf_read_at (bf->buf, r, sptr, ptr_size);
+		len = read_class_at (bf, r, sptr, ptr_size);
 		if (len != ptr_size) {
 			return;
 		}
@@ -986,11 +1019,11 @@ static void get_protocol_list(RBinFile *bf, RBinClass *klass, objc_cache_opt_inf
 			return;
 		}
 		if (left < sizeof (struct MACH0_(SProtocol))) {
-			if (r_buf_read_at (bf->buf, r, spc, left) != left) {
+			if (read_class_at (bf, r, spc, left) != left) {
 				return;
 			}
 		} else {
-			len = r_buf_read_at (bf->buf, r, spc, sizeof (struct MACH0_(SProtocol)));
+			len = read_class_at (bf, r, spc, sizeof (struct MACH0_(SProtocol)));
 			if (len != sizeof (struct MACH0_(SProtocol))) {
 				return;
 			}
@@ -1031,7 +1064,7 @@ static void get_protocol_list(RBinFile *bf, RBinClass *klass, objc_cache_opt_inf
 				if (!name) {
 					return;
 				}
-				if (r_buf_read_at (bf->buf, r, (ut8 *)name, name_len) != name_len) {
+				if (read_class_at (bf, r, (ut8 *)name, name_len) != name_len) {
 					R_FREE (name);
 					return;
 				}
@@ -1136,7 +1169,7 @@ static char *get_class_name(RBinFile *bf, mach0_ut p) {
 	if (left < sizeof (sc)) {
 		return NULL;
 	}
-	len = r_buf_read_at (bf->buf, r + 4 * ptr_size, sc, sizeof (sc));
+	len = read_class_at (bf, r + 4 * ptr_size, sc, sizeof (sc));
 	if (len != sizeof (sc)) {
 		return NULL;
 	}
@@ -1159,9 +1192,9 @@ static char *get_class_name(RBinFile *bf, mach0_ut p) {
 	}
 
 #ifdef R_BIN_MACH064
-	len = r_buf_read_at (bf->buf, r + 4 * sizeof (ut32) + ptr_size, sc, sizeof (sc));
+	len = read_class_at (bf, r + 4 * sizeof (ut32) + ptr_size, sc, sizeof (sc));
 #else
-	len = r_buf_read_at (bf->buf, r + 3 * sizeof (ut32) + ptr_size, sc, sizeof (sc));
+	len = read_class_at (bf, r + 3 * sizeof (ut32) + ptr_size, sc, sizeof (sc));
 #endif
 	if (len != sizeof (sc)) {
 		return NULL;
@@ -1181,7 +1214,7 @@ static char *get_class_name(RBinFile *bf, mach0_ut p) {
 #if 0
 		char name[MAX_CLASS_NAME_LEN];
 		int name_len = R_MIN (sizeof (name), left);
-		int rc = r_buf_read_at (bf->buf, r, (ut8 *)name, name_len);
+		int rc = read_class_at (bf, r, (ut8 *)name, name_len);
 		if (rc != name_len) {
 			rc = 0;
 		}
@@ -1232,7 +1265,7 @@ static void get_class_ro_t(RBinFile *bf, bool *is_meta_class, RBinClass *klass, 
 		R_LOG_ERROR ("Not enough data for SClassRoT");
 		return;
 	}
-	len = r_buf_read_at (bf->buf, r, scro, sizeof (cro));
+	len = read_class_at (bf, r, scro, sizeof (cro));
 	if (len < 1) {
 		return;
 	}
@@ -1281,7 +1314,7 @@ static void get_class_ro_t(RBinFile *bf, bool *is_meta_class, RBinClass *klass, 
 		} else {
 			char name[MAX_CLASS_NAME_LEN];
 			int name_len = R_MIN (MAX_CLASS_NAME_LEN - 1, left);
-			int rc = r_buf_read_at (bf->buf, r, (ut8 *)name, name_len);
+			int rc = read_class_at (bf, r, (ut8 *)name, name_len);
 			if (rc != name_len) {
 				rc = 0;
 			}
@@ -1372,7 +1405,7 @@ void MACH0_(get_class_t)(RBinFile *bf, RBinClass *klass, mach0_ut p, bool dupe, 
 		R_LOG_ERROR ("Cannot parse obj class info out of bounds");
 		return;
 	}
-	int len = r_buf_read_at (bf->buf, r, sc, size);
+	int len = read_class_at (bf, r, sc, size);
 	if (len != size) {
 		return;
 	}
@@ -1472,7 +1505,6 @@ RList *MACH0_(parse_classes)(RBinFile *bf, objc_cache_opt_info *oi) {
 
 	ut64 num_of_unnamed_class = 0;
 	ut32 size = 0;
-	RList *sctns = NULL;
 	mach0_ut p = 0;
 	ut32 left = 0;
 	int len;
@@ -1491,6 +1523,11 @@ RList *MACH0_(parse_classes)(RBinFile *bf, objc_cache_opt_info *oi) {
 
 	/* check if it's Swift */
 	MetaSections ms = metadata_sections_init (bf);
+	RBinReadCache *previous_cache = mo->class_cache;
+	const bool cache = (ms.types.have && ms.types.size >= 4096)
+		|| (ms.clslist.have && ms.clslist.size >= 128 * sizeof (mach0_ut))
+		|| (ms.catlist.have && ms.catlist.size >= 128 * sizeof (mach0_ut));
+	mo->class_cache = cache? calloc (1, sizeof (RBinReadCache)): NULL;
 	if (ms.clslist.have || ms.catlist.have) {
 		r_bin_file_add_language (bf, R_BIN_LANG_OBJC);
 	}
@@ -1504,22 +1541,15 @@ RList *MACH0_(parse_classes)(RBinFile *bf, objc_cache_opt_info *oi) {
 		}
 	}
 	if (limit > 0 && r_list_length (ret) >= limit) {
-		metadata_sections_fini (&ms);
-		return ret;
+		goto done;
 	}
 
 	const bool want_swift = !r_sys_getenv_asbool ("RABIN2_MACHO_NOSWIFT");
-	if (want_swift && ms.types.have) {
+	if (want_swift && (ms.types.have || ms.protos.have || ms.captures.have || ms.associated.have)) {
 		parse_swift_classes (bf, ret, &ms, relocs, limit);
 	}
 	if (!ms.clslist.size || !ms.clslist.have) {
-		metadata_sections_fini (&ms);
-		return ret;
-	}
-
-	if (!ms.clslist.have) {
-		// eprintf ("there is no section __objc_classlist\n");
-		goto get_classes_error;
+		goto done;
 	}
 	// end of seaching of section with name __objc_classlist
 	// start of getting information about each class in file
@@ -1547,7 +1577,7 @@ RList *MACH0_(parse_classes)(RBinFile *bf, objc_cache_opt_info *oi) {
 		if (ms.clslist.addr + size < ms.clslist.addr) {
 			goto get_classes_error;
 		}
-		len = r_buf_read_at (bf->buf, ms.clslist.addr + i, pp, sizeof (mach0_ut));
+		len = read_class_at (bf, ms.clslist.addr + i, pp, sizeof (mach0_ut));
 		if (len != sizeof (mach0_ut)) {
 			goto get_classes_error;
 		}
@@ -1581,17 +1611,17 @@ RList *MACH0_(parse_classes)(RBinFile *bf, objc_cache_opt_info *oi) {
 		klass->index = r_list_length (bf->bo->classes) + r_list_length (ret);
 		r_list_append (ret, klass);
 	}
+done:
+	free (mo->class_cache);
+	mo->class_cache = previous_cache;
 	r_bitset_free (seen);
 	metadata_sections_fini (&ms);
 	return ret;
 
 get_classes_error:
-	r_bitset_free (seen);
-	metadata_sections_fini (&ms);
-	r_list_free (sctns);
 	r_list_free (ret);
-	// XXX DOUBLE FREE r_bin_class_free (klass);
-	return NULL;
+	ret = NULL;
+	goto done;
 }
 
 static RList *MACH0_(parse_categories)(RBinFile *bf, MetaSections *ms, const RSkipList *relocs, objc_cache_opt_info *oi) {
@@ -1682,7 +1712,7 @@ void MACH0_(get_category_t)(RBinFile *bf, RBinClass *klass, mach0_ut p, const RS
 		R_LOG_ERROR ("Cannot parse obj category info out of bounds");
 		return;
 	}
-	len = r_buf_read_at (bf->buf, r, sc, size);
+	len = read_class_at (bf, r, sc, size);
 	if (len != size) {
 		return;
 	}
@@ -1797,7 +1827,7 @@ static bool read_ptr_pa(RBinFile *bf, ut64 paddr, mach0_ut *out) {
 
 	const size_t ptr_size = sizeof (mach0_ut);
 	ut8 pp[sizeof (mach0_ut)] = {0};
-	const int len = r_buf_read_at (bf->buf, paddr, pp, ptr_size);
+	const int len = read_class_at (bf, paddr, pp, ptr_size);
 	if (len != ptr_size) {
 		return false;
 	}
@@ -1826,7 +1856,7 @@ static char *readstr(RBinFile *bf, mach0_ut p, ut32 *offset, ut32 *left) {
 
 		const int name_len = R_MIN (MAX_CLASS_NAME_LEN, *left);
 		name = calloc (1, name_len + 1);
-		int len = r_buf_read_at (bf->buf, paddr, (ut8 *)name, name_len);
+		int len = read_class_at (bf, paddr, (ut8 *)name, name_len);
 		if (len < name_len) {
 			R_FREE (name);
 			return NULL;
@@ -1834,7 +1864,7 @@ static char *readstr(RBinFile *bf, mach0_ut p, ut32 *offset, ut32 *left) {
 	} else {
 		const size_t name_len = MAX_CLASS_NAME_LEN;
 		name = calloc (1, name_len + 1);
-		int len = r_buf_read_at (bf->buf, p, (ut8 *)name, name_len);
+		int len = read_class_at (bf, p, (ut8 *)name, name_len);
 		if (len < 2) {
 			R_FREE (name);
 			return NULL;

@@ -234,8 +234,9 @@ static RCoreHelpMessage help_msg_dk = {
 	"dk", " <signal>", "send KILL signal to child",
 	"dk", " <signal>=1", "set signal handler for <signal> in child",
 	"dk?", "<signal>", "name/signum resolver",
-	"dko", "[?] <signal>", "reset skip or cont options for given signal",
-	"dko", " <signal> [|skip|cont]", "on signal SKIP handler or CONT into",
+	"dko", "[?] [signal]", "list signal handling options",
+	"dko", " <signal> <skip|cont>", "set handling options for a signal",
+	"dko-", "<signal>", "reset handling options for a signal",
 	"dkj", "", "list all signal handlers in JSON",
 	NULL
 };
@@ -243,8 +244,9 @@ static RCoreHelpMessage help_msg_dk = {
 static RCoreHelpMessage help_msg_dko = {
 	"Usage:", "dko", " # Signal handling commands",
 	"dko", "", "list existing signal handling",
-	"dko", " [signal]", "clear handling for a signal",
-	"dko", " [signal] [skip|cont]", "set handling for a signal",
+	"dko", " <signal>", "show handling for a signal",
+	"dko", " <signal> <skip|cont>", "set handling for a signal",
+	"dko-", "<signal>", "reset handling to the default",
 	NULL
 };
 
@@ -735,9 +737,6 @@ static char *debug_replay_list(RCore *core, int mode) {
 	RStrBuf *sb = NULL;
 	if (mode == 'j') {
 		pj = pj_new ();
-		if (!pj) {
-			return NULL;
-		}
 		pj_a (pj);
 	} else {
 		sb = r_strbuf_new ("");
@@ -1070,6 +1069,9 @@ static void cmd_drb(RCore *core, const char *str) {
 			free (bytes);
 		}
 	} else {
+		// the register bytes are not memory, so the flags at 0 do not color them
+		const RPrintColorSpans colorspans = core->print->colorspans;
+		core->print->colorspans = NULL;
 		switch (str[1]) {
 		case '1':
 			r_print_hexdump (core->print, 0, buf, len, 8, 1, 1);
@@ -1091,6 +1093,7 @@ static void cmd_drb(RCore *core, const char *str) {
 			}
 			break;
 		}
+		core->print->colorspans = colorspans;
 	}
 	free (buf);
 }
@@ -1455,12 +1458,12 @@ static bool step_until_optype(RCore *core, const char *_optypes) {
 			pc = r_debug_reg_get (core->dbg, "PC");
 			// 'Copy' from r_debug_step_soft
 			if (!core->dbg->iob.read_at) {
-				R_LOG_ERROR ("cannot read");
+				R_LOG_ERROR ("Cannot read");
 				res = false;
 				goto cleanup_after_push;
 			}
 			if (core->dbg->iob.read_at (core->dbg->iob.io, pc, buf, sizeof (buf)) != sizeof (buf)) {
-				R_LOG_ERROR ("cannot read");
+				R_LOG_ERROR ("Cannot read");
 				res = false;
 				goto cleanup_after_push;
 			}
@@ -1815,13 +1818,14 @@ static int grab_bits(RCore *core, const char *arg, int *pcbits2) {
 			if (reg) {
 				if (core->rasm->config->bits != reg->size)
 					pcbits = reg->size;
+				r_unref (reg);
 			}
 		}
 	}
 	return pcbits ? pcbits : core->anal->config->bits;
 }
 
-#define MAX_MAP_SIZE 1024*1024*512
+#define MAX_MAP_SIZE (1024 * 1024 * 512)
 static int dump_maps(RCore *core, int perm, const char *filename) {
 	RDebugMap *map;
 	RListIter *iter;
@@ -1888,9 +1892,6 @@ show_help:
 	PJ *pj = NULL;
 	if (mode == 'j') {
 		pj = r_core_pj_new (core);
-		if (!pj) {
-			return;
-		}
 		pj_a (pj);
 	}
 	// TODO: honor mode
@@ -2384,9 +2385,6 @@ static int cmd_debug_map(RCore *core, const char *input) {
 				case 'j':
 					mode = R_MODE_JSON;
 					pj = r_core_pj_new (core);
-					if (!pj) {
-						return false;
-					}
 					break;
 				case 'q':
 					mode = input[2] == 'q' ? input++, R_MODE_SIMPLEST : R_MODE_SIMPLE;
@@ -2474,9 +2472,9 @@ static int cmd_debug_map(RCore *core, const char *input) {
 				}
 			} else {
 				map = get_closest_map (core, addr);
-				if (map) {
+				RVecRBinSymbol *symbols = r_bin_get_symbols_vec (core->bin);
+				if (map && symbols) {
 					ut64 closest_addr = UT64_MAX;
-					RVecRBinSymbol *symbols = r_bin_get_symbols_vec (core->bin);
 					RBinSymbol *symbol, *closest_symbol = NULL;
 					R_VEC_FOREACH (symbols, symbol) {
 						if (symbol->vaddr > addr) {
@@ -2741,9 +2739,7 @@ R_API void r_core_debug_rr(RCore *core, RReg *reg, int mode) {
 	}
 
 	if (use_colors) {
-#undef ConsP
-#define ConsP(x) (core->cons && core->cons->context->pal.x) ? core->cons->context->pal.x
-		color = ConsP(creg): Color_BWHITE;
+		color = R_CONS_COLOR_DEF (creg, Color_BWHITE);
 		colorend = Color_RESET;
 	}
 
@@ -2916,7 +2912,8 @@ static void cmd_reg_profile(RCore *core, char from, const char *str) { // "arp" 
 			ut64 n = r_num_math (core->num, str+2);
 			// TODO: move this thing into the r_reg API
 			RRegSet *rs = r_reg_regset_get (core->dbg->reg, R_REG_TYPE_GPR);
-			if (rs && n>0) {
+			// the arena size is an int and register offsets are counted in bits
+			if (rs && n > 0 && n <= INT_MAX / 8) {
 				RListIter *iter;
 				RRegArena *arena;
 				r_list_foreach (rs->pool, iter, arena) {
@@ -2951,9 +2948,6 @@ static void cmd_reg_profile(RCore *core, char from, const char *str) { // "arp" 
 			RRegItem *ri;
 			int i;
 			PJ *pj = r_core_pj_new (core);
-			if (!pj) {
-				return;
-			}
 			pj_o (pj);
 			pj_k (pj, "alias_info");
 			pj_a (pj);
@@ -3153,9 +3147,6 @@ static bool cmd_reg_vector_values(RCore *core, RReg *reg, RRegItem *item, int in
 	PJ *pj = NULL;
 	if (mode == 'j') {
 		pj = r_core_pj_new (core);
-		if (!pj) {
-			return false;
-		}
 		pj_o (pj);
 		pj_ks (pj, "name", item->name);
 		pj_ki (pj, "bits", item->size);
@@ -3463,9 +3454,7 @@ static void cmd_debug_reg(RCore *core, const char *str) {
 	if (newbits > 0) {
 		bits = newbits;
 	}
-#undef ConsP
-#define ConsP(x) (core->cons && core->cons->context->pal.x)? core->cons->context->pal.x
-	const char *use_color = use_colors? (ConsP(creg): Color_BWHITE): NULL;
+	const char *use_color = use_colors? R_CONS_COLOR_DEF (creg, Color_BWHITE): NULL;
 	if (!str) {
 		str = "";
 	}
@@ -3479,9 +3468,6 @@ static void cmd_debug_reg(RCore *core, const char *str) {
 				if (r) {
 					if (json_out) {
 						PJ *pj = r_core_pj_new (core);
-						if (!pj) {
-							return;
-						}
 						pj_o (pj);
 						if (r->comment) {
 							pj_ks (pj, r->name, r->comment);
@@ -3499,6 +3485,7 @@ static void cmd_debug_reg(RCore *core, const char *str) {
 							R_LOG_ERROR ("Register %s doesn't have any comments", name);
 						}
 					}
+					r_unref (r);
 				} else {
 					R_LOG_ERROR ("Register %s not found", name);
 				}
@@ -3531,6 +3518,7 @@ static void cmd_debug_reg(RCore *core, const char *str) {
 				if (!r) {
 					continue;
 				}
+				r_unref (r);
 				ut64 off = r_debug_reg_get (core->dbg, arg);
 				if (count == 1) {
 					r_cons_printf (core->cons, "0x%08"PFMT64x"\n", off);
@@ -3561,9 +3549,6 @@ static void cmd_debug_reg(RCore *core, const char *str) {
 				PJ *pj = NULL;
 				if (json_out) {
 					pj = r_core_pj_new (core);
-					if (!pj) {
-						return;
-					}
 					pj_a (pj);
 				}
 				r_list_foreach (rs->regs, iter, r) {
@@ -3792,6 +3777,7 @@ static void cmd_debug_reg(RCore *core, const char *str) {
 				/* note, that negative type forces sync to print the regs from the backend */
 				R_LOG_ERROR ("cannot find vector register '%s'", name);
 			}
+			r_unref (item);
 			free (name);
 		} else if (!str[1]) {
 			//TODO: Do not use this hack to print fpu register
@@ -3820,9 +3806,6 @@ static void cmd_debug_reg(RCore *core, const char *str) {
 			str++;
 			if (rad == 'j' && !str[1]) {
 				PJ *pj = r_core_pj_new (core);
-				if (!pj) {
-					break;
-				}
 				pj_a (pj);
 				for (i = 0; (name = r_reg_type_tostring (i)); i++) {
 					pj_s (pj, name);
@@ -3887,7 +3870,7 @@ static void cmd_debug_reg(RCore *core, const char *str) {
 		if (r_debug_reg_sync (core->dbg, R_REG_TYPE_GPR, false)) {
 			__tableRegList (core, core->dbg->reg, str + 1);
 		} else {
-			R_LOG_ERROR ("cannot retrieve registers from pid %d", core->dbg->pid);
+			R_LOG_ERROR ("Cannot retrieve registers from pid %d", core->dbg->pid);
 		}
 		break;
 	case '=': // "dr="
@@ -3902,7 +3885,7 @@ static void cmd_debug_reg(RCore *core, const char *str) {
 					if (pcbits2) {
 						print_owned (core, r_debug_reg_list (core->dbg, R_REG_TYPE_GPR, pcbits2, NULL, '=', use_color)); // xxx detect which one is current usage
 					}
-				} //else eprintf ("cannot retrieve registers from pid %d\n", core->dbg->pid);
+				} // else R_LOG_ERROR ("Cannot retrieve registers from pid %d", core->dbg->pid);
 			} else {
 				RReg *orig = core->dbg->reg;
 				core->dbg->reg = core->anal->reg;
@@ -3970,12 +3953,10 @@ static void cmd_debug_reg(RCore *core, const char *str) {
 				if (core->rasm->config->bits != reg->size) {
 					pcbits = reg->size;
 				}
+				r_unref (reg);
 			}
 			if (str[0] == 'j') {
 				PJ *pj = r_core_pj_new (core);
-				if (!pj) {
-					return;
-				}
 				print_owned (core, r_debug_reg_list (core->dbg, R_REG_TYPE_GPR, pcbits, pj, 'j', use_color));
 				char *s = pj_drain (pj);
 				if (s) {
@@ -4400,6 +4381,9 @@ static void r_core_cmd_bp(RCore *core, const char *input) {
 	case 'f':
 		{
 		RVecRBinSymbol *symbols = r_bin_get_symbols_vec (core->bin);
+		if (!symbols) {
+			break;
+		}
 		RBinSymbol *symbol;
 		R_VEC_FOREACH (symbols, symbol) {
 			if (symbol->type && !strcmp (symbol->type, R_BIN_TYPE_FUNC_STR)) {
@@ -4513,9 +4497,6 @@ static void r_core_cmd_bp(RCore *core, const char *input) {
 			break;
 		case 'j': { // "dbtj"
 			PJ *pj = r_core_pj_new (core);
-			if (!pj) {
-				return;
-			}
 			addr = UT64_MAX;
 			if (input[2] == ' ' && input[3]) {
 				addr = r_num_math (core->num, input + 2);
@@ -5033,7 +5014,7 @@ static void do_debug_trace_calls(RCore *core, ut64 from, ut64 to, ut64 final_add
 
 static void debug_trace_calls(RCore *core, const char *input) {
 	RBreakpointItem *bp_final = NULL;
-	int t = core->dbg->trace->enabled;
+	bool trace_enabled = core->dbg->trace->enabled;
 	ut64 from = 0, to = UT64_MAX, final_addr = UT64_MAX;
 
 	if (r_debug_is_dead (core->dbg)) {
@@ -5057,7 +5038,7 @@ static void debug_trace_calls(RCore *core, const char *input) {
 			final_addr = first_n;
 		}
 	}
-	core->dbg->trace->enabled = 0;
+	core->dbg->trace->enabled = false;
 	r_cons_break_push (core->cons, static_debug_stop, core->dbg);
 	r_reg_arena_swap (core->dbg->reg, true);
 	if (final_addr != UT64_MAX) {
@@ -5072,7 +5053,7 @@ static void debug_trace_calls(RCore *core, const char *input) {
 		r_bp_del (core->dbg->bp, final_addr);
 	}
 	trace_traverse (core, core->dbg->tree);
-	core->dbg->trace->enabled = t;
+	core->dbg->trace->enabled = trace_enabled;
 	r_cons_break_pop (core->cons);
 }
 
@@ -5163,6 +5144,48 @@ static void r_core_debug_esil(RCore *core, const char *input) {
 	}
 }
 
+static void debug_signal_options(RCore *core, const char *input, bool reset) {
+	char *args = strdup (r_str_trim_head_ro (input));
+	if (!args) {
+		return;
+	}
+	char *sep = strpbrk (args, " \t");
+	const char *option = "";
+	if (sep) {
+		*sep = 0;
+		option = r_str_trim_head_ro (sep + 1);
+	}
+	char *end;
+	const st64 number = strtoll (args, &end, 10);
+	int signum = 0;
+	if (end == args) {
+		signum = r_signal_from_string (args);
+	} else if (!*end && number > 0 && number <= ST32_MAX) {
+		signum = (int)number;
+	}
+	if (signum < 1) {
+		R_LOG_ERROR ("Invalid signal: %s", args);
+	} else if (reset) {
+		if (*option) {
+			R_LOG_ERROR ("Unexpected option when resetting a signal: %s", option);
+		} else {
+			r_debug_signal_setup (core->dbg, signum, 0);
+		}
+	} else if (!*option) {
+		const char *name = sdb_const_getf (core->dbg->sgnls, NULL, "%d", signum);
+		const int opt = r_debug_signal_what (core->dbg, signum);
+		r_cons_printf (core->cons, "%d%s%s%s%s\n", signum, name? " ": "", r_str_get (name),
+			opt & R_DBG_SIGNAL_CONT? " cont": "", opt & R_DBG_SIGNAL_SKIP? " skip": "");
+	} else if (*option == 's') {
+		r_debug_signal_setup (core->dbg, signum, R_DBG_SIGNAL_SKIP);
+	} else if (*option == 'c') {
+		r_debug_signal_setup (core->dbg, signum, R_DBG_SIGNAL_CONT);
+	} else {
+		R_LOG_ERROR ("Invalid option: %s", option);
+	}
+	free (args);
+}
+
 static void r_core_debug_kill(RCore *core, const char *input) {
 	if (!input || *input == '?') {
 		if (input && input[1]) {
@@ -5187,31 +5210,11 @@ static void r_core_debug_kill(RCore *core, const char *input) {
 		case 0: // "dko" - list signal skip/conts
 			print_owned (core, r_debug_signal_list (core->dbg, 1));
 			break;
-		case ' ': // dko SIGNAL
-			if (input[2]) {
-				char *name = strdup (input + 2);
-				int signum = atoi (name);
-				char *p = strchr (name, ' ');
-				if (p) *p++ = 0; /* got SIGNAL and an action */
-				// Actions:
-				//  - pass
-				//  - trace
-				//  - stop
-				if (signum<1) signum = r_signal_from_string (name);
-				if (signum>0) {
-					if (!p || !p[0]) { // stop (the usual)
-						r_debug_signal_setup (core->dbg, signum, 0);
-					} else if (*p == 's') { // skip
-						r_debug_signal_setup (core->dbg, signum, R_DBG_SIGNAL_SKIP);
-					} else if (*p == 'c') { // cont
-						r_debug_signal_setup (core->dbg, signum, R_DBG_SIGNAL_CONT);
-					} else {
-						R_LOG_ERROR ("Invalid option: %s", p);
-					}
-				} else {
-					R_LOG_ERROR ("Invalid signal: %s", input + 2);
-				}
-				free (name);
+		case ' ':
+		case '\t':
+		case '-':
+			if (*r_str_trim_head_ro (input + 2)) {
+				debug_signal_options (core, input + 2, input[1] == '-');
 				break;
 			}
 			/* fall through */
@@ -6064,11 +6067,6 @@ static int cmd_debug_desc(RCore *core, const char *input) {
 	case '+': // "dd+"
 	case ' ': // "dd"
 		{
-			RBuffer *buf;
-			char *filename;
-			ut64 addr;
-			int flags;
-
 			if (argc < 2) {
 				// only dd and dd* can have 1 arg here, others should error out
 				if (!input[0] || input[0] == '*') {
@@ -6079,14 +6077,9 @@ static int cmd_debug_desc(RCore *core, const char *input) {
 				break;
 			}
 
-			if (input[0] == '+') {
-				flags = O_RDWR | O_CREAT;
-			} else {
-				flags = O_RDONLY;
-			}
-
 			// Filename can be a given string or char* address in memory
-			addr = r_num_math (core->num, argv[1]);
+			char *filename;
+			const ut64 addr = r_num_math (core->num, argv[1]);
 			if (addr) {
 				if (!cfg_debug || !core->dbg) {
 					R_LOG_ERROR ("No child process to read filename pointer");
@@ -6105,18 +6098,17 @@ static int cmd_debug_desc(RCore *core, const char *input) {
 					}
 				}
 			} else {
-				filename = r_str_escape (argv[1]);
+				filename = strdup (argv[1]);
 			}
-			if (filename) {
-				r_str_trim (filename);
-			}
-			if (R_STR_ISEMPTY (filename)) {
+			const size_t len = filename? r_str_ntrim (filename, strlen (filename)): 0;
+			if (!len) {
 				R_LOG_ERROR ("File path is empty");
 				free (filename);
 				ret = 1;
 				break;
 			}
 
+			const int flags = input[0] == '+'? O_RDWR | O_CREAT: O_RDONLY;
 			if (!(flags & O_CREAT) && !r_file_exists (filename)) {
 				R_LOG_ERROR ("File %s does not exist", filename);
 				free (filename);
@@ -6125,7 +6117,9 @@ static int cmd_debug_desc(RCore *core, const char *input) {
 			}
 
 			if (print || flags != O_RDONLY || !r_debug_desc_open (core->dbg, filename)) {
-				buf = r_core_syscallf (core, "open", "\"%s\", %d, 0644", filename, flags);
+				char *escaped = r_str_escape_raw ((const ut8 *)filename, len);
+				RBuffer *buf = escaped? r_core_syscallf (core, "open", "\"%s\", %d, 0644", escaped, flags): NULL;
+				free (escaped);
 				if (buf) {
 					ret = run_buffer_dxr (core, buf, print, false);
 				} else {
@@ -6390,14 +6384,11 @@ static int cmd_debug(void *data, const char *input) {
 	RCore *core = (RCore *)data;
 	RDebugTracepointItem *t;
 	bool do_follow = false;
-	const char *ptr;
 	ut64 addr;
-	int min;
 	RListIter *iter;
 	RList *list;
 	RDebugPid *p;
 	RDebugTracepointItem *trace;
-	RAnalOp *op;
 	int ret = 0;
 	ut64 old_seek = core->addr;
 
@@ -6475,50 +6466,37 @@ static int cmd_debug(void *data, const char *input) {
 				debug_trace_calls (core, input + 2);
 			}
 			break;
-		case 'd': // "dtd"
-			min = r_num_math (core->num, input[2]? input + 3: input + 2);
+		case 'd': { // "dtd"
+			const bool has_start = input[2] == 'q' || input[2] == 'i' || input[2] == ' ';
+			const int min = has_start? r_num_math (core->num, input + 3): 0;
+			int n = 0;
 			if (input[2] == 'q') { // "dtdq"
-				int n = 0;
 				R_VEC_FOREACH (core->dbg->trace->traces, trace) {
-					if (n >= min) {
+					if (n++ >= min) {
 						r_cons_printf (core->cons, "%d  ", trace->count);
 						r_cons_printf (core->cons, "0x%08"PFMT64x"\n", trace->addr);
 						break;
 					}
-					n++;
-				}
-			} else if (input[2] == 'i') {
-				int n = 0;
-				R_VEC_FOREACH (core->dbg->trace->traces, trace) {
-					op = r_core_anal_op (core, trace->addr, R_ARCH_OP_MASK_BASIC | R_ARCH_OP_MASK_DISASM);
-					if (n >= min) {
-						r_cons_printf (core->cons, "%d %s\n", trace->count, op->mnemonic);
-					}
-					n++;
-					r_anal_op_free (op);
-				}
-			} else if (input[2] == ' ') {
-				int n = 0;
-				R_VEC_FOREACH (core->dbg->trace->traces, trace) {
-					op = r_core_anal_op (core, trace->addr, R_ARCH_OP_MASK_BASIC | R_ARCH_OP_MASK_DISASM);
-					if (n >= min) {
-						const char *opstr = op? op->mnemonic: "?";
-						r_cons_printf (core->cons, "0x%08"PFMT64x" %s\n", trace->addr, opstr);
-					}
-					n++;
-					r_anal_op_free (op);
 				}
 			} else {
-				// TODO: reimplement using the api
-				//r_core_cmd0 (core, "pd 1 @@= `dtq`");
 				R_VEC_FOREACH (core->dbg->trace->traces, trace) {
-					op = r_core_anal_op (core, trace->addr, R_ARCH_OP_MASK_BASIC | R_ARCH_OP_MASK_DISASM);
-					const char *opstr = op? op->mnemonic: "?";
-					r_cons_printf (core->cons, "0x%08"PFMT64x" %s\n", trace->addr, opstr);
+					const bool show = n++ >= min;
+					// Skipped instructions can establish decoder state, such as a Thumb IT block.
+					const RAnalOpMask mask = R_ARCH_OP_MASK_BASIC | (show? R_ARCH_OP_MASK_DISASM: 0);
+					RAnalOp *op = r_core_anal_op (core, trace->addr, mask);
+					if (show) {
+						const char *opstr = r_str_get_fail (op? op->mnemonic: NULL, "?");
+						if (input[2] == 'i') {
+							r_cons_printf (core->cons, "%d %s\n", trace->count, opstr);
+						} else {
+							r_cons_printf (core->cons, "0x%08"PFMT64x" %s\n", trace->addr, opstr);
+						}
+					}
 					r_anal_op_free (op);
 				}
 			}
 			break;
+		}
 		case 'g': // "dtg"
 			dot_trace_traverse (core, core->dbg->tree, input[2]);
 			break;
@@ -6540,18 +6518,30 @@ static int cmd_debug(void *data, const char *input) {
 				r_list_free (args);
 				free (s);
 			} else {
-				ptr = input + 2;
-				addr = r_num_math (core->num, ptr);
-				ptr = strchr (ptr, ' ');
-				int count = 1;
-				if (ptr) {
-					count = r_num_math (core->num, ptr + 1);
+				char *args = strdup (r_str_trim_head_ro (input + 2));
+				if (!args) {
+					break;
+				}
+				char *addr_end = args + r_num_str_len (args);
+				const char *times_expr = r_str_trim_head_ro (addr_end);
+				*addr_end = '\0';
+				addr = r_num_math (core->num, args);
+				const char *err = NULL;
+				const bool has_times = *times_expr;
+				const ut64 times = has_times? r_num_math_err (core->num, times_expr, &err): 0;
+				const bool invalid_times = has_times && (err || core->num->dbz || times > INT_MAX);
+				free (args);
+				if (invalid_times) {
+					R_LOG_ERROR ("invalid trace repeat count");
+					break;
 				}
 				RAnalOp *op = r_core_op_anal (core, addr, R_ARCH_OP_MASK_HINT);
 				if (op) {
 					RDebugTracepointItem *tp = r_debug_trace_add (core->dbg, addr, op->size);
 					if (tp) {
-						tp->count = count;
+						if (times > 0) {
+							tp->times = (int)times;
+						}
 						r_anal_trace_bb (core->anal, addr);
 					}
 					r_anal_op_free (op);
@@ -6740,6 +6730,9 @@ static int cmd_debug(void *data, const char *input) {
 						}
 						P ("stopreason=%s\n", r_debug_reason_tostring (stop));
 					}
+					if (stop == R_DEBUG_REASON_SYSCALL_ENTRY || stop == R_DEBUG_REASON_SYSCALL_RETURN) {
+						P ("syscall=%"PFMT32u"\n", core->dbg->reason.syscall_number);
+					}
 					if (rdi) {
 						const char *s = r_signal_tostring (core->dbg->reason.signum);
 						P ("type=%s\n", r_debug_reason_tostring (core->dbg->reason.type));
@@ -6828,6 +6821,9 @@ static int cmd_debug(void *data, const char *input) {
 					PJ *pj = r_core_pj_new (core);
 					pj_o (pj);
 					pj_ks (pj, "stopreason", r_debug_reason_tostring (stop));
+					if (stop == R_DEBUG_REASON_SYSCALL_ENTRY || stop == R_DEBUG_REASON_SYSCALL_RETURN) {
+						pj_kn (pj, "syscall", core->dbg->reason.syscall_number);
+					}
 				if (rdi) {
 					const char *s = r_signal_tostring (core->dbg->reason.signum);
 					pj_ks (pj, "type", r_debug_reason_tostring (core->dbg->reason.type));

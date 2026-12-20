@@ -316,6 +316,7 @@ f a.one=0x100
 f a.two=0x110
 fs+beta
 f b.one=0x200
+f b.shared=0x100
 fs *
 f loose=0x300
 prj save .tmp/newprj-multi.prj > /dev/null
@@ -333,8 +334,23 @@ EOF
 EXPECT=<<EOF
 0x00000100 1 a.one
 0x00000110 1 a.two
+0x00000100 1 b.shared
 0x00000200 1 b.one
 loose
+EOF
+RUN
+
+NAME=newprj restores the active decoder with unchanged settings
+FILE=bins/dex/14d9.dex
+CMDS=<<EOF
+mkdir .tmp
+prj save .tmp/newprj-dex.prj > /dev/null
+prj load .tmp/newprj-dex.prj > /dev/null
+pi 1 @ entry0
+rm .tmp/newprj-dex.prj
+EOF
+EXPECT=<<EOF
+const/16 v2, 0x80
 EOF
 RUN
 
@@ -1260,10 +1276,11 @@ mkdir .tmp
 rm .tmp/newprj-signals.prj
 dko 11 skip
 dko 2 cont
-dko 15
+dko-15
 prj save .tmp/newprj-signals.prj > /dev/null
-dko 11
-dko 2
+prj r2 .tmp/newprj-signals.prj~dko-
+dko-11
+dko-2
 dko 15 cont
 prj load .tmp/newprj-signals.prj > /dev/null
 prj load .tmp/newprj-signals.prj > /dev/null
@@ -1274,6 +1291,7 @@ prj diff .tmp/newprj-signals.prj~dko
 rm .tmp/newprj-signals.prj
 EOF
 EXPECT=<<EOF
+'dko-15
 11 SIGSEGV skip
 2 SIGINT cont
 15 SIGTERM
@@ -1289,7 +1307,7 @@ dko 11 skip
 dko 2 cont
 prj save .tmp/newprj-sigdiff.prj > /dev/null
 dko 11 cont
-dko 2
+dko-2
 dko 15 skip
 prj diff .tmp/newprj-sigdiff.prj~dko > .tmp/newprj-sigdiff.r2
 prj open .tmp/newprj-sigdiff.prj > /dev/null
@@ -1417,10 +1435,10 @@ rm .tmp/newprj-inline.prj
 rm .tmp/newprj-inline.r2
 EOF
 EXPECT=<<EOF
-  inline    true
-  inline    false
-  inline    true
-  inline    false
+  I inline      true
+  I inline      false
+  I inline      true
+  I inline      false
 EOF
 RUN
 
@@ -1460,11 +1478,165 @@ rm .tmp/newprj-inline-diff.prj
 rm .tmp/newprj-inline-diff.r2
 EOF
 EXPECT=<<EOF
-  inline    true
-  inline    false
-  inline    false
-  inline    false
-  inline    true
-  inline    false
+  I inline      true
+  I inline      false
+  I inline      false
+  I inline      false
+  I inline      true
+  I inline      false
 EOF
+RUN
+
+NAME=newprj issue 27494 direct opening restores allowed memory and local file maps
+FILE=bins/prj/map-uri-safe.rprj
+ARGS=-e prj.sandbox=false
+CMDS=<<END
+omj
+p8 4 @ 0x1000
+p8 4 @ 0x2000
+p8 4 @ 0x3000
+p8 4 @ 0x4000
+p8 8 @ 0x5000
+END
+EXPECT=<<END
+[{"map":5,"fd":7,"delta":0,"from":20480,"to":20487,"perm":"r--","sperm":"r--","name":"local"},{"map":4,"fd":6,"delta":0,"from":16384,"to":16399,"perm":"rw-","sperm":"rw-","name":"sparse"},{"map":3,"fd":5,"delta":0,"from":12288,"to":12303,"perm":"r--","sperm":"r--","name":"zero"},{"map":2,"fd":4,"delta":0,"from":8192,"to":8195,"perm":"r--","sperm":"r--","name":"bytes"},{"map":1,"fd":3,"delta":0,"from":4096,"to":4111,"perm":"rw-","sperm":"rw-","name":"heap"}]
+00000000
+41424344
+00000000
+00000000
+5250524a06000000
+END
+EXPECT_ERR=<<END
+END
+RUN
+
+NAME=newprj issue 27494 direct opening a bin rejects r2pipe and restores the following map
+FILE=bins/prj/map-uri-r2pipe.bin
+ARGS=-e prj.sandbox=false
+TIMEOUT=5
+CMDS=<<END
+omj
+p8 4 @ 0x2000
+END
+EXPECT=<<END
+[{"map":1,"fd":3,"delta":0,"from":8192,"to":8195,"perm":"r--","sperm":"r--","name":"after"}]
+41424344
+END
+EXPECT_ERR=<<END
+WARN: Skipping project map with disallowed URI handler
+END
+RUN
+
+NAME=newprj issue 27494 explicit open rejects r2pipe and restores the following map
+FILE=malloc://16
+ARGS=-e prj.sandbox=false
+TIMEOUT=5
+CMDS=<<END
+prj open bins/prj/map-uri-r2pipe.bin
+omj
+p8 4 @ 0x2000
+END
+EXPECT=<<END
+[{"map":1,"fd":3,"delta":0,"from":8192,"to":8195,"perm":"r--","sperm":"r--","name":"after"}]
+41424344
+END
+EXPECT_ERR=<<END
+WARN: Skipping project map with disallowed URI handler
+END
+RUN
+
+NAME=newprj nested RPRJ map is read as data without loading its project maps
+FILE=bins/prj/map-nested.rprj
+ARGS=-e prj.sandbox=false
+TIMEOUT=5
+CMDS=<<END
+omj
+p8 8 @ 0x6000
+END
+EXPECT=<<END
+[{"map":1,"fd":3,"delta":0,"from":24576,"to":24583,"perm":"r--","sperm":"r--","name":"nested"}]
+5250524a06000000
+END
+EXPECT_ERR=<<END
+END
+RUN
+
+NAME=newprj self-referencing RPRJ map does not recurse or crash
+FILE=bins/prj/map-self.rprj
+ARGS=-e prj.sandbox=false
+TIMEOUT=5
+CMDS=<<END
+omj
+p8 8 @ 0x7000
+END
+EXPECT=<<END
+[{"map":1,"fd":3,"delta":0,"from":28672,"to":28679,"perm":"r--","sperm":"r--","name":"self"}]
+5250524a06000000
+END
+EXPECT_ERR=<<END
+END
+RUN
+
+NAME=newprj prj.sandbox skips embedded command evals without prompting
+FILE=malloc://0x100
+CMDS=<<EOF
+mkdir .tmp
+rm .tmp/newprj-sandbox-eval.prj
+e cmd.exit=?e EXIT
+prj save .tmp/newprj-sandbox-eval.prj > /dev/null
+e cmd.exit=
+e cmd.pdc=pdc
+e scr.interactive=true
+e prj.sandbox=true
+prj load .tmp/newprj-sandbox-eval.prj
+e scr.interactive=false
+e cmd.exit
+e cmd.pdc
+rm .tmp/newprj-sandbox-eval.prj
+EOF
+EXPECT=<<EOF
+
+pdc
+EOF
+EXPECT_ERR=<<EOF
+EOF
+RUN
+
+NAME=newprj prj.sandbox drops breakpoint commands
+FILE=malloc://0x100
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+mkdir .tmp
+rm .tmp/newprj-sandbox-bps.prj
+db 0x10
+dbc 0x10 ?e hit
+dbC 0x10 dr PC
+prj save .tmp/newprj-sandbox-bps.prj > /dev/null
+db-*
+e prj.sandbox=true
+prj load .tmp/newprj-sandbox-bps.prj > /dev/null
+dbj
+rm .tmp/newprj-sandbox-bps.prj
+EOF
+EXPECT=<<EOF
+[{"addr":16,"size":1,"perm":"--x","hw":false,"trace":false,"enabled":true,"valid":true,"data":"","cond":"","name":"0x10"}]
+EOF
+EXPECT_ERR=<<EOF
+EOF
+RUN
+
+NAME=newprj prj.sandbox restores memory maps and skips file maps
+FILE=bins/prj/map-uri-safe.rprj
+ARGS=-e prj.sandbox=true
+CMDS=<<END
+omj
+p8 4 @ 0x2000
+END
+EXPECT=<<END
+[{"map":4,"fd":6,"delta":0,"from":16384,"to":16399,"perm":"rw-","sperm":"rw-","name":"sparse"},{"map":3,"fd":5,"delta":0,"from":12288,"to":12303,"perm":"r--","sperm":"r--","name":"zero"},{"map":2,"fd":4,"delta":0,"from":8192,"to":8195,"perm":"r--","sperm":"r--","name":"bytes"},{"map":1,"fd":3,"delta":0,"from":4096,"to":4111,"perm":"rw-","sperm":"rw-","name":"heap"}]
+41424344
+END
+EXPECT_ERR=<<END
+WARN: Skipping project map with disallowed URI handler
+END
 RUN

@@ -584,8 +584,42 @@ bool test_cons_timeout_does_not_restart_expired_deadline(void) {
 	cons->otimeout = 1;
 	r_cons_break_timeout (cons, 100);
 	mu_assert ("expired timeout must stay expired", cons->timeout < r_time_now_mono ());
+	mu_assert_true (r_cons_is_breaked (cons), "expired timeout interrupts the console");
+	r_cons_break_timeout (cons, 0);
+	mu_assert_true (r_cons_was_breaked (cons), "interruption remains observable after disabling timeout");
+	mu_assert_false (r_cons_was_breaked (cons), "interruption is consumed once");
 
 	r_cons_free (cons);
+	mu_end;
+}
+
+static void count_interrupt(void *user) {
+	int *count = user;
+	(*count)++;
+}
+
+static bool test_cons_break_bind(void) {
+	RCons *parent = r_cons_new ();
+	mu_assert_notnull (parent, "parent console");
+	RCons *cons = r_cons_new_child (parent);
+	mu_assert_notnull (cons, "embedded console");
+	int interrupts = 0;
+	r_cons_break_push (cons, count_interrupt, &interrupts);
+	r_cons_break_timeout (cons, 10);
+	const ut64 deadline = cons->timeout;
+	const RBreakBind brk = r_cons_break_bind (cons);
+	mu_assert_true (r_break_begin (&brk), "open nested break scope");
+	mu_assert_false (r_break_check (&brk), "no initial interruption");
+	r_cons_context_break (cons->context);
+	mu_assert_true (r_break_check (&brk), "observe console interruption");
+	mu_assert_eq (interrupts, 1, "outer interrupt callback remains active");
+	r_break_end (&brk);
+	mu_assert_eq (r_stack_size (cons->context->break_stack), 1, "outer scope remains active");
+	mu_assert_eq (cons->timeout, deadline, "outer deadline remains active");
+	mu_assert_true (r_cons_is_breaked (cons), "outer scope observes interruption");
+	r_cons_break_pop (cons);
+	r_cons_free (cons);
+	r_cons_free (parent);
 	mu_end;
 }
 
@@ -855,6 +889,36 @@ bool test_cons_canvas_dimension_bounds(void) {
 	mu_end;
 }
 
+bool test_cons_canvas_short_row(void) {
+	RCons *cons = r_cons_new ();
+	RConsCanvas *canvas = r_cons_canvas_new (cons, 40, 2, 0);
+	mu_assert_notnull (canvas, "canvas");
+	char *text = r_str_repeat ("\xc3\xa9", 40);
+	char *pieces = r_str_newf ("\xc3\xa9" Color_RED "%s", text + 2);
+	// a narrow character over a wide rune can leave the row one column short
+	r_cons_canvas_write_at (canvas, "\xe6\x97\xa5", 0, 0);
+	r_cons_canvas_write_at (canvas, "a", 0, 0);
+	r_cons_canvas_write_at (canvas, text, 0, 0);
+	mu_assert_eq (canvas->blen[0], 80, "short row holds the whole text");
+	mu_assert_true (canvas->blen[0] <= canvas->bsize[0], "row fits its buffer");
+	// the first piece brings the row back to canvas->w bytes
+	r_cons_canvas_write_at (canvas, "\xe6\x97\xa5", 0, 1);
+	r_cons_canvas_write_at (canvas, "a", 0, 1);
+	r_cons_canvas_write_at (canvas, pieces, 0, 1);
+	mu_assert_eq (canvas->blen[1], 80, "short row holds every piece");
+	mu_assert_true (canvas->blen[1] <= canvas->bsize[1], "row fits its buffer");
+	char *expected = r_str_newf ("%s\n%s", text, text);
+	char *output = r_cons_canvas_tostring (canvas);
+	mu_assert_streq (output, expected, "text is not truncated");
+	free (output);
+	free (expected);
+	free (pieces);
+	free (text);
+	r_cons_canvas_free (canvas);
+	r_cons_free (cons);
+	mu_end;
+}
+
 bool test_cons_canvas_resize_reuses_rows(void) {
 	RConsCanvas *canvas = r_cons_canvas_new (NULL, 4, 2, 0);
 	RConsCanvas *reference = r_cons_canvas_new (NULL, 4, 2, 0);
@@ -1068,7 +1132,7 @@ bool test_cons_less_write_sandbox(void) {
 	mu_assert ("create sandbox output fixture", fd >= 0);
 	close (fd);
 	mu_assert_true (r_file_dump (path, (const ut8 *)"untouched", -1, false), "initialize sandbox output");
-	const int grains[] = { R_SANDBOX_GRAIN_NONE, R_SANDBOX_GRAIN_DISK, R_SANDBOX_GRAIN_ALL };
+	const ut32 grains[] = { R_SANDBOX_GRAIN_NONE, R_SANDBOX_GRAIN_DISK, R_SANDBOX_GRAIN_ALL };
 	size_t i;
 	for (i = 0; i < R_ARRAY_SIZE (grains); i++) {
 		RCons *cons = cons_less_test_new ();
@@ -1122,6 +1186,47 @@ bool test_cons_string_palette_alias(void) {
 	mu_end;
 }
 
+static bool test_cons_palette_refresh(void) {
+	RCons *cons = r_cons_new ();
+	RConsContext *ctx = cons->context;
+	ctx->color_mode = COLOR_MODE_16M;
+	r_cons_pal_reload (cons);
+	const char *number = ctx->pal.num;
+	mu_assert_true (r_cons_pal_set (cons, "comment", "rgb:000001"), "set comment color");
+	mu_assert_streq (ctx->pal.comment, "\x1b[38;2;0;0;1m", "only edited color is refreshed");
+	mu_assert_ptreq (ctx->pal.num, number, "preserve unrelated color after edit");
+	char *color = r_cons_rainbow_get (cons, 0, -1, false);
+	mu_assert_streq_free (color, "\x1b[38;2;0;0;1m", "rainbow includes the new RGB color");
+	char **rainbow = ctx->pal.rainbow;
+	const char *comment = ctx->pal.comment;
+	mu_assert_ptreq (ctx->pal.num, number, "rainbow lookup preserves printable colors");
+	mu_assert_true (r_cons_pal_set (cons, "comment", "rgb:000001"), "repeat color edit");
+	mu_assert_ptreq (ctx->pal.rainbow, rainbow, "preserve cached rainbow for the same color");
+	mu_assert_ptreq (ctx->pal.comment, comment, "preserve ANSI string for the same color");
+
+	r_cons_push (cons);
+	r_cons_pop (cons);
+	mu_assert_ptreq (ctx->pal.rainbow, rainbow, "a capture without palette edits keeps the rainbow");
+	mu_assert_ptreq (ctx->pal.comment, comment, "a capture without palette edits keeps ANSI strings");
+	r_cons_push (cons);
+	mu_assert_true (r_cons_pal_set (cons, "comment", "rgb:000002"), "edit color during capture");
+	r_cons_pop (cons);
+	mu_assert_streq (ctx->pal.comment, "\x1b[38;2;0;0;2m", "apply captured color edit");
+	color = r_cons_rainbow_get (cons, 0, -1, false);
+	mu_assert_streq_free (color, "\x1b[38;2;0;0;2m", "a captured edit invalidates the old rainbow");
+	rainbow = ctx->pal.rainbow;
+	r_cons_push (cons);
+	cons->context->color_mode = COLOR_MODE_256;
+	r_cons_pal_reload (cons);
+	r_cons_pop (cons);
+	mu_assert_true (r_str_startswith (ctx->pal.comment, "\x1b[38;5;"), "apply captured color mode");
+	mu_assert_ptreq (ctx->pal.rainbow, rainbow, "color mode changes preserve the RGB cache");
+	r_cons_pal_init (cons);
+	mu_assert_null (ctx->pal.rainbow, "reset invalidates the old rainbow");
+	r_cons_free (cons);
+	mu_end;
+}
+
 bool test_cons_image_pixel_rows(void) {
 	const ut8 pixels[] = {
 		255, 0, 0, 0, 255, 0,
@@ -1140,6 +1245,8 @@ bool test_cons_image_pixel_rows(void) {
 		"grayscale preserves pixel row order");
 	output = r_cons_image (grayscale, sizeof (grayscale), 2, 'A', 3);
 	mu_assert_streq_free (output, "\x1b[30m\x1b[47m▀\x1b[37m\x1b[40m▀\x1b[0m\n", "ANSI pixels set both half colors");
+	output = r_cons_image (pixels, sizeof (pixels), 2, 'A', 3);
+	mu_assert_streq_free (output, "\x1b[31m\x1b[44m▀\x1b[32m\x1b[47m▀\x1b[0m\n", "ANSI primary colors use the matching palette entries");
 	mu_end;
 }
 
@@ -1169,13 +1276,167 @@ bool test_cons_image_width(void) {
 	mu_end;
 }
 
+bool test_cons_image_braille_colors(void) {
+	const ut8 pixels[] = {
+		80, 0, 0, 0, 0, 240, 80, 0, 0, 0, 0, 240,
+		0, 0, 240, 80, 0, 0, 0, 0, 240, 80, 0, 0,
+		80, 0, 0, 0, 0, 240, 80, 0, 0, 0, 0, 240,
+		0, 0, 240, 80, 0, 0, 0, 0, 240, 80, 0, 0
+	};
+	char *output = r_cons_image (pixels, sizeof (pixels), 4, 'b', 3);
+	mu_assert_streq_free (output, "\x1b[0m\x1b[38;2;0;0;240m\x1b[48;2;80;0;0m⡪⡪\x1b[0m\n",
+		"Braille distinguishes hues at equal brightness and reuses cell colors");
+	mu_end;
+}
+
+#if R2__UNIX__ && !__wasi__
+static void record_fkey(void *user, int fkey) {
+	int *last_fkey = user;
+	*last_fkey = fkey;
+}
+
+static bool test_cons_modified_arrows(void) {
+	static const struct {
+		const char *keys;
+		const char *expected;
+	} cases[] = {
+		{ "one  two.three\x1b[1;5D^\n", "one  two.^three" },
+		{ "one  two.three\x01\x1b[1;5C^\n", "one  ^two.three" },
+		{ "one  two.three\x1b" "b^\n", "one  two.^three" },
+		{ "one  two.three\x01\x1b" "f^\n", "one  ^two.three" },
+		{ "\x1b[1;5D\x1b[1;5C^\n", "^" },
+		{ "abc\x1b[1~\x1b[1;5D^\x05\x1b[1;5C?\n", "^abc?" },
+		{ "abc\x1b[D_\x1b[1;3D!\n", "ab_!c" },
+	};
+	RCons *cons = r_cons_new ();
+	RLine *line = cons->line;
+	int fkey = -1;
+	line->echo = false;
+	line->user = &fkey;
+	line->state.cb_fkey = record_fkey;
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		mu_assert_true (r_cons_readpush (cons, cases[i].keys, strlen (cases[i].keys)), "queue prompt keys");
+		mu_assert_nullable_streq (r_line_readline (cons), cases[i].expected, "prompt moves the insertion point");
+		mu_assert_eq (fkey, -1, "arrows do not call the function-key handler");
+	}
+	const char function_keys[] = "\x1b[15~ok\n";
+	mu_assert_true (r_cons_readpush (cons, function_keys, sizeof (function_keys) - 1), "queue F5 and text");
+	mu_assert_nullable_streq (r_line_readline (cons), "ok", "F5 consumes its entire sequence");
+	mu_assert_eq (fkey, 5, "F5 calls the function-key handler");
+	const char visual_keys[] = "[1;5D\x1b[1;2C\x1b[11~q";
+	mu_assert_true (r_cons_readpush (cons, visual_keys, sizeof (visual_keys) - 1), "queue visual keys");
+	mu_assert_eq (r_cons_arrow_to_hjkl (cons, R_CONS_KEY_ESC), 'H', "visual Ctrl+Left");
+	mu_assert_eq (r_cons_arrow_to_hjkl (cons, r_cons_readchar (cons)), 'L', "visual Shift+Right");
+	mu_assert_eq (r_cons_arrow_to_hjkl (cons, r_cons_readchar (cons)), R_CONS_KEY_F1, "visual F1");
+	mu_assert_eq (r_cons_readchar (cons), 'q', "visual sequences leave the next key intact");
+	r_cons_free (cons);
+	mu_end;
+}
+
+static int completion_use_matches(R_UNUSED RLineCompletion *completion, R_UNUSED RLineBuffer *buffer, R_UNUSED RLinePromptType prompt_type, R_UNUSED void *user) {
+	return true;
+}
+
+static bool test_cons_completion_preserves_tail(void) {
+	RCons *cons = r_cons_new ();
+	RLine *line = cons->line;
+	line->echo = false;
+	line->completion.run = completion_use_matches;
+	RLineBuffer *buffer = &line->state.buffer;
+	const char *single[] = { "px" };
+	r_line_completion_set (&line->completion, 1, single);
+	const char single_keys[] = "p tail\x01\x06\t\n";
+	mu_assert_true (r_cons_readpush (cons, single_keys, sizeof (single_keys) - 1), "queue Tab after the first character");
+	mu_assert_nullable_streq (r_line_readline (cons), "px tail", "completion preserves overlapping arguments");
+	mu_assert_eq (buffer->index, 2, "cursor stays with the completed word");
+	mu_assert_eq (buffer->length, 7, "length includes trailing arguments");
+
+	const char *multiple[] = { "alpha", "alpine" };
+	r_line_completion_set (&line->completion, 2, multiple);
+	const char multiple_keys[] = "a tail  \x01\x06\t\n";
+	mu_assert_true (r_cons_readpush (cons, multiple_keys, sizeof (multiple_keys) - 1), "queue common-prefix completion");
+	mu_assert_nullable_streq (r_line_readline (cons), "alp tail  ", "common-prefix completion preserves trailing spaces");
+	mu_assert_eq (buffer->index, 3, "cursor follows the common prefix");
+
+	r_line_completion_set (&line->completion, 1, single);
+	mu_assert_true (r_cons_readpush (cons, "\t\n", 2), "queue completion on an empty line");
+	mu_assert_nullable_streq (r_line_readline (cons), "px ", "single completion works on an empty line");
+	r_cons_free (cons);
+	mu_end;
+}
+
+static bool test_cons_fgets_bounds(void) {
+	RCons *cons = r_cons_new ();
+	FILE *input = tmpfile ();
+	mu_assert_notnull (input, "temporary input stream");
+	fputs ("abc\n", input);
+	rewind (input);
+	cons->fdin = input;
+	r_line_set_prompt (cons->line, "");
+	char buf[3] = "zz";
+	mu_assert_eq (r_cons_fgets (cons, buf, 0, 0, NULL), -1, "zero-length read fails");
+	mu_assert_streq (buf, "zz", "zero-length read leaves the buffer intact");
+	mu_assert_eq (r_cons_fgets (cons, buf, sizeof (buf), 0, NULL), 2, "read honors buffer size");
+	mu_assert_streq (buf, "ab", "bounded input is terminated");
+	mu_assert_eq (r_cons_fgets (cons, buf, sizeof (buf), 0, NULL), 1, "remaining input is readable");
+	mu_assert_streq (buf, "c", "the second read trims the newline");
+	fclose (input);
+	r_cons_free (cons);
+	mu_end;
+}
+
+static bool test_cons_pipe_restores_source(void) {
+	RCons *cons = r_cons_new ();
+	char *filename = NULL;
+	int target = r_file_mkstemp ("r2-cons-redirect", &filename);
+	mu_assert ("temporary redirection target", target >= 0);
+	mu_assert_eq (write (target, "old", 3), 3, "initialize target");
+	close (target);
+	int source[2];
+	mu_assert_eq (pipe (source), 0, "open source pipe");
+	int closed_fd = dup (source[1]);
+	mu_assert ("get a spare descriptor", closed_fd >= 0);
+	close (closed_fd);
+	int result = r_cons_pipe_open (cons, filename, closed_fd, false);
+	r_cons_pipe_close_all (cons);
+	mu_assert_eq (result, -1, "a closed descriptor cannot be redirected");
+	size_t length;
+	char *content = r_file_slurp (filename, &length);
+	mu_assert_streq_free (content, "old", "failed redirection preserves the target");
+
+	mu_assert ("redirect an open descriptor", r_cons_pipe_open (cons, filename, source[1], false) >= 0);
+	mu_assert_eq (write (source[1], "new", 3), 3, "write redirected output");
+	r_cons_pipe_close_all (cons);
+	mu_assert_eq (write (source[1], "ok", 2), 2, "write to the restored pipe");
+	close (source[1]);
+	char restored[3] = {0};
+	mu_assert_eq (read (source[0], restored, 2), 2, "read from the restored pipe");
+	close (source[0]);
+	content = r_file_slurp (filename, &length);
+	r_file_rm (filename);
+	free (filename);
+	r_cons_free (cons);
+	mu_assert_streq_free (content, "new", "redirection wrote to the target");
+	mu_assert_streq (restored, "ok", "restored pipe received only its own output");
+	mu_end;
+}
+#endif
+
 bool all_tests(void) {
 #if R2__UNIX__ && LIBC_HAVE_FORK && !__wasi__
 	mu_run_test (test_cons_suspend_raw);
 #endif
+#if R2__UNIX__ && !__wasi__
+	mu_run_test (test_cons_modified_arrows);
+	mu_run_test (test_cons_completion_preserves_tail);
+	mu_run_test (test_cons_fgets_bounds);
+	mu_run_test (test_cons_pipe_restores_source);
+#endif
 	mu_run_test (test_cons_image_pixel_rows);
 	mu_run_test (test_cons_image_width);
 	mu_run_test (test_cons_image_color_state);
+	mu_run_test (test_cons_image_braille_colors);
 	mu_run_test (test_r_cons);
 	mu_run_test (test_cons_to_html);
 	mu_run_test (test_cons_child_isolation);
@@ -1188,6 +1449,7 @@ bool all_tests(void) {
 	mu_run_test (test_cons_multiple_roots_across_threads);
 	mu_run_test (test_cons_timeout_keeps_earliest_deadline);
 	mu_run_test (test_cons_timeout_does_not_restart_expired_deadline);
+	mu_run_test (test_cons_break_bind);
 	mu_run_test (test_cons_json_path_grep_buffer);
 	mu_run_test (test_cons_grep_icase_does_not_mutate_word);
 	mu_run_test (test_cons_cmd_help_uses_context_color);
@@ -1198,6 +1460,7 @@ bool all_tests(void) {
 	mu_run_test (test_cons_canvas_vertical_clipping);
 	mu_run_test (test_cons_canvas_large_output);
 	mu_run_test (test_cons_canvas_dimension_bounds);
+	mu_run_test (test_cons_canvas_short_row);
 	mu_run_test (test_cons_canvas_resize_reuses_rows);
 	mu_run_test (test_cons_canvas_many_attributes);
 	mu_run_test (test_cons_canvas_print_rows);
@@ -1206,6 +1469,7 @@ bool all_tests(void) {
 	mu_run_test (test_cons_less_write);
 	mu_run_test (test_cons_less_write_sandbox);
 	mu_run_test (test_cons_string_palette_alias);
+	mu_run_test (test_cons_palette_refresh);
 	return tests_passed != tests_run;
 }
 

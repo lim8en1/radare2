@@ -31,6 +31,13 @@ typedef struct {
 	bool weak;
 } RString;
 
+#define R_STR_NOISE_WINDOW 256
+
+typedef struct r_str_noise_t {
+	size_t end;
+	bool noisy;
+} RStrNoise;
+
 // string split using rvec
 typedef struct {
 	ut16 from;
@@ -68,6 +75,7 @@ typedef struct r_markdown_options_t {
 	bool utf8;
 	bool utf8_curvy;
 	bool slide_titles;
+	bool osc8; // Render links as OSC 8 hyperlinks instead of label (URL).
 } RMarkdownOptions;
 
 #define R_STR_ISEMPTY(x) (!(x) || !*(x))
@@ -89,6 +97,7 @@ R_API RCharsetRune *search_from_char(RCharsetRune *rcsr, const ut8 *ch);
 
 // str
 R_API char *r_str_repeat(const char *ch, int sz);
+R_API R_OWNED char * R_NULLABLE r_str_random(size_t length);
 R_API char *r_str_font(const char *s, const char *family);
 R_API char *r_str_pad(char *pad, size_t padsz, const char ch, int sz);
 
@@ -103,6 +112,7 @@ R_API bool r_str_eqi(const char *s1, const char *s2);
 R_API char *r_str_crop(const char *str, unsigned int x, unsigned int y, unsigned int x2, unsigned int y2);
 R_API char *r_str_scale(const char *r, int w, int h);
 R_API bool r_str_range_in(const char *r, ut64 addr);
+R_DEPRECATE R_API void r_str_range_foreach(const char *r, RStrRangeCallback cb, void *u);
 R_API int r_str_size(const char *s, int *rows);
 R_API size_t r_str_len_utf8(const char *s);
 R_API size_t r_str_len_utf8_ansi(const char *str);
@@ -307,7 +317,7 @@ static inline size_t r_str_ncpy(char *dst, const char *src, size_t n) {
 	}
 
 	n--;
-	for (i = 0; src[i] && n > 0; i++, n--) {
+	for (i = 0; n > 0 && src[i]; i++, n--) {
 		dst[i] = src[i];
 	}
 	dst[i] = 0;
@@ -334,6 +344,10 @@ static inline char *R_STR_NDUP(const char * R_NULLABLE x, int len) {
 R_API bool r_str_endswith(const char *str, const char *needle);
 R_API bool r_str_iendswith(const char *str, const char *needle);
 R_API bool r_str_isnumber(const char *str);
+// Check the window containing offset. Tolerance 0 is strictest, and 100 disables filtering.
+// text_length is the decoded length, or 0 to classify without the long-string exemption.
+// Zero-initialize cache and reuse it for the same buffer, length and tolerance.
+R_API bool r_str_isnoise(const ut8 * R_NONNULL buf, size_t len, size_t offset, size_t text_length, ut8 tolerance, RStrNoise * R_NULLABLE cache);
 R_API const char *r_str_last(const char *in, const char *ch);
 R_API char* r_str_highlight(char *str, const char *word, const char *color, const char *color_reset);
 R_API char *r_qrcode_gen(const ut8 *text, int len, bool utf8, bool inverted);

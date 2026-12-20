@@ -268,7 +268,7 @@ static void pf_u128(RPrintFormat *pf, const char *setval, ut64 seeki, ut8 *buf, 
 			pj_kn (pj, "low", hig);
 			pj_kn (pj, "high", low);
 		}
-	} else if (!SETMODE) {
+	} else if (MUSTSEE) {
 		const RPrint *p = pf->p;
 		if (!SEEVALUE && !ISQUIET) {
 			pf_print_addr (p, seeki);
@@ -645,66 +645,47 @@ static int pf_string(RPrintFormat *pf, ut64 seeki, ut64 addr64, ut64 addr, int i
 
 static void pf_time(RPrintFormat *pf, const char *setval, ut64 seeki, ut8 *buf, int i, int size) {
 	const RPrint *p = pf->p;
-	const int endian = pf->endian;
 	const int mode = pf->mode;
-	ut64 addr;
-	struct tm timestruct;
 	int elem;
 	PF_EXTRACT_ELEM (elem, size);
-	updateAddr (buf + i, size - i, endian, &addr, NULL);
 	if (MUSTSET) {
-		pf_set_num (pf, seeki + ((elem >= 0)? elem * 4: 0), setval, 4);
-	} else if (MUSTSEE) {
-		char *timestr = malloc (ASCTIME_BUF_MAXLEN);
-		if (!timestr) {
-			return;
-		}
-		r_asctime_r (gmtime_r ((time_t *)&addr, &timestruct), timestr);
-		*(timestr + 24) = '\0';
-		if (!SEEVALUE && !ISQUIET) {
-			pf_print_addr (p, seeki + ((elem >= 0)? elem * 4: 0));
-		}
-		if (size == -1) {
-			r_print_printf (p, "%s", timestr);
-		} else {
-			if (!SEEVALUE) {
+		pf_set_num (pf, seeki + ((elem >= 0)? elem * sizeof (ut32): 0), setval, sizeof (ut32));
+	} else if (MUSTSEE || MUSTSEEJSON || MUSTSEESTRUCT) {
+		const bool array = size != -1;
+		if (MUSTSEE) {
+			if (!SEEVALUE && !ISQUIET) {
+				pf_print_addr (p, seeki + ((elem >= 0)? elem * sizeof (ut32): 0));
+			}
+			if (array && !SEEVALUE) {
 				r_print_printf (p, "[ ");
 			}
-			while (size--) {
-				updateAddr (buf + i, size - i, endian, &addr, NULL);
-				r_asctime_r (gmtime_r ((time_t *)&addr, &timestruct), timestr);
-				timestr[24] = 0;
+		} else if (array) {
+			pj_a (pf->pj);
+		}
+		int count = array? size: 1;
+		while (count--) {
+			time_t timestamp = r_read_ble32 (buf + i, pf->endian);
+			struct tm timestruct;
+			char tstr[ASCTIME_BUF_MAXLEN];
+			r_asctime_r (gmtime_r (&timestamp, &timestruct), tstr);
+			tstr[sizeof (tstr) - 2] = '\0';
+			if (MUSTSEE) {
 				if (PF_ELEM_SHOULD_PRINT (elem)) {
-					r_print_printf (p, "%s", timestr);
+					r_print_printf (p, "%s", tstr);
 				}
 				PF_ELEM_ADVANCE (elem);
-				PF_PRINT_SEPARATOR (p, size, elem);
-				i += 4;
-			}
-			if (!SEEVALUE) {
-				r_print_printf (p, " ]");
-			}
-		}
-		free (timestr);
-	} else if (MUSTSEEJSON || MUSTSEESTRUCT) {
-		char *timestr = malloc (ASCTIME_BUF_MAXLEN);
-		if (timestr) {
-			if (size == -1) {
-				r_asctime_r (gmtime_r ((time_t *)&addr, &timestruct), timestr);
-				timestr[24] = 0;
-				pj_ks (pf->pj, "value", timestr);
+				PF_PRINT_SEPARATOR (p, count, elem);
+			} else if (array) {
+				pj_s (pf->pj, tstr);
 			} else {
-				pj_a (pf->pj);
-				while (size--) {
-					updateAddr (buf + i, size - i, endian, &addr, NULL);
-					r_asctime_r (gmtime_r ((time_t *)&addr, &timestruct), timestr);
-					timestr[24] = '\0';
-					pj_s (pf->pj, timestr);
-					i += 4;
-				}
-				pj_end (pf->pj);
+				pj_ks (pf->pj, "value", tstr);
 			}
-			free (timestr);
+			i += sizeof (ut32);
+		}
+		if (array && !MUSTSEE) {
+			pj_end (pf->pj);
+		} else if (array && !SEEVALUE) {
+			r_print_printf (p, " ]");
 		}
 	}
 }
@@ -1067,7 +1048,7 @@ static void r_print_format_float(RPrintFormat *pf, const char *setval, ut64 seek
 		pf_set_float (pf, seeki + ((elem >= 0)? elem * 4: 0), setval, 4);
 	} else if ((mode & R_PRINT_DOT) || MUSTSEESTRUCT) {
 		r_print_printf (p, "%.9g", val_f);
-	} else if (!SETMODE) {
+	} else if (MUSTSEE) {
 		if (MUSTSEE) {
 			if (!SEEVALUE && !ISQUIET) {
 				pf_print_addr (p, seeki + ((elem >= 0)? elem * 4: 0));
@@ -1107,7 +1088,7 @@ static void r_print_format_bf16(RPrintFormat *pf, const char *setval, ut64 seeki
 		pf_set_float (pf, seeki + ((elem >= 0)? elem * 2: 0), setval, 2);
 	} else if ((mode & R_PRINT_DOT) || MUSTSEESTRUCT) {
 		r_print_printf (p, "%.9g", val_f);
-	} else if (!SETMODE) {
+	} else if (MUSTSEE) {
 		if (MUSTSEE) {
 			if (!SEEVALUE && !ISQUIET) {
 				pf_print_addr (p, seeki + ((elem >= 0)? elem * 2: 0));
@@ -1167,7 +1148,7 @@ static void r_print_format_double(RPrintFormat *pf, const char *setval, ut64 see
 			}
 			pj_end (pf->pj);
 		}
-	} else if (!SETMODE) {
+	} else if (MUSTSEE) {
 		if (MUSTSEE) {
 			if (!SEEVALUE && !ISQUIET) {
 				pf_print_addr (p, seeki + ((elem >= 0)? elem * 8: 0));
@@ -1215,7 +1196,7 @@ static void r_print_format_long_double(RPrintFormat *pf, const char *setval, ut6
 		pf_set_float (pf, seeki + ((elem >= 0)? elem * n: 0), setval, n);
 	} else if ((mode & R_PRINT_DOT) || MUSTSEESTRUCT) {
 		r_print_printf (p, "%.17Lg", val_f);
-	} else if (!SETMODE) {
+	} else if (MUSTSEE) {
 		if (MUSTSEE) {
 			if (!SEEVALUE && !ISQUIET) {
 				pf_print_addr (p, seeki + ((elem >= 0)? elem * 8: 0));
@@ -1327,10 +1308,11 @@ static void r_print_format_word(RPrintFormat *pf, const char *setval, ut64 seeki
 static void r_print_format_nulltermstring(RPrintFormat *pf, int len, const char *setval, ut64 seeki, ut8 *buf, int i, int size) {
 	RPrint *p = pf->p;
 	const int mode = pf->mode;
-	if (!p->iob.is_valid_offset (p->iob.io, seeki, 1)) {
-		ut8 ch = 0xff; // oxFF use io->oxff here?
-		// XXX there are some cases where the memory is there but is_valid_offset fails wtf
-		if (p->iob.read_at (p->iob.io, seeki, &ch, 1) != 1 && ch != 0xff) {
+	if (!p->iob.is_valid_offset (p->iob.io, seeki, R_PERM_R)) {
+		// A masked address or cached byte can still be readable.
+		ut8 ch;
+		const int n = p->iob.read_at (p->iob.io, seeki, &ch, 1);
+		if (n < 0 || (!n && !p->iob.io->ff)) {
 			if (MUSTSEEJSON) {
 				pj_kb (pf->pj, "readerror", true);
 			}
@@ -1551,6 +1533,7 @@ static void r_print_format_register(RPrintFormat *pf, const char *name, const ch
 		} else if (MUSTSEEJSON) {
 			pj_kn (pf->pj, "value", p->get_register_value (p->reg, ri));
 		}
+		r_unref (ri);
 	} else {
 		r_print_printf (p, "Register %s does not exists\n", name);
 	}
@@ -2178,6 +2161,10 @@ R_API int r_print_format_internal(RPrint *p, RPrintFormat *pf, ut64 seek, const 
 	}
 	/* get times */
 	otimes = times = atoi (arg);
+	if (times < 0) {
+		R_LOG_ERROR ("Invalid negative repeat count in format");
+		goto beach;
+	}
 	if (times > 0) {
 		arg = r_str_trim_head_digits (arg);
 	}
@@ -2272,6 +2259,7 @@ R_API int r_print_format_internal(RPrint *p, RPrintFormat *pf, ut64 seek, const 
 		}
 		r_print_printf (p, "digraph g { graph [ rank=same; rankdir=LR; ];\n");
 		r_print_printf (p, "root [ rank=1; shape=record\nlabel=\"%s", fmtname);
+		free (fmtname);
 	}
 
 	/* go format */
@@ -2516,6 +2504,10 @@ R_API int r_print_format_internal(RPrint *p, RPrintFormat *pf, ut64 seek, const 
 				i += (size == -1)? 1: size;
 				continue;
 			case 'P': // self-relative pointer reference
+				if (!arg[1]) {
+					R_LOG_ERROR ("Missing type after P in format");
+					goto beach;
+				}
 				tmp = 'P';
 				arg++;
 				break;
@@ -2648,7 +2640,7 @@ R_API int r_print_format_internal(RPrint *p, RPrintFormat *pf, ut64 seek, const 
 					break;
 				case 't':
 					pf_time (pf, setval, seeki, buf, i, size);
-					i += (size == -1)? 4: 4 * size;
+					i += ((size == -1)? 1: size) * sizeof (ut32);
 					break;
 				case 'P':
 					{
@@ -2867,6 +2859,12 @@ R_API int r_print_format_internal(RPrint *p, RPrintFormat *pf, ut64 seek, const 
 							pf->slide += STRUCTFLAG;
 						}
 						if (!fmtname) {
+							if (MUSTSEEJSON) {
+								pj_end (pf->pj); // close the "value" array opened above
+							}
+							if (ident_inc && pf->ident >= 4) {
+								pf->ident -= 4;
+							}
 							break;
 						}
 						format = strchr (fmtname, ' ');

@@ -1,5 +1,5 @@
 NAME=panels pinned cached command refreshes at its own address and rejoins seek
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 "$capture=v @e:scr.interactive=true > $panel"
 "$probe=?v $$+0xabc00000"
@@ -29,7 +29,7 @@ EOF
 RUN
 
 NAME=panels pinned hexdump ignores global seek and permits local navigation
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 "$capture=v @e:scr.interactive=true > $panel"
 e scr.wheel=false
@@ -58,7 +58,7 @@ EOF
 RUN
 
 NAME=panels pinned disassembly scrolls locally after a global seek
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 "$capture=v @e:scr.interactive=true > $panel"
@@ -91,7 +91,7 @@ EOF
 RUN
 
 NAME=panels pinned graph keeps its function across seek and explicit refresh
-FILE=-
+FILE=malloc://512
 TIMEOUT=10
 ARGS=-a x86 -b 64
 CMDS=<<EOF
@@ -116,5 +116,45 @@ EXPECT=<<EOF
 1
 0
 0x100
+EOF
+RUN
+
+NAME=panels custom commands follow an active hex cursor
+FILE=malloc://128
+CMDS=<<EOF
+e scr.cols=120
+e scr.rows=24
+e scr.utf8=false
+e scr.demo=false
+e hex.cols=8
+"$capture=v @e:scr.interactive=true > $panel"
+<exc 16\n\te?v $$$c+0xabc00000\nZcllQQ
+$capture > /dev/null
+cat $panel~0xabc00002~?
+EOF
+EXPECT=<<EOF
+1
+EOF
+RUN
+
+NAME=panels click an address of zero to seek
+FILE=malloc://128
+CMDS=<<EOF
+e scr.cols=120
+e scr.rows=24
+e scr.utf8=false
+e scr.demo=false
+s 0x20
+"$capture=v @e:scr.interactive=true > $panel"
+"<e?e 0x00000000 field;?v $$+0xabc00000\nQ"
+v @e:scr.interactive=true > /dev/null
+"<\x1b[<0;7;4M\x1b[<0;7;4mQ"
+$capture > /dev/null
+cat $panel~0xabc00000~?
+cat $panel~0xabc00020~?
+EOF
+EXPECT=<<EOF
+1
+1
 EOF
 RUN

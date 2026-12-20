@@ -48,14 +48,22 @@ static void reset_resume_state(RDebug *dbg) {
 	}
 }
 
+// checkpoints loaded from a session file or taken with another reg profile may not match the live arena size
+static void restore_arena(RRegArena *dst, const RRegArena *src) {
+	if (!dst || !src || !src->bytes || !dst->bytes) {
+		return;
+	}
+	r_reg_arena_materialize (dst);
+	const int size = R_MIN (dst->size, src->size);
+	if (dst->bytes && size > 0) {
+		memcpy (dst->bytes, src->bytes, size);
+	}
+}
+
 static void restore_checkpoint_snapshot(RDebug *dbg, const RDebugCheckpoint *chkpt) {
 	size_t i;
 	for (i = 0; i < R_REG_TYPE_LAST; i++) {
-		RRegArena *a = chkpt->arena[i];
-		RRegArena *b = dbg->reg->regset[i].arena;
-		if (a && b && a->bytes && b->bytes) {
-			memcpy (b->bytes, a->bytes, a->size);
-		}
+		restore_arena (dbg->reg->regset[i].arena, chkpt->arena[i]);
 	}
 	r_debug_reg_sync (dbg, R_REG_TYPE_ALL, true);
 
@@ -144,7 +152,7 @@ R_API ut64 r_debug_add_checkpoint_branch(RDebug *dbg, ut64 parent_id, const char
 	r_debug_map_sync (dbg);
 	r_list_foreach (dbg->maps, iter, map) {
 		if ((map->perm & R_PERM_RW) == R_PERM_RW) {
-			RDebugSnap *snap = r_debug_snap_map (dbg, map);
+			RDebugSnap *snap = r_debug_snap_new (dbg, map);
 			if (snap) {
 				r_list_append (checkpoint.snaps, snap);
 			}
@@ -159,6 +167,7 @@ R_API ut64 r_debug_add_checkpoint_branch(RDebug *dbg, ut64 parent_id, const char
 	if (ripc) {
 		ut64 data = r_reg_get_value (dbg->reg, ripc);
 		r_debug_session_add_reg_change (session, ripc->arena, ripc->offset, data);
+		r_unref (ripc);
 	}
 
 	return checkpoint.id;
@@ -176,11 +185,7 @@ static void _set_initial_registers(RDebug *dbg) {
 		return;
 	}
 	for (i = 0; i < R_REG_TYPE_LAST; i++) {
-		RRegArena *a = dbg->session->cur_chkpt->arena[i];
-		RRegArena *b = dbg->reg->regset[i].arena;
-		if (a && b && a->bytes && b->bytes) {
-			memcpy (b->bytes, a->bytes, a->size);
-		}
+		restore_arena (dbg->reg->regset[i].arena, dbg->session->cur_chkpt->arena[i]);
 	}
 }
 
@@ -388,7 +393,7 @@ R_API R_OWNED char *r_debug_session_list_memory(RDebug *dbg) {
 	RStrBuf *sb = r_strbuf_new ("");
 	r_list_foreach (dbg->maps, iter, map) {
 		if ((map->perm & R_PERM_RW) == R_PERM_RW) {
-			RDebugSnap *snap = r_debug_snap_map (dbg, map);
+			RDebugSnap *snap = r_debug_snap_new (dbg, map);
 			if (!snap) {
 				break;
 			}
@@ -402,7 +407,7 @@ R_API R_OWNED char *r_debug_session_list_memory(RDebug *dbg) {
 				}
 				free (hash);
 			}
-		// 	r_debug_snap_free (snap);
+			r_debug_snap_free (snap);
 		}
 	}
 	return r_strbuf_drain (sb);
@@ -820,14 +825,18 @@ static bool deserialize_checkpoints_cb(void *user, const char *id, const char *v
 		}
 		baby = r_json_get (child, "bytes");
 		CHECK_TYPE (baby, R_JSON_STRING);
-		ut8 *bytes = sdb_decode (baby->str_value, NULL);
-
+		int bytes_len = 0;
+		ut8 *bytes = sdb_decode (baby->str_value, &bytes_len);
+		if (!bytes || bytes_len != size) {
+			free (bytes);
+			continue;
+		}
 		RRegArena *a = r_reg_arena_new (size);
 		if (!a) {
 			free (bytes);
 			continue;
 		}
-		memcpy (a->bytes, bytes, a->size);
+		memcpy (a->bytes, bytes, size);
 		checkpoint.arena[arena] = a;
 		free (bytes);
 	}
@@ -854,12 +863,18 @@ static bool deserialize_checkpoints_cb(void *user, const char *id, const char *v
 			const RJson *sharedj = r_json_get (child, "shared");
 			CHECK_TYPE (sharedj, R_JSON_BOOLEAN);
 
+			int data_len = 0;
+			ut8 *data = sdb_decode (dataj->str_value, &data_len);
+			if (!data || (ut64)data_len != sizej->num.u_value) {
+				free (data);
+				continue;
+			}
 			RDebugSnap *snap = R_NEW0 (RDebugSnap);
 			snap->name = strdup (namej->str_value);
 			snap->addr = addrj->num.u_value;
 			snap->addr_end = addr_endj->num.u_value;
-			snap->size = sizej->num.u_value;
-			snap->data = sdb_decode (dataj->str_value, NULL);
+			snap->size = data_len;
+			snap->data = data;
 			snap->perm = permj->num.s_value;
 			snap->user = userj->num.s_value;
 			snap->shared = sharedj->num.u_value;

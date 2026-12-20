@@ -254,4 +254,34 @@ static void details_ext2(RFSRoot *root, RStrBuf *sb) {
 #define FSDETAILS details_ext2
 #endif
 
-#include "fs_grub_base.inc.c"
+#include "fs_grub_reader.inc.c"
+
+#if WITH_GPL
+#include "fs_ext2_forensic.inc.c"
+#include "fs_ext_journal.inc.c"
+#endif
+
+RFSPlugin r_fs_plugin_ext2 = {
+	.meta = {
+		.name = FSNAME,
+		.author = "pancake",
+		.desc = FSDESC,
+		.license = "GPL-3.0-only",
+	},
+#if WITH_GPL
+	.open = FSP(_forensic_open),
+	.read = ext_journal_file_read,
+	.close = ext_journal_file_close,
+	.dir = FSP(_forensic_dir),
+	.open_id = FSP(_forensic_open_id),
+	.extents = ext_journal_file_extents,
+	.ranges = FSP(_forensic_ranges),
+	.mount = ext_journal_mount,
+	.umount = FSP(_umount),
+	.details = FSP(details),
+	.cmd = ext_journal_command,
+	.versions = ext_journal_versions,
+	.open_version = ext_journal_open_version,
+	.cmd_at = ext_journal_command_at,
+#endif
+};

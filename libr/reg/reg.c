@@ -120,15 +120,15 @@ R_API int r_reg_type_by_name(const char *str) {
 	return -1;
 }
 
-static void r_reg_item_unref(RRegItem *item) {
+R_IPI void r_reg_item_unref(RRegItem *item) {
 	r_unref (item);
 }
 
 R_IPI void r_reg_item_free(RRegItem *item) {
 	if (item) {
-		// TODO use unref here :?
 		free (item->name);
 		free (item->flags);
+		free (item->comment);
 		free (item);
 	}
 }
@@ -314,7 +314,8 @@ static RRegItem *vbank_materialize(RReg *reg, RRegVBank *vb, const char *name, i
 	item->packed_size = vb->packed_size;
 	item->offset = vb->offset + index * vb->size;
 	item->index = vb->index + index;
-	r_list_append (reg->regset[vb->arena].regs, r_ref (item));
+	r_ref_init (item, r_reg_item_free);
+	r_list_append (reg->regset[vb->arena].regs, item);
 	if (!reg->regset[vb->arena].ht_regs) {
 		reg->regset[vb->arena].ht_regs = ht_pp_new0 ();
 	}
@@ -480,9 +481,6 @@ R_API RReg *r_reg_new(void) {
 R_API RRegItem *r_reg_item_clone(RRegItem *r) {
 	R_RETURN_VAL_IF_FAIL (r, NULL);
 	RRegItem *ri = R_NEW0 (RRegItem);
-	if (!ri) {
-		return NULL;
-	}
 	ri->name = strdup (r->name);
 	ri->size = r->size;
 	ri->type = r->type;
@@ -497,23 +495,33 @@ R_API RRegItem *r_reg_item_clone(RRegItem *r) {
 	}
 	ri->index = r->index;
 	ri->arena = r->arena;
+	r_ref_init (ri, r_reg_item_free);
 	return ri;
 }
 
 // TODO rename regset to reggroup . R_API void r_reg_group_copy(RRegGroup *d, RRegGroup *s) ..
 R_API void r_reg_set_copy(RRegSet *d, RRegSet *s) {
 	R_RETURN_IF_FAIL (d && s);
-	d->cur = NULL; // TODO. not yet implemented
-	d->arena = r_reg_arena_clone (s->arena);
+	d->cur = NULL;
+	d->arena = NULL;
 	d->maskregstype = s->maskregstype;
 	RRegArena *a;
 	RListIter *iter;
 	d->pool = r_list_newf ((RListFree)r_reg_arena_free);
-	d->regs = r_list_newf ((RListFree)r_reg_item_free);
+	d->regs = r_list_newf ((RListFree)r_reg_item_unref);
 	r_list_foreach (s->pool, iter, a) {
 		RRegArena *na = r_reg_arena_clone (a);
-		r_list_append (d->pool, na);
-		d->cur = iter; // always points to the last..
+		RListIter *cloned = r_list_append (d->pool, na);
+		if (a == s->arena) {
+			// cur and arena must belong to the cloned pool, not to the source
+			d->cur = cloned;
+			d->arena = na;
+		}
+	}
+	if (!d->cur && s->arena) {
+		// source arena was not registered in its pool
+		d->arena = r_reg_arena_clone (s->arena);
+		d->cur = r_list_append (d->pool, d->arena);
 	}
 	HtPP *pp = ht_pp_new0 ();
 	RRegItem *r;
@@ -533,9 +541,6 @@ static inline char *dups(const char *x) {
 R_API RReg *r_reg_clone(RReg *r) {
 	R_RETURN_VAL_IF_FAIL (r, NULL);
 	RReg *rr = R_NEW0 (RReg);
-	if (!rr) {
-		return NULL;
-	}
 	rr->profile = dups (r->profile);
 	rr->reg_profile_cmt = dups (r->reg_profile_cmt);
 	rr->reg_profile_str = dups (r->reg_profile_str);
@@ -574,6 +579,7 @@ R_API bool r_reg_ro_reset(RReg *reg, const char *arg) {
 			RRegItem *ri = r_reg_get (reg, regname, -1);
 			if (ri) {
 				ri->ro = true;
+				r_unref (ri);
 			} else {
 				res = false;
 			}

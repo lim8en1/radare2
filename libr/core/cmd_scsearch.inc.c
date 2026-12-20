@@ -103,7 +103,10 @@ static int syscall_regmap_find_offset(SyscallRegMap *map, int offset) {
 	return -1;
 }
 
-static bool syscall_regmap_init(SyscallRegMap *map, RReg *reg) {
+// the names are profile-owned and r_anal_op may reload the profile on arch or bits hints,
+// so they are interned in the constpool to survive the reload
+static bool syscall_regmap_init(SyscallRegMap *map, RAnal *anal) {
+	RReg *reg = anal->reg;
 	RListIter *iter;
 	RRegItem *item;
 
@@ -127,7 +130,7 @@ static bool syscall_regmap_init(SyscallRegMap *map, RReg *reg) {
 			slot = RVecSyscallRegSlot_at (&map->slots, idx);
 		}
 		if (slot && item->size > slot->size) {
-			slot->name = item->name;
+			slot->name = r_str_constpool_get (&anal->constpool, item->name);
 			slot->size = item->size;
 		}
 	}
@@ -243,12 +246,8 @@ static void syscall_state_kill_overlapping(SyscallRegMap *map, SyscallRegState *
 	}
 }
 
-static void syscall_state_write(SyscallRegMap *map, SyscallRegState *state, const char *reg, SyscallRegValue value) {
-	RRegItem *item = syscall_reg_item (map, reg);
+static void syscall_state_write_item(SyscallRegMap *map, SyscallRegState *state, RRegItem *item, SyscallRegValue value) {
 	int idx = syscall_regmap_slot_for_item (map, item);
-	if (!item) {
-		return;
-	}
 	if (idx < 0) {
 		idx = syscall_regmap_slot_containing_item (map, item);
 	}
@@ -279,12 +278,8 @@ static void syscall_state_write(SyscallRegMap *map, SyscallRegState *state, cons
 	state->regs[idx] = value;
 }
 
-static SyscallRegValue syscall_state_read(SyscallRegMap *map, SyscallRegState *state, const char *reg) {
-	RRegItem *item = syscall_reg_item (map, reg);
+static SyscallRegValue syscall_state_read_item(SyscallRegMap *map, SyscallRegState *state, RRegItem *item) {
 	int idx = syscall_regmap_slot_for_item (map, item);
-	if (!item) {
-		return syscall_reg_unknown ();
-	}
 	if (idx < 0) {
 		idx = syscall_regmap_slot_containing_item (map, item);
 	}
@@ -305,6 +300,24 @@ static SyscallRegValue syscall_state_read(SyscallRegMap *map, SyscallRegState *s
 	if (item->size < slot->size) {
 		return syscall_reg_unknown ();
 	}
+	return value;
+}
+
+static void syscall_state_write(SyscallRegMap *map, SyscallRegState *state, const char *reg, SyscallRegValue value) {
+	RRegItem *item = syscall_reg_item (map, reg);
+	if (item) {
+		syscall_state_write_item (map, state, item, value);
+		r_unref (item);
+	}
+}
+
+static SyscallRegValue syscall_state_read(SyscallRegMap *map, SyscallRegState *state, const char *reg) {
+	RRegItem *item = syscall_reg_item (map, reg);
+	if (!item) {
+		return syscall_reg_unknown ();
+	}
+	SyscallRegValue value = syscall_state_read_item (map, state, item);
+	r_unref (item);
 	return value;
 }
 
@@ -331,7 +344,10 @@ static bool syscall_op_imm(RAnalOp *op, RAnalValue *src, ut64 *value) {
 static bool syscall_same_reg(SyscallRegMap *map, const char *a, const char *b) {
 	RRegItem *ai = syscall_reg_item (map, a);
 	RRegItem *bi = syscall_reg_item (map, b);
-	return ai && bi && ai->offset == bi->offset && ai->size == bi->size;
+	const bool same = ai && bi && ai->offset == bi->offset && ai->size == bi->size;
+	r_unref (ai);
+	r_unref (bi);
+	return same;
 }
 
 static bool syscall_value_from_src(SyscallRegMap *map, SyscallRegState *state, RAnalOp *op, RAnalValue *src, SyscallRegValue *value) {
@@ -351,6 +367,30 @@ static bool syscall_value_from_src(SyscallRegMap *map, SyscallRegState *state, R
 		return true;
 	}
 	return false;
+}
+
+static SyscallRegValue syscall_signed_move(SyscallRegMap *map, SyscallRegState *state, RRegItem *dst, const char *src, ut32 type2) {
+	RRegItem *item = syscall_reg_item (map, src);
+	if (!item) {
+		return syscall_reg_unknown ();
+	}
+	const int bits = item->size;
+	SyscallRegValue value = syscall_state_read_item (map, state, item);
+	r_unref (item);
+	if (value.kind != SYSREG_VAL_CONST || bits < 1 || bits > 64 || dst->size > 64) {
+		return syscall_reg_unknown ();
+	}
+	const bool negative = (value.value >> (bits - 1)) & 1;
+	if (dst->size > bits) {
+		if (negative) {
+			value.value |= UT64_MAX << bits;
+		}
+		return value;
+	}
+	if (dst->size == bits && type2 == R_ANAL_OP_TYPE_SAR) {
+		return syscall_reg_const (negative? UT64_MAX: 0);
+	}
+	return syscall_reg_unknown ();
 }
 
 static bool syscall_value_from_lea(SyscallRegMap *map, SyscallRegState *state, RAnalValue *src, SyscallRegValue *value) {
@@ -521,13 +561,18 @@ static void syscall_transfer_op(RCore *core, SyscallRegMap *map, SyscallRegState
 	src = RVecRArchValue_at (&op->srcs, 0);
 	switch (type) {
 	case R_ANAL_OP_TYPE_MOV:
-		if (dst && dst->reg && !dst->memref) {
-			value = syscall_reg_unknown ();
-			if (syscall_value_from_src (map, state, op, src, &value)) {
-				syscall_state_write (map, state, dst->reg, value);
-			} else {
-				syscall_state_write (map, state, dst->reg, syscall_reg_unknown ());
+		if (syscall_arch_value_is_reg (dst)) {
+			RRegItem *item = syscall_reg_item (map, dst->reg);
+			if (!item) {
+				break;
 			}
+			if (op->sign && syscall_arch_value_is_reg (src)) {
+				value = syscall_signed_move (map, state, item, src->reg, op->type2);
+			} else if (!syscall_value_from_src (map, state, op, src, &value)) {
+				value = syscall_reg_unknown ();
+			}
+			syscall_state_write_item (map, state, item, value);
+			r_unref (item);
 		}
 		break;
 	case R_ANAL_OP_TYPE_CMOV:
@@ -840,14 +885,15 @@ static void do_syscall_search(RCore *core, RSearchParameters *param) {
 	SyscallRegMap regmap;
 	SyscallRegState local_state;
 	RVecSyscallFunctionCache fcn_cache;
-	const char *screg = r_reg_alias_getname (core->anal->reg, R_REG_ALIAS_SN);
+	// interned: code with other arch or bits hints reloads the reg profile and frees its alias names
+	const char *screg = r_str_constpool_get (&core->anal->constpool, r_reg_alias_getname (core->anal->reg, R_REG_ALIAS_SN));
 	ut8 *buf = malloc (bsize);
 
 	if (!buf) {
 		R_LOG_ERROR ("Cannot allocate %d byte(s)", bsize);
 		return;
 	}
-	if (!syscall_regmap_init (&regmap, core->anal->reg)) {
+	if (!syscall_regmap_init (&regmap, core->anal)) {
 		free (buf);
 		return;
 	}

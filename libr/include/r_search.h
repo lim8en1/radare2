@@ -103,6 +103,7 @@ typedef struct r_search_t {
 	RIOBind iob;
 	RConsBind consb;
 	char bckwrds;
+	ut8 string_noise; // string noise tolerance from 0 to 100
 } RSearch;
 
 #ifdef R_API
@@ -119,6 +120,7 @@ R_API RList *r_search_find_uds(RSearch *search, ut64 addr, const ut8 *data, size
 R_API int r_search_update(RSearch *s, ut64 from, const ut8 *buf, long len);
 R_API int r_search_update_read(RSearch *s, ut64 from, ut64 to);
 R_API int r_search_maps(RSearch *s, RList /*<<RIOMap>>*/ *maps);
+R_API int r_search_maps_with_break(RSearch *s, RList /*<<RIOMap>>*/ *maps, const RBreakBind * R_NULLABLE brk);
 
 R_API void r_search_keyword_free(RSearchKeyword *kw);
 R_API RSearchKeyword* r_search_keyword_new(const ut8 *kw, int kwlen, const ut8 *bm, int bmlen, const char *data);

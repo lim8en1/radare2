@@ -117,12 +117,25 @@ hello
 115
 13
 3
-342
-342
+344
+344
 3
 3
 115
 115
 world
+EOF
+RUN
+
+NAME=@@@s and @@@E without bin object
+FILE=malloc://256
+ARGS=-n
+CMDS=<<EOF
+?e x@@@s
+?e x@@@E
+?e ok
+EOF
+EXPECT=<<EOF
+ok
 EOF
 RUN

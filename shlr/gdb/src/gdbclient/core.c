@@ -12,6 +12,7 @@
 #include <r_util/r_log.h>
 #include <r_cons.h>
 #include <r_debug.h>
+#include <r_types_overflow.h>
 
 #if R2__UNIX__
 #include <errno.h>
@@ -25,8 +26,6 @@
 #if R2__UNIX__
 #include <signal.h>
 #endif
-
-#define QSUPPORTED_MAX_RETRIES 5
 
 extern char hex2char (char *hex);
 
@@ -133,9 +132,11 @@ static bool regs_span(libgdbr_t *g, const gdb_reg_t *reg, size_t *off, size_t *s
 	return true;
 }
 
-// Record the value the stub stated for the register at index, hex in target byte order.
-// A value wider than the register is refused: the stub and the profile disagree on the layout.
-static bool regs_store_at(libgdbr_t *g, size_t index, const char *hex, size_t hexlen) {
+static bool unavailable_byte(const char *pair) {
+	return pair[0] == 'x' && pair[1] == 'x';
+}
+
+static bool regs_store_at(libgdbr_t *g, size_t index, const char *hex, size_t hexlen, bool allow_unavailable) {
 	size_t off, size, i;
 	if (!regs_span (g, &g->registers[index], &off, &size)) {
 		return false;
@@ -144,16 +145,20 @@ static bool regs_store_at(libgdbr_t *g, size_t index, const char *hex, size_t he
 	if (!n || (hexlen & 1) || n > size) {
 		return false;
 	}
-	for (i = 0; i < hexlen; i++) {
-		if (hex2int (hex[i]) < 0) {
+	for (i = 0; i < hexlen; i += 2) {
+		if ((hex2int (hex[i]) < 0 || hex2int (hex[i + 1]) < 0)
+		    && !(allow_unavailable && unavailable_byte (hex + i))) {
 			return false;
 		}
 	}
 	for (i = 0; i < n; i++) {
-		g->regs.buf[off + i] = (ut8)((hex2int (hex[2 * i]) << 4) | hex2int (hex[2 * i + 1]));
+		const char *pair = hex + 2 * i;
+		const bool known = !unavailable_byte (pair);
+		g->regs.buf[off + i] = known? (hex2int (pair[0]) << 4) | hex2int (pair[1]): 0;
+		g->regs.known[off + i] = known;
 	}
 	memset (g->regs.buf + off + n, 0, size - n);
-	memset (g->regs.known + off, 1, size);
+	memset (g->regs.known + off + n, 0, size - n);
 	return true;
 }
 
@@ -172,7 +177,7 @@ static bool regs_index(libgdbr_t *g, ut64 regnum, size_t *index) {
 
 bool gdbr_regs_store(libgdbr_t *g, ut64 regnum, const char *hex, size_t hexlen) {
 	size_t i;
-	return regs_prepare (g) && regs_index (g, regnum, &i) && regs_store_at (g, i, hex, hexlen);
+	return regs_prepare (g) && regs_index (g, regnum, &i) && regs_store_at (g, i, hex, hexlen, false);
 }
 
 static bool regs_known(libgdbr_t *g, const gdb_reg_t *reg) {
@@ -262,8 +267,7 @@ void gdbr_lock_leave(libgdbr_t *g) {
 }
 
 int gdbr_connect(libgdbr_t *g, const char *host, int port) {
-	const char *message = "qSupported:multiprocess+;qRelocInsn+;xmlRegisters=i386";
-	int i;
+	const char *message = "qSupported:multiprocess+;xmlRegisters=i386";
 	int ret = -1;
 	void *bed = NULL;
 
@@ -273,14 +277,24 @@ int gdbr_connect(libgdbr_t *g, const char *host, int port) {
 	if (!gdbr_lock_enter (g)) {
 		goto end;
 	}
-	// Initial max_packet_size for remote target (minimum so far for AVR = 64)
-	g->stub_features.pkt_sz = 64;
+	g->connected = 0;
+	gdbr_nonstop_reset (g);
+	g->no_ack = false;
+	g->ack_retries = -1;
+	g->read_len = 0;
+	g->stub_features = (libgdbr_stub_features_t){ .pkt_sz = 64, .P = true, .extended_mode = -1 };
+	g->remote_type = GDB_REMOTE_TYPE_GDB;
+	g->caps.thread_suffix = false;
+	R_FREE (g->target.osabi);
 	char *env_pktsz_str;
 	ut32 env_pktsz = 0;
 	if ((env_pktsz_str = r_sys_getenv ("R2_GDB_PKTSZ"))) {
-		if ((env_pktsz = (ut32)strtoul (env_pktsz_str, NULL, 10))) {
-			g->stub_features.pkt_sz = R_MAX (env_pktsz, GDB_MAX_PKTSZ);
+		char *end;
+		ut64 size = strtoull (env_pktsz_str, &end, 10);
+		if (isdigit ((ut8)*env_pktsz_str) && !*end && size <= UT32_MAX) {
+			env_pktsz = size;
 		}
+		free (env_pktsz_str);
 	}
 	// Use the default break handler for r_socket_connect to send a signal
 	RCons *cons = r_cons_singleton ();
@@ -304,22 +318,7 @@ int gdbr_connect(libgdbr_t *g, const char *host, int port) {
 	read_packet (g, true); // vcont=true lets us skip if we get no reply
 	g->connected = 1;
 	bed = r_cons_sleep_begin (cons);
-	// TODO add config possibility here
-	for (i = 0; i < QSUPPORTED_MAX_RETRIES && !g->isbreaked; i++) {
-		ret = send_msg (g, message);
-		if (ret < 0) {
-			continue;
-		}
-		ret = read_packet (g, false);
-		if (ret < 0) {
-			continue;
-		}
-		ret = handle_qSupported (g);
-		if (ret < 0) {
-			continue;
-		}
-		break;
-	}
+	ret = send_msg (g, message) < 0 || read_packet (g, false) < 0? -1: handle_qSupported (g);
 	r_cons_sleep_end (cons, bed);
 	if (g->isbreaked) {
 		g->isbreaked = false;
@@ -330,24 +329,20 @@ int gdbr_connect(libgdbr_t *g, const char *host, int port) {
 		goto end;
 	}
 	if (env_pktsz > 0) {
-		g->stub_features.pkt_sz = R_MAX (R_MIN (env_pktsz, g->stub_features.pkt_sz), GDB_MAX_PKTSZ);
+		g->stub_features.pkt_sz = R_MIN (env_pktsz, g->stub_features.pkt_sz);
 	}
 	// If no-ack supported, enable no-ack mode (should speed up things)
 	if (g->stub_features.QStartNoAckMode) {
-		if ((ret = send_msg (g, "QStartNoAckMode")) < 0) {
+		if (send_msg (g, "QStartNoAckMode") < 0 || read_packet (g, false) < 0) {
+			ret = -1;
 			goto end;
 		}
-		read_packet (g, false);
-		if (!strncmp (g->data, "OK", 2)) {
-			// Just in case, send ack
-			send_ack (g);
-			g->no_ack = true;
-		}
+		g->no_ack = g->data_len == 2 && !memcmp (g->data, "OK", 2);
 	}
 	// A stub advertising lldb's extensions takes the thread of a register packet in
 	// the packet once asked to, and from then on refuses a register packet without it
 	if (g->remote_type == GDB_REMOTE_TYPE_LLDB && send_msg (g, "QThreadSuffixSupported") >= 0
-	    && read_packet (g, false) >= 0 && send_ack (g) >= 0) {
+	    && read_packet (g, false) >= 0) {
 		g->caps.thread_suffix = !strcmp (g->data, "OK");
 	}
 	// Query the thread / process id
@@ -370,8 +365,7 @@ int gdbr_connect(libgdbr_t *g, const char *host, int port) {
 	if ((ret = send_msg (g, "Hc-1")) < 0) {
 		goto end;
 	}
-	read_packet (g, false);
-	ret = send_ack (g);
+	ret = read_packet (g, false);
 	if (ret < 0) {
 		goto end;
 	}
@@ -385,20 +379,23 @@ int gdbr_connect(libgdbr_t *g, const char *host, int port) {
 end:
 	if (ret != 0) {
 		r_socket_close (g->sock);
+		g->connected = 0;
 	}
 	gdbr_lock_leave (g);
 	return ret;
 }
 
 int gdbr_disconnect(libgdbr_t *g) {
-	// TODO Disconnect maybe send something to gdbserver
-	if (!g || !r_socket_close (g->sock)) {
+	if (!g || !g->sock) {
 		return -1;
 	}
+	// r_socket_close returns the close status despite its bool return type.
+	const int ret = r_socket_close (g->sock)? -1: 0;
 	if (!gdbr_lock_enter (g)) {
 		goto end;
 	}
 	gdbr_regs_invalidate (g);
+	gdbr_nonstop_reset (g);
 	gdbr_stop_reason_fini (&g->stop_reason);
 	g->stop_reason.is_valid = false;
 	if (g->target.valid) {
@@ -409,7 +406,7 @@ int gdbr_disconnect(libgdbr_t *g) {
 	g->connected = 0;
 end:
 	gdbr_lock_leave (g);
-	return 0;
+	return ret;
 }
 
 int gdbr_select(libgdbr_t *g, int pid, int tid) {
@@ -419,26 +416,17 @@ int gdbr_select(libgdbr_t *g, int pid, int tid) {
 	if (!gdbr_lock_enter (g)) {
 		goto end;
 	}
+	strcpy (cmd, "Hg");
+	if (write_thread_id (cmd + 2, sizeof (cmd) - 2, pid, tid, g->stub_features.multiprocess) < 0
+	    || send_msg (g, cmd) < 0 || read_packet (g, false) < 0
+	    || g->data_len != 2 || memcmp (g->data, "OK", 2)) {
+		goto end;
+	}
 	if (g->pid != pid || g->tid != tid) {
 		gdbr_regs_invalidate (g);
+		g->pid = pid;
+		g->tid = tid;
 	}
-	g->pid = pid;
-	g->tid = tid;
-	strcpy (cmd, "Hg");
-	if ((ret = write_thread_id (cmd + 2, sizeof (cmd) - 3, pid, tid,
-		    g->stub_features.multiprocess)) < 0) {
-		goto end;
-	}
-	g->stop_reason.is_valid = false;
-	if (send_msg (g, cmd) < 0 || read_packet (g, false) < 0 || send_ack (g) < 0) {
-		ret = -1;
-		goto end;
-	}
-	if (strcmp (g->data, "OK")) {
-		ret = -1;
-		goto end;
-	}
-
 	ret = 0;
 end:
 	gdbr_lock_leave (g);
@@ -457,7 +445,7 @@ int gdbr_check_vcont(libgdbr_t *g) {
 	if (!gdbr_lock_enter (g)) {
 		goto end;
 	}
-	if (send_msg (g, "vCont?") < 0 || read_packet (g, false) < 0 || send_ack (g) < 0) {
+	if (send_msg (g, "vCont?") < 0 || read_packet (g, false) < 0) {
 		ret = -1;
 		goto end;
 	}
@@ -502,16 +490,241 @@ end:
 	return ret;
 }
 
+static bool decode_console_output(libgdbr_t *g, size_t *length) {
+	if (g->data_len < 1 || g->data[0] != 'O' || !(g->data_len % 2)) {
+		return false;
+	}
+	const size_t bytes = (g->data_len - 1) / 2;
+	size_t i;
+	for (i = 0; i < bytes; i++) {
+		const int high = hex2int ((ut8)g->data[1 + i * 2]);
+		const int low = hex2int ((ut8)g->data[2 + i * 2]);
+		if (high < 0 || low < 0) {
+			return false;
+		}
+		g->data[1 + i] = high * 16 + low;
+	}
+	g->data[1 + bytes] = '\0';
+	*length = bytes;
+	return true;
+}
+
+static int read_stop_reply(libgdbr_t *g, bool attaching, bool running) {
+	g->stop_reason.is_valid = false;
+	for (;;) {
+		int ret = read_packet (g, running);
+		if (ret == GDBR_READ_TIMEOUT && running) {
+			continue;
+		}
+		if (ret < 0) {
+			return -1;
+		}
+		const bool attach_ok = attaching && g->data_len == 2 && !memcmp (g->data, "OK", 2);
+		if (g->data_len && g->data[0] == 'O' && !attach_ok) {
+			size_t length;
+			if (!decode_console_output (g, &length)) {
+				return -1;
+			}
+			if (length) {
+				RCons *cons = r_cons_singleton ();
+				if (!r_cons_write (cons, g->data + 1, length)) {
+					if (!running || !g->isbreaked || !cons->context->breaked) {
+						return -1;
+					}
+					// Keep the run interrupt pending while retrying output rejected by Ctrl-C.
+					r_cons_break_clear (cons);
+					if (!r_cons_write (cons, g->data + 1, length)) {
+						if (!g->isbreaked || !cons->context->breaked) {
+							return -1;
+						}
+						continue;
+					}
+				}
+				r_cons_flush (cons);
+			}
+			continue;
+		}
+		if (attach_ok) {
+			return handle_attach (g);
+		}
+		if (attaching && !g->data_len) {
+			return -2;
+		}
+		return handle_stop_reason (g);
+	}
+}
+
+static bool reply_ok(const libgdbr_t *g) {
+	return g->data_len == 2 && !memcmp (g->data, "OK", 2);
+}
+
+static bool send_query_ok(libgdbr_t *g, const char *query) {
+	return send_msg (g, query) >= 0 && read_packet (g, false) >= 0 && reply_ok (g);
+}
+
+static ut64 nonstop_thread_key(const libgdbr_t *g, int pid, int tid) {
+	return (g->stub_features.multiprocess? (ut64)(ut32)pid << 32: 0) | (ut32)tid;
+}
+
+static void stop_event_free(void *data) {
+	gdbr_stop_reason_fini (data);
+	free (data);
+}
+
+static bool queue_stop_event(libgdbr_t *g) {
+	if (r_list_length (g->stop_events) >= GDBR_THREADS_MAX || handle_stop_reason (g) < 0) {
+		return false;
+	}
+	libgdbr_stop_reason_t *stop = &g->stop_reason;
+	if (stop->reason != R_DEBUG_REASON_DEAD) {
+		if (!stop->thread.present || stop->thread.tid <= 0) {
+			return false;
+		}
+		ut64 key = nonstop_thread_key (g, stop->thread.pid, stop->thread.tid);
+		if (!ht_uu_update (g->stopped_threads, key, g->thread_stop_generation)) {
+			return false;
+		}
+	} else if (!g->stub_features.multiprocess) {
+		g->thread_stop_generation++;
+	}
+	libgdbr_stop_reason_t *event = r_mem_dup (stop, sizeof (*stop));
+	if (!event) {
+		return false;
+	}
+	memset (stop, 0, sizeof (*stop));
+	if (!r_list_append (g->stop_events, event)) {
+		stop_event_free (event);
+		return false;
+	}
+	return true;
+}
+
+static bool collect_stop_events(libgdbr_t *g, bool query) {
+	bool ok;
+	g->draining_stops = true;
+	if (query) {
+		R_FREE (g->stop_notification);
+		ok = send_msg (g, "?") >= 0 && read_packet (g, false) >= 0;
+	} else {
+		size_t len = strlen (g->stop_notification);
+		ok = gdbr_data_reserve (g, len);
+		if (ok) {
+			memcpy (g->data, g->stop_notification, len + 1);
+			g->data_len = len;
+		}
+		R_FREE (g->stop_notification);
+	}
+	while (ok && !reply_ok (g)) {
+		ok = queue_stop_event (g) && send_msg (g, "vStopped") >= 0 && read_packet (g, false) >= 0;
+	}
+	g->draining_stops = false;
+	return ok;
+}
+
+static bool publish_stop_event(libgdbr_t *g) {
+	libgdbr_stop_reason_t *event = r_list_pop_head (g->stop_events);
+	if (!event) {
+		return false;
+	}
+	gdbr_regs_invalidate (g);
+	gdbr_stop_reason_fini (&g->stop_reason);
+	g->stop_reason = *event;
+	free (event);
+	return true;
+}
+
+static int wait_nonstop(libgdbr_t *g) {
+	g->stop_reason.is_valid = false;
+	for (;;) {
+		if (g->stop_notification && !collect_stop_events (g, false)) {
+			return -1;
+		}
+		if (publish_stop_event (g)) {
+			return 0;
+		}
+		int ret = read_packet (g, true);
+		if (ret == GDBR_READ_NOTIFICATION || ret == GDBR_READ_TIMEOUT) {
+			continue;
+		}
+		if (ret == GDBR_READ_INTERRUPTED) {
+			g->isbreaked = false;
+			r_cons_break_clear (r_cons_singleton ());
+			if (send_query_ok (g, "vCtrlC") || (g->stub_features.vcont.t && send_query_ok (g, "vCont;t"))) {
+				continue;
+			}
+		}
+		return -1;
+	}
+}
+
+int gdbr_wait_nonstop(libgdbr_t *g) {
+	int ret = -1;
+	if (gdbr_lock_enter (g) && g->non_stop) {
+		RCons *cons = r_cons_singleton ();
+		void *bed = r_cons_sleep_begin (cons);
+		ret = wait_nonstop (g);
+		r_cons_sleep_end (cons, bed);
+	}
+	gdbr_lock_leave (g);
+	return ret;
+}
+
+bool gdbr_set_nonstop(libgdbr_t *g, bool enable) {
+	bool ok = false;
+	if (!gdbr_lock_enter (g)) {
+		goto end;
+	}
+	if (g->non_stop == enable) {
+		ok = true;
+		goto end;
+	}
+	if (!enable) {
+		ok = send_query_ok (g, "QNonStop:0");
+		if (ok) {
+			gdbr_nonstop_reset (g);
+			g->stop_reason.is_valid = false;
+		}
+		goto end;
+	}
+	if (!g->stub_features.QNonStop || !g->stub_features.vcont.c) {
+		goto end;
+	}
+	g->stop_events = r_list_newf (stop_event_free);
+	g->stopped_threads = ht_uu_new0 ();
+	if (!g->stop_events || !g->stopped_threads) {
+		gdbr_nonstop_reset (g);
+		goto end;
+	}
+	g->non_stop = true;
+	if (!send_query_ok (g, "QNonStop:1")) {
+		gdbr_nonstop_reset (g);
+		goto end;
+	}
+	g->stop_reason.is_valid = false;
+	ok = collect_stop_events (g, true);
+	if (!ok && send_query_ok (g, "QNonStop:0")) {
+		gdbr_nonstop_reset (g);
+	}
+end:
+	gdbr_lock_leave (g);
+	return ok;
+}
+
 int gdbr_stop_reason(libgdbr_t *g) {
 	int ret = -1;
 	if (!gdbr_lock_enter (g)) {
 		goto end;
 	}
-	if (!g || send_msg (g, "?") < 0 || read_packet (g, false) < 0) {
-		ret = -1;
-		goto end;
+	if (g->non_stop) {
+		if (g->stop_notification && !collect_stop_events (g, false)) {
+			goto end;
+		}
+		if (publish_stop_event (g) || (collect_stop_events (g, true) && publish_stop_event (g))) {
+			ret = 0;
+		}
+	} else if (send_msg (g, "?") >= 0) {
+		ret = read_stop_reply (g, false, false);
 	}
-	ret = handle_stop_reason (g);
 end:
 	gdbr_lock_leave (g);
 	return ret;
@@ -531,8 +744,7 @@ int gdbr_check_extended_mode(libgdbr_t *g) {
 		g->stub_features.extended_mode = 0;
 		goto end;
 	}
-	read_packet (g, false);
-	ret = send_ack (g);
+	ret = read_packet (g, false);
 	if (ret < 0) {
 		g->stub_features.extended_mode = 0;
 		goto end;
@@ -588,16 +800,7 @@ int gdbr_attach(libgdbr_t *g, int pid) {
 		goto end;
 	}
 
-	if (read_packet (g, false) < 0) {
-		ret = -1;
-		goto end;
-	}
-	if (!g->data_len) {
-		send_ack (g);
-		ret = -2;
-		goto end;
-	}
-	ret = (g->data[0] == 'T')? handle_stop_reason (g): handle_attach (g);
+	ret = read_stop_reply (g, true, false);
 	if (!ret) {
 		g->pid = pid;
 		if (g->stop_reason.thread.present) {
@@ -613,157 +816,55 @@ end:
 }
 
 int gdbr_detach(libgdbr_t *g) {
-	int ret = -1;
-
 	if (!g || !g->sock) {
 		return -1;
 	}
-
-	if (!gdbr_lock_enter (g)) {
-		goto end;
+	int ret = -1;
+	if (gdbr_lock_enter (g) && send_query_ok (g, "D")) {
+		ret = gdbr_disconnect (g);
 	}
+	gdbr_lock_leave (g);
+	return ret;
+}
 
-	gdbr_regs_invalidate (g);
-	g->stop_reason.is_valid = false;
-	ret = send_msg (g, "D");
-	if (ret < 0) {
-		ret = -1;
-		goto end;
+static int gdbr_process_command(libgdbr_t *g, const char *command, int pid) {
+	if (!g || !g->stub_features.multiprocess || pid <= 0) {
+		return -1;
 	}
-	// Disconnect
-	ret = gdbr_disconnect (g);
-end:
+	int ret = -1;
+	if (gdbr_lock_enter (g)) {
+		r_strf_var (packet, 32, "%s%x", command, (unsigned int)pid);
+		if (send_query_ok (g, packet)) {
+			gdbr_regs_invalidate (g);
+			g->stop_reason.is_valid = false;
+			ret = 0;
+		}
+	}
 	gdbr_lock_leave (g);
 	return ret;
 }
 
 int gdbr_detach_pid(libgdbr_t *g, int pid) {
-	char *cmd = NULL;
-	int ret = -1;
-	size_t buffer_size;
-
-	if (!g || !g->sock || !g->stub_features.multiprocess) {
-		return -1;
-	}
-
-	if (!gdbr_lock_enter (g)) {
-		goto end;
-	}
-
-	gdbr_regs_invalidate (g);
-	g->stop_reason.is_valid = false;
-
-	buffer_size = strlen (CMD_DETACH_MP) + (sizeof (pid) * 2) + 1;
-	cmd = calloc (buffer_size, sizeof (char));
-	if (!cmd) {
-		ret = -1;
-		goto end;
-	}
-
-	if ((snprintf (cmd, buffer_size, "%s%x", CMD_DETACH_MP, g->pid)) < 0) {
-		ret = -1;
-		goto end;
-	}
-
-	ret = send_msg (g, cmd);
-	if (ret < 0) {
-		goto end;
-	}
-
-	read_packet (g, false);
-	if ((ret = send_ack (g)) < 0) {
-		goto end;
-	}
-
-	if (strncmp (g->data, "OK", 2)) {
-		ret = -1;
-		goto end;
-	}
-
-	ret = 0;
-end:
-	free (cmd);
-	gdbr_lock_leave (g);
-	return ret;
+	return gdbr_process_command (g, CMD_DETACH_MP, pid);
 }
 
 int gdbr_kill(libgdbr_t *g) {
-	int ret = -1;
-
 	if (!g || !g->sock) {
 		return -1;
 	}
-
-	if (!gdbr_lock_enter (g)) {
-		goto end;
-	}
-
-	gdbr_regs_invalidate (g);
-	g->stop_reason.is_valid = false;
-
 	if (g->stub_features.multiprocess) {
-		if (g->pid <= 0) {
-			ret = -1;
-			goto end;
-		}
-		ret = gdbr_kill_pid (g, g->pid);
-		goto end;
+		return gdbr_kill_pid (g, g->pid);
 	}
-
-	if ((ret = send_msg (g, "k")) < 0) {
-		goto end;
+	int ret = -1;
+	if (gdbr_lock_enter (g) && send_msg (g, "k") >= 0) {
+		ret = gdbr_disconnect (g);
 	}
-
-	ret = 0;
-end:
 	gdbr_lock_leave (g);
 	return ret;
 }
 
 int gdbr_kill_pid(libgdbr_t *g, int pid) {
-	char *cmd = NULL;
-	int ret = -1;
-	size_t buffer_size;
-
-	if (!g || !g->sock || !g->stub_features.multiprocess) {
-		return -1;
-	}
-
-	if (!gdbr_lock_enter (g)) {
-		goto end;
-	}
-
-	gdbr_regs_invalidate (g);
-	g->stop_reason.is_valid = false;
-
-	buffer_size = strlen (CMD_KILL_MP) + (sizeof (pid) * 2) + 1;
-	cmd = calloc (buffer_size, sizeof (char));
-	if (!cmd) {
-		ret = -1;
-		goto end;
-	}
-
-	if ((snprintf (cmd, buffer_size, "%s%x", CMD_KILL_MP, g->pid)) < 0) {
-		ret = -1;
-		goto end;
-	}
-	if ((ret = send_msg (g, cmd)) < 0) {
-		goto end;
-	}
-
-	read_packet (g, false);
-	if ((ret = send_ack (g)) < 0) {
-		goto end;
-	}
-	if (strncmp (g->data, "OK", 2)) {
-		ret = -1;
-		goto end;
-	}
-
-end:
-	free (cmd);
-	gdbr_lock_leave (g);
-	return ret;
+	return gdbr_process_command (g, CMD_KILL_MP, pid);
 }
 
 // 1 when the stub refused 'g', 0 once its block is cached
@@ -772,14 +873,26 @@ static int read_registers_g(libgdbr_t *g) {
 		return -1;
 	}
 	if (reply_refused (g)) {
-		send_ack (g);
 		return 1;
 	}
-	if (handle_g (g) < 0 || !regs_reserve (g, g->data_len)) {
+	const size_t len = g->data_len / 2;
+	if (!len || (g->data_len & 1) || len > GDBR_REGS_MAX || !regs_reserve (g, len)) {
 		return -1;
 	}
-	memcpy (g->regs.buf, g->data, g->data_len);
-	g->regs.len = g->data_len;
+	size_t i;
+	for (i = 0; i < len; i++) {
+		const char *pair = g->data + 2 * i;
+		const int high = hex2int (pair[0]);
+		const int low = hex2int (pair[1]);
+		bool known = high >= 0 && low >= 0;
+		if (!known && !unavailable_byte (pair)) {
+			gdbr_regs_invalidate (g);
+			return -1;
+		}
+		g->regs.buf[i] = known? (high << 4) | low: 0;
+		g->regs.known[i] = known;
+	}
+	g->regs.len = len;
 	g->regs.valid = true;
 	return 0;
 }
@@ -796,14 +909,14 @@ static int read_registers_p(libgdbr_t *g) {
 			continue;
 		}
 		r_strf_var (cmd, 32, "%s%x", CMD_READREG, (unsigned int)g->registers[i].regnum);
-		if (send_reg_msg (g, cmd) < 0 || read_packet (g, false) < 0 || send_ack (g) < 0) {
+		if (send_reg_msg (g, cmd) < 0 || read_packet (g, false) < 0) {
 			return -1;
 		}
 		if (!g->data_len) {
 			g->caps.p = 0;
 			return 1;
 		}
-		if (reply_refused (g) || !regs_store_at (g, i, g->data, g->data_len)) {
+		if (reply_refused (g) || !regs_store_at (g, i, g->data, g->data_len, true)) {
 			R_LOG_DEBUG ("%s: register %s: %s", __func__, g->registers[i].name, g->data);
 			return 1;
 		}
@@ -852,198 +965,99 @@ int gdbr_read_registers(libgdbr_t *g) {
 	return ret;
 }
 
-static int gdbr_read_memory_page(libgdbr_t *g, ut64 address, ut8 *buf, int len) {
-	char command[128] = {0};
-	int last, ret_len, pkt;
-	ret_len = 0;
-
-	if (!g) {
+int gdbr_read_memory(libgdbr_t *g, ut64 address, ut8 *buf, int len) {
+	if (!g || (!buf && len) || len < 0) {
 		return -1;
 	}
-	if (len < 1) {
-		return len;
+	if (!len) {
+		return 0;
 	}
-
+	if (UT64_MAX - address < (ut64)len - 1) {
+		return -1;
+	}
 	if (!gdbr_lock_enter (g)) {
-		goto end;
+		gdbr_lock_leave (g);
+		return -1;
 	}
-
-	g->stub_features.pkt_sz = R_MAX (g->stub_features.pkt_sz, GDB_MAX_PKTSZ);
-	int data_sz = g->stub_features.pkt_sz / 2;
-	int num_pkts = len / data_sz;
-	last = len % data_sz;
-	ret_len = 0;
-	for (pkt = 0; pkt < num_pkts; pkt++) {
-		if (snprintf (command, sizeof (command) - 1,
-			    "%s%"PFMT64x ",%"PFMT64x, CMD_READMEM,
-			    (ut64)address + (pkt * data_sz),
-			    (ut64)data_sz) < 0) {
-			ret_len = -1;
-			goto end;
+	int total = 0;
+	const int limit = R_MIN (g->stub_features.pkt_sz, (ut32)(g->data_max - 1)) / 2;
+	const int page = g->page_size;
+	while (total < len && limit > 0 && page > 0) {
+		ut64 offset = address + total;
+		int chunk = R_MIN (len - total, page - (int)(offset % page));
+		chunk = R_MIN (chunk, limit);
+		r_strf_var (command, 64, "%s%"PFMT64x",%x", CMD_READMEM, offset, chunk);
+		if (send_msg (g, command) < 0 || read_packet (g, false) < 0 || handle_m (g, chunk) < 0) {
+			break;
 		}
-		if (send_msg (g, command) < 0) {
-			ret_len = -1;
-			goto end;
-		}
-		if (read_packet (g, false) < 0) {
-			ret_len = -1;
-			goto end;
-		}
-		if (handle_m (g) < 0) {
-			ret_len = -1;
-			goto end;
-		}
-		int delta = (pkt * data_sz);
-		int left = R_MIN (g->data_len, data_sz);
-		if (left > 0) {
-			memcpy (buf + delta, g->data, left);
-			ret_len += left;
+		memcpy (buf + total, g->data, g->data_len);
+		total += g->data_len;
+		if (g->data_len < chunk) {
+			break;
 		}
 	}
-	if (last) {
-		if (snprintf (command, sizeof (command) - 1,
-			    "%s%016"PFMT64x ",%"PFMT64x, CMD_READMEM,
-			    (ut64)(address + (num_pkts * data_sz)),
-			    (ut64)last) < 0) {
-			ret_len = -1;
-			goto end;
-		}
-		if (send_msg (g, command) < 0) {
-			ret_len = -1;
-			goto end;
-		}
-		if (read_packet (g, false) < 0) {
-			ret_len = -1;
-			goto end;
-		}
-		if (handle_m (g) < 0) {
-			ret_len = -1;
-			goto end;
-		}
-		int delta = num_pkts * data_sz;
-		int left = R_MIN (g->data_len, len - delta);
-		if (left > 0) {
-			memcpy (buf + delta, g->data, left);
-			ret_len += left;
-		}
-	}
-end:
 	gdbr_lock_leave (g);
-	return ret_len;
-}
-
-int gdbr_read_memory(libgdbr_t *g, ut64 address, ut8 *buf, int len) {
-	int ret_len, ret, tmp;
-	int page_size = g->page_size;
-	ret_len = 0;
-
-	if (!gdbr_lock_enter (g)) {
-		goto end;
-	}
-
-	// Read and round up to page size
-	tmp = page_size - (address & (page_size - 1));
-	if (tmp >= len) {
-		ret_len = gdbr_read_memory_page (g, address, buf, len);
-		goto end;
-	}
-	if ((ret = gdbr_read_memory_page (g, address, buf, tmp)) != tmp) {
-		ret_len = ret;
-		goto end;
-	}
-	len -= tmp;
-	address += tmp;
-	buf += tmp;
-	ret_len += ret;
-	// Read complete pages
-	while (len > page_size) {
-		if ((ret = gdbr_read_memory_page (g, address, buf, page_size)) != page_size) {
-			if (ret < 1) {
-				goto end;
-			}
-			ret_len += ret;
-			goto end;
-		}
-		len -= page_size;
-		address += page_size;
-		buf += page_size;
-		ret_len += page_size;
-	}
-	// Read left-overs
-	if ((ret = gdbr_read_memory_page (g, address, buf, len)) < 0) {
-		goto end;
-	}
-
-	ret_len += ret;
-end:
-	gdbr_lock_leave (g);
-	return ret_len;
+	return total? total: -1;
 }
 
 int gdbr_write_memory(libgdbr_t *g, ut64 address, const uint8_t *data, ut64 len) {
-	int ret = -1;
-	int command_len, pkt, max_cmd_len = 64;
-	ut64 num_pkts, last, data_sz;
-	char *tmp;
-	if (!g || !data) {
+	if (!g || (!data && len)) {
 		return -1;
 	}
-	g->stub_features.pkt_sz = R_MAX (g->stub_features.pkt_sz, GDB_MAX_PKTSZ);
-	data_sz = g->stub_features.pkt_sz / 2;
-	if (data_sz < 1) {
+	if (!len) {
+		return 0;
+	}
+	ut64 last_address;
+	if (len > SIZE_MAX || r_add_overflow_ut64 (address, len - 1, &last_address)) {
 		return -1;
 	}
-	num_pkts = len / data_sz;
-	last = len % data_sz;
-	if (!(tmp = calloc (max_cmd_len + g->stub_features.pkt_sz, sizeof (char)))) {
-		return -1;
-	}
-
 	if (!gdbr_lock_enter (g)) {
+		return -1;
+	}
+	int ret = -1;
+	char *command = NULL;
+	char header[64];
+	if (g->send_max <= 5) {
 		goto end;
 	}
-
-	for (pkt = num_pkts - 1; pkt >= 0; pkt--) {
-		if ((command_len = snprintf (tmp, max_cmd_len,
-			    "%s%016"PFMT64x ",%"PFMT64x ":", CMD_WRITEMEM,
-			    address + (pkt * data_sz), data_sz)) < 0) {
-			ret = -1;
-			goto end;
-		}
-		pack_hex ((char *)data + (pkt * data_sz), data_sz, (tmp + command_len));
-		if ((ret = send_msg (g, tmp)) < 0) {
-			goto end;
-		}
-		if ((ret = read_packet (g, false)) < 0) {
-			goto end;
-		}
-		if ((ret = handle_M (g)) < 0) {
-			goto end;
-		}
+	const size_t payload_max = R_MIN ((size_t)g->send_max - 5, g->stub_features.pkt_sz);
+	// Even the final address must fit a one-byte write before any data is changed.
+	int header_len = snprintf (header, sizeof (header), "M%"PFMT64x",1:", last_address);
+	if (header_len < 0 || (size_t)header_len + 2 > payload_max) {
+		goto end;
 	}
-	if (last) {
-		if ((command_len = snprintf (tmp, max_cmd_len,
-			    "%s%016"PFMT64x ",%"PFMT64x ":", CMD_WRITEMEM,
-			    address + (num_pkts * data_sz), last)) < 0) {
-			ret = -1;
-			goto end;
-		}
-		pack_hex ((char *)data + (num_pkts * data_sz), last, (tmp + command_len));
-		if ((ret = send_msg (g, tmp)) < 0) {
-			goto end;
-		}
-		if ((ret = read_packet (g, false)) < 0) {
-			goto end;
-		}
-		if ((ret = handle_M (g)) < 0) {
-			goto end;
-		}
+	size_t command_size;
+	if (r_add_overflow_size_t (payload_max, 1, &command_size)
+	    || !(command = malloc (command_size))) {
+		goto end;
 	}
-
+	ut64 offset = 0;
+	while (offset < len) {
+		ut64 chunk = R_MIN (len - offset, payload_max / 2);
+		while (chunk) {
+			header_len = snprintf (header, sizeof (header), "M%"PFMT64x",%"PFMT64x":", address + offset, chunk);
+			if (header_len < 0 || (size_t)header_len >= sizeof (header)) {
+				goto end;
+			}
+			if (header_len + chunk * 2 <= payload_max) {
+				break;
+			}
+			chunk--;
+		}
+		if (!chunk) {
+			goto end;
+		}
+		memcpy (command, header, header_len);
+		pack_hex ((const char *)data + offset, chunk, command + header_len);
+		if (send_msg (g, command) < 0 || read_packet (g, false) < 0 || handle_M (g) < 0) {
+			goto end;
+		}
+		offset += chunk;
+	}
 	ret = 0;
 end:
 	gdbr_lock_leave (g);
-	free (tmp);
+	free (command);
 	return ret;
 }
 
@@ -1055,16 +1069,11 @@ int gdbr_step(libgdbr_t *g, int tid) {
 		goto end;
 	}
 
-	if (tid <= 0 || write_thread_id (thread_id, sizeof (thread_id) - 1, g->pid, tid,
-		    g->stub_features.multiprocess) < 0) {
-		send_vcont (g, "vCont?", NULL);
-		r_strf_var (hcd, 32, "Hc%d", tid);
-		send_vcont (g, hcd, NULL);
+	if (tid <= 0) {
 		ret = send_vcont (g, CMD_C_STEP, NULL);
-		goto end;
+	} else if (write_thread_id (thread_id, sizeof (thread_id), g->pid, tid, g->stub_features.multiprocess) >= 0) {
+		ret = send_vcont (g, CMD_C_STEP, thread_id);
 	}
-
-	ret = send_vcont (g, CMD_C_STEP, thread_id);
 end:
 	gdbr_lock_leave (g);
 	return ret;
@@ -1084,7 +1093,7 @@ int gdbr_continue(libgdbr_t *g, int pid, int tid, int sig) {
 	} else {
 		snprintf (command, sizeof (command) - 1, "%s%02x", CMD_C_CONT_SIG, sig);
 	}
-	if (tid <= 0 || write_thread_id (thread_id, sizeof (thread_id) - 1, g->pid, tid,
+	if (tid <= 0 || write_thread_id (thread_id, sizeof (thread_id) - 1, pid, tid,
 		    g->stub_features.multiprocess) < 0) {
 		ret = send_vcont (g, command, NULL);
 		goto end;
@@ -1124,13 +1133,10 @@ int gdbr_write_bin_registers(libgdbr_t *g, const char *regs, int len) {
 		goto end;
 	}
 	if (read_packet (g, false) >= 0) {
-		handle_G (g);
+		ret = handle_G (g);
 	} else {
 		ret = -1;
-		goto end;
 	}
-
-	ret = 0;
 end:
 	gdbr_lock_leave (g);
 	free (command);
@@ -1199,12 +1205,14 @@ int gdbr_write_reg(libgdbr_t *g, const char *name, char *value, int len) {
 		ret = -1;
 		goto end;
 	}
-	if (g->stub_features.P && (ret = gdbr_write_register (g, g->registers[i].regnum, value, len)) == 0) {
-		goto end;
+	if (g->stub_features.P) {
+		ret = gdbr_write_register (g, g->registers[i].regnum, value, len);
+		// gdbr_write_register clears stub_features.P only when the stub lacks it
+		if (g->stub_features.P) {
+			goto end;
+		}
 	}
-
-	// Use 'G' if write_register failed/isn't supported: rewrite the block with this register changed
-	if (gdbr_read_registers (g) < 0) {
+	if (gdbr_read_registers (g) < 0 || memchr (g->regs.known, 0, g->regs.len)) {
 		ret = -1;
 		goto end;
 	}
@@ -1239,7 +1247,7 @@ int gdbr_write_registers(libgdbr_t *g, char *registers) {
 		goto end;
 	}
 
-	if (gdbr_read_registers (g) < 0) {
+	if (gdbr_read_registers (g) < 0 || memchr (g->regs.known, 0, g->regs.len)) {
 		goto end;
 	}
 	gdbr_regs_invalidate (g);
@@ -1315,10 +1323,7 @@ int gdbr_write_registers(libgdbr_t *g, char *registers) {
 	if (ret < 0) {
 		goto end;
 	}
-	read_packet (g, false);
-	handle_G (g);
-
-	ret = 0;
+	ret = read_packet (g, false) < 0? -1: handle_G (g);
 end:
 	free (command);
 	free (buff);
@@ -1328,238 +1333,113 @@ end:
 }
 
 int send_vcont(libgdbr_t *g, const char *command, const char *thread_id) {
-	char tmp[255] = {0};
-	int ret = -1;
-	void *bed = NULL;
-
 	if (!g) {
 		return -1;
 	}
-
+	bool supported = false;
+	switch (*command) {
+	case 's': supported = g->stub_features.vcont.s; break;
+	case 'S': supported = g->stub_features.vcont.S; break;
+	case 'c': supported = g->stub_features.vcont.c; break;
+	case 'C': supported = g->stub_features.vcont.C; break;
+	case 't': supported = g->stub_features.vcont.t; break;
+	case 'r': supported = g->stub_features.vcont.r; break;
+	}
+	char packet[128];
+	if (supported) {
+		snprintf (packet, sizeof (packet), "vCont;%s%s%s", command, thread_id? ":": "", thread_id? thread_id: "");
+	}
+	int ret = -1;
 	RCons *cons = r_cons_singleton ();
-	if (!g->stub_features.vContSupported) {
-		ret = snprintf (tmp, sizeof (tmp) - 1, "%s", command);
-	} else {
-		bool supported = false;
-		switch (*command) {
-		case 's':
-			if (g->stub_features.vcont.s) {
-				supported = true;
-			}
-			break;
-		case 'S':
-			if (g->stub_features.vcont.S) {
-				supported = true;
-			}
-			break;
-		case 'c':
-			if (g->stub_features.vcont.c) {
-				supported = true;
-			}
-			break;
-		case 'C':
-			if (g->stub_features.vcont.C) {
-				supported = true;
-			}
-			break;
-		case 't':
-			if (g->stub_features.vcont.t) {
-				supported = true;
-			}
-			break;
-		case 'r':
-			if (g->stub_features.vcont.r) {
-				supported = true;
-			}
-			break;
-		}
-		if (supported) {
-			if (!thread_id) {
-				ret = snprintf (tmp, sizeof (tmp) - 1, "%s;%s", CMD_C, command);
-			} else {
-				ret = snprintf (tmp, sizeof (tmp) - 1, "%s;%s:%s", CMD_C, command, thread_id);
-			}
-		} else {
-			ret = snprintf (tmp, sizeof (tmp) - 1, "%s", command);
-		}
-	}
-	if (ret < 0) {
-		return ret;
-	}
-
+	void *bed = NULL;
 	if (!gdbr_lock_enter (g)) {
 		goto end;
 	}
 	gdbr_regs_invalidate (g);
 	g->stop_reason.is_valid = false;
-	ret = send_msg (g, tmp);
-	if (ret < 0) {
+	if (g->non_stop && !supported) {
 		goto end;
 	}
-
-	bed = r_cons_sleep_begin (cons);
-	while ((ret = read_packet (g, true)) < 0 && !g->isbreaked && r_socket_is_connected (g->sock));
-	if (g->isbreaked) {
-		g->isbreaked = false;
-		// Stop target
-		r_socket_write (g->sock, "\x03", 1);
-		// Read the stop reason
-		if (read_packet (g, false) < 0) {
-			ret = -1;
-			goto end;
-		}
+	if (send_msg (g, supported? packet: command) < 0) {
+		goto end;
 	}
-
-	ret = handle_cont (g);
+	bed = r_cons_sleep_begin (cons);
+	if (!g->non_stop) {
+		ret = read_stop_reply (g, false, true);
+		goto end;
+	}
+	if (read_packet (g, false) < 0 || !reply_ok (g)) {
+		goto end;
+	}
+	if (thread_id) {
+		int pid = 0, tid = 0;
+		if (read_thread_id (thread_id, &pid, &tid, g->stub_features.multiprocess) >= 0) {
+			ht_uu_delete (g->stopped_threads, nonstop_thread_key (g, pid, tid));
+		}
+	} else {
+		g->thread_stop_generation++;
+	}
+	ret = wait_nonstop (g);
 end:
 	r_cons_sleep_end (cons, bed);
 	gdbr_lock_leave (g);
 	return ret;
 }
 
-int set_bp(libgdbr_t *g, ut64 address, const char *conditions, enum Breakpoint type, int sizebp) {
-	char tmp[255] = {0};
-	int ret = -1;
-
-	if (!g) {
+static int change_breakpoint(libgdbr_t *g, bool set, ut64 address, enum Breakpoint type, int size) {
+	if (!g || type < BREAKPOINT || type > ACCESS_WATCHPOINT || size < 0 || (!size && type >= WRITE_WATCHPOINT)) {
 		return -1;
 	}
-
-	switch (type) {
-	case BREAKPOINT:
-		ret = snprintf (tmp, sizeof (tmp) - 1,
-			"%s,%"PFMT64x ",%d", CMD_BP, address, sizebp);
-		break;
-	case HARDWARE_BREAKPOINT:
-		ret = snprintf (tmp, sizeof (tmp) - 1,
-			"%s,%"PFMT64x ",%d", CMD_HBP, address, sizebp);
-		break;
-	case WRITE_WATCHPOINT:
-		ret = snprintf (tmp, sizeof (tmp) - 1,
-			"%s,%"PFMT64x ",%d", CMD_HWW, address, sizebp);
-		break;
-	case READ_WATCHPOINT:
-		ret = snprintf (tmp, sizeof (tmp) - 1,
-			"%s,%"PFMT64x ",%d", CMD_HWR, address, sizebp);
-		break;
-	case ACCESS_WATCHPOINT:
-		ret = snprintf (tmp, sizeof (tmp) - 1,
-			"%s,%"PFMT64x ",%d", CMD_HWA, address, sizebp);
-		break;
-	default:
-		break;
+	int ret = -1;
+	if (gdbr_lock_enter (g)) {
+		r_strf_var (packet, 64, "%c%d,%"PFMT64x",%x", set? 'Z': 'z', type, address, (unsigned int)size);
+		if (send_msg (g, packet) >= 0 && read_packet (g, false) >= 0) {
+			ret = handle_setbp (g);
+		}
 	}
-	if (ret < 0) {
-		return ret;
-	}
-
-	if (!gdbr_lock_enter (g)) {
-		goto end;
-	}
-
-	g->stop_reason.is_valid = false;
-	if ((ret = send_msg (g, tmp)) < 0) {
-		goto end;
-	}
-
-	if ((ret = read_packet (g, false)) < 0) {
-		goto end;
-	}
-
-	ret = handle_setbp (g);
-end:
 	gdbr_lock_leave (g);
 	return ret;
 }
 
 int gdbr_set_bp(libgdbr_t *g, ut64 address, const char *conditions, int sizebp) {
-	return set_bp (g, address, conditions, BREAKPOINT, sizebp);
+	return change_breakpoint (g, true, address, BREAKPOINT, sizebp);
 }
 
 int gdbr_set_hwbp(libgdbr_t *g, ut64 address, const char *conditions, int sizebp) {
-	return set_bp (g, address, conditions, HARDWARE_BREAKPOINT, sizebp);
+	return change_breakpoint (g, true, address, HARDWARE_BREAKPOINT, sizebp);
 }
 
 int gdbr_set_hww(libgdbr_t *g, ut64 address, const char *conditions, int sizebp) {
-	return set_bp (g, address, conditions, WRITE_WATCHPOINT, sizebp);
+	return change_breakpoint (g, true, address, WRITE_WATCHPOINT, sizebp);
 }
 
 int gdbr_set_hwr(libgdbr_t *g, ut64 address, const char *conditions, int sizebp) {
-	return set_bp (g, address, conditions, READ_WATCHPOINT, sizebp);
+	return change_breakpoint (g, true, address, READ_WATCHPOINT, sizebp);
 }
 
 int gdbr_set_hwa(libgdbr_t *g, ut64 address, const char *conditions, int sizebp) {
-	return set_bp (g, address, conditions, ACCESS_WATCHPOINT, sizebp);
+	return change_breakpoint (g, true, address, ACCESS_WATCHPOINT, sizebp);
 }
 
 int gdbr_remove_bp(libgdbr_t *g, ut64 address, int sizebp) {
-	return remove_bp (g, address, BREAKPOINT, sizebp);
+	return change_breakpoint (g, false, address, BREAKPOINT, sizebp);
 }
 int gdbr_remove_hwbp(libgdbr_t *g, ut64 address, int sizebp) {
-	return remove_bp (g, address, HARDWARE_BREAKPOINT, sizebp);
+	return change_breakpoint (g, false, address, HARDWARE_BREAKPOINT, sizebp);
 }
 
 int gdbr_remove_hww(libgdbr_t *g, ut64 address, int sizebp) {
-	return remove_bp (g, address, WRITE_WATCHPOINT, sizebp);
+	return change_breakpoint (g, false, address, WRITE_WATCHPOINT, sizebp);
 }
 
 int gdbr_remove_hwr(libgdbr_t *g, ut64 address, int sizebp) {
-	return remove_bp (g, address, READ_WATCHPOINT, sizebp);
+	return change_breakpoint (g, false, address, READ_WATCHPOINT, sizebp);
 }
 
 int gdbr_remove_hwa(libgdbr_t *g, ut64 address, int sizebp) {
-	return remove_bp (g, address, ACCESS_WATCHPOINT, sizebp);
+	return change_breakpoint (g, false, address, ACCESS_WATCHPOINT, sizebp);
 }
 
-
-int remove_bp(libgdbr_t *g, ut64 address, enum Breakpoint type, int sizebp) {
-	char tmp[255] = {0};
-	int ret = -1;
-
-	if (!g) {
-		return -1;
-	}
-
-	switch (type) {
-	case BREAKPOINT:
-		ret = snprintf (tmp, sizeof (tmp) - 1, "%s,%"PFMT64x ",%d", CMD_RBP, address, sizebp);
-		break;
-	case HARDWARE_BREAKPOINT:
-		ret = snprintf (tmp, sizeof (tmp) - 1, "%s,%"PFMT64x ",%d", CMD_RHBP, address, sizebp);
-		break;
-	case WRITE_WATCHPOINT:
-		ret = snprintf (tmp, sizeof (tmp) - 1, "%s,%"PFMT64x ",%d", CMD_RHWW, address, sizebp);
-		break;
-	case READ_WATCHPOINT:
-		ret = snprintf (tmp, sizeof (tmp) - 1, "%s,%"PFMT64x ",%d", CMD_RHWR, address, sizebp);
-		break;
-	case ACCESS_WATCHPOINT:
-		ret = snprintf (tmp, sizeof (tmp) - 1, "%s,%"PFMT64x ",%d", CMD_RHWA, address, sizebp);
-		break;
-	default:
-		break;
-	}
-	if (ret < 0) {
-		return ret;
-	}
-
-	if (!gdbr_lock_enter (g)) {
-		goto end;
-	}
-
-	g->stop_reason.is_valid = false;
-	if ((ret = send_msg (g, tmp)) < 0) {
-		goto end;
-	}
-	if ((ret = read_packet (g, false)) < 0) {
-		goto end;
-	}
-
-	ret = handle_removebp (g);
-end:
-	gdbr_lock_leave (g);
-	return ret;
-}
 
 int gdbr_open_file(libgdbr_t *g, const char *filename, int flags, int mode) {
 	int ret = -1;
@@ -1616,8 +1496,11 @@ int gdbr_read_file(libgdbr_t *g, ut8 *buf, ut64 max_len) {
 	if (!gdbr_lock_enter (g)) {
 		goto end;
 	}
-	g->stub_features.pkt_sz = R_MAX (g->stub_features.pkt_sz, GDB_MAX_PKTSZ);
 	data_sz = g->stub_features.pkt_sz / 2;
+	if (!data_sz) {
+		ret = -1;
+		goto end;
+	}
 	ret = 0;
 	while (ret < max_len) {
 		if ((ret1 = snprintf (command, sizeof (command) - 1,
@@ -1712,9 +1595,6 @@ int gdbr_send_qRcmd(libgdbr_t *g, const char *cmd, RStrBuf *output) {
 		goto end;
 	}
 	while (1) {
-		if ((ret = send_ack (g)) < 0) {
-			goto end;
-		}
 		if (g->data_len == 0) {
 			ret = -1;
 			goto end;
@@ -1724,17 +1604,13 @@ int gdbr_send_qRcmd(libgdbr_t *g, const char *cmd, RStrBuf *output) {
 			ret = -1;
 			goto end;
 		}
-		if (!strncmp (g->data, "OK", 2)) {
+		if (g->data_len == 2 && !memcmp (g->data, "OK", 2)) {
 			break;
 		}
-		if (g->data[0] == 'O' && g->data_len % 2 == 1) {
-			// Console output from gdbserver
-			unpack_hex (g->data + 1, g->data_len - 1, g->data + 1);
-			g->data[g->data_len - 1] = '\0';
-			if (!r_strbuf_append (output, g->data + 1)) {
-				ret = -1;
-				goto end;
-			}
+		size_t length;
+		if (!decode_console_output (g, &length) || !r_strbuf_append_n (output, g->data + 1, length)) {
+			ret = -1;
+			goto end;
 		}
 		if ((ret = read_packet (g, false)) < 0) {
 			goto end;
@@ -1748,70 +1624,109 @@ end:
 	return ret;
 }
 
-char* gdbr_exec_file_read(libgdbr_t *g, int pid) {
-	char msg[128], pidstr[16];
-	char *path = NULL;
-	ut64 len, off = 0;
-	int ret = -1;
-
-	if (!g) {
+char *gdbr_read_xfer(libgdbr_t *g, const char *object, const char *annex, size_t limit, size_t *size) {
+	if (size) {
+		*size = 0;
+	}
+	if (!g || g->stub_features.pkt_sz <= 2) {
 		return NULL;
 	}
-
-	len = g->stub_features.pkt_sz;
-	memset (pidstr, 0, sizeof (pidstr));
-	if (g->stub_features.multiprocess && pid > 0) {
-		snprintf (pidstr, sizeof (pidstr), "%x", pid);
-	}
-
 	if (!gdbr_lock_enter (g)) {
-		goto end;
+		gdbr_lock_leave (g);
+		return NULL;
 	}
-	while (1) {
-		if (snprintf (msg, sizeof (msg) - 1,
-			    "qXfer:exec-file:read:%s:%"PFMT64x",%"PFMT64x,
-			    pidstr, off, len) < 0) {
-			ret = -1;
-			goto end;
-		}
-		if (send_msg (g, msg) < 0 || read_packet (g, false) < 0
-			    || send_ack (g) < 0 || g->data_len == 0) {
-			ret = -1;
-			goto end;
-		}
-		g->data[g->data_len] = '\0';
-		const size_t slice = strlen (g->data + 1);
-		if (slice > GDBR_PATH_MAX - off) {
-			ret = -1;
-			goto end;
-		}
-		if (g->data[0] == 'l') {
-			if (g->data_len == 1) {
-				break;
-			}
-			path = r_str_append (path, g->data + 1);
+	const ut32 chunk = g->stub_features.pkt_sz - 2;
+	RStrBuf request;
+	r_strbuf_init (&request);
+	RStrBuf *reply = r_strbuf_new ("");
+	char *result = NULL;
+	size_t offset = 0;
+	while (reply) {
+		const char *packet = r_strbuf_setf (&request, "qXfer:%s:read:%s:%"PFMT64x",%x",
+			object, annex, (ut64)offset, chunk);
+		if (!packet || send_msg (g, packet) < 0 || read_packet (g, false) < 0 || !g->data_len) {
 			break;
 		}
-		// a slice without data makes no progress
-		if (g->data[0] != 'm' || !slice) {
-			ret = -1;
-			goto end;
+		const char status = g->data[0];
+		const size_t count = g->data_len - 1;
+		if ((status != 'l' && (status != 'm' || !count)) || count > chunk || count > limit - offset
+		    || memchr (g->data + 1, '\0', count) || !r_strbuf_append_n (reply, g->data + 1, count)) {
+			break;
 		}
-		off += slice;
-		if (!(path = r_str_append (path, g->data + 1))) {
-			ret = -1;
-			goto end;
+		offset += count;
+		if (status == 'l') {
+			if (offset) {
+				result = r_strbuf_drain (reply);
+				reply = NULL;
+				if (result && size) {
+					*size = offset;
+				}
+			}
+			break;
 		}
 	}
-
-	ret = 0;
-end:
+	r_strbuf_free (reply);
+	r_strbuf_fini (&request);
 	gdbr_lock_leave (g);
-	if (ret != 0) {
-		free (path);
-		return NULL;
+	return result;
+}
+
+char *gdbr_exec_file_read(libgdbr_t *g, int pid) {
+	char annex[16] = {0};
+	if (g && g->stub_features.multiprocess && pid > 0) {
+		snprintf (annex, sizeof (annex), "%x", (unsigned int)pid);
 	}
-	return path;
+	return gdbr_read_xfer (g, "exec-file", annex, GDBR_PATH_MAX, NULL);
+}
+
+static bool query_thread_address(libgdbr_t *g, const char *query, const char *suffix, ut64 *address) {
+	bool ok = false;
+	if (gdbr_lock_enter (g)) {
+		char thread[32];
+		if (g->tid > 0 && write_thread_id (thread, sizeof (thread), g->pid, g->tid, g->stub_features.multiprocess) >= 0) {
+			r_strf_var (packet, 96, "%s:%s%s", query, thread, suffix);
+			if (send_msg (g, packet) >= 0 && read_packet (g, false) >= 0 && !reply_refused (g)) {
+				ut64 value;
+				const char *end = gdbr_parse_hex_value (g->data, &value);
+				if (end == g->data + g->data_len) {
+					*address = value;
+					ok = true;
+				}
+			}
+		}
+	}
+	gdbr_lock_leave (g);
+	return ok;
+}
+
+bool gdbr_get_tls_addr(libgdbr_t *g, ut64 module, ut64 offset, ut64 *address) {
+	r_strf_var (suffix, 36, ",%"PFMT64x",%"PFMT64x, offset, module);
+	return query_thread_address (g, "qGetTLSAddr", suffix, address);
+}
+
+bool gdbr_get_tib_addr(libgdbr_t *g, ut64 *address) {
+	return query_thread_address (g, "qGetTIBAddr", "", address);
+}
+
+bool gdbr_catch_syscalls(libgdbr_t *g, bool enable, const ut32 *numbers, size_t count) {
+	if (!g || !g->stub_features.QCatchSyscalls || (count && (!enable || !numbers))
+	    || count > g->stub_features.pkt_sz / 2) {
+		return false;
+	}
+	RStrBuf packet;
+	r_strbuf_init (&packet);
+	size_t i;
+	bool ok = r_strbuf_append (&packet, enable? "QCatchSyscalls:1": "QCatchSyscalls:0");
+	for (i = 0; ok && i < count; i++) {
+		ok = r_strbuf_appendf (&packet, ";%"PFMT32x, numbers[i]);
+	}
+	if (ok) {
+		ok = gdbr_lock_enter (g) && send_msg (g, r_strbuf_get (&packet)) >= 0 && read_packet (g, false) >= 0
+			&& g->data_len == 2 && !memcmp (g->data, "OK", 2);
+		gdbr_lock_leave (g);
+	}
+	r_strbuf_fini (&packet);
+	return ok;
 }
 
 bool gdbr_is_thread_dead(libgdbr_t *g, int pid, int tid) {
@@ -1835,7 +1750,7 @@ bool gdbr_is_thread_dead(libgdbr_t *g, int pid, int tid) {
 	if (snprintf (msg, sizeof (msg) - 1, "T%s", thread_id) < 0) {
 		goto end;
 	}
-	if (send_msg (g, msg) < 0 || read_packet (g, false) < 0 || send_ack (g) < 0) {
+	if (send_msg (g, msg) < 0 || read_packet (g, false) < 0) {
 		goto end;
 	}
 	ret = (g->data_len == 3 && g->data[0] == 'E');
@@ -1865,8 +1780,8 @@ RList* gdbr_pids_list(libgdbr_t *g, int pid) {
 		goto end;
 	}
 	// Use qfThreadInfo as a fallback since it doesn't actually show all children
-	if (g->stub_features.qXfer_threads_read) {
-		if (gdbr_read_processes_xml(g, pid, list) == 0) {
+	if (g->stub_features.qXfer_osdata_read) {
+		if (gdbr_read_processes_xml (g, pid, list) == 0) {
 			ret = 0;
 			goto end;
 		}
@@ -1880,7 +1795,7 @@ RList* gdbr_pids_list(libgdbr_t *g, int pid) {
 		    || !(exec_file = gdbr_exec_file_read (g, pid))) {
 		exec_file = "";
 	}
-	if (send_msg (g, "qfThreadInfo") < 0 || read_packet (g, false) < 0 || send_ack (g) < 0
+	if (send_msg (g, "qfThreadInfo") < 0 || read_packet (g, false) < 0
 		    || g->data_len == 0 || g->data[0] != 'm') {
 		ret = -1;
 		goto end;
@@ -1907,7 +1822,8 @@ RList* gdbr_pids_list(libgdbr_t *g, int pid) {
 					continue;
 				}
 			}
-			if (!(dpid = R_NEW0 (RDebugPid)) || !(dpid->path = strdup (exec_file))) {
+			dpid = R_NEW0 (RDebugPid);
+			if (!(dpid->path = strdup (exec_file))) {
 				ret = -1;
 				goto end;
 			}
@@ -1924,7 +1840,7 @@ RList* gdbr_pids_list(libgdbr_t *g, int pid) {
 			ptr = ptr2;
 		}
 		if (send_msg (g, "qsThreadInfo") < 0 || read_packet (g, false) < 0
-			    || send_ack (g) < 0 || g->data_len == 0
+			    || g->data_len == 0
 			    || (g->data[0] != 'm' && g->data[0] != 'l')) {
 			ret = -1;
 			goto end;
@@ -1955,108 +1871,106 @@ end:
 	return list;
 }
 
-RList* gdbr_threads_list(libgdbr_t *g, int pid) {
-	int ret = -1;
-	RList *list = NULL;
-	int tpid = -1, ttid = -1;
-	size_t nids = 0;
-	char *ptr, *ptr2, *exec_file;
-	RDebugPid *dpid = NULL;
-	RListIter *iter = NULL;
+static void remote_thread_free(void *item) {
+	RDebugPid *thread = item;
+	free (thread->path);
+	free (thread);
+}
 
+static bool append_remote_thread(libgdbr_t *g, RList *list, const char *id, int pid, const char *name) {
+	int thread_pid = 0, tid = 0;
+	if (!id || read_thread_id (id, &thread_pid, &tid, g->stub_features.multiprocess) < 0 || tid <= 0
+	    || (g->stub_features.multiprocess && pid > 0 && thread_pid != pid)) {
+		return true;
+	}
+	RDebugPid *thread = R_NEW0 (RDebugPid);
+	thread->pid = tid;
+	thread->uid = thread->gid = -1;
+	thread->runnable = true;
+	thread->path = strdup (r_str_get (name));
+	thread->status = R_DBG_PROC_STOP;
+	if (g->non_stop) {
+		bool found;
+		ut64 generation = ht_uu_find (g->stopped_threads, nonstop_thread_key (g, thread_pid, tid), &found);
+		thread->status = found && generation == g->thread_stop_generation? R_DBG_PROC_STOP: R_DBG_PROC_RUN;
+	}
+	if (!thread->path || !r_list_append (list, thread)) {
+		remote_thread_free (thread);
+		return false;
+	}
+	return true;
+}
+
+static bool read_threads_xml(libgdbr_t *g, RList *list, int pid) {
+	char *text = gdbr_read_xfer (g, "threads", "", GDBR_XFER_MAX, NULL);
+	RXmlNode *doc = text? rxml_dom_parse (text): NULL;
+	free (text);
+	RXmlNode *root = rxml_dom_child (doc, "threads");
+	bool ok = root != NULL;
+	if (ok) {
+		const RXmlNode *node;
+		size_t seen = 0;
+		for (node = root->children; node && ok; node = node->next) {
+			if (node->name && !strcmp (node->name, "thread")) {
+				ok = ++seen <= GDBR_THREADS_MAX && append_remote_thread (g, list,
+					rxml_dom_get_attribute (node, "id"), pid, rxml_dom_get_attribute (node, "name"));
+			}
+		}
+	}
+	rxml_dom_free (doc);
+	return ok;
+}
+
+RList *gdbr_threads_list(libgdbr_t *g, int pid) {
 	if (!g) {
 		return NULL;
 	}
-
 	if (!gdbr_lock_enter (g)) {
-		goto end;
+		gdbr_lock_leave (g);
+		return NULL;
 	}
-	if (!g->stub_features.qXfer_exec_file_read
-		    || !(exec_file = gdbr_exec_file_read (g, pid))) {
-		exec_file = "";
-	}
-	if (g->stub_features.qXfer_threads_read) {
-		// XML thread description is supported
-		// TODO: Handle this case
-	}
-	if (send_msg (g, "qfThreadInfo") < 0 || read_packet (g, false) < 0 || send_ack (g) < 0
-		    || g->data_len == 0 || g->data[0] != 'm') {
-		ret = -1;
-		goto end;
-	}
-	if (!(list = r_list_new ())) {
-		ret = -1;
-		goto end;
-	}
-	while (1) {
-		g->data[g->data_len] = '\0';
-		ptr = g->data + 1;
-		while (ptr) {
-			if (++nids > GDBR_THREADS_MAX) {
-				ret = -1;
+	RList *list = r_list_newf (remote_thread_free);
+	bool ok = false;
+	char *exec_file = NULL;
+	if (list) {
+		if (g->stub_features.qXfer_threads_read) {
+			if (read_threads_xml (g, list, pid)) {
+				ok = true;
 				goto end;
 			}
-			if ((ptr2 = strchr (ptr, ','))) {
-				*ptr2 = '\0';
-				ptr2++;
-			}
-			if (read_thread_id (ptr, &tpid, &ttid,
-				    g->stub_features.multiprocess) < 0) {
-				ptr = ptr2;
-				continue;
-			}
-			if (g->stub_features.multiprocess && tpid != pid) {
-				ptr = ptr2;
-				continue;
-			}
-			if (!(dpid = R_NEW0 (RDebugPid)) || !(dpid->path = strdup (exec_file))) {
-				ret = -1;
-				goto end;
-			}
-			dpid->uid = dpid->gid = -1; // TODO
-			dpid->pid = ttid;
-			dpid->runnable = true;
-			// This is what linux native does as fallback, but
-			// probably not correct.
-			// TODO: Implement getting correct thread status from GDB
-			dpid->status = R_DBG_PROC_STOP;
-			r_list_append (list, dpid);
-			dpid = NULL;
-			ptr = ptr2;
+			r_list_purge (list);
 		}
-		if (send_msg (g, "qsThreadInfo") < 0 || read_packet (g, false) < 0
-			    || send_ack (g) < 0 || g->data_len == 0
-			    || (g->data[0] != 'm' && g->data[0] != 'l')) {
-			ret = -1;
-			goto end;
+		if (g->stub_features.qXfer_exec_file_read) {
+			exec_file = gdbr_exec_file_read (g, pid);
 		}
-		if (g->data[0] == 'l') {
-			break;
+		const char *packet = "qfThreadInfo";
+		size_t seen = 0;
+		while (send_msg (g, packet) >= 0 && read_packet (g, false) >= 0) {
+			if (g->data_len == 1 && g->data[0] == 'l') {
+				ok = true;
+				break;
+			}
+			if (g->data_len < 2 || g->data[0] != 'm') {
+				break;
+			}
+			char *save = NULL;
+			char *id = r_str_tok_r (g->data + 1, ",", &save);
+			if (!id) {
+				break;
+			}
+			for (; id; id = r_str_tok_r (NULL, ",", &save)) {
+				if (++seen > GDBR_THREADS_MAX || !append_remote_thread (g, list, id, pid, exec_file)) {
+					goto end;
+				}
+			}
+			packet = "qsThreadInfo";
 		}
 	}
-	// This is the all I've been able to extract from gdb so far
-	r_list_foreach (list, iter, dpid) {
-		if (gdbr_is_thread_dead (g, pid, dpid->pid)) {
-			dpid->status = R_DBG_PROC_DEAD;
-		}
-	}
-
-	ret = 0;
 end:
+	free (exec_file);
 	gdbr_lock_leave (g);
-	if (ret != 0) {
-		if (dpid) {
-			free (dpid->path);
-			free (dpid);
-		}
-		// We can't use r_debug_pid_free here
-		if (list) {
-			r_list_foreach (list, iter, dpid) {
-				free (dpid->path);
-				free (dpid);
-			}
-			r_list_free (list);
-		}
+	if (!ok) {
+		r_list_free (list);
 		return NULL;
 	}
 	return list;
@@ -2073,7 +1987,7 @@ ut64 gdbr_get_baddr(libgdbr_t *g) {
 		goto end;
 	}
 	if (send_msg (g, "qOffsets") < 0 || read_packet (g, false) < 0
-		    || send_ack (g) < 0 || g->data_len == 0) {
+		    || g->data_len == 0) {
 		min = UT64_MAX;
 		goto end;
 	}

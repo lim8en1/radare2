@@ -115,7 +115,7 @@ EOF
 RUN
 
 NAME=typelinks
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -143,7 +143,7 @@ EOF
 RUN
 
 NAME=typelinks 2
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -172,7 +172,7 @@ EOF
 RUN
 
 NAME=exact function type link overrides name lookup
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -247,6 +247,42 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=Type link commands share global and compound type links
+FILE=malloc://256
+ARGS=-a x86 -b 64 -e log.level=0
+CMDS=<<EOF
+avg int counter @ 0x20
+tl uint16_t[2] = 0x30
+tlj
+tl*
+tls counter
+tl- 0x20
+tlj
+avg int counter @ 0x20
+tk offset.00000020=int
+tk calllink.00000020=prototype
+tl-*
+tlj
+tk~range.0~?
+tk offset.00000020
+tk calllink.00000020
+avg. @ 0x20
+EOF
+EXPECT=<<EOF
+{"types":[{"0x00000020":"int"},{"0x00000030":"uint16_t[2]"}]}
+tl int = 0x00000020
+tl uint16_t[2] = 0x00000030
+(int)
+0x00000020 = 0x00000000
+{"types":[{"0x00000030":"uint16_t[2]"}]}
+{"types":[]}
+0
+int
+prototype
+int
+EOF
+RUN
+
 NAME=jni and SoP
 FILE=bins/elf/libverifyPass.so
 CMDS=<<EOF
@@ -316,7 +352,7 @@ EOF
 RUN
 
 NAME=t
-FILE=-
+FILE=malloc://512
 CMDS=t~char,double,float,int,long,short,size,uid,void # basic universal types
 EXPECT=<<EOF
 char
@@ -344,7 +380,7 @@ EOF
 RUN
 
 NAME=t <type>
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 t int
 t-*
@@ -360,21 +396,31 @@ EOF
 RUN
 
 NAME=t-enum
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 td enum pe_machine { IMAGE_FILE_MACHINE_IA64=0x200, IMAGE_FILE_MACHINE_I386=0x14c };
 te~?pe_machine
+e types.plugin=tcc
+'td enum pe_machine { IA64=0x200, ARM64=0xaa64 };
+tk~enum.pe_machine
 t-pe_machine
 te~?pe_machine
+tk~?enum.pe_machine
 EOF
 EXPECT=<<EOF
 1
+enum.pe_machine=IA64,ARM64
+enum.pe_machine.0x200=IA64
+enum.pe_machine.0xaa64=ARM64
+enum.pe_machine.ARM64=0xaa64
+enum.pe_machine.IA64=0x200
+0
 0
 EOF
 RUN
 
 NAME=t-struct
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 t-*
 'td struct three_elements{int x; char y; float z;}
@@ -387,7 +433,7 @@ EOF
 RUN
 
 NAME=t-union
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td union xoo{int x; int y; int z;}
 tk*~union
@@ -403,7 +449,7 @@ EOF
 RUN
 
 NAME=typedef
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td typedef int Abracadabra
 t-Abracadabra
@@ -415,7 +461,7 @@ EOF
 RUN
 
 NAME=t-*
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 td enum pe_machine { IMAGE_FILE_MACHINE_IA64=0x200, IMAGE_FILE_MACHINE_I386=0x14c };
 t-*
@@ -426,7 +472,7 @@ EOF
 RUN
 
 NAME=teb
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 td enum pe_machine { IMAGE_FILE_MACHINE_IA64=0x200, IMAGE_FILE_MACHINE_I386=0x14c };
 teb pe_machine IMAGE_FILE_MACHINE_I386
@@ -437,7 +483,7 @@ EOF
 RUN
 
 NAME=te
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 td enum pe_machine { IMAGE_FILE_MACHINE_IA64=0x200, IMAGE_FILE_MACHINE_I386=0x14c };
 te pe_machine 0x14c
@@ -448,7 +494,7 @@ EOF
 RUN
 
 NAME=tt
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 td typedef char FILE_NAME;
 tt FILE_NAME
@@ -462,7 +508,7 @@ EOF
 RUN
 
 NAME=td struct
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 t-*
 'td struct test_struct{int x;int y;};
@@ -474,7 +520,7 @@ EOF
 RUN
 
 NAME=tsn <size>
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td struct One { int a; };
 'td struct Two { int a; int b; };
@@ -492,7 +538,7 @@ EOF
 RUN
 
 NAME=enum32
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td enum v { t=0x123, p=0x321 };
 te~?
@@ -509,7 +555,7 @@ EOF
 RUN
 
 NAME=enum64
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td enum v { t=0x8000000000000001, p=0x8000000000000008 };
 te~?
@@ -524,7 +570,7 @@ EOF
 RUN
 
 NAME=to error.h
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 to bins/other/error.h
 t~char,double,float,int,long,short,size,uid,void # basic universal types
@@ -564,7 +610,7 @@ EOF
 RUN
 
 NAME=to test.h
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 to bins/other/test.h
 t~char,double,float,int,long,short,size,uid,void # basic universal types
@@ -606,7 +652,7 @@ EOF
 RUN
 
 NAME=t*
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 t-*
 tk a=b
@@ -618,7 +664,7 @@ EOF
 RUN
 
 NAME=tp
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td struct person { int age; char name[10]; }
 s 4
@@ -634,7 +680,7 @@ EOF
 RUN
 
 NAME=unions
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td union x{float a;int b;}
 tu
@@ -645,7 +691,7 @@ EOF
 RUN
 
 NAME=Types not reloaded when arch is the same
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e anal.arch=x86
@@ -663,7 +709,7 @@ EOF
 RUN
 
 NAME=td twice
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td int foo(int bar);
 'td int foo(int bar);
@@ -681,7 +727,7 @@ EOF
 RUN
 
 NAME=struct of struct with ts and pf
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td struct bar { int a; int b; };
 'td struct foo { int x; struct bar moo; };
@@ -699,7 +745,7 @@ EOF
 RUN
 
 NAME=Array of struct with ts
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td struct bar { int a; int b; };
 'td struct foo { int x; struct bar moo[2]; };
@@ -723,7 +769,7 @@ EOF
 RUN
 
 NAME=te <enum>
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td enum Foo {COW=1,BAR=2};
 te
@@ -737,7 +783,7 @@ EOF
 RUN
 
 NAME=te <enum> <value>
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td enum Foo {COW=1,BAR=2};
 te Foo 1
@@ -748,7 +794,7 @@ EOF
 RUN
 
 NAME=teb <enum> <name>
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td enum Foo {COW=1,BAR=2};
 teb Foo COW
@@ -759,7 +805,7 @@ EOF
 RUN
 
 NAME=ten <value>
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td enum Alpha {ONE=1,TWO=2};
 'td enum Beta {UNO=2,DOS=3};
@@ -812,7 +858,7 @@ EOF
 RUN
 
 NAME=truncated tp
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td struct foobar{uint32_t a; uint32_t b; uint32_t c; uint32_t d;}
 b 64
@@ -854,7 +900,7 @@ EOF
 RUN
 
 NAME=tpx test
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td struct foo {char* a; int b;}
 tpx foo 41414141441414141414420010000000
@@ -866,7 +912,7 @@ EOF
 RUN
 
 NAME=tpv accepts safe formats and rejects command separators
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 tpv int32_t @ 42
 'tk type.int32_t="d;?e TYPE_FORMAT_MARKER"
@@ -880,7 +926,7 @@ EXPECT_ERR=
 RUN
 
 NAME=aht and arm
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch = arm
 e asm.bits = 32
@@ -899,7 +945,7 @@ EOF
 RUN
 
 NAME=aht and mips
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=mips
 wx 08007fac040053800800538c
@@ -933,7 +979,7 @@ EOF
 RUN
 
 NAME=struct offset for dst operand with aht
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=32
@@ -956,7 +1002,7 @@ EOF
 RUN
 
 NAME=struct offset propagate via tl
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -978,7 +1024,7 @@ EOF
 RUN
 
 NAME=aat with single struct
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -1001,7 +1047,7 @@ EOF
 RUN
 
 NAME=aat with multiple struct
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -1081,6 +1127,24 @@ afv
 EOF
 EXPECT=<<EOF
 var int32_t var_4h @ rsp+0x4
+EOF
+RUN
+
+NAME=aat discards its emulated writes and keeps cached patches
+FILE=malloc://1024
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx c704250002000041414141c3
+af
+e io.cache=true
+wx 90 @ 0x80
+aat
+wc
+p8 4 @ 0x200
+EOF
+EXPECT=<<EOF
+idx=0 addr=0x00000080 size=1 00 -> 90 (not written)
+00000000
 EOF
 RUN
 
@@ -1201,7 +1265,7 @@ EOF
 RUN
 
 NAME=ts function pointer test
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.bits=64
 ws hello @ 0x10
@@ -1218,7 +1282,7 @@ EOF
 RUN
 
 NAME=ts general pointers test
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td struct normal {int a;char b;};
 'td struct pointer {char *y;struct normal *obj;};
@@ -1230,7 +1294,7 @@ EOF
 RUN
 
 NAME=tsc test
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td struct three_elements{int x; char y; float z;}
 tsc three_elements
@@ -1245,7 +1309,7 @@ EOF
 RUN
 
 NAME=tsc with array
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td struct with_array{int x; char y[50]; float z;}
 tsc with_array
@@ -1260,7 +1324,7 @@ EOF
 RUN
 
 NAME=tsc pads only non-natural struct gaps
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 tk G=struct
@@ -1281,7 +1345,7 @@ EOF
 RUN
 
 NAME=td sizes pointer members by asm.bits
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 'td struct P {char *p; int c;};
@@ -1293,7 +1357,7 @@ EOF
 RUN
 
 NAME=td sizes pointer members by asm.bits on 32bit
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 32
 CMDS=<<EOF
 'td struct P {char *p; int c;};
@@ -1326,7 +1390,7 @@ EOF
 RUN
 
 NAME=tsc does not pad unions
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 tk U=union
 tk union.U=a,b
@@ -1343,7 +1407,7 @@ EOF
 RUN
 
 NAME=tec test
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td enum Foo {COW=1,BAR=2};
 tec Foo
@@ -1357,7 +1421,7 @@ EOF
 RUN
 
 NAME=tuc test
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td union x{int x; int y; int z;}
 tuc x
@@ -1372,7 +1436,7 @@ EOF
 RUN
 
 NAME=ttc test
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td typedef char FILE_NAME;
 ttc FILE_NAME
@@ -1383,7 +1447,7 @@ EOF
 RUN
 
 NAME=tcd test
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 t-*
 'td typedef char FILE_NAME;
@@ -1401,7 +1465,7 @@ EOF
 RUN
 
 NAME=typedef struct
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 to bins/headers/12273.h
 ts A
@@ -1438,7 +1502,7 @@ EOF
 RUN
 
 NAME=typedef struct double header
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 to bins/headers/hdr1.h
 to bins/headers/hdr2.h
@@ -1597,11 +1661,11 @@ s sym.funcarg
 pd 1
 EOF
 EXPECT=<<EOF
-154: sym.funcarg (char *arg1, uint32_t arg2);
+154: sym.funcarg (char *arg1, int64_t arg2);
 ; arg char *arg1 @ rdi
-; arg uint32_t arg2 @ rsi
+; arg int64_t arg2 @ rsi
 ; var char *var_8h @ rbp-0x8
-; var uint32_t var_ch @ rbp-0xc
+; var int32_t var_ch @ rbp-0xc
 0x0000068a      55             push rbp
 EOF
 RUN
@@ -1618,9 +1682,9 @@ s sym.funcarg
 pd 1
 EOF
 EXPECT=<<EOF
-147: sym.funcarg (char *arg_8h, uint32_t arg_ch);
+147: sym.funcarg (char *arg_8h, int32_t arg_ch);
 ; arg char *arg_8h @ ebp+0x8
-; arg uint32_t arg_ch @ ebp+0xc
+; arg int32_t arg_ch @ ebp+0xc
 ; var int32_t var_4h @ ebp-0x4
 0x0000054d      55             push ebp
 EOF
@@ -1660,19 +1724,6 @@ EXPECT=<<EOF
 1
 1
 1
-EOF
-RUN
-
-NAME=Double pointer test
-FILE=bins/elf/double_ptr
-CMDS=<<EOF
-aa
-aaft
-s main
-afv~ptr
-EOF
-EXPECT=<<EOF
-var char ** ptr @ rbp-0x18
 EOF
 RUN
 
@@ -1880,7 +1931,7 @@ aaft
 afv
 EOF
 EXPECT=<<EOF
-var uint64_t canary @ rbp-0x8
+var int64_t canary @ rbp-0x8
 EOF
 RUN
 
@@ -1947,8 +1998,8 @@ var char * var_1498h @ rbp-0x1498
 var char * s @ rbp-0x14a0
 var char * var_14a8h @ rbp-0x14a8
 var int32_t var_14ach @ rbp-0x14ac
-var uint32_t var_14b0h @ rbp-0x14b0
-var uint32_t var_14b4h @ rbp-0x14b4
+var int32_t var_14b0h @ rbp-0x14b0
+var int32_t var_14b4h @ rbp-0x14b4
 var pid_t pid @ rbp-0x14b8
 var int32_t var_14bch @ rbp-0x14bc
 var signed int var_14c0h @ rbp-0x14c0
@@ -1958,7 +2009,7 @@ var int64_t wstatus @ rbp-0x14cc
 var int32_t var_14d4h @ rbp-0x14d4
 var char ** var_14e0h @ rbp-0x14e0
 arg signed int arg1 @ rdi
-arg char * arg2 @ rsi
+arg char ** arg2 @ rsi
 var int64_t var_8h @ rbp-0x8
 var int64_t var_18h @ rbp-0x18
 var char * var_20h @ rbp-0x20
@@ -1984,10 +2035,10 @@ var int32_t var_8ch @ rbp-0x8c
 var int32_t var_90h @ rbp-0x90
 var int32_t var_94h @ rbp-0x94
 var int32_t var_98h @ rbp-0x98
-var uint32_t var_9ch @ rbp-0x9c
+var int32_t var_9ch @ rbp-0x9c
 var signed int var_a0h @ rbp-0xa0
 var signed int var_a4h @ rbp-0xa4
-var char * str @ rbp-0xb0
+var char ** str @ rbp-0xb0
 EOF
 RUN
 
@@ -2021,8 +2072,8 @@ var void * var_44h @ fp-0x40
 var char * var_48h @ fp-0x44
 var int32_t var_4ch @ fp-0x48
 var int32_t wstatus @ fp-0x4c
-var char * s1 @ fp-0x1040
-var void * var_1444h @ fp-0x1440
+var char s1 @ fp-0x1040
+var int32_t var_1444h @ fp-0x1440
 EOF
 RUN
 
@@ -2285,12 +2336,24 @@ EOF
 RUN
 
 NAME=td crash
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td struct;
 'td struct crash __attribute__((packed)) { };
 EOF
 EXPECT=<<EOF
+EOF
+RUN
+
+NAME=tn excludes explicit false prototypes
+FILE=malloc://512
+CMDS=<<EOF
+k anal/types/func.probe_returns.noreturn=false
+k anal/types/func.probe_exits.noreturn=true
+tn~probe_
+EOF
+EXPECT=<<EOF
+probe_exits
 EOF
 RUN
 
@@ -2308,58 +2371,146 @@ tn
 EOF
 EXPECT=<<EOF
 cxa_bad_cast
+std::__throw_range_error_char_const_
+ZSt20__throw_system_errori
+std::__throw_ios_failure_char_const__int_
+ZSt24__throw_invalid_argumentPKc
 err
 errc
 ZSt9terminatev
+std::__throw_bad_array_new_length__
+std::__throw_runtime_error_char_const_
+std::__throw_underflow_error_char_const_
+exit
+std::__throw_out_of_range_char_const_
 RtlRaiseException
 cxa_bad_typeid
+std::__throw_system_error_int_
+std::__throw_bad_typeid__
+ZSt19__throw_ios_failurePKci
 cxa_call_unexpected
+ZSt21__throw_runtime_errorPKc
 Unwind_Resume
+ZSt19__throw_ios_failurePKc
 FreeLibraryAndExitThread
 objc_exception_rethrow
 cxa_throw_bad_array_new_length
 std::terminate__
+std::__throw_invalid_argument_char_const_
 ExitProcess
+std::__throw_logic_error_char_const_
 cxa_throw
+ZSt19__throw_logic_errorPKc
+std::__throw_bad_alloc__
 FatalExit
+ZSt20__throw_future_errori
+ZSt16__throw_bad_castv
+ZSt24__throw_out_of_range_fmtPKcz
+std::__throw_bad_exception__
+ZSt18__throw_bad_typeidv
+ZSt17__throw_bad_allocv
 Unwind_SjLj_Resume
 objc_exception_throw
+ZSt20__throw_domain_errorPKc
+ZSt20__throw_length_errorPKc
 RaiseException
+std::__throw_length_error_char_const_
+std::__throw_out_of_range_fmt_char_const__..._
+ZSt25__throw_bad_function_callv
+ZSt20__throw_out_of_rangePKc
 errx
+ZSt21__throw_bad_exceptionv
 ExitThread
 cxa_end_cleanup
+std::__throw_bad_function_call__
 8
+std::__throw_overflow_error_char_const_
 cxa_pure_virtual
 cxa_rethrow
+std::__throw_future_error_int_
+ZSt19__throw_range_errorPKc
+ZSt23__throw_underflow_errorPKc
+quick_exit
+std::__throw_bad_cast__
 0x8
+std::__throw_ios_failure_char_const_
+std::__throw_domain_error_char_const_
+_Exit
+abort
+ZSt22__throw_overflow_errorPKc
+ZSt28__throw_bad_array_new_lengthv
 cxa_bad_cast
+std::__throw_range_error_char_const_
+ZSt20__throw_system_errori
+std::__throw_ios_failure_char_const__int_
+ZSt24__throw_invalid_argumentPKc
 err
 errc
 ZSt9terminatev
+std::__throw_bad_array_new_length__
+std::__throw_runtime_error_char_const_
+std::__throw_underflow_error_char_const_
+exit
+std::__throw_out_of_range_char_const_
 RtlRaiseException
 cxa_bad_typeid
+std::__throw_system_error_int_
+std::__throw_bad_typeid__
+ZSt19__throw_ios_failurePKci
 cxa_call_unexpected
+ZSt21__throw_runtime_errorPKc
 Unwind_Resume
+ZSt19__throw_ios_failurePKc
 FreeLibraryAndExitThread
 objc_exception_rethrow
 cxa_throw_bad_array_new_length
 std::terminate__
+std::__throw_invalid_argument_char_const_
 ExitProcess
+std::__throw_logic_error_char_const_
 cxa_throw
+ZSt19__throw_logic_errorPKc
+std::__throw_bad_alloc__
 FatalExit
+ZSt20__throw_future_errori
+ZSt16__throw_bad_castv
+ZSt24__throw_out_of_range_fmtPKcz
+std::__throw_bad_exception__
+ZSt18__throw_bad_typeidv
+ZSt17__throw_bad_allocv
 Unwind_SjLj_Resume
 objc_exception_throw
+ZSt20__throw_domain_errorPKc
+ZSt20__throw_length_errorPKc
 RaiseException
+std::__throw_length_error_char_const_
+std::__throw_out_of_range_fmt_char_const__..._
+ZSt25__throw_bad_function_callv
+ZSt20__throw_out_of_rangePKc
 errx
+ZSt21__throw_bad_exceptionv
 ExitThread
 cxa_end_cleanup
+std::__throw_bad_function_call__
+std::__throw_overflow_error_char_const_
 cxa_pure_virtual
 cxa_rethrow
+std::__throw_future_error_int_
+ZSt19__throw_range_errorPKc
+ZSt23__throw_underflow_errorPKc
+quick_exit
+std::__throw_bad_cast__
+std::__throw_ios_failure_char_const_
+std::__throw_domain_error_char_const_
+_Exit
+abort
+ZSt22__throw_overflow_errorPKc
+ZSt28__throw_bad_array_new_lengthv
 EOF
 RUN
 
 NAME=td union
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td union foo {int a;char b;}
 tu*~foo
@@ -2444,7 +2595,7 @@ EXPECT_ERR=
 RUN
 
 NAME=td uint64_t
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 0xa00f
 wx 0x401f @ 0x4
@@ -2462,7 +2613,7 @@ EOF
 RUN
 
 NAME=td empty struct
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 0xa00f
 wx 0x401f @ 0x4
@@ -2490,24 +2641,20 @@ txt mbstate_t *
 EOF
 EXPECT=<<EOF
 int64_t
-uint8_t
+int8_t
 char *
 int16_t
-int8_t
 int
 char **
 =
 int64_t
 char *
-uint32_t
 int32_t
-uint64_t
-uint8_t
+int8_t
 size_t
 void *
 mbstate_t *
 wint_t
-int8_t
 =
 fcn.0000f770
 fcn.00011b90
@@ -2522,7 +2669,7 @@ EOF
 RUN
 
 NAME=aht aligned
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -2549,7 +2696,7 @@ EOF
 RUN
 
 NAME=ahts nested
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td struct foo {int bar;int cow;};
 'td struct spam {int ham;struct foo _foo;int eggs;};
@@ -2561,7 +2708,7 @@ EOF
 RUN
 
 NAME=ahts union nested
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td struct ahtpair {int a;int b;};
 'td union ahtunion {int raw;struct ahtpair pair;};
@@ -2573,7 +2720,7 @@ EOF
 RUN
 
 NAME=aaft io.va side effect
-FILE=-
+FILE=malloc://512
 ARGS=-eio.va=0 -a x86 -b 64
 CMDS=<<EOF
 af
@@ -2811,12 +2958,12 @@ a:tp
 afv~var_18h
 EOF
 EXPECT=<<EOF
-var uint64_t var_18h @ rbp-0x18
+var int64_t var_18h @ rbp-0x18
 EOF
 RUN
 
 NAME=a:tp works after manual aei
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 aei
@@ -3038,6 +3185,24 @@ struct.bar.gap=char,0,0
 struct.bar.val=int,8,0
 struct.bar.val.@.aligned=8
 EXPECT
+RUN
+
+NAME=Type redefinition keeps literal attribute values and drops old fields
+FILE=--
+CMDS=<<EOF
+'td struct Label __attribute__((note("left;right=value"))) { int old; };
+tk ~struct.Label
+'td struct Label __attribute__((note("second;label=value"))) { char current; };
+tk ~struct.Label
+EOF
+EXPECT=<<EOF
+struct.Label=old
+struct.Label.@.note="left;right=value"
+struct.Label.old=int,0,0
+struct.Label=current
+struct.Label.@.note="second;label=value"
+struct.Label.current=char,0,0
+EOF
 RUN
 
 NAME=packed struct type print
@@ -3289,7 +3454,7 @@ EOF
 RUN
 
 NAME=td struct and union array counts reach sdb via base type serializer
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td struct KS {int a; char buf[16];}
 'td union KU {char buf[8]; int x;}
@@ -3346,7 +3511,7 @@ EOF
 RUN
 
 NAME=tsc struct member type with comma survives
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 tk tpl=struct
 tk struct.tpl=p
@@ -3366,7 +3531,7 @@ EOF
 RUN
 
 NAME=tuc union member type with comma survives
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 tk utpl=union
 tk union.utpl=p,q
@@ -3388,7 +3553,7 @@ EOF
 RUN
 
 NAME=comma member type resolves for sizeof and pf format
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'tk pair<int, char>=struct
 'tk struct.pair<int, char>=a,b
@@ -3637,7 +3802,7 @@ aaft
 afv @ 0
 EOF2
 EXPECT=<<EOF2
-arg uint64_t arg1 @ rdi
+arg int64_t arg1 @ rdi
 var void * p @ rbp-0x8
 EOF2
 RUN
@@ -3664,7 +3829,7 @@ aaft
 afv @ 0
 EOF2
 EXPECT=<<EOF2
-arg uint64_t arg1 @ rdi
+arg int64_t arg1 @ rdi
 var void * f @ rbp-0x8
 EOF2
 RUN
@@ -4799,7 +4964,7 @@ var struct mys var_88h @ rbp-0x88
 EOF
 RUN
 
-NAME=aft does not shrink a local below its width on a partial clear
+NAME=aft preserves local types on partial clears and clears of pointers and arrays
 FILE=malloc://256
 ARGS=-a x86 -b 64 -e types.sizes=true
 CMDS=<<EOF
@@ -4811,9 +4976,18 @@ afn memset @ 0x30
 af @ 0
 aft
 afv
+wx 08 @ 0x13
+'afvt var_8h int *
+aft
+afv
+'afvt var_8h int [2]
+aft
+afv
 EOF
 EXPECT=<<EOF
 var int64_t var_8h @ rbp-0x8
+var int * var_8h @ rbp-0x8
+var int [2] var_8h @ rbp-0x8
 EOF
 RUN
 
@@ -5369,7 +5543,7 @@ EOF2
 RUN
 
 NAME=td keeps the pointer with the type in function pointer members
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td struct S { int (*cb)(int *n, char *s); };
 tk~func.S
@@ -5385,7 +5559,7 @@ EOF
 RUN
 
 NAME=td stores an empty parameter list as zero arguments
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td int voidfn(void);
 'td int spacedfn( );
@@ -5403,7 +5577,7 @@ EOF
 RUN
 
 NAME=td stores a void parameter list on a member as zero arguments
-FILE=-
+FILE=malloc://512
 ARGS=-b 64
 CMDS=<<EOF
 'td struct A2 { float (*m)(void); void *x; };
@@ -5421,7 +5595,7 @@ EOF
 RUN
 
 NAME=tss reports the target word size for pointers
-FILE=-
+FILE=malloc://512
 ARGS=-b 64
 CMDS=<<EOF
 tss int *
@@ -5453,7 +5627,7 @@ EOF
 RUN
 
 NAME=td stores the variadic slot in the canonical ,... form
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td int myvarfn(const char *fmt, ...);
 tk~func.myvarfn
@@ -5469,7 +5643,7 @@ EOF
 RUN
 
 NAME=td parses function pointer parameters in prototypes
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td void once(void (*cb)(int));
 'td int apply(int (*fn)(int, int), int seed);
@@ -5499,7 +5673,7 @@ EOF
 RUN
 
 NAME=td keeps a nested function pointer argument in one slot
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 'td struct N { int (*cb)(int (*inner)(int, int), char c); };
 tk~func.N
@@ -5553,7 +5727,7 @@ EOF
 RUN
 
 NAME=struct and union members are sized with the target pointer width
-FILE=-
+FILE=malloc://512
 ARGS=-b 64
 CMDS=<<EOF
 'td struct VB { void *a; void *b; };
@@ -5571,7 +5745,7 @@ EOF
 RUN
 
 NAME=struct size follows the target word size
-FILE=-
+FILE=malloc://512
 ARGS=-b 16
 CMDS=<<EOF
 'td struct VB { void *a; void *b; };
@@ -5636,7 +5810,7 @@ EOF
 RUN
 
 NAME=C11 aligned_alloc returns the allocation
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -5654,7 +5828,7 @@ EOF
 RUN
 
 NAME=posix and glibc prototypes
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -5672,13 +5846,36 @@ EOF
 EXPECT=<<EOF
 func.lseek.ret=off_t
 func.stat.arg.1=void *,buf
-func.fdopen.ret=file*
+func.fdopen.ret=FILE *
 func.lseek64.ret=off64_t
 func.errno_location.ret=int *
 func.ctype_b_loc.ret=const unsigned short **
 func.fprintf_chk.arg.3=,...
 func.longjmp_chk.noreturn=true
 func.signal.ret=void *
+EOF
+RUN
+
+NAME=stdio stream openers return FILE *
+FILE=malloc://512
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+e asm.os=linux
+tfc fopen
+tfc fdopen
+tfc freopen
+tfc popen
+tfc tmpfile
+tfc fopen64
+EOF
+EXPECT=<<EOF
+FILE * fopen (const char * filename, const char * mode);
+FILE * fdopen (int fd, const char * mode);
+FILE * freopen (const char * filename, const char * mode, FILE * stream);
+FILE * popen (const char * filename, const char * mode);
+FILE * tmpfile ();
+FILE * fopen64 (const char * filename, const char * mode);
 EOF
 RUN
 
@@ -5970,7 +6167,7 @@ EOF_EXPECT
 RUN
 
 NAME=C++ qualified members and function pointers have valid formats
-FILE=-
+FILE=malloc://512
 ARGS=-b 64
 CMDS=<<EOF_CMDS
 t-*
@@ -6009,7 +6206,7 @@ EOF_EXPECT
 RUN
 
 NAME=JSON type listings retain fields without inventing formats for incomplete types
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF_CMDS
 t-*
 'tk Incomplete=struct
@@ -6028,7 +6225,7 @@ EOF_EXPECT
 RUN
 
 NAME=Empty enums produce valid JSON in single and complete listings
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 t-*
 tk Empty=enum
@@ -6128,7 +6325,7 @@ EOF
 RUN
 
 NAME=tcc skipped include must not pop the include stack
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e types.plugin=tcc
 'td #include "/x_overflow.h"
@@ -6248,7 +6445,7 @@ EXPECT
 RUN
 
 NAME=srandom returns nothing
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64

@@ -72,6 +72,7 @@ static void visual_tabset(RCore *core, RCoreVisualTab *tab) {
 	core->visual.current5format = tab->current5format;
 	applyDisMode (core);
 	applyHexMode (core);
+	core->visual.currentFormat = visual_format (&core->visual);
 	r_config_set_i (core->config, "asm.addr", tab->asm_addr);
 	r_config_set_i (core->config, "asm.instr", tab->asm_instr);
 	r_config_set_i (core->config, "asm.bytes", tab->asm_bytes);
@@ -80,7 +81,6 @@ static void visual_tabset(RCore *core, RCoreVisualTab *tab) {
 	r_config_set_i (core->config, "hex.cols", tab->cols);
 	r_config_set_b (core->config, "scr.dumpcols", tab->dumpCols);
 	printfmtSingle[0] = printHexFormats[R_ABS (core->visual.hexMode) % PRINT_HEX_FORMATS];
-	printfmtSingle[2] = print3Formats[R_ABS (core->visual.current3format) % PRINT_3_FORMATS];
 	printfmtSingle[3] = print4Formats[R_ABS (core->visual.current4format) % PRINT_4_FORMATS];
 	printfmtSingle[4] = print5Formats[R_ABS (core->visual.current5format) % PRINT_5_FORMATS];
 }
@@ -111,9 +111,7 @@ static void visual_tabget(RCore *core, RCoreVisualTab *tab) {
 
 static RCoreVisualTab *r_core_visual_tab_new(RCore *core) {
 	RCoreVisualTab *tab = R_NEW0 (RCoreVisualTab);
-	if (tab) {
-		visual_tabget (core, tab);
-	}
+	visual_tabget (core, tab);
 	return tab;
 }
 

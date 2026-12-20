@@ -283,6 +283,68 @@ bool test_r_str_md2txt_rendering(void) {
 	mu_end;
 }
 
+bool test_r_str_md2txt_osc8(void) {
+	RMarkdownOptions options = { .osc8 = true };
+	const char *md = "[radare2](https://rada.re)\n";
+	char *s = r_str_md2txt (md, NULL);
+	mu_assert_streq (s, "  radare2 (https://rada.re)\n", "links remain plain by default");
+	free (s);
+	s = r_str_md2txt (md, &options);
+	mu_assert_streq (s, "  \x1b]8;;https://rada.re\x1b\\radare2\x1b]8;;\x1b\\\n", "OSC 8 works without color");
+	mu_assert_eq (r_str_ansi_len (s), 10, "hyperlinks have no display width");
+	r_str_ansi_strip (s);
+	mu_assert_streq (s, "  radare2\n", "stripping OSC 8 keeps the label");
+	free (s);
+
+	s = r_str_md2txt ("[https://rada.re](https://rada.re) [empty]()\n", &options);
+	mu_assert_streq (s, "  \x1b]8;;https://rada.re\x1b\\https://rada.re\x1b]8;;\x1b\\ empty\n", "matching labels and empty destinations");
+	free (s);
+
+	s = r_str_md2txt ("[x](<https://e/a\\(b\\) c\a\x1bZ>)\n", &options);
+	mu_assert_streq (s, "  \x1b]8;;https://e/a(b)%20c%07%1BZ\x1b\\x\x1b]8;;\x1b\\\n", "destinations unescape Markdown and encode controls");
+	free (s);
+
+	s = r_str_md2txt_width ("[hello world](https://rada.re)\n", &options, 7);
+	mu_assert_streq (s, "  \x1b]8;;https://rada.re\x1b\\hello\x1b]8;;\x1b\\\n"
+		"  \x1b]8;;https://rada.re\x1b\\world\x1b]8;;\x1b\\\n", "wrapped links close and reopen on each line");
+	free (s);
+
+	options.color = true;
+	s = r_str_md2txt ("[**bold**](https://rada.re)\n", &options);
+	mu_assert_eq (count_substr (s, "\x1b]8;;https://rada.re\x1b\\" Color_BOLD "bold" Color_BOLD_RESET "\x1b]8;;\x1b\\"), 1, "hyperlink labels retain formatting");
+	free (s);
+
+	options.color = false;
+	s = r_str_md2txt_width ("| link |\n| --- |\n| [hello world](https://rada.re) |\n", &options, 12);
+	char *plain = r_str_md2txt_width ("| link |\n| --- |\n| hello world |\n", NULL, 12);
+	mu_assert_eq (count_substr (s, "\x1b]8;;https://rada.re\x1b\\"), 2, "table links wrap across rows");
+	r_str_ansi_strip (s);
+	mu_assert_streq (s, plain, "hyperlinks preserve table layout");
+	free (s);
+	free (plain);
+	s = r_str_md2txt ("## [title](https://rada.re)\n", &options);
+	mu_assert_streq (s, "## \x1b]8;;https://rada.re\x1b\\title\x1b]8;;\x1b\\\n", "headings honor the hyperlink option");
+	free (s);
+	mu_end;
+}
+
+bool test_r_str_osc(void) {
+	const char *link = "\x1b]8;;https://rada.re\ahello world\x1b]8;;\a";
+	mu_assert_eq (r_str_ansi_len (link), 11, "BEL terminates OSC sequences");
+	char *s = r_str_wrap (link, 5);
+	mu_assert_streq (s, "\x1b]8;;https://rada.re\ahello\nworld\x1b]8;;\a", "wrapping skips OSC payloads");
+	r_str_ansi_filter (s, NULL, NULL, -1);
+	mu_assert_streq (s, "hello\nworld", "filter removes OSC sequences");
+	free (s);
+	const char truncated[] = { 'a', 0x1b, ']', '8', ';', ';', 0x1b };
+	mu_assert_eq (r_str_ansi_nlen (truncated, sizeof (truncated)), 1, "bounded width handles truncated OSC");
+	s = strdup ("before\x1b]8;;unterminated\x1b");
+	r_str_ansi_strip (s);
+	mu_assert_streq (s, "before", "stripping handles unterminated OSC");
+	free (s);
+	mu_end;
+}
+
 bool test_r_str_md2txt_tables_and_titles(void) {
 	char *s = r_str_md2txt_width (
 		"| left | center | right |\n| :--- | :---: | ---: |\n"
@@ -825,6 +887,10 @@ bool test_r_sub_str_lchr(void) {
 	const char* test = "raddddare2d";
 	const char* out = r_sub_str_lchr (test, 1, 8, 'd');
 	mu_assert_streq (out, "dare2d", "pointer to last d in range in radddddare2d");
+	mu_assert_null (r_sub_str_lchr (test, 0, 0, 'r'), "empty range at start");
+	mu_assert_null (r_sub_str_lchr (test, 3, 3, 'd'), "empty range within string");
+	mu_assert_null (r_sub_str_lchr (test, 3, 5, 'a'), "match before start excluded");
+	mu_assert_null (r_sub_str_lchr (test, 1, 2, 'd'), "match at end excluded");
 	mu_end;
 }
 
@@ -832,6 +898,9 @@ bool test_r_sub_str_rchr(void) {
 	const char* test = "raddddare2d";
 	const char* out = r_sub_str_rchr (test, 1, 8, 'd');
 	mu_assert_streq (out, "ddddare2d", "pointer to first d in range in radddddare2d");
+	mu_assert_null (r_sub_str_rchr (test, 0, 0, 'r'), "empty range at start");
+	mu_assert_null (r_sub_str_rchr (test, 3, 3, 'd'), "empty range within string");
+	mu_assert_null (r_sub_str_rchr (test, 1, 2, 'd'), "match at end excluded");
 	mu_end;
 }
 
@@ -892,6 +961,34 @@ bool test_r_str_ansi_crop(void) {
 	mu_end;
 }
 
+bool test_r_str_ansi_trim(void) {
+	char *s = strdup ("A\x1b[3");
+	int len = r_str_ansi_trim (s, -1, 2);
+	mu_assert_eq (len, 4, "unterminated csi stays in bounds");
+	mu_assert_streq (s, "A\x1b[3", "unterminated csi");
+	free (s);
+	s = strdup ("\x1b]4;00;rgb:ff");
+	len = r_str_ansi_trim (s, -1, 1);
+	mu_assert_eq (len, 13, "truncated osc rgb stays in bounds");
+	free (s);
+	s = strdup ("\x1b[31mABC");
+	len = r_str_ansi_trim (s, -1, 2);
+	mu_assert_streq (s, "\x1b[31mAB", "trim visible chars");
+	free (s);
+	mu_end;
+}
+
+bool test_r_strstr_ansi(void) {
+	const char *s = "\x1b[33mtest::operator\x1b[0m<\x1b[37m\x1b[0m<";
+	mu_assert_ptreq (r_strstr_ansi (s, "operator<<"), s + 11, "match across escapes");
+	s = "\x1b[1;32mcall\x1b[37m \x1b[33m6\x1b[0m";
+	mu_assert_null (r_strstr_ansi (s, "m"), "ignore escape contents");
+	mu_assert_ptreq (r_strstr_ansi (s, "call 6"), s + 7, "match plain text");
+	mu_assert_null (r_strstr_ansi (s, "call 66"), "no partial match at end");
+	mu_assert_ptreq (r_strstr_ansi (s, ""), s, "empty needle");
+	mu_end;
+}
+
 bool test_r_str_ansi_len(void) {
 	int len;
 
@@ -934,6 +1031,22 @@ bool test_r_str_ansi_len(void) {
 	mu_end;
 }
 
+bool test_r_utf16_decode_surrogates(void) {
+	RRune ch = 0;
+	int len = r_utf16le_decode ((const ut8 *)"\x3d\xd8\x00\xde", 4, &ch);
+	mu_assert_eq (len, 4, "utf16le surrogate pair is 4 bytes");
+	mu_assert_eq (ch, 0x1f600, "utf16le surrogate pair decodes to U+1F600");
+
+	len = r_utf16be_decode ((const ut8 *)"\xdb\xff\xdf\xff", 4, &ch);
+	mu_assert_eq (len, 4, "utf16be surrogate pair is 4 bytes");
+	mu_assert_eq (ch, 0x10ffff, "utf16be surrogate pair decodes to U+10FFFF");
+
+	len = r_utf16le_decode ((const ut8 *)"\x01\xfb\x5e\xfc", 4, &ch);
+	mu_assert_eq (len, 2, "U+FB01 is not a high surrogate");
+	mu_assert_eq (ch, 0xfb01, "U+FB01 decodes on its own");
+	mu_end;
+}
+
 bool test_r_str_len_utf8_ansi(void) {
 	int len;
 
@@ -970,6 +1083,37 @@ bool test_r_str_len_utf8_ansi_truncated_utf8_tail(void) {
 	mu_assert_eq (len, 1, "len(truncated 4-byte utf8 tail)");
 	mu_assert_eq (r_utf8_decode ((const ut8 *)s1 + 3, -1, NULL), 0, "decode rejects truncated utf8 tail");
 	mu_assert_eq (r_utf8_decode ((const ut8 *)s2, -1, NULL), 0, "decode rejects truncated 4-byte utf8 tail");
+	mu_end;
+}
+
+bool test_r_str_is_printable_limited_utf8(void) {
+	// exact size heap copy, so reading past the multibyte char is caught by ASan
+	char *s = r_mem_dup ("\xc3\xa9", 2);
+	mu_assert_true (r_str_is_printable_limited (s, 2), "utf8 char filling the buffer");
+	free (s);
+	s = r_mem_dup ("A\xc3\xa9", 3);
+	mu_assert_true (r_str_is_printable_limited (s, 3), "ascii and utf8 filling the buffer");
+	free (s);
+	mu_assert_true (r_str_is_printable_limited ("\xc3\xa9\x01", 2), "bytes after the limit are ignored");
+	mu_assert_false (r_str_is_printable_limited ("\xc3\xa9\x01", 3), "non printable byte within the limit");
+	mu_assert_false (r_str_is_printable_limited ("\xc3", 1), "truncated utf8 char");
+	mu_end;
+}
+
+bool test_r_str_isnoise(void) {
+	ut8 buf[R_STR_NOISE_WINDOW + 1];
+	size_t i;
+	for (i = 0; i < R_STR_NOISE_WINDOW; i++) {
+		buf[i] = i;
+	}
+	buf[i] = 'a';
+	RStrNoise cache = {0};
+	mu_assert_true (r_str_isnoise (buf, sizeof (buf), 0, 4, 50, &cache), "diverse window is noisy");
+	mu_assert_true (r_str_isnoise (buf, sizeof (buf), 4, 4, 50, &cache), "reuse the window classification");
+	mu_assert_false (r_str_isnoise (buf, sizeof (buf), 4, 24, 50, &cache), "keep a long decoded string");
+	mu_assert_false (r_str_isnoise (buf, sizeof (buf), i, 1, 50, &cache), "classify the short final window");
+	mu_assert_true (r_str_isnoise (buf, sizeof (buf), 0, 4, 50, NULL), "classify without a cache");
+	mu_assert_false (r_str_isnoise (buf, sizeof (buf), 0, 4, 100, NULL), "maximum tolerance disables filtering");
 	mu_end;
 }
 
@@ -1487,6 +1631,22 @@ bool test_r_str_ndup_zero_len (void) {
 	mu_end;
 }
 
+bool test_r_str_ncpy(void) {
+	const char field[4] = { 'A', 'B', 'C', 'D' };
+	char dst[sizeof (field) + 1];
+
+	mu_assert_eq (r_str_ncpy (dst, field, sizeof (dst)), 4, "unterminated field length");
+	mu_assert_streq (dst, "ABCD", "unterminated field is copied whole");
+	mu_assert_eq (r_str_ncpy (dst, "ABCDEF", sizeof (dst)), 4, "truncated length");
+	mu_assert_streq (dst, "ABCD", "long source is truncated");
+	mu_assert_eq (r_str_ncpy (dst, "AB", sizeof (dst)), 2, "short length");
+	mu_assert_streq (dst, "AB", "short source stops at the terminator");
+	mu_assert_eq (r_str_ncpy (dst, "ABCD", 0), 0, "zero size length");
+	mu_assert_streq (dst, "AB", "zero size leaves the destination untouched");
+
+	mu_end;
+}
+
 bool test_r_str_word_get0set(void) {
 	char stra[32];
 	memcpy (stra, "one\0two\0", 8);
@@ -1608,6 +1768,31 @@ bool test_r_str_arg_escape(void) {
 	mu_end;
 }
 
+bool test_r_str_highlight(void) {
+	char line[] = "mov \x1b[36meax\x1b[0m, 1";
+	mu_assert_streq_free (r_str_highlight (line, "eax, 1", "\x1b[44m", "\x1b[0m"),
+		"mov \x1b[36m\x1b[44meax\x1b[0m, 1\x1b[0m", "color codes inside the word are kept");
+	// a long color code inside a word after 1000 bytes of text
+	char *pad = r_str_pad (NULL, 0, 'a', 1000);
+	char *code = r_str_pad (NULL, 0, '1', 200);
+	char *str = r_str_newf ("%sX\x1b[%smY", pad, code);
+	char *expect = r_str_newf ("%s\x1b[44mX\x1b[%smY\x1b[0m", pad, code);
+	mu_assert_streq_free (r_str_highlight (str, "XY", "\x1b[44m", "\x1b[0m"), expect, "long text is not truncated");
+	free (expect);
+	free (str);
+	str = r_str_newf ("%s%sA", pad, pad);
+	mu_assert_streq_free (r_str_highlight (str, "AB", "<", ">"), str, "unmatched text over 1 KB is kept whole");
+	free (str);
+	free (code);
+	free (pad);
+	str = strdup ("AAAAAAAAAAA\x1b[0m");
+	char *word = strdup ("AAAAAAAAAAA\x1b[0m");
+	mu_assert_streq_free (r_str_highlight (str, word, "<", ">"), "<AAAAAAAAAAA\x1b[0m>", "word ending in a color code matches at the end");
+	free (word);
+	free (str);
+	mu_end;
+}
+
 bool test_r_str_trim_args_quote_parity(void) {
 	char odd_single[] = "'pa\\'tata'";
 	r_str_trim_args (odd_single);
@@ -1632,6 +1817,23 @@ bool test_r_str_trim_args_quote_parity(void) {
 	mu_end;
 }
 
+bool test_r_str_pseudo_transform(void) {
+	const char *rules[] = {
+		"addmore/3/wrong opcode", "add/2/wrong arity", "add", "add/3",
+		"ADD/3/$1 = $2 + $3", "call/1/call($1)", NULL
+	};
+	char *s = r_str_pseudo_transform (rules, "aDd dst, src, K[3]");
+	mu_assert_streq (s, "dst = src + K[3]", "match complete opcode and operand count");
+	free (s);
+	s = r_str_pseudo_transform (rules, "addmore2 dst, src, K[3]");
+	mu_assert_streq (s, "addmore2 dst, src, K[3]", "unknown opcode is preserved");
+	free (s);
+	s = r_str_pseudo_transform (rules, "call [r0, r1]");
+	mu_assert_streq (s, "call([r0, r1])", "commas in memory operands are preserved");
+	free (s);
+	mu_end;
+}
+
 bool all_tests(void) {
 	mu_run_test (test_r_file);
 	mu_run_test (test_r_str_wrap);
@@ -1643,6 +1845,8 @@ bool all_tests(void) {
 	mu_run_test (test_r_str_any_against_loops);
 	mu_run_test (test_r_mem_mem);
 	mu_run_test (test_r_str_md2txt_rendering);
+	mu_run_test (test_r_str_md2txt_osc8);
+	mu_run_test (test_r_str_osc);
 	mu_run_test (test_r_str_md2txt_tables_and_titles);
 	mu_run_test (test_r_str_md2txt_emoji_table);
 	mu_run_test (test_r_str_md2txt_codeblocks);
@@ -1672,9 +1876,14 @@ bool all_tests(void) {
 	mu_run_test (test_r_sub_str_rchr);
 	mu_run_test (test_r_str_rchr);
 	mu_run_test (test_r_str_ansi_crop);
+	mu_run_test (test_r_strstr_ansi);
 	mu_run_test (test_r_str_ansi_len);
+	mu_run_test (test_r_str_ansi_trim);
+	mu_run_test (test_r_utf16_decode_surrogates);
 	mu_run_test (test_r_str_len_utf8_ansi);
 	mu_run_test (test_r_str_len_utf8_ansi_truncated_utf8_tail);
+	mu_run_test (test_r_str_is_printable_limited_utf8);
+	mu_run_test (test_r_str_isnoise);
 	mu_run_test (test_r_str_unicode_width);
 	mu_run_test (test_r_str_utf16_to_utf8);
 	mu_run_test (test_r_str_uri_decode);
@@ -1693,6 +1902,7 @@ bool all_tests(void) {
 	mu_run_test (test_r_mem_from_binstring);
 	mu_run_test (test_r_mem_to_binstring);
 	mu_run_test (test_r_str_ndup_zero_len);
+	mu_run_test (test_r_str_ncpy);
 	mu_run_test (test_r_str_word_get0set);
 	mu_run_test (test_r_str_font);
 	mu_run_test (test_r_str_printfmt_types);
@@ -1701,6 +1911,8 @@ bool all_tests(void) {
 	mu_run_test (test_r_str_trim_args_quote_parity);
 	mu_run_test (test_r_str_unquote);
 	mu_run_test (test_r_str_arg_escape);
+	mu_run_test (test_r_str_pseudo_transform);
+	mu_run_test (test_r_str_highlight);
 	return tests_passed != tests_run;
 }
 

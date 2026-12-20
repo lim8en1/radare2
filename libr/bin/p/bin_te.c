@@ -15,9 +15,10 @@ static bool load(RBinFile *bf, RBuffer *b, ut64 loadaddr) {
 		return false;
 	}
 	struct r_bin_te_obj_t *res = r_bin_te_new_buf (b);
-	if (res) {
-		sdb_ns_set (bf->sdb, "info", res->kv);
+	if (!res) {
+		return false;
 	}
+	sdb_ns_set (bf->sdb, "info", res->kv);
 	bf->bo->bin_obj = res;
 	return true;
 }
@@ -34,9 +35,7 @@ static RBinAddr *binsym(RBinFile *bf, int type) {
 	RBinAddr *ret = NULL;
 	switch (type) {
 	case R_BIN_SYM_MAIN:
-		if (!(ret = R_NEW (RBinAddr))) {
-			return NULL;
-		}
+		ret = R_NEW (RBinAddr);
 		ret->paddr = ret->vaddr = r_bin_te_get_main_paddr (bf->bo->bin_obj);
 		break;
 	}
@@ -70,7 +69,7 @@ static bool sections_vec(RBinFile *bf) {
 	RVecRBinSection_clear (&bf->bo->sections_vec);
 	for (i = 0; !sections[i].last; i++) {
 		ptr = RVecRBinSection_emplace_back (&bf->bo->sections_vec);
-		ptr->name = strdup ((char*)sections[i].name);
+		ptr->name = r_str_ndup ((const char *)sections[i].name, TE_IMAGE_SIZEOF_NAME);
 		ptr->size = sections[i].size;
 		ptr->vsize = sections[i].vsize;
 		ptr->paddr = sections[i].paddr;

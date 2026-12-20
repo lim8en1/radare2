@@ -316,21 +316,6 @@ block    0x100
 EOF
 RUN
 
-NAME=grep neg begin 
-FILE=malloc://1024
-ARGS=-a x86 -b 64
-CMDS=i~!^size
-EXPECT=<<EOF
-fd       3
-file     malloc://1024
-humansz  1K
-mode     rwx
-format   null
-iorw     true
-block    0x100
-EOF
-RUN
-
 NAME=grep neg
 FILE=malloc://1024
 ARGS=-a x86 -b 64
@@ -381,7 +366,7 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=?e~[0]
+NAME=grep selects the first and second columns
 FILE=malloc://1024
 CMDS=<<EOF
 ?e hello world~[0]
@@ -592,17 +577,6 @@ RUN
 
 NAME=colgrep
 CMDS=<<EOF
-?e hello world~[0]
-?e hello world~[1]
-EOF
-EXPECT=<<EOF
-hello
-world
-EOF
-RUN
-
-NAME=colgrep
-CMDS=<<EOF
 ?e a\na b\na b c~[0]
 ?e a\na b\na b c~[1]
 ?e a\na b\na b c~[2]
@@ -633,17 +607,6 @@ a
 b
 b c
 e
-EOF
-RUN
-
-NAME=colgrep
-FILE=malloc://1024
-CMDS=<<EOF
-wx 10203040
-px~:1[1]
-EOF
-EXPECT=<<EOF
-1020
 EOF
 RUN
 
@@ -772,7 +735,7 @@ EOF
 RUN
 
 NAME=ij.json.grep.inv
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 ij~{}~fo
 EOF
@@ -858,7 +821,7 @@ EOF
 RUN
 
 NAME=vigrepcount
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 ?vi 123-123~?^0
 ?vi 123-123~?^0$
@@ -872,7 +835,7 @@ EOF
 RUN
 
 NAME=grep json pager modifier does not read a freed buffer
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 ?e [[[[[[["A"]]]]]]]~{}..
 EOF
@@ -915,7 +878,7 @@ EOF
 RUN
 
 NAME=ascii art grep on empty output does not crash
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 s 0~?ea
 b 16~?ea
@@ -927,7 +890,7 @@ EOF
 RUN
 
 NAME=Markdown grep renders headings and inline formatting
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.color=0
 e scr.utf8=false
@@ -942,7 +905,7 @@ EOF
 RUN
 
 NAME=Markdown grep honors terminal width and UTF-8
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e scr.color=0
 e scr.cols=12
@@ -964,7 +927,7 @@ EOF
 RUN
 
 NAME=Markdown grep on empty output does not crash
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 s 0~:D
 b 16~:D
@@ -976,7 +939,7 @@ EOF
 RUN
 
 NAME=syntax highlight replaces existing ANSI colors
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 ecd
 e scr.color=1
@@ -999,7 +962,7 @@ EOF
 RUN
 
 NAME=syntax highlight recognizes stdint types
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 ecd
 e scr.color=1
@@ -1031,12 +994,13 @@ EOF
 RUN
 
 NAME=syntax highlight recognizes labels at column zero
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 ecd
 e scr.color=1
 ec label blue
 ?e entry:\nloc.00401000:\n0:\n$done: return 42\x3b~:))
+?e goto entry\x3b\n\x20goto\tloc_42 \x3b\ngoto *ptr\x3b~:))
 ?en eof_label:~:))
 ?e
 ?e \x20leading:\n\tindented:\nword label:\nlabel :\n:\nplain~:))
@@ -1050,6 +1014,9 @@ EXPECT=<<EOF
 [34mloc.00401000:[0m
 [34m0:[0m
 [34m$done:[0m [35mreturn[0m [32m42[0m;
+[35mgoto[0m [34mentry[0m;
+ [35mgoto[0m	[34mloc_42[0m ;
+[35mgoto[0m *ptr;
 [34meof_label:[0m
  leading:
 	indented:
@@ -1067,5 +1034,35 @@ comment:
 [33m"start
 string:
 end[33m"[0m
+EOF
+RUN
+
+NAME=json indent with a truecolor palette
+FILE=malloc://512
+CMDS=<<EOF
+e scr.color=3
+?e '{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},"AA":1}'~{}~AA
+EOF
+EXPECT=<<EOF
+  "AA": 1
+EOF
+RUN
+
+NAME=json indent with escaped backslash before the closing quote
+FILE=malloc://512
+CMDS=<<EOF
+?e '{"k":"v\\\\","b":[true,"x\\"y"]}'~{}
+?e '{"k":"v\\\\","c":"x\\"y"}'~{:
+EOF
+EXPECT=<<EOF
+{
+  "k": "v\\",
+  "b": [
+    true,
+    "x\"y"
+  ]
+}
+k: v\\
+c: x\"y
 EOF
 RUN

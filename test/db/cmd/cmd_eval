@@ -1,5 +1,29 @@
+NAME=stack.reg retains the previous register after invalid input
+FILE=malloc://64
+CMDS=<<EOF
+e stack.reg
+e stack.reg=rbx
+e stack.reg=two registers
+e stack.reg
+e stack.reg=m[0]
+e stack.reg
+e stack.reg=
+e stack.reg
+EOF
+EXPECT=<<EOF
+SP
+rbx
+m[0]
+m[0]
+EOF
+EXPECT_ERR=<<EOF
+ERROR: stack.reg must be a register name
+ERROR: stack.reg must be a register name
+EOF
+RUN
+
 NAME=rap.reverse defaults to enabled
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e rap.reverse
 et rap.reverse
@@ -11,7 +35,7 @@ EOF
 RUN
 
 NAME=rap.reverse can be disabled with -e
-FILE=-
+FILE=malloc://512
 ARGS=-e rap.reverse=false
 CMDS=e rap.reverse
 EXPECT=<<EOF
@@ -19,31 +43,52 @@ false
 EOF
 RUN
 
+NAME=Config expressions use colons literally unless called with e:
+FILE=malloc://512
+ARGS=-e dir.depth=1 -e dir.types=/include:/local/include:dir.depth=2;dir.depth=3
+CMDS=<<EOF
+e dir.types
+e dir.depth
+e.dir.types=/opt/include:/local/include;e dir.types
+e:dir.types=/include::dir.depth=4: dir.depth : dir.types :
+EOF
+EXPECT=<<EOF
+/include:/local/include:dir.depth=2;dir.depth=3
+1
+/opt/include:/local/include
+4
+/include
+EOF
+EXPECT_ERR=
+RUN
+
 NAME=e,
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e,key/cols/value,key/str/color
 EOF
 EXPECT=<<EOF
-key               value
------------------------
-asm.bytes.opcolor false
-asm.trace.color   true
-log.color         false
-scr.color         0
-scr.color.args    true
-scr.color.bytes   true
-scr.color.grep    false
-scr.color.ophex   false
-scr.color.ops     true
-scr.color.pipe    false
-scr.color.regs    false
+key                 value
+-------------------------
+asm.bytes.opcolor   false
+asm.trace.color     true
+log.color           false
+scr.color           0
+scr.color.args      true
+scr.color.bytes     true
+scr.color.grep      false
+scr.color.mnemonics true
+scr.color.ophex     false
+scr.color.ops       true
+scr.color.pipe      false
+scr.color.regs      false
+scr.color.uniqimm   false
 
 EOF
 RUN
 
 NAME=ed* honors R2_RCFILE
-FILE=-
+FILE=malloc://512
 ENV=R2_RCFILE=scripts/no-nl-at-eof.r2;HOME=scripts/no-nl-at-eof.r2;USERPROFILE=scripts/no-nl-at-eof.r2
 CMDS=ed*
 EXPECT=<<EOF
@@ -52,7 +97,7 @@ EOF
 RUN
 
 NAME=deprecated cmd.onsyscall aliases cmd.syscall.enter
-FILE=-
+FILE=malloc://512
 ARGS=-e log.level=0
 CMDS=<<EOF
 e cmd.onsyscall=echo deprecated
@@ -64,7 +109,7 @@ EOF
 RUN
 
 NAME=et
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 et asm.slow
 et asm.bits
@@ -80,7 +125,7 @@ EOF
 RUN
 
 NAME=e-dot
-FILE=-
+FILE=malloc://512
 CMDS=e zoom.
 EXPECT=<<EOF
 zoom.byte = h
@@ -156,7 +201,7 @@ EOF
 RUN
 
 NAME=e asm.bytes
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.bytes=?
 e asm.bytes
@@ -168,7 +213,7 @@ EOF
 RUN
 
 NAME=e hex.cols
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e hex.cols=?
 e hex.cols
@@ -260,7 +305,7 @@ EOF
 RUN
 
 NAME=e asm.cpu validation
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 16
 CMDS=<<EOF
 e asm.cpu=V8
@@ -288,7 +333,7 @@ EOF
 RUN
 
 NAME=e asm.syntax
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx eb0e
 e asm.arch=x86
@@ -301,7 +346,7 @@ EOF
 RUN
 
 NAME=multiple assignments
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 "e  scr.highlight= scr.highlight.grep  =scr.rainbow =true "
 e scr.highlight
@@ -328,7 +373,7 @@ EOF
 RUN
 
 NAME=bin.resraw defaults to false and can be enabled
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e bin.resraw
 e bin.resraw=true

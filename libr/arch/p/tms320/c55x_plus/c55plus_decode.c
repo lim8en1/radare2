@@ -101,7 +101,6 @@ static bool check_arg(ut32 ins_bits, int *err_code) {
 	} else if (ins_bits >= 32 && ins_bits <= 252) {
 		res = false;
 	} else {
-		R_LOG_ERROR ("Invalid arg: %u", ins_bits);
 		*err_code = -1;
 	}
 
@@ -206,7 +205,10 @@ static char *decode_regis(char *reg_arg, st32 hash_code, ut32 ins_bits,
 		res = NULL;
 		break;
 	}
-
+	// only the optional dbl() wrappers may decode to nothing
+	if (!res && reg_type != 'd' && reg_type != ')') {
+		*err_code = -1;
+	}
 	return res;
 }
 
@@ -222,22 +224,22 @@ static char *decode_ins(st32 hash_code, ut32 ins_pos, ut32 ins_off, ut32 *ins_le
 	char *aux = NULL;
 
 	// get instruction length
-	ins_len = get_ins_len (get_ins_part (ins_pos + ins_off, 1));
-	// get pseudo instruction
-	ins = ins_str[1 + 2 + hash_code * 4];
-	if (!ins /*|| ins_str[4 * hash_code] == 0*/) {
-		R_LOG_ERROR ("Invalid instruction /hash %x", hash_code);
+	if (ins_pos >= ins_buff_len || ins_off >= ins_buff_len - ins_pos) {
 		*err_code = -1;
 		return NULL;
 	}
-	if (hash_code == 0x19C) {
-		res_decode = get_token_decoded (hash_code, "MMMMxxxxmm", 10, NULL, ret_ins_bits,
-			reg_len_dec, magic_value, ins_pos + ins_off, ins_len, two_ins, err_code);
-		if (*err_code < 0) {
-			return NULL;
-		}
+	ins_len = get_ins_len (get_ins_part (ins_pos + ins_off, 1));
+	if (ins_len > ins_buff_len - ins_pos - ins_off) {
+		*err_code = -1;
+		return NULL;
 	}
-
+	*reg_len_dec = 0;
+	// get pseudo instruction
+	ins = ins_str[1 + 2 + hash_code * 4];
+	if (!ins) {
+		*err_code = -1;
+		return NULL;
+	}
 	pos = ins;
 	// instruction length
 	*ins_len_dec = ins_len;
@@ -275,6 +277,7 @@ static char *decode_ins(st32 hash_code, ut32 ins_pos, ut32 ins_off, ut32 *ins_le
 			aux = get_token_decoded (hash_code, token_aux, len, reg, ret_ins_bits,
 				reg_len_dec, magic_value, ins_pos + ins_off, ins_len, two_ins, err_code);
 			if (*err_code < 0) {
+				free (res_decode);
 				return NULL;
 			}
 			res_decode = strcat_dup (res_decode, aux, 3);
@@ -358,6 +361,10 @@ static char *do_decode(ut32 ins_off, ut32 ins_pos, ut32 two_ins, ut32 *next_ins_
 	ut32 magic_value = 0x800;
 
 	*next_ins_pos = 0;
+	if (ins_pos >= ins_buff_len || ins_off >= ins_buff_len - ins_pos) {
+		*err_code = -1;
+		return NULL;
+	}
 
 	reg_len_dec = 0;
 	ret_ins_bits = 0;
@@ -367,6 +374,10 @@ static char *do_decode(ut32 ins_off, ut32 ins_pos, ut32 two_ins, ut32 *next_ins_
 	if (is_hash (hash_code)) {
 		hash_aux = hash_code;
 		ins_off++;
+		if (ins_off >= ins_buff_len - ins_pos) {
+			*err_code = -1;
+			return NULL;
+		}
 		set_magic_value (&magic_value, hash_code, err_code);
 		if (*err_code < 0) {
 			return NULL;
@@ -392,8 +403,8 @@ static char *do_decode(ut32 ins_off, ut32 ins_pos, ut32 two_ins, ut32 *next_ins_
 
 	if (hash_code == 0x223) {
 		ins_res = strcat_dup (ins_aux, ".byte 0x", 1);
-		ins_aux = get_hex_str (get_ins_part(ins_pos, 1));
-		ins_res = strcat_dup (ins_res, ins_aux, 2);
+		ins_aux = get_hex_str (get_ins_part (ins_pos + ins_off, 1));
+		ins_res = strcat_dup (ins_res, ins_aux, 3);
 		*next_ins_pos = *next_ins_pos + 1;
 	} else {
 		free (ins_aux);
@@ -404,9 +415,7 @@ static char *do_decode(ut32 ins_off, ut32 ins_pos, ut32 two_ins, ut32 *next_ins_
 			return NULL;
 		}
 		ins_res = strcat_dup (ins_aux, ins_res, 1);
-		//printf ("NEXT POS %d %d\n", ins_len_dec, reg_len_dec);
-		//getchar ();
-		*next_ins_pos += ins_len_dec; // reg_len_dec;
+		*next_ins_pos += ins_len_dec + reg_len_dec;
 	}
 
 	return ins_res;
@@ -496,7 +505,6 @@ static char* get_token_decoded(st32 hash_code, const char *ins_token, ut32 ins_t
 	ut32 ret_len = 0, flag;
 
 	*ret_ins_bits = 0;
-	*ret_reg_len = 0;
 
 	ins_bits = get_ins_bits (hash_code, ins_pos, ins_token, ins_token_len, magic_value, err_code);
 	if (*err_code < 0) {
@@ -525,7 +533,12 @@ static char* get_token_decoded(st32 hash_code, const char *ins_token, ut32 ins_t
 		break;
 	case 35: res = ins_bits? strdup (" || far()") : NULL; break;
 	case 36: res = ins_bits? strdup (" || local()") : NULL; break;
-	case 37: res = get_opers (ins_bits); break;
+	case 37:
+		res = get_opers (ins_bits);
+		if (!res) {
+			*err_code = -1;
+		}
+		break;
 	case 38:
 		res = ins_bits? "lo" : "hi";
 		res = strdup (res);
@@ -542,6 +555,9 @@ static char* get_token_decoded(st32 hash_code, const char *ins_token, ut32 ins_t
 		if (reg_arg) {
 			if (*reg_arg == '!') {
 				res = get_reg_pair (ins_bits);
+				if (!res) {
+					*err_code = -1;
+				}
 				break;
 			} else if (!r_str_ncasecmp (reg_arg, "ST", 2)) {
 				res = get_status_regs_and_bits (reg_arg, ins_bits);
@@ -596,8 +612,8 @@ static char* get_token_decoded(st32 hash_code, const char *ins_token, ut32 ins_t
 		}
 		if (magic_value & 1) {
 			aux = get_sim_reg (reg_arg, ins_bits);
-		} else if (reg_arg) {
-			switch (*reg_arg) {
+		} else {
+			switch (reg_arg? *reg_arg: '\0') {
 			case 'b':
 			case 'd':
 				reg_arg++;
@@ -608,7 +624,11 @@ static char* get_token_decoded(st32 hash_code, const char *ins_token, ut32 ins_t
 				//ins_bits2 = get_ins_bits (hash_code, ins_pos, buff_aux, 8);
 				break;
 			}
-			aux = get_AR_regs_class2(ins_bits, &ret_len, ins_len + ins_pos, 1);
+			aux = get_AR_regs_class2 (ins_bits, &ret_len, ins_len + ins_pos, 1);
+		}
+		if (!aux) {
+			*err_code = -1;
+			return NULL;
 		}
 		if (magic_value & 1) {
 			aux = strcat_dup (aux, ")", 1);
@@ -630,7 +650,7 @@ static char* get_token_decoded(st32 hash_code, const char *ins_token, ut32 ins_t
 				aux = strcat_dup ("port(", aux, 2);
 			} else if (
 			((magic_value & 0x40) && strchr (reg_arg, 'r')) ||
-			((magic_value & 0x80000000) && strchr (reg_arg, 'w'))) {
+			((magic_value & 0x80) && strchr (reg_arg, 'w'))) {
 
 				aux = strcat_dup (aux, ")", 1);
 				aux = strcat_dup ("volatile(", aux, 2);
@@ -641,8 +661,8 @@ static char* get_token_decoded(st32 hash_code, const char *ins_token, ut32 ins_t
 			res = strcat_dup ("t3 = ", aux, 2);
 		} else {
 			res = aux;
-			*ret_reg_len = ret_len;
 		}
+		*ret_reg_len = ret_len;
 		break;
 	case 79:
 		res = get_trans_reg (ins_bits);
@@ -664,6 +684,12 @@ static char* get_token_decoded(st32 hash_code, const char *ins_token, ut32 ins_t
 			*err_code = -1;
 			return NULL;
 		}
+		break;
+	case 51:
+		if (reg_arg && *reg_arg == '1') {
+			ins_bits >>= 1;
+		}
+		res = strdup ((ins_bits & 1)? "tc2": "carry");
 		break;
 	case 52:
 		if (ins_bits == 0) {
@@ -718,11 +744,11 @@ static char* get_token_decoded(st32 hash_code, const char *ins_token, ut32 ins_t
 			  ) {
 
 				aux = strcat_dup (aux, ")", 1);
-				aux = strcat_dup ("port (", aux, 2);
+				aux = strcat_dup ("port(", aux, 2);
 			} else if (
 			((magic_value & 0x40) && *ins_token == 'X' && strchr (reg_arg, 'r'))
 			    ||
-			   ((magic_value & 0x80000000) && *ins_token == 'Y' && strchr (reg_arg, 'w'))
+			   ((magic_value & 0x80) && *ins_token == 'Y' && strchr (reg_arg, 'w'))
 
 			) {
 				aux = strcat_dup (aux, ")", 1);

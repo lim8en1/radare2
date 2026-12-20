@@ -61,7 +61,8 @@ EXPECT=<<EOF
 0x00401327 shl eax, 4
 0x0040132a mov dword [ebp - 0x1c], eax
 0x0040132d mov eax, dword [ebp - 0x1c]
-0x00401330 call 0x402c70
+0x00401330 call sym.___chkstk
+0x00402c70   sym.___chkstk:
 0x00402c70 push ecx
 0x00402c71 mov ecx, esp
 0x00402c73 add ecx, 8
@@ -215,7 +216,7 @@ RUN
 
 NAME=pde dont pollute
 ARGS=-a x86 -b 32
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 31c0c700ffff0000ffe0
 pdeqq
@@ -234,7 +235,7 @@ RUN
 
 NAME=pde use cache but dont pollute it
 ARGS=-a x86 -b 32
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e io.cache=1
 wx 20 @ 0x30
@@ -264,7 +265,7 @@ RUN
 
 NAME=pde with invalid instruction
 ARGS=-a x86 -b 32
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 31c0ffc00000ffff90
 aei
@@ -309,5 +310,41 @@ jmp 5
 xor ax, ax
 xor cx, ax
 ret
+EOF
+RUN
+
+NAME=pde instruction larger than the block buffer
+FILE=malloc://2048
+ARGS=-a pickle
+CMDS=<<EOF
+e asm.bytes=false
+e scr.color=false
+wx 8bfb030000
+wx 4e2e @ 0x400
+pde 3
+pdej 1~{[0].size}
+EOF
+EXPECT=<<EOF
+0x00000000      long4 <1019 bytes long int too big>
+0x00000400      none
+0x00000401      stop
+1024
+EOF
+RUN
+
+NAME=pde read larger than twice the block buffer
+FILE=malloc://0x9000
+ARGS=-a pickle
+CMDS=<<EOF
+e asm.bytes=false
+e scr.color=false
+wx 4200800000
+wx 4e2e @ 0x8005
+pde 1~?
+pde 3~0x00008005
+EOF
+EXPECT=<<EOF
+1
+0x00008005      none
 EOF
 RUN

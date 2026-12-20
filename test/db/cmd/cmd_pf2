@@ -203,25 +203,14 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=pf only one size
-FILE=malloc://1024
-CMDS=pf 16 16
-EXPECT=<<EOF
-| pf fmt  show data using the given format-string (see 'pf??' and 'pf???')
-| pf?    help on commands
-| pf??   help on format characters
-| pf???  show usage examples
-EOF
-RUN
-
 NAME=pf refuse space between size and format-string
 FILE=malloc://1024
 CMDS=pf 16 16
 EXPECT=<<EOF
 | pf fmt  show data using the given format-string (see 'pf??' and 'pf???')
-| pf?    help on commands
-| pf??   help on format characters
-| pf???  show usage examples
+| pf?     help on commands
+| pf??    help on format characters
+| pf???   show usage examples
 EOF
 RUN
 
@@ -271,7 +260,7 @@ EOF
 RUN
 
 NAME=pf *z (64bit addr)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e io.cache=true
 e asm.bits=64
@@ -294,7 +283,7 @@ EOF
 RUN
 
 NAME=pf F max precision (#13027)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wv8 0x400921fb54442d18
 pf F
@@ -312,7 +301,7 @@ EOF
 RUN
 
 NAME=pf f max precision
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wv4 0x40490fdb
 pf f
@@ -323,7 +312,7 @@ EOF
 RUN
 
 NAME=pfj z not-at-start fix
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 46
 wz ABCDE @ 0x1
@@ -338,7 +327,7 @@ EOF
 RUN
 
 NAME=pf/pfj z with size
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wz ABCDE
 (pf2 format; pf $0; pfj $0)
@@ -357,6 +346,31 @@ EXPECT=<<EOF
 
 0x00000000 = "ABCDE"
 [{"type":"z","offset":0,"value":"ABCDE"}]
+EOF
+RUN
+
+NAME=pfj z checks read permission and respects io.ff
+FILE=hex://686900
+CMDS=<<EOF
+omp 1 r--
+pfj z
+omp 1 --x
+pfj [2]z
+e io.0xff=0x41
+pfj [2]z @ 0x10
+e io.ff=false
+pfj [2]z @ 0x10
+e io.cache=true
+wz ok @ 0x10
+e io.cache=false
+pfj z @ 0x10
+EOF
+EXPECT=<<EOF
+[{"type":"z","offset":0,"value":"hi"}]
+[{"type":"z","offset":0,"readerror":true}]
+[{"type":"z","offset":16,"value":"AA"}]
+[{"type":"z","offset":16,"readerror":true}]
+[{"type":"z","offset":16,"value":"ok"}]
 EOF
 RUN
 
@@ -490,7 +504,7 @@ EOF
 RUN
 
 NAME=pf?
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 pfo elf32.r2
 pf?elf_header
@@ -503,7 +517,7 @@ EOF
 RUN
 
 NAME=pf? struct not defined
-FILE=-
+FILE=malloc://512
 CMDS=pf?cat_sat_on_keyboard
 EXPECT_ERR=<<EOF
 ERROR: Struct cat_sat_on_keyboard is not defined
@@ -541,7 +555,7 @@ EOF
 RUN
 
 NAME=pfc N# and n#
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 (wneg num size; wv$1 -$0; s+ $1)

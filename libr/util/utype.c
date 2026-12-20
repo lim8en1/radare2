@@ -167,21 +167,19 @@ R_API RList *r_type_get_enum(Sdb *TDB, const char *name) {
 	snprintf (var, sizeof (var), "enum.%s", name);
 	for (n = 0; (p = sdb_array_get (TDB, var, n, NULL)); n++) {
 		RTypeEnum *member = R_NEW0 (RTypeEnum);
-		if (member) {
-			char *var2 = r_str_newf ("%s.%s", var, p);
-			if (var2) {
-				char *val = sdb_array_get (TDB, var2, 0, NULL);
-				if (val) {
-					member->name = p;
-					member->val = val;
-					r_list_append (res, member);
-				} else {
-					free (member);
-				}
-				free (var2);
+		char *var2 = r_str_newf ("%s.%s", var, p);
+		if (var2) {
+			char *val = sdb_array_get (TDB, var2, 0, NULL);
+			if (val) {
+				member->name = p;
+				member->val = val;
+				r_list_append (res, member);
 			} else {
 				free (member);
 			}
+			free (var2);
+		} else {
+			free (member);
 		}
 	}
 	return res;
@@ -347,35 +345,108 @@ static ut64 type_ptr_bitsize(Sdb *R_NONNULL TDB) {
 // how many nested structs, unions or typedefs a measurement follows before giving up
 #define TYPE_CHAIN_MAX 32
 
-static bool type_array_parse(char *type, ut64 *elements) {
-	*elements = 1;
-	char *array = strchr (type, '[');
-	if (!array) {
-		return true;
-	}
-	const bool pointee = memchr (type, ')', array - type) && memchr (type, '*', array - type);
-	const char *extent = array;
+static const char *type_array_extents(const char *extent, ut64 *elements) {
 	while (*extent == '[') {
 		const char *number = r_str_trim_head_ro (extent + 1);
 		if (!isdigit ((ut8)*number)) {
-			return false;
+			return NULL;
 		}
 		char *end;
 		errno = 0;
 		ut64 count = strtoull (number, &end, 0);
 		extent = r_str_trim_head_ro (end);
 		if (errno == ERANGE || !count || *extent != ']'
-			|| (!pointee && r_mul_overflow (*elements, count, elements))) {
-			return false;
+			|| (elements && r_mul_overflow (*elements, count, elements))) {
+			return NULL;
 		}
 		extent = r_str_trim_head_ro (extent + 1);
 	}
-	if (*extent && !(*extent == ')' && memchr (type, '(', array - type) && memchr (type, '*', array - type))) {
+	return extent;
+}
+
+static const char *type_array_pointer_suffix(const char *suffix) {
+	suffix = r_str_trim_head_ro (suffix);
+	if (*suffix != '(') {
+		return type_array_extents (suffix, NULL);
+	}
+	size_t depth = 0;
+	do {
+		if (*suffix == '(') {
+			depth++;
+		} else if (*suffix == ')') {
+			depth--;
+		}
+		suffix++;
+	} while (*suffix && depth);
+	return depth? NULL: r_str_trim_head_ro (suffix);
+}
+
+static bool type_array_parse(char *type, ut64 *elements) {
+	*elements = 1;
+	char *array = strchr (type, '[');
+	if (!array) {
+		return true;
+	}
+	const bool pointer = memchr (type, '*', array - type);
+	const char *paren = pointer? memchr (type, '(', array - type): NULL;
+	bool pointee = false;
+	size_t depth = 0;
+	for (; paren && paren < array; paren++) {
+		if (*paren == '(') {
+			depth++;
+		} else if (*paren == ')' && depth) {
+			pointee = true;
+			depth--;
+		}
+	}
+	const char *extent = type_array_extents (array, pointee? NULL: elements);
+	while (depth && extent && *extent == ')') {
+		extent = type_array_pointer_suffix (extent + 1);
+		depth--;
+	}
+	if (depth || !extent || *extent) {
 		return false;
 	}
 	*array = 0;
 	r_str_trim (type);
 	return true;
+}
+
+static ut64 type_builtin_bitsize(Sdb *TDB, const char *type) {
+	enum { B_SIGNED = 1, B_UNSIGNED = 2, B_CHAR = 4, B_SHORT = 8, B_INT = 16, B_LONG = 32 };
+	static const char *const words[] = { "signed", "unsigned", "char", "short", "int", "long" };
+	char *copy = strdup (type);
+	if (!copy) {
+		return 0;
+	}
+	ut32 seen = 0;
+	int longs = 0, i;
+	char *p = copy;
+	while (*p) {
+		char *end = p;
+		while (*end && !isspace ((ut8)*end)) {
+			end++;
+		}
+		char *next = (char *)type_skip_qualifiers (*end? end + 1: end);
+		*end = 0;
+		for (i = 0; i < R_ARRAY_SIZE (words) && strcmp (p, words[i]); i++) {
+		}
+		const ut32 flag = i < R_ARRAY_SIZE (words)? 1U << i: 0;
+		if (!flag || ((seen & flag) && (flag != B_LONG || longs == 2))) {
+			free (copy);
+			return 0;
+		}
+		seen |= flag;
+		longs += flag == B_LONG;
+		p = next;
+	}
+	free (copy);
+	if (!seen || (seen & (B_SIGNED | B_UNSIGNED)) == (B_SIGNED | B_UNSIGNED)
+			|| ((seen & B_CHAR) && (seen & (B_SHORT | B_INT | B_LONG))) || ((seen & B_SHORT) && longs)) {
+		return 0;
+	}
+	const char *base = longs == 2? "long long": longs? "long": (seen & B_CHAR)? "char": (seen & B_SHORT)? "short": "int";
+	return sdb_num_getf (TDB, NULL, "type.%s.size", base);
 }
 
 // UT64_MAX means an aggregate reached itself; r_type_get_bitsize turns that into 0
@@ -413,7 +484,7 @@ static ut64 type_bitsize(Sdb *TDB, const char *type, const char **chain, int dep
 			//XXX: Need a proper way to determine size of enum
 			return 32;
 		}
-		return 0;
+		return type_builtin_bitsize (TDB, tmptype);
 	}
 	if (!strcmp (t, "type")) {
 		return sdb_num_getf (TDB, NULL, "type.%s.size", tmptype); // returns size in bits
@@ -1078,74 +1149,60 @@ R_API char *r_type_format(Sdb *TDB, const char *t) {
 	return type_format (TDB, t, 0);
 }
 
+static void delete_type_members(Sdb *types, const char *kind, const char *name) {
+	const bool is_enum = !strcmp (kind, "enum");
+	char *key = r_str_newf ("%s.%s", kind, name);
+	char *members = sdb_get (types, key, NULL);
+	char *member;
+	sdb_aforeach (member, members) {
+		if (is_enum) {
+			const char *value = sdb_const_getf (types, NULL, "%s.%s", key, member);
+			if (value) {
+				sdb_unsetf (types, 0, "%s.%.*s", key, (int)strcspn (value, ","), value);
+			}
+		} else {
+			sdb_unsetf (types, 0, "%s.%s.meta", key, member);
+		}
+		sdb_unsetf (types, 0, "%s.%s", key, member);
+		sdb_aforeach_next (member);
+	}
+	free (members);
+	sdb_unset (types, key, 0);
+	free (key);
+	sdb_unsetf (types, 0, "type.%s.size", name);
+}
+
 R_API void r_type_del(Sdb *TDB, const char *name) {
-	r_strf_buffer (512);
-	if (strstr (name, ".arg.")) {
-		// ignore func argument definitions as they are not types
-		return;
-	}
-	if (r_str_endswith (name, ".include")) {
-		// ignore .include headers
-		return;
-	}
+	R_RETURN_IF_FAIL (TDB && name);
 	const char *kind = sdb_const_get (TDB, name, 0);
-	if (!kind) {
+	if (!kind || strstr (name, ".arg.") || r_str_endswith (name, ".include")) {
 		return;
 	}
-	const char *comma = strchr (kind, ',');
-	if (comma) {
+	if (strchr (kind, ',')) {
 		R_LOG_WARN ("Unexpected comma in kind (%s) for (%s)", kind, name);
 	}
 	if (!strcmp (kind, "type")) {
-		sdb_unset (TDB, r_strf ("type.%s", name), 0);
-		sdb_unset (TDB, r_strf ("type.%s.size", name), 0);
-		sdb_unset (TDB, r_strf ("type.%s.meta", name), 0);
-		sdb_unset (TDB, name, 0);
-	} else if (!strcmp (kind, "struct") || !strcmp (kind, "union")) {
-		char *elements_key = r_str_newf ("%s.%s", kind, name);
-		int i, n = sdb_array_length (TDB, elements_key);
-		for (i = 0; i < n; i++) {
-			char *p = sdb_array_get (TDB, elements_key, i, NULL);
-			sdb_unset (TDB, r_strf ("%s.%s", elements_key, p), 0);
-			sdb_unset (TDB, r_strf ("%s.%s.meta", elements_key, p), 0);
-			free (p);
-		}
-		sdb_unset (TDB, elements_key, 0);
+		sdb_unsetf (TDB, 0, "type.%s", name);
 		sdb_unsetf (TDB, 0, "type.%s.size", name);
-		sdb_unset (TDB, name, 0);
-		free (elements_key);
+		sdb_unsetf (TDB, 0, "type.%s.meta", name);
+	} else if (R_STR_CMP_ANY (kind, "struct", "union", "enum")) {
+		delete_type_members (TDB, kind, name);
 	} else if (!strcmp (kind, "func")) {
 		int i, n = sdb_num_getf (TDB, NULL, "func.%s.args", name);
 		for (i = 0; i < n; i++) {
-			sdb_unset (TDB, r_strf ("func.%s.arg.%d", name, i), 0);
+			sdb_unsetf (TDB, 0, "func.%s.arg.%d", name, i);
 		}
-		sdb_unset (TDB, r_strf ("func.%s.ret", name), 0);
-		sdb_unset (TDB, r_strf ("func.%s.cc", name), 0);
-		sdb_unset (TDB, r_strf ("func.%s.noreturn", name), 0);
-		sdb_unset (TDB, r_strf ("func.%s.args", name), 0);
-		sdb_unset (TDB, name, 0);
-	} else if (!strcmp (kind, "enum")) {
-		RList *list = r_type_get_enum (TDB, name);
-		RTypeEnum *member;
-		RListIter *iter;
-		r_list_foreach (list, iter, member) {
-			char *k = r_str_newf ("enum.%s.%s", name, member->name);
-			sdb_unset (TDB, k, 0);
-			free (k);
-			k = r_str_newf ("enum.%s.%s", name, member->val);
-			sdb_unset (TDB, k, 0);
-			free (k);
-		}
-		sdb_unset (TDB, name, 0);
-		r_list_free (list);
+		sdb_unsetf (TDB, 0, "func.%s.ret", name);
+		sdb_unsetf (TDB, 0, "func.%s.cc", name);
+		sdb_unsetf (TDB, 0, "func.%s.noreturn", name);
+		sdb_unsetf (TDB, 0, "func.%s.args", name);
 	} else if (!strcmp (kind, "typedef")) {
-		char *buf = r_str_newf ("typedef.%s", name);
-		sdb_unset (TDB, buf, 0);
-		free (buf);
-		sdb_unset (TDB, name, 0);
+		sdb_unsetf (TDB, 0, "typedef.%s", name);
 	} else {
 		R_LOG_WARN ("Unrecognized type kind \"%s\" for (%s)", kind, name);
+		return;
 	}
+	sdb_unset (TDB, name, 0);
 }
 
 // Strip leading __ prefix for type database lookup when the exact name
@@ -1365,12 +1422,21 @@ static void clean_function_name(char *func_name) {
 	*last = '\0';
 }
 
+// lone jmp thunks, like the MSVC incremental linking ones, are named j.<target>
+static const char *strip_thunk_prefix(const char *func_name) {
+	while (r_str_startswith (func_name, "j.")) {
+		func_name += 2;
+	}
+	return func_name;
+}
+
 // TODO:
 // - symbol names are long and noisy, some of them might not be matched due
 //	 to additional information added around name
 R_API R_OWNED char *r_type_func_guess(Sdb *TDB, const char *R_NONNULL func_name) {
 	R_RETURN_VAL_IF_FAIL (TDB && func_name, NULL);
-	const char *str = func_name;
+	const char *str = strip_thunk_prefix (func_name);
+	const char *target = str;
 	char *result = NULL;
 
 	size_t slen = strlen (str);
@@ -1388,7 +1454,7 @@ R_API R_OWNED char *r_type_func_guess(Sdb *TDB, const char *R_NONNULL func_name)
 	}
 
 	// afs stores prototypes under the prefixed name, retry it unstripped
-	if (str != func_name && (result = type_func_try_guess (TDB, func_name))) {
+	if (str != target && (result = type_func_try_guess (TDB, target))) {
 		return result;
 	}
 

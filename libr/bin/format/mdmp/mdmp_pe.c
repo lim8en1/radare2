@@ -25,13 +25,12 @@ static void PE_(add_tls_callbacks)(struct PE_(r_bin_pe_obj_t) *bin, RList *list)
 		if (!haddr) {
 			break;
 		}
-		if ((ptr = R_NEW0 (RBinAddr))) {
-			ptr->paddr = paddr;
-			ptr->vaddr = vaddr;
-			ptr->hpaddr = haddr;
-			ptr->type = R_BIN_ENTRY_TYPE_TLS;
-			r_list_append (list, ptr);
-		}
+		ptr = R_NEW0 (RBinAddr);
+		ptr->paddr = paddr;
+		ptr->vaddr = vaddr;
+		ptr->hpaddr = haddr;
+		ptr->type = R_BIN_ENTRY_TYPE_TLS;
+		r_list_append (list, ptr);
 		count++;
 	} while (vaddr);
 }
@@ -49,18 +48,17 @@ RList *PE_(r_bin_mdmp_pe_get_entrypoint) (struct PE_(r_bin_mdmp_pe_bin) * pe_bin
 		return NULL;
 	}
 
-	if ((ptr = R_NEW0 (RBinAddr))) {
-		offset = entry->vaddr;
-		if (offset > pe_bin->vaddr) {
-			offset -= pe_bin->vaddr;
-		}
-		ptr->paddr = offset + pe_bin->paddr;
-		ptr->vaddr = offset + pe_bin->vaddr;
-		ptr->hpaddr = pe_bin->paddr + entry->haddr;
-		ptr->type = R_BIN_ENTRY_TYPE_PROGRAM;
-
-		r_list_append (ret, ptr);
+	ptr = R_NEW0 (RBinAddr);
+	offset = entry->vaddr;
+	if (offset > pe_bin->vaddr) {
+		offset -= pe_bin->vaddr;
 	}
+	ptr->paddr = offset + pe_bin->paddr;
+	ptr->vaddr = offset + pe_bin->vaddr;
+	ptr->hpaddr = pe_bin->paddr + entry->haddr;
+	ptr->type = R_BIN_ENTRY_TYPE_PROGRAM;
+
+	r_list_append (ret, ptr);
 
 	PE_(add_tls_callbacks)
 	(pe_bin->bin, ret);
@@ -189,11 +187,11 @@ void PE_(r_bin_mdmp_pe_load_symbols) (RBin *rbin, struct PE_(r_bin_mdmp_pe_bin) 
 			ptr->name = r_bin_name_new ((const char *)symbol->name);
 			ptr->libname = *symbol->libname ? strdup ((char *)symbol->libname) : NULL;
 			ptr->forwarder = r_str_constpool_get (&rbin->constpool, (char *)symbol->forwarder);
-			ptr->bind = R_BIN_BIND_GLOBAL_STR;
-			ptr->type = R_BIN_TYPE_FUNC_STR;
+			ptr->bind = symbol->bind;
+			ptr->type = symbol->type;
 			ptr->attr.size = 0;
 			ptr->vaddr = offset + pe_bin->vaddr;
-			ptr->paddr = symbol->paddr + pe_bin->paddr;
+			ptr->paddr = symbol->paddr == UT64_MAX? UT64_MAX: symbol->paddr + pe_bin->paddr;
 			ptr->ordinal = symbol->ordinal;
 		}
 		RVecPEExport_free (symbols);

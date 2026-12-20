@@ -185,7 +185,9 @@ static ut64 mmap_seek(RIO *io, RIOMMapFileObj *mmo, ut64 offset, int whence) {
 			}
 		}
 #endif
-		if (whence == 2) {
+#if !defined (__linux__)
+		// Linux block devices support SEEK_END.
+		if (whence == R_IO_SEEK_END) {
 			if (mmo->isblk == -1) {
 				check_for_blockdevice (mmo);
 			}
@@ -193,6 +195,7 @@ static ut64 mmap_seek(RIO *io, RIOMMapFileObj *mmo, ut64 offset, int whence) {
 				return UT64_MAX - 1;
 			}
 		}
+#endif
 		mmo->addr = lseek (mmo->fd, offset, whence);
 		if (mmo->seekable == 1 && mmo->addr <= ST64_MAX) {
 			mmo->maxoff = R_MAX (mmo->maxoff, mmo->addr);
@@ -422,10 +425,6 @@ static RIODesc *mmap_open(RIO *io, const char *file, int perm, int mode) {
 		}
 		// Wrap slurped FIFO data in RIOMalloc (same as slurp:// does)
 		RIOMalloc *mal = R_NEW0 (RIOMalloc);
-		if (!mal) {
-			free (fifo_buf);
-			return NULL;
-		}
 		mal->offset = 0;
 		mal->buf = fifo_buf;
 		mal->size = fifo_sz;

@@ -1,5 +1,5 @@
 NAME=Scanned charset strings preserve question marks
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx c8c5d3d3d66fe6d6d9d3c400
 e bin.charset=ebcdic37
@@ -11,7 +11,7 @@ EOF
 RUN
 
 NAME=bin charset overrides environment and can be cleared
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 %RABIN2_CHARSET=ascii
 wx c8c5d3d3d600
@@ -31,7 +31,7 @@ EOF
 RUN
 
 NAME=bin charset rejects non charset plugins
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e bin.charset=ebcdic37
 e bin.charset=aes
@@ -45,8 +45,52 @@ ERROR: Unknown string charset 'aes'
 EOF
 RUN
 
-NAME=ebcdic37 rabin env
+NAME=cfg charset rejects non charset plugins
 FILE=-
+CMDS=<<EOF
+e cfg.charset=ebcdic37
+e cfg.charset=xor
+e cfg.charset
+w hello
+p8 5
+ps 5 @e:cfg.charset=rot
+EOF
+EXPECT=<<EOF
+ebcdic37
+8885939396
+hello
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Unknown string charset 'xor'
+ERROR: Unknown string charset 'rot'
+EOF
+RUN
+
+NAME=bin charset from sdb must be a charset
+FILE=malloc://64
+CMDS=<<EOF
+w hello
+k bin/bin.charset=rot
+izzq
+k bin/bin.charset=xor
+izzq
+k bin/bin.charset=aes-ecb
+izzq
+EOF
+EXPECT=<<EOF
+0x0 6 5 hello
+0x0 6 5 hello
+0x0 6 5 hello
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Unknown string charset 'rot'
+ERROR: Unknown string charset 'xor'
+ERROR: Unknown string charset 'aes-ecb'
+EOF
+RUN
+
+NAME=ebcdic37 rabin env
+FILE=malloc://512
 CMDS=<<EOF
 e cfg.charset=ebcdic37
 %RABIN2_CHARSET
@@ -60,7 +104,7 @@ EOF
 RUN
 
 NAME=ebcdic37
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 b 10
 wx c89693814094a495849615
@@ -94,7 +138,7 @@ EOF
 RUN
 
 NAME=rival charset
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e cfg.charset=pokered
 "w <RIVAL>"
@@ -106,7 +150,7 @@ EOF
 RUN
 
 NAME=e cfg.charset
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e cfg.charset=?
 b 32
@@ -146,7 +190,7 @@ EOF
 RUN
 
 NAME=ps and psz
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e cfg.charset=?
 b 32
@@ -217,7 +261,7 @@ EOF
 RUN
 
 NAME=ps and psz with write
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 7f7f7f7f7f7f7f7f92a4aba5e3b1a4afaba8a2a0b3a8ada67f7f7f7fa0b1a1a8b3b1a0b1b87fa2aea3a47f7f7f7f7f7fa1b87f8cb182a7a4a4b9a47f9c9b7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f
 e cfg.charset=pokered
@@ -241,7 +285,7 @@ RUN
 
 
 NAME=ps on iso8859_1
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 4141410041414101
 e cfg.charset=iso8859_1
@@ -253,20 +297,31 @@ EOF
 RUN
 
 NAME=ps on katakana
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e cfg.charset=katakana
 w radare
+b 4
 pr 9
 ?e
+b
+s 9
+pr -9
+?e
+s
+b
 EOF
 EXPECT=<<EOF
 ラダレ
+0x4
+ラダレ
+0x9
+0x4
 EOF
 RUN
 
 NAME=ps and psz on ascii
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e cfg.charset=ascii
 wx 41424301
@@ -287,7 +342,7 @@ CMDS=<<EOF
 -e asm.lines=0
 -e asm.cmt.col=50
 -e emu.str=true
--e scr.strconv=raw
+-e scr.str.conv=raw
 af
 s 0x000017f4
 pdui ret
@@ -378,7 +433,7 @@ RUN
 
 # XXX this is not really working
 NAME=jis7
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 -e cfg.charset=jis7
 wx 21212122414243303132;px 32

@@ -48,27 +48,37 @@ static void compare_hashes(const RHash *ctx, RahashOptions *ro, const ut8 *compa
 	}
 }
 
-static void do_hash_seed(RahashOptions *ro, const char *seed) {
+static bool do_hash_seed(RahashOptions *ro, const char *seed) {
 	const char *sptr = seed;
 	if (!seed) {
 		ro->_s = NULL;
-		return;
+		return true;
 	}
 	ro->_s = &ro->s;
 	if (!strcmp (seed, "-")) {
 		ro->s.buf = (ut8 *)r_stdin_slurp (&ro->s.len);
-		return;
+		if (!ro->s.buf) {
+			R_LOG_ERROR ("Cannot read seed from stdin");
+			ro->_s = NULL;
+			return false;
+		}
+		return true;
 	}
 	if (seed[0] == '@') {
 		size_t len;
 		ro->s.buf = (ut8 *)r_file_slurp (seed + 1, &len);
+		if (!ro->s.buf) {
+			R_LOG_ERROR ("Cannot read seed file '%s'", seed + 1);
+			ro->_s = NULL;
+			return false;
+		}
 		ro->s.len = (size_t)len;
-		return;
+		return true;
 	}
 	ro->s.buf = (ut8 *)malloc (strlen (seed) + 128);
 	if (!ro->s.buf) {
 		ro->_s = NULL;
-		return;
+		return false;
 	}
 	if (*seed == '^') {
 		ro->s.prefix = 1;
@@ -93,6 +103,7 @@ static void do_hash_seed(RahashOptions *ro, const char *seed) {
 			// assuming a string, prefix it with 's:' to skip this message");
 		}
 	}
+	return true;
 }
 
 static void do_hash_strprint(RCons *cons, const char *s, PJ *pj, int rad) {
@@ -221,12 +232,6 @@ static int do_hash(RahashOptions *ro, const char *file, const char *algo, RIO *i
 		R_LOG_ERROR ("Invalid file size");
 		return 1;
 	}
-	if (bsize < 0) {
-		bsize = fsize / -bsize;
-	}
-	if (bsize == 0 || bsize > fsize) {
-		bsize = fsize;
-	}
 	if (ro->to == 0LL || ro->to > fsize) {
 		ro->to = fsize;
 	}
@@ -238,6 +243,24 @@ static int do_hash(RahashOptions *ro, const char *file, const char *algo, RIO *i
 		R_LOG_ERROR ("Unknown file size");
 		return 1;
 	}
+	// the only hashes that r_hash_do_begin/end can feed block by block
+	const ut64 streamed = R_HASH_MD5 | R_HASH_SHA1 | R_HASH_SHA256 | R_HASH_SHA384 | R_HASH_SHA512;
+	// file sizes are 64 bit: pick the block size before narrowing it to int,
+	// and never make it larger than the range that is going to be read
+	const ut64 range = ro->to - ro->from;
+	ut64 bs = (bsize < 0)? fsize / -(st64)bsize: (ut64)bsize;
+	if (bs == 0 || bs > range) {
+		bs = range;
+	}
+	if (bs >= ST32_MAX) {
+		// too large for one buffer: read smaller blocks if every hash can take them
+		if (!ro->incremental || (algobit & ~streamed)) {
+			R_LOG_ERROR ("Cannot hash 0x%08" PFMT64x " bytes in a single block", bs);
+			return 1;
+		}
+		bs = 0x100000;
+	}
+	bsize = (int)bs;
 	buf = calloc (1, bsize + 1);
 	if (!buf) {
 		return 1;
@@ -245,10 +268,6 @@ static int do_hash(RahashOptions *ro, const char *file, const char *algo, RIO *i
 	PJ *pj = NULL;
 	if (rad == 'j' || rad == 'J') {
 		pj = pj_new ();
-		if (!pj) {
-			free (buf);
-			return 1;
-		}
 		if (rad == 'J') {
 			pj_o (pj);
 		} else {
@@ -279,7 +298,7 @@ static int do_hash(RahashOptions *ro, const char *file, const char *algo, RIO *i
 				}
 				// no block was read: hashes that r_hash_do_begin/end do not
 				// cover still need one pass over the empty input
-				if (fsize == 0 && !ro->s.buf && !(hashbit & (R_HASH_MD5 | R_HASH_SHA1 | R_HASH_SHA256 | R_HASH_SHA384 | R_HASH_SHA512))) {
+				if (fsize == 0 && !ro->s.buf && !(hashbit & streamed)) {
 					do_hash_internal (ctx, ro, hashbit, buf, 0, pj, rad, 0);
 				}
 				if (ro->s.buf && !ro->s.prefix) {
@@ -723,7 +742,7 @@ R_API int r_main_rahash2(int argc, const char **argv) {
 		algolist (cons, rad);
 		ret (0);
 	}
-	algo = r_list_empty (algos)? strdup ("sha1"): r_str_list_join (algos, ",");
+	algo = r_list_empty (algos)? strdup ("sha256"): r_str_list_join (algos, ",");
 	if (compareStr) {
 		int compareBin_len;
 		if (bsize && !ro->incremental) {
@@ -793,22 +812,26 @@ R_API int r_main_rahash2(int argc, const char **argv) {
 			}
 		}
 	}
-	do_hash_seed (ro, seed);
+	if (!do_hash_seed (ro, seed)) {
+		ret (1);
+	}
 	if (hashstr) {
-#define INSIZE 32768
 		_ret = 0;
 		if (!strcmp (hashstr, "-")) {
 			free (hashstr);
-			hashstr = malloc (INSIZE);
+			// read the whole stream, like the file and seed paths do
+			int sz = 0;
+			hashstr = r_stdin_slurp (&sz);
 			if (!hashstr) {
-				ret (1);
+				// empty input is hashed as the empty string
+				hashstr = strdup ("");
+				if (!hashstr) {
+					ret (1);
+				}
+				sz = 0;
 			}
-			bytes_read = fread ((void *)hashstr, 1, INSIZE - 1, stdin);
-			if (bytes_read < 1) {
-				bytes_read = 0;
-			}
-			hashstr[bytes_read] = '\0';
-			hashstr_len = bytes_read;
+			bytes_read = sz;
+			hashstr_len = sz;
 		}
 		if (hashstr_hex) {
 			ut8 *out = malloc ((strlen (hashstr) + 1) * 2);
@@ -877,12 +900,6 @@ R_API int r_main_rahash2(int argc, const char **argv) {
 			PJ *pj = NULL;
 			if (rad == 'j' || rad == 'J') {
 				pj = pj_new ();
-				if (!pj) {
-					if (str != nhashstr) {
-						free (str);
-					}
-					ret (1);
-				}
 				if (rad == 'J') {
 					pj_o (pj);
 				} else {

@@ -563,7 +563,8 @@ extern "C" {
 #define DW_LANG_D                       0x0013
 #define DW_LANG_Python                  0x0014
 #define DW_LANG_OpenCL                  0x0015
-#define DW_LANG_Modula3                 0x0016
+#define DW_LANG_Go                      0x0016
+#define DW_LANG_Modula3                 0x0017
 #define DW_LANG_Rust                    0x001c
 #define DW_LANG_C11                     0x001d
 #define DW_LANG_Swift                   0x001e
@@ -962,7 +963,7 @@ typedef struct r_bin_dwarf_loc_list_t {
 	ut64 offset;
 } RBinDwarfLocList;
 
-#define r_bin_dwarf_line_new(o,a,f,l) o->address=a, o->file = strdup (r_str_get (f)), o->line = l, o->column =0,o
+#define r_bin_dwarf_line_new(o,a,f,l) ((o)->address = (a), (o)->file = strdup (r_str_get (f)), (o)->line = (l), (o)->column = 0, (o))
 
 R_API R_OWNED char *r_bin_dwarf_print_aranges(RBinFile *bf);
 // Optional line text is owned by the caller.

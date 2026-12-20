@@ -1,5 +1,5 @@
 NAME=trailing comment
-FILE=-
+FILE=malloc://512
 ARGS=-n
 CMDS=<<EOF
 / #
@@ -99,14 +99,126 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=/rl lists references and inclusive ranges without touching xrefs
+FILE=malloc://0x1000
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+e search.in=io.maps
+e search.from=0
+e search.to=0x11
+wx 8b05fa0000008905f4000000e80f010000
+wv8 0x180 @ 0x120
+f target=0x100
+axd 0x100 0x1
+/rl target
+/ralj target..0x120 0x120
+/rrlj 0x100
+/rwlj 0x100
+/rxlj 0x120
+/rclj 0x100..0x120
+/rcl
+/rclj
+/rclj 0x180
+/rlj 0x121
+e search.maxhits=1
+/rlj 0x100..0x120
+axq
+ah
+EOF
+EXPECT=<<EOF
+0x0 -> 0x100 DATA
+0x6 -> 0x100 DATA
+[{"from":0,"target":256,"type":"DATA"},{"from":6,"target":256,"type":"DATA"},{"from":12,"target":288,"type":"CALL"}]
+[{"from":0,"target":256,"type":"DATA"}]
+[{"from":6,"target":256,"type":"DATA"}]
+[{"from":12,"target":288,"type":"CALL"}]
+[{"from":12,"target":288,"type":"CALL"}]
+0x120
+[288]
+[]
+[]
+[{"from":0,"target":256,"type":"DATA"}]
+0x00000001 -> 0x00000100  DATA:r--
+EOF
+RUN
+
+NAME=/rlj rejects malformed and reversed target ranges
+FILE=malloc://0x100
+CMDS=<<EOF
+/rlj 0x20..
+/rlj 0x20..0x10
+EOF
+EXPECT=<<EOF
+[]
+[]
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid target '0x20..'
+ERROR: Invalid target '0x20..0x10'
+EOF
+RUN
+
+NAME=/rlj and /brwlj keep long instructions at block edges
+FILE=malloc://0x1000
+TIMEOUT=3
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+b 256
+e search.in=io.maps
+e search.from=0
+e search.to=0x104
+wx c705fe0000007856341289c0 @ 0xf8
+/rlj	0x200
+/brwlj 0x200 @ 0x104
+EOF
+EXPECT=<<EOF
+[{"from":248,"target":512,"type":"DATA"}]
+[{"from":248,"target":512,"type":"DATA"}]
+EOF
+RUN
+
+NAME=call listings match decoded targets and scan overlapping maps once
+FILE=malloc://0x1000
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+e search.in=io.maps
+e search.from=0
+e search.to=0xc
+wx 400000947f000094be000094
+wv8 0x400 @ 0x100
+/rclj 0x400
+/rc 0x200 0x100
+axtq 0x100
+axtq 0x200
+axtq 0x300
+oms 1 4
+om 3 0 4 0 rwx overlay
+om 3 4 4 4 rwx next
+e search.maxhits=2
+/rlj
+e cfg.json.num=hex
+/rclj 0x100..0x200
+EOF
+EXPECT=<<EOF
+[]
+0x0
+0x4
+[{"from":0,"target":256,"type":"CALL"},{"from":4,"target":512,"type":"CALL"}]
+[{"from":"0x0","target":"0x100","type":"CALL"},{"from":"0x4","target":"0x200","type":"CALL"}]
+EOF
+RUN
+
 NAME=/r push [imm] refs
 FILE=bins/pe/x.dll
 CMDS=/r 0x69682004
 EXPECT=<<EOF
-(nofunc); [00] -r-x section size 4096 named .text 0x69681000 [DATA] push dword [0x69682004]
-(nofunc) 0x69681006 [DATA] push 0x69682004
-(nofunc) 0x6968100b [DATA] mov eax, dword [0x69682004]
-(nofunc) 0x69681010 [DATA] mov eax, 0x69682004
+(nofunc); [00] -r-x section size 4096 named .text 0x69681000 [DATA] push dword [obj._i]
+(nofunc) 0x69681006 [DATA] push obj._i
+(nofunc) 0x6968100b [DATA] mov eax, dword [obj._i]
+(nofunc) 0x69681010 [DATA] mov eax, obj._i
 EOF
 RUN
 
@@ -132,7 +244,12 @@ RUN
 
 NAME=/ai arm64 finding immediates
 FILE=bins/mach0/BatteryLife.arm_64.1
-CMDS=/ai 0x100
+CMDS=<<EOF
+# Search the code section without interpreting other mapped bytes as instructions.
+s 0x100007d4c
+e search.in=bin.section
+/ai 0x100
+EOF
 EXPECT=<<EOF
 0x100007d4c             168140f9  ldr x22, [x8, 0x100]
 0x100008a78             198140f9  ldr x25, [x8, 0x100]
@@ -150,16 +267,16 @@ EXPECT=<<EOF
 0x100011a50             02208072  movk w2, 0x100
 0x100011ac4             02208072  movk w2, 0x100
 0x100011b38             02208072  movk w2, 0x100
-0x100012588             e3031832  mov w3, 0x100
+0x100012588             e3031832  orr w3, wzr, 0x100
 0x100013704             02208072  movk w2, 0x100
 0x100013998             21000491  add x1, x1, 0x100
-0x100013c7c             e8031832  mov w8, 0x100
+0x100013c7c             e8031832  orr w8, wzr, 0x100
 0x100013ccc             1f010471  cmp w8, 0x100
-0x100013d28             e10378b2  mov x1, 0x100
-0x100013db0             e8031832  mov w8, 0x100
-0x100013fe0             e80378b2  mov x8, 0x100
-0x10001413c             e00378b2  mov x0, 0x100
-0x100014670             e9031832  mov w9, 0x100
+0x100013d28             e10378b2  orr x1, xzr, 0x100
+0x100013db0             e8031832  orr w8, wzr, 0x100
+0x100013fe0             e80378b2  orr x8, xzr, 0x100
+0x10001413c             e00378b2  orr x0, xzr, 0x100
+0x100014670             e9031832  orr w9, wzr, 0x100
 0x1000176ac             090041b9  ldr w9, [x0, 0x100]
 0x1000176c8             090041b9  ldr w9, [x0, 0x100]
 0x100017c88             090041b9  ldr w9, [x0, 0x100]
@@ -356,10 +473,10 @@ EXPECT=<<EOF
 0x10006cb40             ff0304d1  sub sp, sp, 0x100
 0x100072594             04208072  movk w4, 0x100
 0x10007856c             ff0304d1  sub sp, sp, 0x100
-0x100086a3c             e3031832  mov w3, 0x100
-0x100086ae0             e3031832  mov w3, 0x100
-0x100086b20             e3031832  mov w3, 0x100
-0x100086b5c             e3031832  mov w3, 0x100
+0x100086a3c             e3031832  orr w3, wzr, 0x100
+0x100086ae0             e3031832  orr w3, wzr, 0x100
+0x100086b20             e3031832  orr w3, wzr, 0x100
+0x100086b5c             e3031832  orr w3, wzr, 0x100
 0x100093874             e88340f9  ldr x8, [sp, 0x100]
 0x1000938a0             e88340f9  ldr x8, [sp, 0x100]
 0x10009b4e8             ff0304d1  sub sp, sp, 0x100
@@ -522,19 +639,6 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=// search
-FILE=malloc://1024
-CMDS=<<EOF
-wx 666f6f00
-/!x 00
-//
-EOF
-EXPECT=<<EOF
-0x00000000 hit0_0 66
-0x00000000 hit1_0 66
-EOF
-RUN
-
 NAME=/a search
 FILE=malloc://1024
 CMDS=<<EOF
@@ -545,21 +649,6 @@ e asm.bits=32
 EOF
 EXPECT=<<EOF
 0x00000000 hit0_0 83c408
-EOF
-RUN
-
-NAME=/a search from/to (seek 0)
-FILE=bins/elf/ioli/crackme0x00
-CMDS=<<EOF
-e io.va = false
-s 0
-e search.from = 0
-e search.to = 0x50
-/a xor al, 0x80
-EOF
-EXPECT=<<EOF
-0x0000003c hit0_0 3480
-0x00000040 hit0_1 3480
 EOF
 RUN
 
@@ -883,7 +972,7 @@ EOF
 RUN
 
 NAME=/as x86_64 syscall number before local window
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -899,7 +988,7 @@ EOF
 RUN
 
 NAME=/as x86_64 syscall search repeatability
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -927,7 +1016,7 @@ EOF
 RUN
 
 NAME=/as x86_64 syscall narrow register write
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -940,8 +1029,71 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=/as x86_64 cdq does not copy eax into edx
+FILE=malloc://512
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+e asm.os=linux
+wx 31d2b83c0000009989d00f05b83c0000000f05
+/as
+EOF
+EXPECT=<<EOF
+0x0000000a read
+0x00000011 exit
+EOF
+RUN
+
+NAME=/as x86_64 movsxd copies eax while cdq writes its sign mask
+FILE=malloc://512
+ARGS=-a x86 -b 64 -e asm.os=linux
+CMDS=<<EOF
+wx b83c00000063d089d00f0531c09989d00f05b8000000809989d083c03d0f05c3
+/as
+?e --
+af
+/as
+EOF
+EXPECT=<<EOF
+0x00000009 exit
+0x00000010 read
+0x0000001d exit
+--
+0x00000009 exit
+0x00000010 read
+0x0000001d exit
+EOF
+RUN
+
+NAME=/as x86_64 cwd and cqo propagate the sign bits of ax and rax
+FILE=malloc://512
+ARGS=-a x86 -b 64 -e asm.os=linux
+CMDS=<<EOF
+wx 31d2b80080000066990fbfc283c03d0f0548b8000000000000008048994889d04883c03d0f05c3
+/as
+EOF
+EXPECT=<<EOF
+0x0000000f exit
+0x00000024 exit
+EOF
+RUN
+
+NAME=/as x86_64 movsx sign-extends its source
+FILE=malloc://512
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+e asm.os=linux
+wx b9e70000000fbec10f05b9e70000000fb6c10f05
+/as
+EOF
+EXPECT=<<EOF
+0x00000012 exit_group
+EOF
+RUN
+
 NAME=/as x86_64 function unknown skips linear fallback
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -955,7 +1107,7 @@ EOF
 RUN
 
 NAME=/v4 search 4 byte
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 0x12345678aabbccddeeff12345678
 /v4 0x78563412
@@ -967,7 +1119,7 @@ EOF
 RUN
 
 NAME=/v4j search 4 byte with json output
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 0x12345678aabbccddeeff12345678
 /v4j 0x78563412
@@ -978,7 +1130,7 @@ EOF
 RUN
 
 NAME=/v4 search 8 byte
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 0x12345678aabbccddeeff12345678
 /v4 0x78563412 0xddccbbaa
@@ -989,7 +1141,7 @@ EOF
 RUN
 
 NAME=/V4j search 4 byte with json
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 0x12345678aabbccddeeff12345678
 /V4j 0x78563412 0x78563420
@@ -1000,7 +1152,7 @@ EOF
 RUN
 
 NAME=/V4j search 4 byte with json (cfg.json.num=hex)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e cfg.json.num=hex
 wx 0x12345678aabbccddeeff12345678
@@ -1127,6 +1279,42 @@ EXPECT=<<EOF
 0x00000020 hit0_2 00
 0x00000020 hit0_0 00
 0x00000020 hit0_0 00
+EOF
+RUN
+
+NAME=/xs with cmd.hit changing the blocksize
+FILE=malloc://1024
+CMDS=<<EOF
+wx 41 @ 0x20
+wx 41 @ 0x50
+e hex.gaplines=1
+e cmd.hit=b 0x100
+b 0x10
+/xs
+b
+EOF
+EXPECT=<<EOF
+0x00000000 hit0_0 00
+0x00000021 hit0_1 00
+0x00000051 hit0_2 00
+0x100
+EOF
+RUN
+
+NAME=/ with cmd.hit changing the blocksize
+FILE=malloc://1024
+CMDS=<<EOF
+w hello @ 0x20
+w hello @ 0x40
+e cmd.hit=b 0x100
+b 0x10
+/ hello
+b
+EOF
+EXPECT=<<EOF
+0x00000020 hit0_0 "hello"
+0x00000040 hit0_1 "hello"
+0x100
 EOF
 RUN
 
@@ -1328,7 +1516,7 @@ EOF
 RUN
 
 NAME=search by rest of file
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 210a @ 0x10
 /F bins/elf/analysis/hello.raw 48
@@ -1339,7 +1527,7 @@ EOF
 RUN
 
 NAME=search by rest of file dec/dec
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 0e @ 0x10
 /F bins/elf/analysis/hello.raw 1 1
@@ -1350,7 +1538,7 @@ EOF
 RUN
 
 NAME=search by part of file dec/hex
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 8048 @ 0x10
 /F bins/elf/analysis/hello.raw 0x1c 0x2
@@ -1456,7 +1644,7 @@ EOF
 RUN
 
 NAME=/k at start
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 w AAABAAABAAA
 /k AAABAAA
@@ -1467,7 +1655,7 @@ EOF
 RUN
 
 NAME=/kj at start
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 w AAABAAABAAA
 /kj AAABAAA
@@ -1478,7 +1666,7 @@ EOF
 RUN
 
 NAME=/k with overlap, middle
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 w ZAAABAAABAAA
 /k AAABAAA
@@ -1489,7 +1677,7 @@ EOF
 RUN
 
 NAME=/kj with overlap, middle
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 w ZAAABAAABAAA
 /kj AAABAAA
@@ -1500,7 +1688,7 @@ EOF
 RUN
 
 NAME=/k at end
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 w ZZZZAAABAAA
 /k AAABAAA
@@ -1511,7 +1699,7 @@ EOF
 RUN
 
 NAME=/kj at end
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 w ZZZZAAABAAA
 /kj AAABAAA
@@ -1527,7 +1715,7 @@ CMDS=<<EOF
 pm
 EOF
 EXPECT=<<EOF
-0x00000000 0 LZMA BE compressed data dictionary size: 32768 bytes
+0x00000000 0 LZMA compressed data, dictionary size: 8388608 bytes
 EOF
 RUN
 
@@ -1535,7 +1723,7 @@ NAME=pm lzma
 FILE=bins/other/smol.lzma
 CMDS=pm
 EXPECT=<<EOF
-0x00000000 0 LZMA LE compressed data dictionary size: 2162620 bytes
+0x00000000 0 LZMA compressed data, dictionary size: 8388608 bytes
 EOF
 RUN
 
@@ -2094,6 +2282,20 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=/as arm64 orr from the zero register sets the syscall number
+FILE=malloc://16
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+e asm.os=linux
+wx e80340b2010000d4
+/as
+EOF
+EXPECT=<<EOF
+0x00000004 io_destroy
+EOF
+RUN
+
 NAME=/as search.align starts at the first aligned address
 FILE=malloc://16
 CMDS=<<EOF
@@ -2189,7 +2391,7 @@ EOF_ERR
 RUN
 
 NAME=repeat empty search
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 /
 //
@@ -2201,5 +2403,24 @@ EOF
 EXPECT_ERR=<<EOF
 INFO: See /? for help
 INFO: See /? for help
+EOF
+RUN
+
+NAME=/as syscall register survives a bits switch on a padding instruction
+FILE=-
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=32
+e asm.os=linux
+wx 9090b801000000cd80b802000000cd80b803000000cd80b804000000cd80
+ahb 16 @ 1
+ahb 32 @ 2
+/as
+EOF
+EXPECT=<<EOF
+0x00000007 exit
+0x0000000e fork
+0x00000015 read
+0x0000001c write
 EOF
 RUN

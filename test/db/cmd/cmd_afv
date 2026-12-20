@@ -1,5 +1,5 @@
 NAME=avr[rbs]- without function
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 afvr-*
 afvb-42
@@ -70,5 +70,143 @@ EOF
 EXPECT=<<EOF
 8000
 var int64_t var_8h_7998 @ rsp+0x10
+EOF
+RUN
+
+NAME=afvn relabels the var comments even without known accesses
+FILE=malloc://64
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 5589e5518b4508c9c3
+af
+afc thiscall
+afvr ecx arg1 int32_t
+"Ct arg1" @ 3
+"Ct int32_t arg_8h" @ 4
+afvn this arg1
+Ct. @ 3
+Ct. @ 4
+EOF
+EXPECT=<<EOF
+this
+int32_t arg_8h
+EOF
+RUN
+
+NAME=afva keeps the args a tail jump hands over but not the locals of its target
+FILE=malloc://128
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 2b49fce918000000
+wx e91b000000 @ 0x20
+wx 5589e551894dfc8b4508c9c20400 @ 0x40
+f fcn.thunk @ 0
+aaa
+afv @ 0
+EOF
+EXPECT=<<EOF
+arg int32_t arg_8h @ ebp+0x8
+EOF
+RUN
+
+NAME=afvr deletion clears exact annotations even without recorded accesses
+FILE=malloc://64
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+af+ 0 fcn.first
+afb+ 0 0 8
+afvr rax lost int
+Ct=lost @ 1
+Ct=lost2 @ 2
+Ct=int lost @ 3
+Ct=lost @ 0x20
+CS notes
+Ct=keep this @ 1
+afvr-lost
+Ct. @ 1
+CS *
+Ct~0x00000001~?
+Ct. @ 2
+Ct. @ 3
+Ct. @ 0x20
+EOF
+EXPECT=<<EOF
+keep this
+1
+lost2
+int lost
+lost
+EOF
+RUN
+
+NAME=upxtest initializes RSI, R8 and R9 before use
+FILE=bins/elf/upxtest
+CMDS=s 0x5854;af;afv~^arg
+EXPECT=<<EOF
+arg int64_t arg_0h @ rsp+0x28
+EOF
+RUN
+
+NAME=afvr x86 excludes sub edi,edi and or rsi,-1
+# Keep sub dl,dl, or ecx,0xffff, sbb r8,r8, or r9b,-1 and subsd xmm0,xmm0.
+FILE=hex://29ff4883ceff28d281c9ffff00004d19c0f20f5cc04180c9ff4801f74801ca4d01c8c3
+ARGS=-a x86 -b 64
+CMDS=af;afvr~[4]
+EXPECT=<<EOF
+rdx
+rcx
+r8
+r9
+xmm0
+EOF
+RUN
+
+NAME=afvr Zydis excludes sub rdi,rdi and or esi,-1
+# Keep dec rdx, or cx,-1, sbb r8,r8 and xor r9b,r9b.
+FILE=hex://4829ff83ceff48ffca6683c9ff4d19c04530c94801f74801ca4d01c8c3
+REQUIRE=zydis
+ARGS=-a x86.zydis -b 64
+CMDS=af;afvr~[4]
+EXPECT=<<EOF
+rdx
+rcx
+r8
+r9
+EOF
+RUN
+
+NAME=afvr or ax,-1 replaces AX while or bl,-1 preserves BH
+FILE=hex://83c8ff80cbff01d8c3
+ARGS=-a x86 -b 16
+CMDS=af;afvr~[4]
+EXPECT=<<EOF
+bx
+EOF
+RUN
+
+NAME=afvr ARM64 shifted sub and eor, msub, ngc and fsub read their arguments
+# eor x3,x3,x3,lsl 1 reads X3. Unshifted eor x4,x4,x4 clears X4.
+FILE=hex://000400cb2184019be20302da630403ca840004ca0038601ec0035fd6
+ARGS=-a arm -b 64
+CMDS=af;afvr~[4]
+EXPECT=<<EOF
+x0
+x1
+x2
+x3
+d0
+EOF
+RUN
+
+NAME=afvr ARM32 preserves subeq input and both forms of shifted eor
+# subeq r0,r0,r0, eor r1,r1,r1,lsl 1 and eor r2,r2,r2,lsl r3
+FILE=hex://00004000811021e0122322e00010a0e11eff2fe1
+ARGS=-a arm -b 32
+CMDS=af;afvr~[4]
+EXPECT=<<EOF
+r0
+r1
+r2
+r3
 EOF
 RUN

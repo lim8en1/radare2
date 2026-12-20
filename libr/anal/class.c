@@ -89,13 +89,16 @@ R_API void r_anal_class_delete(RAnal *anal, const char *name) {
 		key = key_attr_type_attrs (class_name_sanitized, attr_type);
 		char *attr_id_array = sdb_get (anal->sdb_classes_attrs, key, 0);
 		sdb_unset (anal->sdb_classes_attrs, key, 0);
+		free (key);
 		if (attr_id_array) {
 			char *attr_id;
 			sdb_aforeach (attr_id, attr_id_array) {
 				key = key_attr_content (class_name_sanitized, attr_type, attr_id);
 				sdb_unset (anal->sdb_classes_attrs, key, 0);
+				free (key);
 				key = key_attr_content_specific (class_name_sanitized, attr_type, attr_id);
 				sdb_unset (anal->sdb_classes_attrs, key, 0);
+				free (key);
 				sdb_aforeach_next (attr_id);
 			}
 			free (attr_id_array);
@@ -104,7 +107,9 @@ R_API void r_anal_class_delete(RAnal *anal, const char *name) {
 	}
 	free (attr_type_array);
 
-	sdb_unset (anal->sdb_classes_attrs, key_attr_types (class_name_sanitized), 0);
+	key = key_attr_types (class_name_sanitized);
+	sdb_unset (anal->sdb_classes_attrs, key, 0);
+	free (key);
 
 	REventClass event = { .name = class_name_sanitized };
 	r_event_send (anal->ev, R_EVENT_CLASS_DELETED, &event);
@@ -297,14 +302,19 @@ static RAnalClassErr r_anal_class_delete_attr_raw(RAnal *anal, const char *class
 
 	char *key = key_attr_content (class_name, attr_type_str, attr_id);
 	sdb_unset (anal->sdb_classes_attrs, key, 0);
+	free (key);
 	key = key_attr_content_specific (class_name, attr_type_str, attr_id);
 	sdb_unset (anal->sdb_classes_attrs, key, 0);
+	free (key);
 
 	key = key_attr_type_attrs (class_name, attr_type_str);
 	sdb_array_remove (anal->sdb_classes_attrs, key, attr_id, 0);
 	if (!sdb_exists (anal->sdb_classes_attrs, key)) {
-		sdb_array_remove (anal->sdb_classes_attrs, key_attr_types (class_name), attr_type_str, 0);
+		char *types_key = key_attr_types (class_name);
+		sdb_array_remove (anal->sdb_classes_attrs, types_key, attr_type_str, 0);
+		free (types_key);
 	}
+	free (key);
 
 	REventClassAttr event = {
 		.class_name = class_name,
@@ -416,7 +426,7 @@ static char *flagname_attr(const char *attr_type, const char *class_name, const 
 		free (class_name_sanitized);
 		return NULL;
 	}
-	char *r = r_str_newf ("%s.%s.%s", attr_type, class_name, attr_id);
+	char *r = r_str_newf ("%s.%s.%s", attr_type, class_name_sanitized, attr_id_sanitized);
 	free (class_name_sanitized);
 	free (attr_id_sanitized);
 	return r;
@@ -438,16 +448,20 @@ static void r_anal_class_unset_flag(RAnal *anal, const char *name) {
 	}
 }
 
+// rename in place to keep the comment and the other flag metadata
 static void r_anal_class_rename_flag(RAnal *anal, const char *old_name, const char *new_name) {
-	if (!old_name || !new_name || !anal->flb.unset || !anal->flg_class_get || !anal->flg_class_set) {
+	if (!old_name || !new_name || !anal->flb.f || !anal->flg_class_get) {
 		return;
 	}
 	RFlagItem *fi = anal->flg_class_get (anal->flb.f, old_name);
-	if (fi) {
-		const ut64 addr = fi->addr;
-		anal->flb.unset (anal->flb.f, fi);
-		anal->flg_class_set (anal->flb.f, new_name, addr, 0);
+	if (!fi) {
+		return;
 	}
+	RFlagItem *stale = anal->flg_class_get (anal->flb.f, new_name);
+	if (stale && stale != fi) {
+		r_flag_unset (anal->flb.f, stale);
+	}
+	r_flag_rename (anal->flb.f, fi, new_name);
 }
 
 static RAnalClassErr r_anal_class_add_attr_unique_raw(RAnal *anal, const char *class_name, RAnalClassAttrType attr_type, const char *content, char *attr_id_out, size_t attr_id_out_size) {
@@ -931,38 +945,39 @@ R_API RVecAnalVTable *r_anal_class_vtable_get_all(RAnal *anal, const char *class
 	return vec;
 }
 
-static bool vtable_exists_at(RAnal *anal, const char *class_name, ut64 addr) {
+// whether another vtable than the one with the given id (if any) is at addr
+static bool vtable_exists_at(RAnal *anal, const char *class_name, ut64 addr, const char *id) {
+	bool found = false;
 	RVecAnalVTable *vtables = r_anal_class_vtable_get_all (anal, class_name);
 	if (vtables) {
 		RAnalVTable *existing_vtable;
 		R_VEC_FOREACH (vtables, existing_vtable) {
-			if (addr == existing_vtable->addr) {
-				RVecAnalVTable_free (vtables);
-				return true;
+			if (addr == existing_vtable->addr && (!id || strcmp (id, existing_vtable->id))) {
+				found = true;
+				break;
 			}
 		}
 	}
 	RVecAnalVTable_free (vtables);
-	return false;
+	return found;
 }
 
+// a vtable with an id updates that vtable (and its flag), one without it adds a new vtable
 R_API RAnalClassErr r_anal_class_vtable_set(RAnal *anal, const char *class_name, RAnalVTable *vtable) {
 	R_RETURN_VAL_IF_FAIL (anal && class_name && vtable, R_ANAL_CLASS_ERR_OTHER);
-	if (vtable_exists_at (anal, class_name, vtable->addr)) {
+	if (vtable_exists_at (anal, class_name, vtable->addr, vtable->id)) {
 		return R_ANAL_CLASS_ERR_OTHER;
 	}
 	char *content = r_str_newf ("0x%"PFMT64x SDB_SS "%"PFMT64u SDB_SS "%"PFMT64u, vtable->addr, vtable->offset, vtable->size);
+	RAnalClassErr err;
 	if (vtable->id) {
-		RAnalClassErr err = r_anal_class_set_attr (anal, class_name, R_ANAL_CLASS_ATTR_TYPE_VTABLE, vtable->id, content);
-		free (content);
-		return err;
+		err = r_anal_class_set_attr (anal, class_name, R_ANAL_CLASS_ATTR_TYPE_VTABLE, vtable->id, content);
+	} else {
+		vtable->id = malloc (16);
+		err = vtable->id
+			? r_anal_class_add_attr_unique (anal, class_name, R_ANAL_CLASS_ATTR_TYPE_VTABLE, content, vtable->id, 16)
+			: R_ANAL_CLASS_ERR_OTHER;
 	}
-	vtable->id = malloc (16);
-	if (!vtable->id) {
-		free (content);
-		return R_ANAL_CLASS_ERR_OTHER;
-	}
-	RAnalClassErr err = r_anal_class_add_attr_unique (anal, class_name, R_ANAL_CLASS_ATTR_TYPE_VTABLE, content, vtable->id, 16);
 	free (content);
 	if (err != R_ANAL_CLASS_ERR_SUCCESS) {
 		return err;
@@ -1104,7 +1119,7 @@ static void print_class(RAnal *anal, RStrBuf *sb, const char *class_name) {
 	if (vtables) {
 		RAnalVTable *vtable;
 		R_VEC_FOREACH (vtables, vtable) {
-			r_strbuf_appendf (sb, "'acv %s 0x%"PFMT64x" %"PFMT64u"\n", class_name, vtable->addr, vtable->offset);
+			r_strbuf_appendf (sb, "'acv %s 0x%"PFMT64x" %"PFMT64u" %"PFMT64u"\n", class_name, vtable->addr, vtable->offset, vtable->size);
 		}
 		RVecAnalVTable_free (vtables);
 	}

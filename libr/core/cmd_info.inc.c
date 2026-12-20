@@ -149,9 +149,6 @@ static void icc_langs(RCore *core, bool json) {
 	const char **lang = classdump_langs;
 	if (json) {
 		PJ *pj = pj_new ();
-		if (!pj) {
-			return;
-		}
 		pj_a (pj);
 		for (; *lang; lang++) {
 			pj_s (pj, *lang);
@@ -256,6 +253,7 @@ static RCoreHelpMessage help_msg_i = {
 	"Usage: i", "", "Get info from opened file (see rabin2's manpage)",
 	"i", "[*jq]", "show info of current file (in JSON)",
 	"i:", "[?]", "run rbinplugin specific commands",
+	"i:go", "[?]", "inspect Go pclntab metadata or apply recovered names",
 	"ia", "", "list archs found in current binary (same as rabin2 -A)",
 	"ib", "", "reload the current buffer for setting of the bin (use once only)",
 	"ic", "[?]", "List classes, methods and fields (icj for json)",
@@ -278,7 +276,7 @@ static RCoreHelpMessage help_msg_i = {
 	"io", " [file]", "load info from file (or last opened) use bin.baddr",
 	"iO", "[?]", "perform binary operation (dump, resize, change sections, ...)",
 	"ir", "[?][jq*]", "list the relocations (iR is an accidental alias for 'ir')",
-	"iu", "[?][,joq*x]", "list, open or extract binary resources",
+	"iu", "[?][,joqrx*]", "list, open or extract binary resources",
 	"ix", "[?][u|S|SS] [directory]", "extract resources, sections or segments",
 	"is", "[?]", "list the symbols",
 	"iS", "[?]", "list sections, segments and compute their hash",
@@ -291,11 +289,12 @@ static RCoreHelpMessage help_msg_i = {
 };
 
 static RCoreHelpMessage help_msg_iu = {
-	"Usage: iu", "[,joq*x] [directory]", "Inspect or safely extract binary resources",
+	"Usage: iu", "[,joqrx*] [directory]", "Inspect or safely extract binary resources",
 	"iu", "", "list resources with all available metadata",
 	"iu,", "[table-query]", "list resources in table using given expression",
 	"iu*", "", "emit resource flags as radare commands",
 	"iuj", "", "list resources in JSON",
+	"iurj", " index [offset]", "read one block of resource bytes by iuj index (bin.resraw controls decoding)",
 	"iuo", " [name|id]", "open the given resource as a new file (copied into malloc://)",
 	"iuq", "", "list resource address, size, type and name",
 	"iuqq", "", "list resource names only",
@@ -360,7 +359,7 @@ static void classdump_keys(RCore *core, RBinObject *bo) {
 		return;
 	}
 	const int pref = r_config_get_b (core->config, "asm.demangle")? 'd': 0;
-	const bool iova = r_config_get_b (core->config, "io.va");
+	const bool iova = bo->info && bo->info->has_va && r_config_get_b (core->config, "io.va");
 	RBinClass *k;
 	RBinField *f;
 	RBinSymbol *m;
@@ -412,6 +411,9 @@ static void cmd_info_demangle(RCore *core, const char *input, PJ *pj, int mode) 
 		}
 		text = args;
 	}
+	// the @ of the msvc symbols is the temporal seek of the command line, so they
+	// come quoted or escaped like "?f@A@@QAEXXZ" or ?f\@A\@\@QAEXXZ
+	r_str_trim_args (text);
 	RBinLanguage lang_type = r_bin_demangle_type (lang);
 	if (lang_type == R_BIN_LANG_NONE) {
 		if (!pj) {
@@ -617,7 +619,7 @@ static void cmd_iic2(RCore *core, int mode, const char *symname) {
 	Sdb *db = sdb_new0 ();
 	if (imports_vec) {
 		R_VEC_FOREACH (imports_vec, imp) {
-			const char *name = r_bin_name_tostring2 (imp->name, 'o');
+			const char *name = r_bin_name_tostring (imp->name);
 			const char *un = r_bin_import_tags (core->bin, name);
 			if (!un) {
 				R_LOG_DEBUG ("Symbol not classified %s", name);
@@ -834,9 +836,6 @@ static void r_core_file_info(RCore *core, PJ *pj, int mode) {
 	if (mode == R_MODE_RADARE) {
 		return;
 	}
-	if (mode == R_MODE_SIMPLE) {
-		return;
-	}
 	if (info) {
 		fn = info->file;
 		if (mode == R_MODE_JSON) {
@@ -844,6 +843,34 @@ static void r_core_file_info(RCore *core, PJ *pj, int mode) {
 		}
 	} else {
 		fn = desc? desc->name: NULL;
+	}
+	if (mode == R_MODE_SIMPLE) {
+		const char *name = fn;
+		if (R_STR_ISEMPTY (name)) {
+			name = desc? desc->uri: (binfile? binfile->file: NULL);
+		}
+		if (name) {
+			char *escaped = r_str_escape_utf8_keep_printable (name, false, false);
+			if (escaped) {
+				r_cons_printf (core->cons, "file %s\n", escaped);
+				free (escaped);
+			}
+		}
+		const ut64 size = desc? r_io_desc_size (desc): (binfile? binfile->size: UT64_MAX);
+		if (size != UT64_MAX) {
+			r_cons_printf (core->cons, "size 0x%" PFMT64x "\n", size);
+		}
+		const ut64 baddr = r_bin_file_get_baddr (binfile);
+		if (baddr != UT64_MAX) {
+			r_cons_printf (core->cons, "baddr 0x%" PFMT64x "\n", baddr);
+		}
+		if (info && R_STR_ISNOTEMPTY (info->rclass)) {
+			r_cons_printf (core->cons, "bintype %s\n", info->rclass);
+		}
+		if (info && R_STR_ISNOTEMPTY (info->lang) && *info->lang != '?') {
+			r_cons_printf (core->cons, "lang %s\n", info->lang);
+		}
+		return;
 	}
 	if (mode == R_MODE_JSON) {
 		const char *uri = fn;
@@ -880,7 +907,7 @@ static void r_core_file_info(RCore *core, PJ *pj, int mode) {
 			}
 		}
 		pj_end (pj);
-	} else if (desc && mode != R_MODE_SIMPLE) {
+	} else if (desc) {
 		r_strf_buffer (32);
 		if (desc) {
 			pair (core, "fd", r_strf ("%d", desc->fd));
@@ -1076,9 +1103,10 @@ static void cmd_ic_comma(RCore *core, const char *input) {
 	r_table_add_column (t, typeString, "klass", 0);
 	r_table_add_column (t, typeString, "name", 0);
 	r_table_add_column (t, typeString, "origin", 0);
-	const bool iova = r_config_get_b (core->config, "io.va");
+	const bool va = r_config_get_b (core->config, "io.va");
 	r_list_foreach (bfiles, objs_iter, bf) {
 		RBinObject *obj = bf->bo;
+		const bool iova = va && obj->info && obj->info->has_va;
 		RBinClass *klass;
 		RListIter *iter;
 		core->bin->cur = bf;
@@ -1086,17 +1114,19 @@ static void cmd_ic_comma(RCore *core, const char *input) {
 			const char *kname = r_bin_name_tostring (klass->name);
 			RBinSymbol *method;
 			R_VEC_FOREACH (&klass->methods, method) {
-				char *addr = r_str_newf ("0x%08" PFMT64x, iova? method->vaddr: method->paddr);
+				ut64 addr = iova? method->vaddr: method->paddr;
+				char *addrstr = r_str_newf ("0x%08" PFMT64x, addr);
 				const char *origin_str = r_bin_class_origin_tostring (klass->origin);
-				r_table_add_row (t, addr, "method", kname, method->name, origin_str, NULL);
-				free (addr);
+				r_table_add_row (t, addrstr, "method", kname, method->name, origin_str, NULL);
+				free (addrstr);
 			}
 			RBinField *field;
 			R_VEC_FOREACH (&klass->fields, field) {
-				char *addr = r_str_newf ("0x%08" PFMT64x, iova? field->vaddr: field->paddr);
+				ut64 addr = iova? field->vaddr: field->paddr;
+				char *addrstr = r_str_newf ("0x%08" PFMT64x, addr);
 				const char *origin_str = r_bin_class_origin_tostring (klass->origin);
-				r_table_add_row (t, addr, "field", kname, field->name, origin_str, NULL);
-				free (addr);
+				r_table_add_row (t, addrstr, "field", kname, field->name, origin_str, NULL);
+				free (addrstr);
 			}
 		}
 	}
@@ -1118,12 +1148,42 @@ static void cmd_ic_invalidate_method_cache(RCore *core) {
 	}
 }
 
-static RBinClass *cmd_ic_find_class(RList *klasses, const char *klass_name) {
+typedef struct {
+	const RBinClass *klass;
+	const char *key;
+} CmdIcClassKey;
+
+static bool cmd_ic_class_key_cb(void *user, const void *k, const void *v) {
+	CmdIcClassKey *ck = user;
+	if (v == ck->klass) {
+		ck->key = k;
+		return false;
+	}
+	return true;
+}
+
+// the key is the name the class was added with, bin.filter may have renamed it since
+static void cmd_ic_forget_class(RBinObject *bo, const RBinClass *klass) {
+	if (!bo || !bo->classes_ht) {
+		return;
+	}
+	CmdIcClassKey ck = { klass, NULL };
+	ht_pp_foreach (bo->classes_ht, cmd_ic_class_key_cb, &ck);
+	if (ck.key) {
+		ht_pp_delete (bo->classes_ht, ck.key);
+	}
+}
+
+static RBinClass *cmd_ic_find_class(RBinObject *bo, const char *klass_name) {
+	RBinClass *k = bo->classes_ht? ht_pp_find (bo->classes_ht, klass_name, NULL): NULL;
+	if (k && r_str_eq (r_bin_name_tostring (k->name), klass_name)) {
+		return k;
+	}
+	// bin.filter can change the displayed name after the class was indexed.
 	RListIter *iter;
-	RBinClass *k;
-	r_list_foreach (klasses, iter, k) {
+	r_list_foreach (bo->classes, iter, k) {
 		const char *kname = r_bin_name_tostring (k->name);
-		if (!strcmp (kname, klass_name)) {
+		if (kname && !strcmp (kname, klass_name)) {
 			return k;
 		}
 	}
@@ -1138,14 +1198,10 @@ static void cmd_ic_set_default_lang(RCore *core, RBinAttr *attr) {
 	}
 }
 
-static RBinClass *cmd_ic_get_or_add_class(RCore *core, RList *klasses, const char *klass_name) {
-	RBinClass *klass = cmd_ic_find_class (klasses, klass_name);
+static RBinClass *cmd_ic_get_or_add_class(RCore *core, RBinFile *bf, const char *klass_name) {
+	RBinClass *klass = cmd_ic_find_class (bf->bo, klass_name);
 	if (klass) {
 		return klass;
-	}
-	RBinFile *bf = r_bin_cur (core->bin);
-	if (!bf || !bf->bo) {
-		return NULL;
 	}
 	klass = r_bin_file_add_class (bf, klass_name, NULL, 0);
 	if (klass) {
@@ -1270,10 +1326,7 @@ static void cmd_ic_sub(RCore *core, const char *input) {
 				klass = k;
 			} else {
 				// drop the name lookup first or ic+ gets the freed class back
-				RBinObject *bo = r_bin_cur_object (core->bin);
-				if (bo && k->name && ht_pp_find (bo->classes_ht, k->name->oname, NULL) == k) {
-					ht_pp_delete (bo->classes_ht, k->name->oname);
-				}
+				cmd_ic_forget_class (r_bin_cur_object (core->bin), k);
 				r_list_delete (klasses, iter);
 				cmd_ic_invalidate_method_cache (core);
 				free (klass_name);
@@ -1351,8 +1404,8 @@ void cmd_ic_add(RCore *core, const char *input) {
 		}
 		return;
 	}
-	RList *klasses = r_bin_get_classes (core->bin);
-	if (!klasses) {
+	RBinFile *bf = r_bin_cur (core->bin);
+	if (!bf || !bf->bo || !bf->bo->classes) {
 		R_LOG_ERROR ("No class list for current binary");
 		return;
 	}
@@ -1378,7 +1431,7 @@ void cmd_ic_add(RCore *core, const char *input) {
 			free (klass_name);
 			return;
 		}
-		RBinClass *klass = cmd_ic_get_or_add_class (core, klasses, klass_name);
+		RBinClass *klass = cmd_ic_get_or_add_class (core, bf, klass_name);
 		if (!klass) {
 			R_LOG_ERROR ("Cannot add class %s", klass_name);
 			free (klass_name);
@@ -1398,6 +1451,7 @@ void cmd_ic_add(RCore *core, const char *input) {
 		f->name = r_bin_name_new (field_name);
 		f->paddr = core->addr;
 		f->vaddr = core->addr;
+		f->attr.flags = R_BIN_ATTR_FIXED_VADDR;
 		f->attr.kind = R_BIN_FIELD_KIND_FIELD;
 		cmd_ic_set_default_lang (core, &f->attr);
 		cmd_ic_field_update (f, tail);
@@ -1416,7 +1470,7 @@ void cmd_ic_add(RCore *core, const char *input) {
 			free (klass_name);
 			return;
 		}
-		RBinClass *klass = cmd_ic_get_or_add_class (core, klasses, klass_name);
+		RBinClass *klass = cmd_ic_get_or_add_class (core, bf, klass_name);
 		if (!klass) {
 			R_LOG_ERROR ("Cannot add class %s", klass_name);
 			free (klass_name);
@@ -1433,7 +1487,7 @@ void cmd_ic_add(RCore *core, const char *input) {
 		free (klass_name);
 		return;
 	}
-	RBinClass *klass = cmd_ic_get_or_add_class (core, klasses, klass_name);
+	RBinClass *klass = cmd_ic_get_or_add_class (core, bf, klass_name);
 	if (!klass) {
 		R_LOG_ERROR ("Cannot add class %s", klass_name);
 		free (klass_name);
@@ -1442,6 +1496,7 @@ void cmd_ic_add(RCore *core, const char *input) {
 	char *rest = NULL;
 	if (method_name == NULL) {
 		klass->addr = core->addr;
+		klass->attr.flags = (klass->attr.flags & ~R_BIN_ATTR_REBASED_VADDR) | R_BIN_ATTR_FIXED_VADDR;
 		rest = r_bin_attr_update (&klass->attr, tail);
 	} else {
 		ut64 pa = core->addr; // XXX
@@ -1461,6 +1516,7 @@ void cmd_ic_add(RCore *core, const char *input) {
 			m->name = r_bin_name_new (method_name);
 			m->paddr = pa;
 			m->vaddr = va;
+			m->attr.flags = R_BIN_ATTR_FIXED_VADDR;
 			cmd_ic_set_default_lang (core, &m->attr);
 			cmd_ic_invalidate_method_cache (core);
 		}
@@ -1632,16 +1688,29 @@ static char *cmd_ic_sdb_name(const char *name) {
 	return encoded;
 }
 
-static void cmd_ic0(RCore *core, RBinObject *obj, int mode, PJ *pj, bool is_array, bool va, int idx, const char *cls_name, int *count, bool is_doublerad) {
-	const bool iova = va; // r_config_get_b (core->config, "io.va");
+static void cmd_ic0(RCore *core, RBinObject *obj, int cmd_mode, PJ *pj, bool va, int idx, const char *cls_name, int *count, bool is_doublerad) {
+	const bool iova = va && obj->info && obj->info->has_va;
 	const int pref = r_config_get_b (core->config, "asm.demangle")? 'd': 0;
 	const bool names_only = r_config_get_b (core->config, "bin.classes.namesonly");
 	RListIter *iter;
 	RBinSymbol *sym;
 	RBinClass *cls;
-	if (mode == 'c') {
-		r_cons_printf (core->cons, "%d\n", r_list_length (obj->classes));
-		return;
+	int mode = -1;
+	switch (cmd_mode) {
+	case '*':
+		mode = R_MODE_RADARE;
+		break;
+	case 'j':
+		mode = R_MODE_JSON;
+		break;
+	case 'q':
+		mode = R_MODE_SIMPLE;
+		break;
+	case 0:
+		if (idx == -1 && R_STR_ISEMPTY (cls_name)) {
+			mode = R_MODE_PRINT;
+		}
+		break;
 	}
 	r_list_foreach (obj->classes, iter, cls) {
 		const char *kname = r_bin_name_tostring2 (cls->name, pref);
@@ -1660,86 +1729,32 @@ static void cmd_ic0(RCore *core, RBinObject *obj, int mode, PJ *pj, bool is_arra
 					if (!name) {
 						continue;
 					}
-					r_cons_printf (core->cons, "'acm %s %s 0x%08" PFMT64x "\n", sk, name, iova? sym->vaddr: sym->paddr);
+					ut64 addr = iova? sym->vaddr: sym->paddr;
+					r_cons_printf (core->cons, "'acm %s %s 0x%08" PFMT64x "\n", sk, name, addr);
 					free (name);
 				}
 			}
 			free (sk);
 			continue;
 		}
-		bool listed_classes = false;
-
-		switch (mode) {
-		case '*':
-			{
-				listed_classes = true;
-				int mode = R_MODE_RADARE;
-				RBININFO ("classes", R_CORE_BIN_ACC_CLASSES, NULL, r_list_length (obj->classes));
-			}
-			break;
-		case 'l': // "icl"
-			if (!names_only) {
-				bool first = true;
-				R_VEC_FOREACH (&cls->methods, sym) {
-					r_cons_printf (core->cons, "%s0x%" PFMT64x, first? "": " ", iova? sym->vaddr: sym->paddr);
-					first = false;
-				}
-			}
-			r_cons_newline (core->cons);
-			break;
-		case 'j':
-			{
-				int mode = R_MODE_JSON; // (oldmode == 'q')? R_MODE_SIMPLE: 0;
-				int len = r_list_length (obj->classes);
-				listed_classes = true;
-				RBININFO ("classes", R_CORE_BIN_ACC_CLASSES, NULL, len);
-			}
-			break;
-		case 0:
-			if (idx == -1 && R_STR_ISEMPTY (cls_name)) {
-				size_t len = r_list_length (obj->classes);
-				int mode = 0;
-				RBININFO ("classes", R_CORE_BIN_ACC_CLASSES, NULL, len);
-				listed_classes = true;
-			} else {
-				r_cons_printf (core->cons, "class %s\n", kname);
-				if (!names_only) {
-					R_VEC_FOREACH (&cls->methods, sym) {
-						char *flags = r_core_bin_attr_tostring (core, sym->attr.flags, true);
-						const char *name = r_bin_name_tostring (sym->name);
-						r_cons_printf (core->cons, "0x%08" PFMT64x " method %s %-4s %s\n", iova? sym->vaddr: sym->paddr, kname, flags, name);
-						free (flags);
-					}
-				}
-			}
-			break;
-		case 'q':
-			{
-				size_t len = r_list_length (obj->classes);
-				int mode = R_MODE_SIMPLE;
-				RBININFO ("classes", R_CORE_BIN_ACC_CLASSES, NULL, len);
-				listed_classes = true;
-			}
-			break;
-		default:
-			r_cons_printf (core->cons, "class %s\n", kname);
-			if (!names_only) {
-				R_VEC_FOREACH (&cls->methods, sym) {
-					char *flags = r_core_bin_attr_tostring (core, sym->attr.flags, true);
-					const char *name = r_bin_name_tostring (sym->name);
-					r_cons_printf (core->cons, "0x%08" PFMT64x " method %s %-4s %s\n", iova? sym->vaddr: sym->paddr, kname, flags, name);
-					free (flags);
-				}
-			}
-			break;
+		if (mode >= 0) {
+			RBININFO ("classes", R_CORE_BIN_ACC_CLASSES, NULL, r_list_length (obj->classes));
+			return;
 		}
-		if (listed_classes) {
-			break;
+		r_cons_printf (core->cons, "class %s\n", kname);
+		if (!names_only) {
+			R_VEC_FOREACH (&cls->methods, sym) {
+				char *flags = r_core_bin_attr_tostring (core, sym->attr.flags, true);
+				const char *name = r_bin_name_tostring (sym->name);
+				ut64 addr = iova? sym->vaddr: sym->paddr;
+				r_cons_printf (core->cons, "0x%08" PFMT64x " method %s %-4s %s\n", addr, kname, flags, name);
+				free (flags);
+			}
 		}
 	}
 }
 
-static void cmd_ic(RCore *core, const char *input, PJ *pj, bool is_array, bool va) {
+static void cmd_ic(RCore *core, const char *input, PJ *pj, bool va) {
 	const int pref = r_config_get_b (core->config, "asm.demangle")? 'd': 0;
 	const bool names_only = r_config_get_b (core->config, "bin.classes.namesonly");
 	int cmd = input[0];
@@ -1819,7 +1834,7 @@ static void cmd_ic(RCore *core, const char *input, PJ *pj, bool is_array, bool v
 				break;
 			}
 			const bool is_jvm = isjvm (core);
-			const bool iova = r_config_get_b (core->config, "io.va");
+			const bool io_va = r_config_get_b (core->config, "io.va");
 			RListIter *objs_iter;
 			RBinFile *bf;
 			RBinFile *cur = core->bin->cur;
@@ -1855,6 +1870,7 @@ static void cmd_ic(RCore *core, const char *input, PJ *pj, bool is_array, bool v
 					continue;
 				}
 				first = false;
+				const bool iova = io_va && bo->info && bo->info->has_va;
 				RBinClass *cls;
 				RBinSymbol *sym;
 				RListIter *iter;
@@ -1894,12 +1910,13 @@ static void cmd_ic(RCore *core, const char *input, PJ *pj, bool is_array, bool v
 					break;
 				case 'l': // "icl"
 					if (r_str_startswith (input, "lc")) {
-						cmd_ic0 (core, bo, 'c', pj, is_array, va, idx, cls_name, &count, is_doublerad);
+						r_cons_printf (core->cons, "%d\n", r_list_length (bo->classes));
 					} else if (!names_only) {
 						r_list_foreach (bo->classes, iter, cls) {
 							bool first = true;
 							R_VEC_FOREACH (&cls->methods, sym) {
-								r_cons_printf (core->cons, "%s0x%" PFMT64x, first? "": " ", iova? sym->vaddr: sym->paddr);
+								ut64 addr = iova? sym->vaddr: sym->paddr;
+								r_cons_printf (core->cons, "%s0x%" PFMT64x, first? "": " ", addr);
 								first = false;
 							}
 							if (!RVecRBinSymbol_empty (&cls->methods)) {
@@ -1919,8 +1936,18 @@ static void cmd_ic(RCore *core, const char *input, PJ *pj, bool is_array, bool v
 						}
 						r_list_foreach (bo->classes, iter, cls) {
 							method = NULL;
+							bool nocode_hit = false;
 							R_VEC_FOREACH (&cls->methods, sym) {
 								ut64 at = iova? sym->vaddr: sym->paddr;
+								if (sym->attr.flags & (R_BIN_ATTR_ABSTRACT | R_BIN_ATTR_NATIVE)) {
+									// abstract/native methods have no code,
+									// match only their exact address
+									if (addr == at) {
+										method = r_bin_name_tostring (sym->name);
+										nocode_hit = true;
+									}
+									continue;
+								}
 								if (at < min) {
 									min = at;
 								}
@@ -1931,7 +1958,7 @@ static void cmd_ic(RCore *core, const char *input, PJ *pj, bool is_array, bool v
 									method = r_bin_name_tostring (sym->name);
 								}
 							}
-							if (addr >= min && addr < max) {
+							if ((addr >= min && addr < max) || nocode_hit) {
 								const char *kname = r_bin_name_tostring (cls->name);
 								if (method) {
 									r_cons_printf (core->cons, "%s::%s\n", kname, method);
@@ -1987,7 +2014,7 @@ static void cmd_ic(RCore *core, const char *input, PJ *pj, bool is_array, bool v
 					break;
 				case ' ': // "ic"
 				case 0: // "ic"
-					cmd_ic0 (core, bo, mode, pj, is_array, va, idx, cls_name, &count, is_doublerad);
+					cmd_ic0 (core, bo, mode, pj, va, idx, cls_name, &count, is_doublerad);
 					break;
 				default:
 					r_core_return_invalid_command (core, "ic", mode);
@@ -2373,6 +2400,69 @@ static RBinResource *find_resource(RVecRBinResource *resources, const char *arg)
 	return NULL;
 }
 
+// The resource index is distinct from its numeric ID and its name.
+// Read directly from the same buffer as ixu without opening another file.
+static void cmd_iurj(RCore *core, PJ *pj, const char *args) {
+	char *end;
+	errno = 0;
+	ut64 index = strtoull (args, &end, 0);
+	bool valid = isdigit ((ut8)*args) && !errno && index <= UT32_MAX && (!*end || *end == ' ');
+	const char *offset = r_str_trim_head_ro (end);
+	ut64 at = 0;
+	if (*offset) {
+		at = strtoull (offset, &end, 0);
+		valid &= isdigit ((ut8)*offset) && !errno && !*r_str_trim_head_ro (end);
+	}
+	if (!valid) {
+		R_LOG_ERROR ("Usage: iurj index [offset]");
+		pj_null (pj);
+		r_core_return_value (core, 1);
+		return;
+	}
+	RBinFile *bf = r_bin_cur (core->bin);
+	RVecRBinResource *resources = bf? r_bin_file_get_resources (bf): NULL;
+	RBuffer *buf = NULL;
+	if (resources) {
+		RBinResource *r;
+		R_VEC_FOREACH (resources, r) {
+			if (r->index == index) {
+				buf = r_bin_file_get_resource_data (bf, r, !core->bin->options.resraw);
+				break;
+			}
+		}
+	}
+	ut64 size = buf? r_buf_size (buf): 0;
+	if (!buf || at > size) {
+		R_LOG_ERROR ("Cannot read resource index or offset");
+		pj_null (pj);
+		r_core_return_value (core, 1);
+		r_unref (buf);
+		return;
+	}
+	int len = R_MIN (size - at, core->blocksize);
+	ut8 *data = malloc (R_MAX (1, len));
+	char *hex = data && (!len || r_buf_read_at (buf, at, data, len) == len)
+		? r_hex_bin2strdup (data, len): NULL;
+	free (data);
+	r_unref (buf);
+	if (!hex) {
+		R_LOG_ERROR ("Cannot read resource bytes");
+		pj_null (pj);
+		r_core_return_value (core, 1);
+		return;
+	}
+	pj_o (pj);
+	pj_kn (pj, "index", index);
+	pj_kn (pj, "size", size);
+	pj_kn (pj, "offset", at);
+	pj_ks (pj, "hex", hex);
+	if (at + len < size) {
+		pj_kn (pj, "next_offset", at + len);
+	}
+	pj_end (pj);
+	free (hex);
+}
+
 static void cmd_iuo(RCore *core, const char *arg) {
 	if (R_STR_ISEMPTY (arg)) {
 		r_cons_cmd_help_match (core->cons, help_msg_iu, "iuo", 0, true);
@@ -2666,6 +2756,9 @@ static void cmd_idp(RCore *core, PJ *pj, const char *input, bool is_array, int m
 		int r = 1;
 		r_list_foreach (server_l, it, server) {
 			pdbopts.symbol_server = server;
+			if (pj) {
+				pj_reset (pj);
+			}
 			r = r_bin_pdb_download (core, pj, &pdbopts);
 			if (!r) {
 				break;
@@ -2689,52 +2782,34 @@ static void cmd_idp(RCore *core, PJ *pj, const char *input, bool is_array, int m
 			filename = strdup (arg + 1);
 			file_found = r_file_exists (filename);
 		} else {
-			/* Autodetect local file */
-			if (!info || !info->debug_file_name) {
+			if (!info || !info->debug_file_name || !info->guid) {
 				R_LOG_ERROR ("Cannot get file's debug information");
 				break;
 			}
-			// Check raw path for debug filename
-			const char *dfn = r_file_basename (info->debug_file_name);
-			file_found = r_file_exists (dfn);
-			if (file_found) {
-				filename = strdup (dfn);
-			} else {
-				// Check debug filename basename in current directory
-				char *basename = (char *)r_file_basename (dfn);
-				file_found = r_file_exists (basename);
-				if (!file_found) {
-					// Check if debug file is in file directory
-					char *dir = r_file_dirname (core->bin->cur->file);
-					filename = r_str_newf ("%s/%s", dir, basename);
-					file_found = r_file_exists (filename);
-					free (dir);
-				} else {
-					filename = strdup (basename);
+			const char *basename = r_bin_pdb_basename (info->debug_file_name);
+			char *dir = r_file_dirname (core->bin->cur->file);
+			const char *symstore = r_config_get (core->config, "pdb.symstore");
+			char *candidates[] = {
+				r_str_newf ("%s" R_SYS_DIR "%s", dir, basename),
+				strdup (info->debug_file_name),
+				strdup (basename),
+				r_str_newf ("%s" R_SYS_DIR "%s" R_SYS_DIR "%s" R_SYS_DIR "%s",
+					symstore, basename, info->guid, basename)
+			};
+			free (dir);
+			file_found = false;
+			filename = NULL;
+			size_t i;
+			for (i = 0; i < R_ARRAY_SIZE (candidates); i++) {
+				if (!file_found && candidates[i] && r_file_exists (candidates[i])) {
+					file_found = bin_pdb_info (core, candidates[i], pj, mode, true);
 				}
-			}
-
-			// Last chance: Check if file is in downstream symbol store
-			if (!file_found) {
-				const char *symstore_path = r_config_get (core->config, "pdb.symstore");
-				const char *base_file = r_file_basename (info->debug_file_name);
-				char *pdb_path = r_str_newf ("%s" R_SYS_DIR "%s" R_SYS_DIR "%s" R_SYS_DIR "%s",
-					symstore_path,
-					base_file,
-					info->guid,
-					base_file);
-				file_found = r_file_exists (pdb_path);
-				if (file_found) {
-					free (filename);
-					filename = pdb_path;
-				} else {
-					free (pdb_path);
-				}
+				free (candidates[i]);
 			}
 		}
 		if (!file_found) {
 			if (info && info->debug_file_name) {
-				const char *fn = r_file_basename (info->debug_file_name);
+				const char *fn = r_bin_pdb_basename (info->debug_file_name);
 				R_LOG_ERROR ("File '%s' not found in file directory or symbol store", fn);
 			} else {
 				R_LOG_ERROR ("Cannot open file");
@@ -2743,7 +2818,9 @@ static void cmd_idp(RCore *core, PJ *pj, const char *input, bool is_array, int m
 			free (filename);
 			break;
 		}
-		r_core_pdb_info (core, filename, pj, mode);
+		if (arg) {
+			r_core_pdb_info (core, filename, pj, mode);
+		}
 		free (filename);
 		break;
 	case '?':
@@ -2846,7 +2923,39 @@ static void cmd_idl(RCore *core, const char *input) {
 	free (linkname);
 }
 
-static char *idd_type_base(const char *type, int *ptrs, int *array_count) {
+typedef struct {
+	const char *name_at;
+	const char *array_end;
+	bool grouped;
+} IddTypeDecl;
+
+static IddTypeDecl idd_type_decl(const char *type) {
+	const char *at;
+	bool grouped = false;
+	for (at = type; *at; at++) {
+		if (*at == '[' || (*at == ')' && grouped)) {
+			break;
+		}
+		if (*at == '(') {
+			if (*r_str_trim_head_ro (at + 1) != '*') {
+				at += strlen (at);
+				break;
+			}
+			grouped = true;
+		}
+	}
+	const char *end = at;
+	while (*end == '[') {
+		const char *close = strchr (end + 1, ']');
+		if (!close) {
+			break;
+		}
+		end = r_str_trim_head_ro (close + 1);
+	}
+	return (IddTypeDecl) { at, end, grouped };
+}
+
+static char *idd_type_base(const char *type, int *ptrs) {
 	char *base = strdup (r_str_trim_head_ro (type));
 	if (!base) {
 		return NULL;
@@ -2854,9 +2963,6 @@ static char *idd_type_base(const char *type, int *ptrs, int *array_count) {
 	r_str_trim (base);
 	char *bracket = strchr (base, '[');
 	if (bracket) {
-		if (array_count) {
-			*array_count = atoi (bracket + 1);
-		}
 		*bracket = 0;
 	}
 	int n_ptrs = 0;
@@ -2892,8 +2998,7 @@ static const char *idd_type_kind(RCore *core, const char *type) {
 
 static char *idd_type_display(RCore *core, const char *type) {
 	int ptrs = 0;
-	int array_count = 0;
-	char *base = idd_type_base (type, &ptrs, &array_count);
+	char *base = idd_type_base (type, &ptrs);
 	if (!base) {
 		return NULL;
 	}
@@ -2919,85 +3024,50 @@ static char *idd_type_display(RCore *core, const char *type) {
 	return r_strbuf_drain (sb);
 }
 
-static int idd_type_size(RCore *core, const char *type);
-
-static int idd_struct_size(RCore *core, const char *kind, const char *name) {
-	const char *value = sdb_const_getf (core->anal->sdb_types, NULL, "%s.%s", kind, name);
-	char *members = value? strdup (value): NULL;
-	if (!members) {
-		return 0;
-	}
-	int size = 0;
-	int nargs = r_str_split (members, ',');
-	int i;
-	for (i = 0; i < nargs; i++) {
-		const char *member = r_str_word_get0 (members, i);
-		const char *member_value = sdb_const_getf (core->anal->sdb_types, NULL, "%s.%s.%s", kind, name, member);
-		char *member_data = member_value? strdup (member_value): NULL;
-		if (member_data) {
-			int vlen = r_str_split (member_data, ',');
-			if (vlen >= 2) {
-				const char *member_type = r_str_word_get0 (member_data, 0);
-				int offset = atoi (r_str_word_get0 (member_data, 1));
-				int end = offset + idd_type_size (core, member_type);
-				if (end > size) {
-					size = end;
-				}
-			}
-			free (member_data);
+static void idd_print_type(RCore *core, const char *type, const char *member, int count) {
+	const IddTypeDecl decl = idd_type_decl (type);
+	if (decl.grouped) {
+		r_cons_printf (core->cons, "%.*s", (int)(decl.name_at - type), type);
+		if (*member && decl.name_at > type && (isalnum ((ut8)decl.name_at[-1]) || decl.name_at[-1] == '_')) {
+			r_cons_print (core->cons, " ");
 		}
-	}
-	free (members);
-	return size;
-}
-
-static int idd_type_size(RCore *core, const char *type) {
-	int ptrs = 0;
-	int array_count = 0;
-	char *base = idd_type_base (type, &ptrs, &array_count);
-	if (!base) {
-		return 0;
-	}
-	int size = 0;
-	if (ptrs > 0) {
-		size = core->anal->config->bits / 8;
 	} else {
-		const char *kind = idd_type_kind (core, base);
-		if (kind && !strcmp (kind, "typedef")) {
-			const char *real_type = sdb_const_getf (core->anal->sdb_types, NULL, "typedef.%s", base);
-			size = real_type? idd_type_size (core, real_type): 0;
-		} else if (kind && (!strcmp (kind, "struct") || !strcmp (kind, "union"))) {
-			size = idd_struct_size (core, kind, base);
-		} else {
-			size = (int)(sdb_num_getf (core->anal->sdb_types, NULL, "type.%s.size", base) / 8);
-			if (!size) {
-				char *sbase = strdup (base);
-				if (sbase) {
-					r_str_replace_char (sbase, ' ', '_');
-					size = (int)(sdb_num_getf (core->anal->sdb_types, NULL, "type.%s.size", sbase) / 8);
-					free (sbase);
-				}
-			}
-			if (!size) {
-				if (strstr (base, "char")) {
-					size = 1;
-				} else if (strstr (base, "short")) {
-					size = 2;
-				} else if (!strcmp (base, "int") || !strcmp (base, "unsigned int")) {
-					size = 4;
-				} else if (strstr (base, "long") || !strcmp (base, "size_t")) {
-					size = 8;
-				}
-			}
-		}
+		char *display = idd_type_display (core, type);
+		r_cons_print (core->cons, display? display: type);
+		free (display);
 	}
-	free (base);
-	return size * R_MAX (1, array_count);
+	r_cons_print (core->cons, member);
+	if (count > 0) {
+		r_cons_printf (core->cons, "[%d]", count);
+	}
+	r_cons_print (core->cons, decl.name_at);
 }
 
-static bool idd_member_info(RCore *core, const char *type, const char *member, char **member_type, ut64 *offset) {
-	int ptrs = 0;
-	char *base = idd_type_base (type, &ptrs, NULL);
+static void idd_array_json(PJ *pj, const IddTypeDecl *decl, int count) {
+	const bool array = count > 0 || decl->name_at < decl->array_end;
+	pj_kb (pj, "array", array);
+	if (!array) {
+		return;
+	}
+	pj_ka (pj, "array_dimension");
+	if (count > 0) {
+		pj_n (pj, count);
+	}
+	const char *at = decl->name_at;
+	while (at < decl->array_end) {
+		const char *number = r_str_trim_head_ro (at + 1);
+		const char *close = strchr (at + 1, ']');
+		char *end;
+		errno = 0;
+		const ut64 extent = strtoull (number, &end, 0);
+		pj_n (pj, isdigit ((ut8)*number) && errno != ERANGE && r_str_trim_head_ro (end) == close? extent: 0);
+		at = r_str_trim_head_ro (close + 1);
+	}
+	pj_end (pj);
+}
+
+static bool idd_member_info(RCore *core, const char *type, const char *member, char **member_type, ut64 *offset, int *count) {
+	char *base = idd_type_base (type, NULL);
 	if (!base) {
 		return false;
 	}
@@ -3006,7 +3076,7 @@ static bool idd_member_info(RCore *core, const char *type, const char *member, c
 		const char *real_type = sdb_const_getf (core->anal->sdb_types, NULL, "typedef.%s", base);
 		if (real_type) {
 			free (base);
-			base = idd_type_base (real_type, NULL, NULL);
+			base = idd_type_base (real_type, NULL);
 			kind = base? idd_type_kind (core, base): NULL;
 		}
 	}
@@ -3014,37 +3084,40 @@ static bool idd_member_info(RCore *core, const char *type, const char *member, c
 		free (base);
 		return false;
 	}
-	const char *member_value = sdb_const_getf (core->anal->sdb_types, NULL, "%s.%s.%s", kind, base, member);
+	char *key = r_str_newf ("%s.%s.%s", kind, base, member);
 	free (base);
-	char *value = member_value? strdup (member_value): NULL;
-	if (!value) {
+	if (!key) {
 		return false;
 	}
-	int vlen = r_str_split (value, ',');
-	if (vlen < 2) {
-		free (value);
-		return false;
-	}
-	*member_type = strdup (r_str_word_get0 (value, 0));
-	*offset = r_num_get (NULL, r_str_word_get0 (value, 1));
-	free (value);
+	*member_type = r_type_get_member (core->anal->sdb_types, key, offset, count);
+	free (key);
 	return *member_type != NULL;
 }
 
-static ut64 idd_read_num(RCore *core, ut64 addr, int size) {
-	ut8 buf[8] = {0};
-	if (size < 1) {
-		size = 1;
-	} else if (size > 8) {
-		size = 8;
-	}
-	if (r_io_read_at (core->io, addr, buf, size) < 1) {
+static ut64 idd_type_size(RCore *core, const char *type, int count) {
+	ut64 bits = r_anal_type_bitsize (core->anal, type);
+	if (count < 0 || (count > 0 && r_mul_overflow (bits, (ut64)count, &bits))) {
 		return 0;
 	}
-	return r_read_ble (buf, r_config_get_b (core->config, "cfg.bigendian"), size * 8);
+	return bits / 8;
 }
 
-static bool idd_resolve_path(RCore *core, const char *path, ut64 *addr, char **type) {
+static ut64 idd_read_num(RCore *core, ut64 addr, ut64 size) {
+	ut8 buf[8] = {0};
+	if (!size) {
+		R_LOG_ERROR ("Cannot read a type of unknown or zero size");
+		return 0;
+	}
+	size = R_MIN (size, sizeof (buf));
+	if (!r_io_read_at (core->io, addr, buf, size)) {
+		return 0;
+	}
+	const bool be = r_config_get_b (core->config, "cfg.bigendian");
+	const ut64 value = r_read_ble64 (buf, be);
+	return be? value >> ((sizeof (buf) - size) * 8): value;
+}
+
+static bool idd_resolve_path(RCore *core, const char *path, ut64 *addr, char **type, int *count) {
 	char *words = strdup (r_str_trim_head_ro (path));
 	if (!words) {
 		return false;
@@ -3061,7 +3134,7 @@ static bool idd_resolve_path(RCore *core, const char *path, ut64 *addr, char **t
 		const char *member = r_str_word_get0 (words, i);
 		char *member_type = NULL;
 		ut64 offset = 0;
-		if (!idd_member_info (core, cur_type, member, &member_type, &offset)) {
+		if (!idd_member_info (core, cur_type, member, &member_type, &offset, count)) {
 			free (cur_type);
 			free (words);
 			return false;
@@ -3069,7 +3142,7 @@ static bool idd_resolve_path(RCore *core, const char *path, ut64 *addr, char **t
 		cur_addr += offset;
 		if (i + 1 < nargs) {
 			int ptrs = 0;
-			char *base = idd_type_base (member_type, &ptrs, NULL);
+			char *base = idd_type_base (member_type, &ptrs);
 			if (ptrs > 0) {
 				cur_addr = idd_read_num (core, cur_addr, core->anal->config->bits / 8);
 			}
@@ -3103,7 +3176,7 @@ static void cmd_iddd(RCore *core, const char *input, bool json) {
 		PJ *pj = r_core_pj_new (core);
 		pj_o (pj);
 		pj_ks (pj, "name", name);
-		pj_ki (pj, "size", idd_type_size (core, name));
+		pj_kn (pj, "size", r_anal_type_bitsize (core->anal, name) / 8);
 		pj_kb (pj, "inbits", false);
 		pj_kb (pj, kind, true);
 		pj_ka (pj, "members");
@@ -3112,16 +3185,19 @@ static void cmd_iddd(RCore *core, const char *input, bool json) {
 			const char *member = r_str_word_get0 (members, i);
 			char *member_type = NULL;
 			ut64 offset = 0;
-			if (idd_member_info (core, name, member, &member_type, &offset)) {
+			int count = 0;
+			if (idd_member_info (core, name, member, &member_type, &offset, &count)) {
+				const IddTypeDecl decl = idd_type_decl (member_type);
 				int ptrs = 0;
-				int array_count = 0;
-				char *base = idd_type_base (member_type, &ptrs, &array_count);
+				char *base = idd_type_base (member_type, &ptrs);
 				const char *member_kind = base? idd_type_kind (core, base): NULL;
 				bool is_typedef = member_kind && !strcmp (member_kind, "typedef");
 				if (!is_typedef && !member_kind && base && r_str_endswith (base, "_t")) {
 					is_typedef = true;
 				}
-				char *display = idd_type_display (core, member_type);
+				char *display = decl.grouped
+					? r_str_newf ("%.*s%s", (int)(decl.name_at - member_type), member_type, decl.array_end)
+					: idd_type_display (core, member_type);
 				pj_o (pj);
 				pj_ks (pj, "name", member);
 				pj_ks (pj, "type", display? display: member_type);
@@ -3133,15 +3209,10 @@ static void cmd_iddd(RCore *core, const char *input, bool json) {
 				pj_kb (pj, "volatile", strstr (member_type, "volatile ") != NULL);
 				pj_kb (pj, "function", false);
 				pj_kb (pj, "enum", member_kind && !strcmp (member_kind, "enum"));
-				pj_kb (pj, "array", array_count > 0);
-				if (array_count > 0) {
-					pj_ka (pj, "array_dimension");
-					pj_i (pj, array_count);
-					pj_end (pj);
-				}
-				pj_ki (pj, "size", idd_type_size (core, member_type));
+				idd_array_json (pj, &decl, count);
+				pj_kn (pj, "size", idd_type_size (core, member_type, count));
 				pj_kb (pj, "inbits", false);
-				pj_ki (pj, "offset", offset);
+				pj_kn (pj, "offset", offset);
 				pj_end (pj);
 				free (display);
 				free (base);
@@ -3161,19 +3232,10 @@ static void cmd_iddd(RCore *core, const char *input, bool json) {
 		for (i = 0; i < nargs; i++) {
 			const char *member = r_str_word_get0 (members, i);
 			char *member_type = NULL;
-			ut64 offset = 0;
-			if (idd_member_info (core, name, member, &member_type, &offset)) {
-				int array_count = 0;
-				char *base = idd_type_base (member_type, NULL, &array_count);
-				free (base);
-				char *display = idd_type_display (core, member_type);
-				if (display) {
-					r_cons_printf (core->cons, "  %s%s", display, member);
-					free (display);
-				}
-				if (array_count > 0) {
-					r_cons_printf (core->cons, "[%d]", array_count);
-				}
+			int count = 0;
+			if (idd_member_info (core, name, member, &member_type, NULL, &count)) {
+				r_cons_print (core->cons, "  ");
+				idd_print_type (core, member_type, member, count);
 				r_cons_println (core->cons, ";");
 				free (member_type);
 			}
@@ -3261,6 +3323,7 @@ static void cmd_iddlg(RCore *core) {
 }
 
 static void cmd_idd(RCore *core, const char *input) {
+	r_anal_types_prepare (core->anal);
 	switch (input[2]) {
 	case 'i': { // "iddi"
 		const char *file = r_str_trim_head_ro (input + 3);
@@ -3286,11 +3349,11 @@ static void cmd_idd(RCore *core, const char *input) {
 	case 't': { // "iddt"
 		ut64 addr = 0;
 		char *type = NULL;
-		if (idd_resolve_path (core, input + 3, &addr, &type)) {
-			char *display = idd_type_display (core, type);
-			r_cons_printf (core->cons, "type : %s\n", display? display: type);
-			r_cons_printf (core->cons, "size : %d\n", idd_type_size (core, type));
-			free (display);
+		int count = 0;
+		if (idd_resolve_path (core, input + 3, &addr, &type, &count)) {
+			r_cons_print (core->cons, "type : ");
+			idd_print_type (core, type, "", count);
+			r_cons_printf (core->cons, "\nsize : %" PFMT64u "\n", idd_type_size (core, type, count));
 			free (type);
 		}
 		break;
@@ -3299,11 +3362,12 @@ static void cmd_idd(RCore *core, const char *input) {
 	case 'v': { // "iddv"
 		ut64 addr = 0;
 		char *type = NULL;
-		if (idd_resolve_path (core, input + 3, &addr, &type)) {
+		int count = 0;
+		if (idd_resolve_path (core, input + 3, &addr, &type, &count)) {
 			if (input[2] == 'a') {
 				r_cons_printf (core->cons, "addr = 0x%" PFMT64x "\n", addr);
 			} else {
-				r_cons_printf (core->cons, "0x%" PFMT64x "\n", idd_read_num (core, addr, idd_type_size (core, type)));
+				r_cons_printf (core->cons, "0x%" PFMT64x "\n", idd_read_num (core, addr, idd_type_size (core, type, count)));
 			}
 			free (type);
 		}
@@ -3314,7 +3378,7 @@ static void cmd_idd(RCore *core, const char *input) {
 		if (strchr (arg, '.')) {
 			ut64 addr = 0;
 			char *type = NULL;
-			if (idd_resolve_path (core, arg, &addr, &type)) {
+			if (idd_resolve_path (core, arg, &addr, &type, NULL)) {
 				r_cons_printf (core->cons, "addr = 0x%" PFMT64x "\n", addr);
 				free (type);
 			}
@@ -3333,8 +3397,9 @@ static void cmd_idd(RCore *core, const char *input) {
 				const char *member = r_str_word_get0 (members, i);
 				char *member_type = NULL;
 				ut64 offset = 0;
-				if (idd_member_info (core, arg, member, &member_type, &offset)) {
-					ut64 value = idd_read_num (core, core->addr + offset, idd_type_size (core, member_type));
+				int count = 0;
+				if (idd_member_info (core, arg, member, &member_type, &offset, &count)) {
+					ut64 value = idd_read_num (core, core->addr + offset, idd_type_size (core, member_type, count));
 					r_cons_printf (core->cons, "%s = 0x%" PFMT64x "%s\n", member, value, (i + 1 < nargs)? ",": "");
 					free (member_type);
 				}
@@ -3572,7 +3637,6 @@ static void cmd_ies(RCore *core, const char *input, PJ *pj, int mode, int va) {
 		RBinObject *obj = bf->bo;
 		RBinClass *klass;
 		RListIter *iter;
-		core->bin->cur = bf;
 		RBinSymbol *method;
 		RVecRBinSymbol *symbols = r_bin_file_get_symbols_vec (bf);
 		if (symbols) {
@@ -3591,7 +3655,7 @@ static void cmd_ies(RCore *core, const char *input, PJ *pj, int mode, int va) {
 				}
 			}
 		}
-		if (!names_only) {
+		if (obj && !names_only) {
 			r_list_foreach (obj->classes, iter, klass) {
 				R_VEC_FOREACH (&klass->methods, method) {
 					const char *name = r_bin_name_tostring2 (method->name, 'o');
@@ -3896,6 +3960,7 @@ static bool cmd_info_bin_plugin(RCore *core, const char *cmd) {
 
 static int cmd_info(void *data, const char *input) {
 	RCore *core = (RCore *)data;
+	int ret = 0;
 	if (!strcmp (input, "qqc") || !strcmp (input, "qcq")) {
 		input = "cqq";
 	}
@@ -3933,9 +3998,6 @@ static int cmd_info(void *data, const char *input) {
 #define INIT_PJ() \
 	if (!pj) { \
 		pj = r_core_pj_new (core); \
-		if (!pj) { \
-			return 1; \
-		} \
 	}
 	if (mode == R_MODE_JSON) {
 		INIT_PJ ();
@@ -4005,7 +4067,7 @@ static int cmd_info(void *data, const char *input) {
 			r_cons_cmd_help_match (core->cons, help_msg_i, cmd, 0, false);
 			break;
 		}
-		return 0;
+		goto beach;
 	}
 	switch (input[0]) {
 	case 'O': // "iO"
@@ -4035,7 +4097,8 @@ static int cmd_info(void *data, const char *input) {
 	break;
 	case 'i': // "ii"
 		if (input[1] == 'c') { // "iic"
-			return cmd_iic (core, input);
+			ret = cmd_iic (core, input);
+			goto beach;
 		} else if (input[1] == '+') { // "ii+"
 			cmd_ii_add (core, r_str_trim_head_ro (input + 2));
 		} else if (input[1] == '-') { // "ii-"
@@ -4236,7 +4299,7 @@ static int cmd_info(void *data, const char *input) {
 			}
 		} else {
 			R_LOG_ERROR ("Core file not open");
-			return 0;
+			goto beach;
 		}
 		break;
 	case 'h': // "ih"
@@ -4292,6 +4355,13 @@ static int cmd_info(void *data, const char *input) {
 			case 'x':
 				cmd_info_extract (core, r_str_trim_head_ro (input + 2), true, false);
 				break;
+			case 'r': // "iurj"
+				if (pj && input[2] == 'j' && (!input[3] || input[3] == ' ')) {
+					cmd_iurj (core, pj, r_str_trim_head_ro (input + 3));
+				} else {
+					r_cons_cmd_help_match (core->cons, help_msg_iu, "iurj", 0, true);
+				}
+				break;
 			case 'o': // "iuo"
 				cmd_iuo (core, r_str_trim_head_ro (input + 2));
 				break;
@@ -4330,7 +4400,7 @@ static int cmd_info(void *data, const char *input) {
 		}
 		break;
 	case 'c': // "ic"
-		cmd_ic (core, input + 1, pj, is_array, va);
+		cmd_ic (core, input + 1, pj, va);
 		break;
 	case 'y': // "iy"
 	{
@@ -4344,16 +4414,28 @@ static int cmd_info(void *data, const char *input) {
 	case 'D': // "iD"
 		cmd_info_demangle (core, input, pj, mode);
 		break;
-	case ':': // "i:"
-		if (!cmd_info_bin_plugin (core, input + 1)) {
+	case ':': { // "i:"
+		const char *cmd = input + 1;
+		const bool go = r_str_startswith (cmd, "go") && (IS_WHITESPACE (cmd[2]) || cmd[2] == '?');
+		const char *args = go? r_str_trim_head_ro (cmd + 2): "";
+		if (!strcmp (args, "apply")) {
+			char *res = r_core_anal_golang_apply (core);
+			if (R_STR_ISNOTEMPTY (res)) {
+				r_cons_println (core->cons, res);
+			}
+			free (res);
+		} else if (!cmd_info_bin_plugin (core, cmd)) {
 			R_LOG_ERROR ("Unhandled RBinPlugin.cmd");
+		} else if (*args == '?') {
+			r_cons_print (core->cons, "| i:go apply      create or rename functions and add Go flags and comments\n");
 		}
 		break;
+	}
 	case 's': // "is"
 		switch (input[1]) {
 		case 'e': // "ise"
 			r_core_cmdf (core, "ies%s", input + 1);
-			return 0;
+			goto beach;
 		case '*':
 			mode = R_MODE_RADARE;
 			break;
@@ -4486,9 +4568,10 @@ static int cmd_info(void *data, const char *input) {
 	R_FREE (core->table_query);
 	if (pj) {
 		r_cons_println (core->cons, pj_string (pj));
-		pj_free (pj);
 	}
-	return 0;
+beach:
+	pj_free (pj);
+	return ret;
 }
 
 #endif

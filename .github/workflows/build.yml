@@ -84,7 +84,7 @@ jobs:
         version=$(./configure -qV)
         unzip -p "radare2-$version-wasi-api.zip" "radare2-$version-wasi-api/radare2.wasm" > "$RUNNER_TEMP/radare2-api.wasm"
         node test/scripts/test-wasi-api.cjs "$RUNNER_TEMP/radare2-api.wasm" "$version"
-    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       if: matrix.http == '1'
       with:
         node-version: '22'
@@ -394,10 +394,10 @@ jobs:
         include:
           - type: cydia
             sdk: true
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-    - name: Install ldid2 with Homebrew
+    - name: Install ldid with Homebrew
       run: brew install ldid
     - name: Extract r2 version
       shell: bash
@@ -673,7 +673,7 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: Setup MSYS2
-      uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
+      uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
       with:
         msystem: UCRT64
         update: true
@@ -767,7 +767,7 @@ jobs:
       run: echo "branch=`./configure -qV`" >> $GITHUB_OUTPUT
       id: r2v
     - name: Build r2 in FreeBSD
-      uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc # v1
+      uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1
       with:
         usesh: true
         cache-after-prepare: true

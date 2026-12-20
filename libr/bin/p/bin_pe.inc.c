@@ -3,8 +3,24 @@
 #include <limits.h>
 #include <r_bin.h>
 #include "../i/private.h"
+#include "../format/go/go.h"
 #include "pe/pe.h"
 #include "../format/pe/dotnet.h"
+
+// the pf letter of a hex header field of siz bytes, so pf reads only that field
+static const char *pe_field_format(int siz, const char *fmt) {
+	if (R_STR_ISEMPTY (fmt)) {
+		return fmt;
+	}
+	switch (siz) {
+	case 1: return "b";
+	case 2: return "w";
+	case 8: return "q";
+	}
+	return fmt;
+}
+
+#include "../bin_create_pe.inc.c"
 
 static RBuffer *create(RBin *bin, const ut8 *code, int codelen, const ut8 *data, int datalen, RBinArchOptions *opt) {
 	if ((opt->arch && strcmp (opt->arch, "x86")) || (opt->bits != 32 && opt->bits != 64)) {
@@ -17,76 +33,7 @@ static RBuffer *create(RBin *bin, const ut8 *code, int codelen, const ut8 *data,
 		return NULL;
 	}
 #endif
-	if (codelen < 0 || datalen < 0 || (codelen && !code) || (datalen && !data)) {
-		return NULL;
-	}
-	const bool is64 = opt->bits == 64;
-	const ut64 code_size = R_ROUND ((ut64)codelen, 0x200);
-	const ut64 data_size = R_ROUND ((ut64)datalen, 0x200);
-	const ut64 data_rva = R_ROUND (0x1000 + R_MAX ((ut64)codelen, 1), 0x1000);
-	const ut64 image_size = datalen? R_ROUND (data_rva + datalen, 0x1000): data_rva;
-	const ut64 file_size = 0x200 + code_size + data_size;
-	if (file_size > UT32_MAX || image_size > UT32_MAX) {
-		return NULL;
-	}
-	ut8 header[0x200] = {0};
-	memcpy (header, "MZ", 2);
-	r_write_le32 (header + 0x3c, 0x80);
-	memcpy (header + 0x80, "PE", 2);
-	r_write_le16 (header + 0x84, is64? PE_IMAGE_FILE_MACHINE_AMD64: PE_IMAGE_FILE_MACHINE_I386);
-	r_write_le16 (header + 0x86, datalen? 2: 1);
-	const ut16 opt_size = is64? 0xf0: 0xe0;
-	r_write_le16 (header + 0x94, opt_size);
-	r_write_le16 (header + 0x96, 3 | (is64? PE_IMAGE_FILE_LARGE_ADDRESS_AWARE: PE_IMAGE_FILE_32BIT_MACHINE));
-	ut8 *oh = header + 0x98;
-	r_write_le16 (oh, is64? 0x20b: 0x10b);
-	r_write_le32 (oh + 4, code_size);
-	r_write_le32 (oh + 8, data_size);
-	r_write_le32 (oh + 16, codelen? 0x1000: 0);
-	r_write_le32 (oh + 20, 0x1000);
-	if (is64) {
-		r_write_le64 (oh + 24, 0x400000);
-	} else {
-		r_write_le32 (oh + 24, datalen? data_rva: 0);
-		r_write_le32 (oh + 28, 0x400000);
-	}
-	r_write_le32 (oh + 32, 0x1000); // SectionAlignment
-	r_write_le32 (oh + 36, 0x200); // FileAlignment
-	r_write_le16 (oh + 40, 4); // MajorOperatingSystemVersion
-	r_write_le16 (oh + 48, 4); // MajorSubsystemVersion
-	r_write_le32 (oh + 56, image_size);
-	r_write_le32 (oh + 60, sizeof (header));
-	r_write_le16 (oh + 68, 2); // Windows GUI
-	int i;
-	for (i = 0; i < 4; i++) {
-		const ut32 size = i % 2? 0x1000: 0x100000;
-		if (is64) {
-			r_write_le64 (oh + 72 + i * 8, size);
-		} else {
-			r_write_le32 (oh + 72 + i * 4, size);
-		}
-	}
-	r_write_le32 (oh + (is64? 108: 92), 16); // NumberOfRvaAndSizes
-	for (i = 0; i < (datalen? 2: 1); i++) {
-		ut8 *section = oh + opt_size + i * 40;
-		memcpy (section, i? ".data": ".text", 5);
-		r_write_le32 (section + 8, i? datalen: codelen);
-		r_write_le32 (section + 12, i? data_rva: 0x1000);
-		r_write_le32 (section + 16, i? data_size: code_size);
-		r_write_le32 (section + 20, i? 0x200 + code_size: 0x200);
-		r_write_le32 (section + 36, i? 0xc0000040: 0x60000020);
-	}
-	RBuffer *buf = r_buf_new_empty (file_size);
-	if (!buf) {
-		return NULL;
-	}
-	if (r_buf_write_at (buf, 0, header, sizeof (header)) != sizeof (header)
-		|| (codelen && r_buf_write_at (buf, 0x200, code, codelen) != codelen)
-		|| (datalen && r_buf_write_at (buf, 0x200 + code_size, data, datalen) != datalen)) {
-		r_unref (buf);
-		return NULL;
-	}
-	return buf;
+	return pe_create (code, codelen, data, datalen, opt->bits == 64, 0, 0);
 }
 
 static Sdb* get_sdb(RBinFile *bf) {
@@ -511,6 +458,7 @@ static bool sections_vec(RBinFile *bf) {
 		}
 		if (R_BIN_PE_SCN_IS_WRITABLE (section->perm)) {
 			sec->perm |= R_PERM_W;
+			sec->perm |= R_PERM_R; // implicit
 		}
 		if (R_BIN_PE_SCN_IS_READABLE (section->perm)) {
 			sec->perm |= R_PERM_R;
@@ -839,6 +787,37 @@ static RVecRBinTrycatch *pe_trycatch(RBinFile *bf) {
 	return &pe->trycatch;
 }
 
+static void clear_dotnet_class_members(RList *classes) {
+	RListIter *it;
+	RBinClass *cls;
+	r_list_foreach (classes, it, cls) {
+		RBinSymbol *method, *kept_method = R_VEC_START_ITER (&cls->methods);
+		R_VEC_FOREACH (&cls->methods, method) {
+			if (method->attr.lang == R_BIN_LANG_CIL && !(method->attr.flags & R_BIN_ATTR_FIXED_VADDR)) {
+				r_bin_symbol_fini (method);
+				continue;
+			}
+			if (method != kept_method) {
+				*kept_method = *method;
+			}
+			kept_method++;
+		}
+		R_VEC_END_ITER (&cls->methods) = kept_method;
+		RBinField *field, *kept_field = R_VEC_START_ITER (&cls->fields);
+		R_VEC_FOREACH (&cls->fields, field) {
+			if (field->attr.lang == R_BIN_LANG_CIL && !(field->attr.flags & R_BIN_ATTR_FIXED_VADDR)) {
+				r_bin_field_fini (field);
+				continue;
+			}
+			if (field != kept_field) {
+				*kept_field = *field;
+			}
+			kept_field++;
+		}
+		R_VEC_END_ITER (&cls->fields) = kept_field;
+	}
+}
+
 static RList* classes(RBinFile *bf) {
 	RBinPEObj *pe = PE_(get) (bf);
 	if (!pe || !pe->dos_header || !pe->nt_headers) {
@@ -849,9 +828,21 @@ static RList* classes(RBinFile *bf) {
 		return NULL;
 	}
 	r_bin_file_add_language (bf, R_BIN_LANG_CIL);
-	const ut64 image_base = PE_(r_bin_pe_get_image_base) (pe);
 	const bool names_only = bf->rbin->options.classes_names_only;
+	const bool load_unnamed = bf->rbin->options.load_unnamed;
 	const int limit = bf->rbin->options.limit;
+	if (pe->dotnet_classes.valid && pe->dotnet_classes.details == !names_only
+			&& pe->dotnet_classes.load_unnamed == load_unnamed && pe->dotnet_classes.limit == limit) {
+		return NULL;
+	}
+	const bool reloading = pe->dotnet_classes.valid || pe->dotnet_classes.details;
+	if (!names_only && pe->dotnet_classes.details) {
+		clear_dotnet_class_members (bf->bo->classes);
+	}
+	pe->dotnet_classes.valid = true;
+	pe->dotnet_classes.details = !names_only;
+	pe->dotnet_classes.load_unnamed = load_unnamed;
+	pe->dotnet_classes.limit = limit;
 
 	RListIter *iter_sym;
 	DotNetSymbol *dsym;
@@ -860,16 +851,20 @@ static RList* classes(RBinFile *bf) {
 		if (!dsym->name || !dsym->type || strcmp (dsym->type, "typedef")) {
 			continue;
 		}
-		const char *ns = dsym->namespace;
-		char *fullname = R_STR_ISNOTEMPTY (ns)
-			? r_str_newf ("%s.%s", ns, dsym->name)
-			: strdup (dsym->name);
-		if (limit > 0 && r_list_length (bf->bo->classes) >= limit) {
-			free (fullname);
+		const bool at_limit = limit > 0 && r_list_length (bf->bo->classes) >= limit;
+		if (at_limit && !reloading) {
 			break;
 		}
-		char *super = dotnet_symbol_name_by_token (dotnet_symbols, dsym->extends_token);
-		RBinClass *cls = r_bin_file_add_class (bf, fullname, super, dotnet_type_attr (dsym->flags));
+		const char *ns = dsym->namespace;
+		char *qualified = R_STR_ISNOTEMPTY (ns)? r_str_newf ("%s.%s", ns, dsym->name): NULL;
+		const char *fullname = qualified? qualified: dsym->name;
+		RBinClass *cls = reloading? ht_pp_find (bf->bo->classes_ht, fullname, NULL): NULL;
+		if (!cls && !at_limit) {
+			char *super = dotnet_symbol_name_by_token (dotnet_symbols, dsym->extends_token);
+			cls = r_bin_file_add_class (bf, fullname, super, dotnet_type_attr (dsym->flags));
+			free (super);
+		}
+		free (qualified);
 		if (cls) {
 			cls->attr.lang = R_BIN_LANG_CIL;
 			if (!names_only && dsym->fields) {
@@ -878,6 +873,7 @@ static RList* classes(RBinFile *bf) {
 				r_list_foreach (dsym->fields, iter_field, dfield) {
 					RBinField *field = RVecRBinField_emplace_back (&cls->fields);
 					if (!field) {
+						pe->dotnet_classes.valid = false;
 						break;
 					}
 					field->name = r_bin_name_new (dfield->name);
@@ -889,13 +885,12 @@ static RList* classes(RBinFile *bf) {
 				}
 			}
 		}
-		free (super);
-		free (fullname);
 	}
 	if (names_only) {
 		return NULL;
 	}
 	// Pass 2: split methoddef symbol names into class.method and append
+	const ut64 image_base = PE_(r_bin_pe_get_image_base) (pe);
 	r_list_foreach (dotnet_symbols, iter_sym, dsym) {
 		if (!dsym->name || !dsym->type || strcmp (dsym->type, "methoddef")) {
 			continue;
@@ -903,8 +898,7 @@ static RList* classes(RBinFile *bf) {
 		if (!R_STR_ISNOTEMPTY (dsym->classname) || !R_STR_ISNOTEMPTY (dsym->short_name)) {
 			continue;
 		}
-		if (!bf->rbin->options.load_unnamed
-				&& (r_bin_name_is_unnamed (dsym->classname) || r_bin_name_is_unnamed (dsym->short_name))) {
+		if (!load_unnamed && (r_bin_name_is_unnamed (dsym->classname) || r_bin_name_is_unnamed (dsym->short_name))) {
 			continue;
 		}
 		RBinClass *cls = r_bin_file_add_class (bf, dsym->classname, NULL, 0);
@@ -930,6 +924,8 @@ static RList* classes(RBinFile *bf) {
 				m->name->name = strdup (dsym->short_name);
 				r_bin_name_update (m->name, dsym->signature);
 			}
+		} else {
+			pe->dotnet_classes.valid = false;
 		}
 	}
 	return NULL;
@@ -982,16 +978,59 @@ static char* types(RBinFile *bf) {
 	return r_strbuf_drain (sb);
 }
 
+static ut64 go_pe_v2p(void *user, ut64 va) {
+	RBinPEObj *pe = (RBinPEObj *)user;
+	const ut64 base = PE_(r_bin_pe_get_image_base) (pe);
+	if (va < base || va - base > UT32_MAX) {
+		return UT64_MAX;
+	}
+	const PE_DWord rva = (PE_DWord)(va - base);
+	struct r_bin_pe_section_t *s;
+	R_VEC_FOREACH (&pe->sections, s) {
+		if (rva >= s->vaddr && rva - s->vaddr < s->vsize) {
+			return s->paddr + (rva - s->vaddr);
+		}
+	}
+	return UT64_MAX;
+}
+
+static bool has_uncaps_exports(RBinPEObj *pe, RVecPEExport *exports) {
+	const bool is_dll = PE_(r_bin_pe_is_dll) (pe);
+	struct r_bin_pe_export_t *exp;
+	R_VEC_FOREACH (exports, exp) {
+		const char *name = (const char *)exp->name;
+		if (!*name || strcmp (exp->bind, R_BIN_BIND_GLOBAL_STR) || strcmp (exp->type, R_BIN_TYPE_FUNC_STR)) {
+			continue;
+		}
+		if (!is_dll) {
+			return true;
+		}
+		while (*name == '_') {
+			name++;
+		}
+		if (!strcmp (name, "main") || r_str_casestr (name, "hidden") || r_str_casestr (name, "helper")) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static bool symbols_vec(RBinFile *bf) {
 	RBinSymbol *ptr = NULL;
-	RVecPEExport *symbols = NULL;
 	RVecPEImport *imports = NULL;
 	bool has_native_dotnet = false;
 	const int limit = bf->rbin->options.limit;
 
 	RVecRBinSymbol *ret = &bf->bo->symbols_vec;
 	RBinPEObj *pe = PE_(get) (bf);
-	if ((symbols = PE_(r_bin_pe_get_exports)(pe))) {
+	// set_items may run again on reload, do not append duplicates
+	RVecRBinSymbol_clear (ret);
+	if (!pe) {
+		return false;
+	}
+	RVecPEExport *symbols = PE_(r_bin_pe_get_exports) (pe);
+	pe->has_uncaps = symbols && has_uncaps_exports (pe, symbols);
+	if (symbols) {
 		struct r_bin_pe_export_t *symbol;
 		R_VEC_FOREACH (symbols, symbol) {
 			if (limit_reached_vec (ret, limit) || !(ptr = RVecRBinSymbol_emplace_back (ret))) {
@@ -1000,8 +1039,8 @@ static bool symbols_vec(RBinFile *bf) {
 			ptr->name = r_bin_name_new ((char *)symbol->name);
 			ptr->libname = *symbol->libname ? strdup ((char *)symbol->libname) : NULL;
 			ptr->forwarder = r_str_constpool_get (&bf->rbin->constpool, (char *)symbol->forwarder);
-			ptr->bind = R_BIN_BIND_GLOBAL_STR;
-			ptr->type = R_BIN_TYPE_FUNC_STR;
+			ptr->bind = symbol->bind;
+			ptr->type = symbol->type;
 			ptr->vaddr = symbol->vaddr;
 			ptr->paddr = symbol->paddr;
 			ptr->ordinal = symbol->ordinal;
@@ -1088,6 +1127,17 @@ static bool symbols_vec(RBinFile *bf) {
 		}
 	}
 
+	if (!RVecRBinSection_empty (&bf->bo->sections_vec) || sections_vec (bf)) {
+		RBinGoLoader ld = {
+			.bf = bf,
+			.sections = &bf->bo->sections_vec,
+			.user = pe,
+			.scan_data_sections = true,
+			.big_endian = PE_(r_bin_pe_is_big_endian) (pe),
+			.v2p = go_pe_v2p,
+		};
+		r_bin_go_load_symbols (&ld, ret);
+	}
 	find_pe_overlay (bf);
 	return true;
 }
@@ -1112,6 +1162,8 @@ static bool imports_vec(RBinFile *bf) {
 	RVecRBinImport *ret = &bf->bo->imports_vec;
 	RVecRBinReloc *relocs = &pe->relocs;
 	RVecRBinReloc_clear (relocs);
+	// set_items may run again on reload, do not append duplicates
+	RVecRBinImport_clear (ret);
 
 	RVecPEImport *imports = PE_(r_bin_pe_get_imports)(pe);
 	if (!imports) {
@@ -1360,52 +1412,12 @@ static bool haschr(const RBinFile* bf, ut16 dllCharacteristic) {
 	if (!buf || sz < 0x40) {
 		return false;
 	}
-	ut32 idx = r_read_le32 (buf + 0x3c);
+	ut64 idx = r_read_le32 (buf + 0x3c);
 	ut64 off = idx + 0x5e;
 	if (off > sz || off + sizeof (ut16) > sz) {
 		return false;
 	}
 	return r_read_le16 (buf + off) & dllCharacteristic;
-}
-
-static const char *normalized_visibility_name(const char *name) {
-	while (name && *name == '_') {
-		name++;
-	}
-	return name;
-}
-
-static bool is_suspicious_library_export(const char *name) {
-	name = normalized_visibility_name (name);
-	return R_STR_ISNOTEMPTY (name) && (!strcmp (name, "main") ||
-		r_str_casestr (name, "hidden") || r_str_casestr (name, "helper"));
-}
-
-static bool has_uncaps_exports(RBinPEObj *pe) {
-	R_RETURN_VAL_IF_FAIL (pe, false);
-	RVecPEExport *exports = PE_(r_bin_pe_get_exports) (pe);
-	if (!exports) {
-		return false;
-	}
-	const bool is_dll = PE_(r_bin_pe_is_dll) (pe);
-	bool uncaps = false;
-	struct r_bin_pe_export_t *exp;
-	R_VEC_FOREACH (exports, exp) {
-		const char *name = (const char *)exp->name;
-		if (!R_STR_ISNOTEMPTY (name)) {
-			continue;
-		}
-		if (!is_dll) {
-			uncaps = true;
-			break;
-		}
-		if (is_suspicious_library_export (name)) {
-			uncaps = true;
-			break;
-		}
-	}
-	RVecPEExport_free (exports);
-	return uncaps;
 }
 
 static RBinInfo* info(RBinFile *bf) {
@@ -1433,6 +1445,16 @@ static RBinInfo* info(RBinFile *bf) {
 	}
 	if (is_vb6 (bf)) {
 		ret->lang = "vb";
+	}
+	if (!ret->lang && (!RVecRBinSection_empty (&bf->bo->sections_vec) || sections_vec (bf))) {
+		RBinGoLoader ld = {
+			.bf = bf,
+			.sections = &bf->bo->sections_vec,
+			.user = pe,
+			.scan_data_sections = true,
+			.v2p = go_pe_v2p,
+		};
+		r_bin_go_load_buildinfo (&ld, ret);
 	}
 	const char *typestr = PE_(r_bin_pe_is_dll) (pe)? "DLL (Dynamic Link Library)": "EXEC (Executable file)";
 	ret->type = strdup (typestr);
@@ -1491,7 +1513,7 @@ static RBinInfo* info(RBinFile *bf) {
 	if (PE_(r_bin_pe_is_stripped_relocs) (pe)) {
 		ret->dbg_info |= R_BIN_DBG_RELOCS;
 	}
-	if (has_uncaps_exports (pe)) {
+	if (pe->has_uncaps) {
 		ret->dbg_info |= R_BIN_DBG_UNCAPS;
 	}
 

@@ -3,6 +3,7 @@
 #define R_LOG_ORIGIN "dex"
 
 #include <r_util.h>
+#include <sdb/set.h>
 #include "dex.h"
 
 #define bprintf if (dex->verbose) eprintf
@@ -168,7 +169,9 @@ static void readAnnotation(RBinDexObj *dex, bool readVisibility) {
 	if (typeString) {
 		bprintf ("      TypeSize: %d %d (%s)\n", (int)typeIndex, (int)typeSize, typeString);
 		for (i = 0; i < typeSize; i++) {
-			r_buf_uleb128 (buf, &stringIndex);
+			if (r_buf_uleb128 (buf, &stringIndex) < 1) {
+				break;
+			}
 			ut64 at = r_buf_seek (dex->b, 0, R_BUF_CUR);
 			char *name = className (dex, stringIndex);
 			if (!name) {
@@ -185,7 +188,12 @@ static void readAnnotation(RBinDexObj *dex, bool readVisibility) {
 	}
 }
 
-static bool readAnnotationSet(RBinDexObj *dex, ut64 addr) {
+// seen tracks already dumped sets and items so shared references are walked once
+static bool readAnnotationSet(RBinDexObj *dex, ut64 addr, SetU *seen) {
+	if (set_u_contains (seen, addr)) {
+		return true;
+	}
+	set_u_add (seen, addr);
 	if (r_buf_seek (dex->b, addr, R_BUF_SET) < 1) {
 		return false;
 	}
@@ -203,6 +211,10 @@ static bool readAnnotationSet(RBinDexObj *dex, ut64 addr) {
 		if (at == UT32_MAX || r_buf_seek (dex->b, at, R_BUF_SET) < 1) {
 			break;
 		}
+		if (set_u_contains (seen, at)) {
+			continue;
+		}
+		set_u_add (seen, at);
 		readAnnotation (dex, true);
 	}
 	return r_buf_seek (dex->b, addr + (i * sizeof (ut32)), R_BUF_SET) >= 0;
@@ -248,6 +260,7 @@ R_IPI void r_bin_dex_free(RBinDexObj *dex) {
 	r_list_free (dex->lines_list);
 	r_strbuf_free (dex->sb);
 	ht_uu_free (dex->method_addrs);
+	r_str_constpool_fini (&dex->names);
 	sdb_free (dex->kv);
 	r_unref (dex->b);
 	free (dex);
@@ -275,6 +288,7 @@ R_IPI RBinDexObj *r_bin_dex_new_buf(RBuffer *buf, bool verbose) {
 	RBinDexObj *dex = R_NEW0 (RBinDexObj);
 	RVecRBinTrycatch_init (&dex->trycatch);
 	dex->method_addrs = ht_uu_new0 ();
+	r_str_constpool_init (&dex->names);
 	dex->size = r_buf_size (buf);
 	dex->b = r_ref (buf);
 	dex->verbose = verbose;
@@ -284,31 +298,13 @@ R_IPI RBinDexObj *r_bin_dex_new_buf(RBuffer *buf, bool verbose) {
 	struct dex_header_t *dexhdr = &dex->header;
 
 	r_buf_seek (dex->b, 0, R_BUF_SET);
-	r_buf_read (dex->b, (ut8 *)&dexhdr->magic, 8);
+	r_buf_read (dex->b, dexhdr->magic, sizeof (dexhdr->magic));
 	dexhdr->checksum = r_buf_read_le32 (dex->b);
-	r_buf_read (dex->b, (ut8 *)&dexhdr->signature, 20);
-	dexhdr->size = r_buf_read_le32 (dex->b);
-	dexhdr->header_size = r_buf_read_le32 (dex->b);
-	dexhdr->endian = r_buf_read_le32 (dex->b);
-	// TODO: this offsets and size will be used for checking,
-	// so they should be checked. Check overlap, < 0, > bin.size
-	dexhdr->linksection_size = r_buf_read_le32 (dex->b);
-	dexhdr->linksection_offset = r_buf_read_le32 (dex->b);
-	dexhdr->map_offset = r_buf_read_le32 (dex->b);
-	dexhdr->strings_size = r_buf_read_le32 (dex->b);
-	dexhdr->strings_offset = r_buf_read_le32 (dex->b);
-	dexhdr->types_size = r_buf_read_le32 (dex->b);
-	dexhdr->types_offset = r_buf_read_le32 (dex->b);
-	dexhdr->prototypes_size = r_buf_read_le32 (dex->b);
-	dexhdr->prototypes_offset = r_buf_read_le32 (dex->b);
-	dexhdr->fields_size = r_buf_read_le32 (dex->b);
-	dexhdr->fields_offset = r_buf_read_le32 (dex->b);
-	dexhdr->method_size = r_buf_read_le32 (dex->b);
-	dexhdr->method_offset = r_buf_read_le32 (dex->b);
-	dexhdr->class_size = r_buf_read_le32 (dex->b);
-	dexhdr->class_offset = r_buf_read_le32 (dex->b);
-	dexhdr->data_size = r_buf_read_le32 (dex->b);
-	dexhdr->data_offset = r_buf_read_le32 (dex->b);
+	r_buf_read (dex->b, dexhdr->signature, sizeof (dexhdr->signature));
+#define DEX_READ_WORD(member, name) dexhdr->member = r_buf_read_le32 (dex->b);
+	DEX_HEADER_WORDS (DEX_READ_WORD)
+#undef DEX_READ_WORD
+	dex->raw_header = *dexhdr;
 	if (dexhdr->header_size < sizeof (DexHeader) || dexhdr->size < dexhdr->header_size) {
 		goto fail;
 	}
@@ -457,13 +453,19 @@ R_IPI RBinDexObj *r_bin_dex_new_buf(RBuffer *buf, bool verbose) {
 		p->return_type_id = r_buf_read_le32 (dex->b);
 		p->parameters_off = r_buf_read_le32 (dex->b);
 	}
+	if (!dex->verbose) {
+		// the annotation walk below only feeds the verbose dump
+		return dex;
+	}
 	bprintf ("Parse annotations\n");
+	SetU *seen = set_u_new ();
 	for (i = 0; i < dexhdr->class_size; i++) {
 		struct dex_class_t *c = &dex->classes[i];
 		ut32 at = c->anotations_offset;
-		if (!at || at == UT32_MAX) {
+		if (!at || at == UT32_MAX || set_u_contains (seen, at)) {
 			continue;
 		}
+		set_u_add (seen, at);
 		int j;
 		r_buf_seek (dex->b, at, R_BUF_SET);
 		ut32 classAnnotationsOffset = r_buf_read_le32 (dex->b);
@@ -493,7 +495,7 @@ R_IPI RBinDexObj *r_bin_dex_new_buf(RBuffer *buf, bool verbose) {
 			if (cur < 1) {
 				break;
 			}
-			if (!readAnnotationSet (dex, classAnnotationsOffset)) {
+			if (!readAnnotationSet (dex, classAnnotationsOffset, seen)) {
 				break;
 			}
 			r_buf_seek (dex->b, cur, R_BUF_SET);
@@ -506,7 +508,7 @@ R_IPI RBinDexObj *r_bin_dex_new_buf(RBuffer *buf, bool verbose) {
 			ut32 annotationsOffset = r_buf_read_le32 (dex->b);
 			ut64 cur = r_buf_seek (dex->b, 0, R_BUF_CUR);
 			bprintf ("        Annotations for fieldId %d:\n", fieldId);
-			if (!readAnnotationSet (dex, annotationsOffset)) {
+			if (!readAnnotationSet (dex, annotationsOffset, seen)) {
 				break;
 			}
 			if (r_buf_seek (dex->b, cur, R_BUF_SET) < 1) {
@@ -521,7 +523,7 @@ R_IPI RBinDexObj *r_bin_dex_new_buf(RBuffer *buf, bool verbose) {
 			}
 			ut64 cur = r_buf_seek (dex->b, 0, R_BUF_CUR);
 			bprintf ("        Annotations for methodId %d:\n", methodId);
-			if (!readAnnotationSet (dex, annotationsOffset)) {
+			if (!readAnnotationSet (dex, annotationsOffset, seen)) {
 				break;
 			}
 			if (r_buf_seek (dex->b, cur, R_BUF_SET) < 1) {
@@ -529,7 +531,7 @@ R_IPI RBinDexObj *r_bin_dex_new_buf(RBuffer *buf, bool verbose) {
 			}
 		}
 	}
-
+	set_u_free (seen);
 	return dex;
 fail:
 	r_bin_dex_free (dex);

@@ -300,7 +300,7 @@ RUN
 
 
 NAME=Types and link in project file
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e prj.vc=false
 e dir.projects = .tmp/
@@ -980,5 +980,71 @@ EXPECT=<<EOF
             0x00000000      57             push rdi
             ;-- jeje, rax, rbx, rcx, rdx, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15, rip, rbp, rflags, rsp:
             0x00000000      57             push rdi
+EOF
+RUN
+
+NAME=P* saves analysis classes
+FILE=malloc://512
+CMDS=<<EOF
+ac Flatline
+ac Sandstorm
+acb Sandstorm Flatline 8
+P*~^'ac
+EOF
+EXPECT=<<EOF
+'ac Sandstorm
+'ac Flatline
+'acb Sandstorm Flatline 8
+EOF
+RUN
+
+NAME=P* restores the selected flag space
+FILE=malloc://512
+CMDS=<<EOF
+f foo @ 0x10
+P*~^fs
+?e --
+fs symbols
+P*~^fs
+EOF
+EXPECT=<<EOF
+fs functions
+fs+registers
+fs-
+fs *
+fs *
+--
+fs functions
+fs+registers
+fs-
+fs *
+fs symbols
+EOF
+RUN
+
+NAME=Sandboxed projects skip version control and keep the current binary
+FILE=malloc://0x200
+CMDS=<<EOF
+e prj.vc=true
+e prj.sandbox=true
+e scr.interactive=false
+e dir.projects=.tmp/prjsandbox
+f saved.flag=0x20
+P+ sbxprj
+ls -a .tmp/prjsandbox/sbxprj~.git
+f-saved.flag
+o--
+o malloc://0x80
+P sbxprj
+o~malloc
+fd 0x20
+e prj.sandbox=false
+P- sbxprj
+EOF
+EXPECT=<<EOF
+ 3 * rwx 0x00000080 malloc://0x80
+saved.flag
+EOF
+EXPECT_ERR=<<EOF
 EOF
 RUN

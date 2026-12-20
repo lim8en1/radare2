@@ -1,5 +1,5 @@
 NAME=@@= 10 20 30
-FILE=-
+FILE=malloc://512
 CMDS=?v $$ @@= 10 20 30
 EXPECT=<<EOF
 0xa
@@ -36,7 +36,7 @@ EOF
 RUN
 
 NAME=@@= 10   20   30
-FILE=-
+FILE=malloc://512
 CMDS=?v $$ @@= 10   20   30
 EXPECT=<<EOF
 0xa
@@ -46,7 +46,7 @@ EOF
 RUN
 
 NAME=@@= `prz` fix
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -64,11 +64,78 @@ EOF
 RUN
 
 NAME=@@== foo bar cow
-FILE=-
+FILE=malloc://512
 CMDS=?e hello @@== world joe cow
 EXPECT=<<EOF
 hello world
 hello joe
 hello cow
+EOF
+RUN
+
+NAME=@@f with a console reset in the iterated command
+FILE=-
+CMDS=<<EOF
+af+ 0 f0
+af+ 16 f1
+$gt=base64:Pg==
+?e `?e x~foo;?ec 1 $($gt) @@f`~?
+?e hello @@f~hell
+EOF
+EXPECT=<<EOF
+1
+hello
+hello
+EOF
+RUN
+
+NAME=@@i @@b @@f with commands deleting blocks and functions
+FILE=-
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+wx 740190c3 @ 16
+wx c3 @ 32
+(delbb;?v $$;afb- 16)
+(delfcn;?v $$;af-)
+s 16
+af
+.(delbb) @@i
+af-
+af
+.(delbb) @@b
+af-
+af
+.(delfcn) @@i
+af
+.(delfcn) @@b
+af
+af @ 32
+.(delfcn) @@f
+afl~?
+af
+af @ 32
+.(delfcn) @@f:fcn
+afl~?
+EOF
+EXPECT=<<EOF
+0x10
+0x12
+0x13
+0x10
+0x12
+0x13
+0x10
+0x12
+0x13
+0x10
+0x12
+0x13
+0x10
+0x20
+0
+0x10
+0x20
+0
 EOF
 RUN

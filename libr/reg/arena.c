@@ -20,6 +20,9 @@ R_API ut8 *r_reg_get_bytes(RReg *reg, int type, int *size) {
 		}
 		for (i = 0; i < R_REG_TYPE_LAST; i++) {
 			arena = reg->regset[i].arena;
+			if (arena->size < 1) {
+				continue;
+			}
 			sz += arena->size;
 			newbuf = realloc (buf, sz);
 			if (!newbuf) {
@@ -30,7 +33,7 @@ R_API ut8 *r_reg_get_bytes(RReg *reg, int type, int *size) {
 			osize = sz;
 		}
 		if (size) {
-			*size = sz;
+			*size = osize;
 		}
 		return buf;
 	}
@@ -57,15 +60,19 @@ R_API bool r_reg_read_regs(RReg *reg, ut8 *buf, const int len) {
 	int i, off = 0;
 	RRegArena *arena;
 	for (i = 0; i < R_REG_TYPE_LAST; i++) {
-		if (reg->regset[i].arena) {
-			arena = reg->regset[i].arena;
-		} else {
-			arena = reg->regset[i].arena = R_NEW0 (RRegArena);
+		arena = reg->regset[i].arena;
+		if (!arena) {
+			arena = R_NEW0 (RRegArena);
 			arena->size = len;
 			arena->bytes = calloc (1, len);
 			if (!arena->bytes) {
 				r_reg_arena_free (arena);
 				return false;
+			}
+			reg->regset[i].arena = arena;
+			if (reg->regset[i].pool) {
+				r_list_push (reg->regset[i].pool, arena);
+				reg->regset[i].cur = reg->regset[i].pool->tail;
 			}
 		}
 		if (!arena->bytes) {
@@ -112,26 +119,13 @@ R_API bool r_reg_set_bytes(RReg *reg, int type, const ut8 *buf, const int len) {
 		arena->size = maxsz;
 		arena->shared = false;
 	}
-	if (arena->size != maxsz) {
-		// not shared: reallocated above or sizes matched (no-op branch)
-		ut8 *tmp = realloc (arena->bytes, maxsz);
-		if (!tmp) {
-			R_LOG_WARN ("Error resizing arena to %d", len);
-			return false;
-		}
-		arena->size = maxsz;
-		arena->bytes = tmp;
+	r_reg_arena_materialize (arena);
+	if (!arena->bytes) {
+		return false;
 	}
-	if (arena->bytes) {
-		r_reg_arena_materialize (arena);
-		if (!arena->bytes) {
-			return false;
-		}
-		memset (arena->bytes, 0, arena->size);
-		memcpy (arena->bytes, buf, minsz);
-		return true;
-	}
-	return false;
+	memset (arena->bytes, 0, arena->size);
+	memcpy (arena->bytes, buf, minsz);
+	return true;
 }
 
 R_API void r_reg_fit_arena(RReg *reg) {
@@ -184,7 +178,7 @@ R_API void r_reg_fit_arena(RReg *reg) {
 				arena->bytes = buf;
 				memset (arena->bytes, 0, arena->size);
 			} else {
-				arena->bytes = NULL;
+				R_FREE (arena->bytes);
 				arena->size = 0;
 			}
 		}
@@ -253,7 +247,7 @@ R_API void r_reg_arena_swap(RReg *reg, int copy) {
 			continue;
 		}
 		if (r_list_length (reg->regset[i].pool) <= 1) {
-			break;
+			continue;
 		}
 		RListIter *ia = reg->regset[i].cur;
 		RListIter *ib = reg->regset[i].pool->head;
@@ -311,9 +305,6 @@ R_API int r_reg_arena_push(RReg *reg) {
 		RRegArena *b;
 		if (a->size > 0) {
 			b = R_NEW0 (RRegArena);
-			if (!b) {
-				continue;
-			}
 			b->size = a->size;
 			b->bytes = a->bytes;
 			b->shared = true;
@@ -357,6 +348,9 @@ R_API void r_reg_arena_zero(RReg *reg) {
 
 R_API ut8 *r_reg_arena_peek(RReg *reg, int *size) {
 	R_RETURN_VAL_IF_FAIL (reg, NULL);
+	if (size) {
+		*size = 0;
+	}
 	RRegSet *regset = r_reg_regset_get (reg, R_REG_TYPE_GPR);
 	if (!regset || !regset->arena || (regset->arena->size < 1)) {
 		return NULL;
@@ -372,32 +366,38 @@ R_API ut8 *r_reg_arena_peek(RReg *reg, int *size) {
 	return ret;
 }
 
-R_API void r_reg_arena_poke(RReg *reg, const ut8 *ret, int len) {
-	R_RETURN_IF_FAIL (reg && ret);
+static bool arena_write(RReg *reg, const ut8 *buf, int len) {
 	RRegSet *regset = r_reg_regset_get (reg, R_REG_TYPE_GPR);
-	if (!ret || !regset || !regset->arena || !regset->arena->bytes) {
-		return;
+	if (!buf || !regset || !regset->arena || !regset->arena->bytes) {
+		return false;
 	}
-	if (len > 0 && len != regset->arena->size) {
+	if (len != regset->arena->size) {
 		R_LOG_WARN ("Invalid size of the arena bytes to poke (%d vs %d)",
 			len, regset->arena->size);
-		return;
+		return false;
 	}
 	r_reg_arena_materialize (regset->arena);
-	memcpy (regset->arena->bytes, ret, regset->arena->size);
+	memcpy (regset->arena->bytes, buf, len);
+	return true;
 }
 
-R_API ut8 *r_reg_arena_dup(RReg *reg, const ut8 *source) {
-	R_RETURN_VAL_IF_FAIL (reg && source, NULL);
+R_API void r_reg_arena_poke(RReg *reg, const ut8 *ret, int len) {
+	R_RETURN_IF_FAIL (reg && ret);
+	arena_write (reg, ret, len);
+}
+
+R_API RRegArena *r_reg_arena_save(RReg *reg) {
+	R_RETURN_VAL_IF_FAIL (reg, NULL);
 	RRegSet *regset = r_reg_regset_get (reg, R_REG_TYPE_GPR);
-	if (!regset || !regset->arena || (regset->arena->size < 1)) {
+	if (!regset || !regset->arena || regset->arena->size < 1) {
 		return NULL;
 	}
-	ut8 *ret = malloc (regset->arena->size);
-	if (R_LIKELY (ret)) {
-		memcpy (ret, source, regset->arena->size);
-	}
-	return ret;
+	return r_reg_arena_clone (regset->arena);
+}
+
+R_API bool r_reg_arena_restore(RReg *reg, const RRegArena *a) {
+	R_RETURN_VAL_IF_FAIL (reg && a, false);
+	return arena_write (reg, a->bytes, a->size);
 }
 
 R_API int r_reg_arena_set_bytes(RReg *reg, const char *str) {
@@ -426,6 +426,10 @@ R_API int r_reg_arena_set_bytes(RReg *reg, const char *str) {
 			break;
 		}
 		r_reg_set_bytes (reg, i, bin_str + n, bin_str_len - n);
+		if (sz >= bl) {
+			// input consumed, keep n inside bin_str
+			break;
+		}
 		n += sz;
 	}
 	free (bin_str);

@@ -18,7 +18,8 @@ flags.
 ### radare2
 
 ```sh
-r2 -       # same as r2 malloc://4096; "the playground"
+r2 -nqc 'p8 4' - < sample.bin # inspect raw bytes from stdin
+r2 malloc://512 # open a 512-byte scratch buffer
 r2 /bin/ls # standard way to run r2
 r2 -w ls   # open in read-write
 r2 -d ls   # start debugging the ls in PATH
@@ -79,7 +80,12 @@ r2.quit()
 
 ### HTTP commands
 
-Start the HTTP server with `r2 -e http.port=9999 -c '=h' -`. These requests
+By default, `r2 -c '=h' malloc://512` asks the operating system for an available
+port and prints the listening URL. Use `-e http.port=0` or `-e http.port=-1` to
+request automatic selection explicitly. Use `-e http.port=8080..9090` to try the
+first available port in that inclusive range.
+
+Start the HTTP server with `r2 -e http.port=9999 -c '=h' malloc://512`. These requests
 all execute `echo hello`:
 
 ```sh

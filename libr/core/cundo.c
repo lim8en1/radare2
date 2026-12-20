@@ -11,12 +11,10 @@ TODO:
 
 R_API RCoreUndo *r_core_undo_new(ut64 addr, const char *action, const char *revert) {
 	RCoreUndo *cu = R_NEW (RCoreUndo);
-	if (cu) {
-		cu->action = strdup (action);
-		cu->revert = strdup (revert);
-		cu->tstamp = r_time_now ();
-		cu->addr = addr;
-	}
+	cu->action = strdup (action);
+	cu->revert = strdup (revert);
+	cu->tstamp = r_time_now ();
+	cu->addr = addr;
 	return cu;
 }
 
@@ -38,6 +36,8 @@ R_API void r_core_undo_pop(RCore *core) {
 	R_RETURN_IF_FAIL (core);
 	RCoreUndo *undo = r_list_pop (core->undos);
 	if (undo) {
+		const int remaining = r_list_length (core->undos);
+		core->undoindex = R_MIN (core->undoindex, remaining);
 		r_core_cmd0 (core, undo->revert);
 		r_core_undo_free (undo);
 	}
@@ -90,7 +90,7 @@ R_API void r_core_undo_down(RCore *core) {
 	core->undoindex++;
 	RCoreUndo *undo = r_list_get_n (core->undos, core->undoindex - 1);
 	if (undo) {
-		r_core_cmd0 (core, undo->action);
+		r_core_cmdf (core, "%s", undo->action);
 	}
 }
 
@@ -105,7 +105,7 @@ R_API void r_core_undo_up(RCore *core) {
 	}
 	RCoreUndo *undo = r_list_get_n (core->undos, core->undoindex);
 	if (undo) {
-		r_core_cmd0 (core, undo->revert);
+		r_core_cmdf (core, "%s", undo->revert);
 	}
 	r_config_set_b (core->config, "cmd.undo", cmd_undo);
 }

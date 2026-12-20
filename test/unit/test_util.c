@@ -122,7 +122,7 @@ bool test_autonames(void) {
 bool test_file_slurp(void) {
 
 #ifdef R2__WINDOWS__
-#define S_IRWXU _S_IREAD | _S_IWRITE
+#define S_IRWXU (_S_IREAD | _S_IWRITE)
 #endif
 
 	const char* test_file =  "./empty_file";
@@ -150,6 +150,20 @@ bool test_file_slurp(void) {
 	mu_assert_eq (strlen (content), strlen (some_words), "size for the buffer should be correct");
 	mu_assert_streq (content, some_words, "content should match");
 	free (content);
+
+	content = r_file_slurp_line (test_file, 1, 0);
+	mu_assert_streq (content, some_words, "a single line needs no trailing newline");
+	free (content);
+	mu_assert_null (r_file_slurp_line (test_file, 2, 0), "no second line");
+	mu_assert_true (r_file_dump (test_file, (const ut8 *)"one\n\nthree\n", -1, false), "cannot write lines");
+	content = r_file_slurp_line (test_file, 2, 0);
+	mu_assert_streq (content, "", "empty lines retain their line numbers");
+	free (content);
+	content = r_file_slurp_line (test_file, 3, 0);
+	mu_assert_streq (content, "three", "third line");
+	free (content);
+	mu_assert_null (r_file_slurp_line (test_file, 4, 0), "no phantom line at EOF");
+	mu_assert_null (r_file_slurp_line (test_file, 0, 0), "line numbers start at one");
 
 	unlink (test_file);
 
@@ -205,10 +219,8 @@ static void r_type_test_free(TypeTest *tt) {
 
 static TypeTest *r_type_test_new(const char *name) {
 	TypeTest *tt = R_NEW0 (TypeTest);
-	if (tt) {
-		r_ref_init (tt, r_type_test_free);
-		tt->name = name;
-	}
+	r_ref_init (tt, r_type_test_free);
+	tt->name = name;
 	return tt;
 }
 
@@ -361,7 +373,7 @@ bool test_endian_roundtrip(void) {
 bool test_sandbox_grain_parse(void) {
 	const struct {
 		const char *expression;
-		int mask;
+		ut32 mask;
 	} cases[] = {
 		{ "all", R_SANDBOX_GRAIN_ALL },
 		{ "none", R_SANDBOX_GRAIN_NONE },
@@ -400,7 +412,7 @@ bool test_sandbox_grain_parse(void) {
 	};
 	size_t i;
 	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
-		int mask = 0x12345678;
+		ut32 mask = 0x12345678;
 		mu_assert_true (r_sandbox_grain_parse (cases[i].expression, &mask), cases[i].expression);
 		mu_assert_eq (mask, cases[i].mask, cases[i].expression);
 	}
@@ -416,7 +428,7 @@ bool test_sandbox_grain_parse_invalid(void) {
 	};
 	size_t i;
 	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
-		int mask = 0x12345678;
+		ut32 mask = 0x12345678;
 		mu_assert_false (r_sandbox_grain_parse (cases[i], &mask), cases[i]);
 		mu_assert_eq (mask, 0x12345678, "invalid expression preserves output mask");
 	}
@@ -609,7 +621,7 @@ bool test_sys_executable_path(void) {
 
 bool test_sandbox_hidden_path(void) {
 	bool was_enabled = r_sandbox_enable (false);
-	int old_grain = r_sandbox_grain (R_SANDBOX_GRAIN_FILES);
+	ut32 old_grain = r_sandbox_grain (R_SANDBOX_GRAIN_FILES);
 	r_sandbox_enable (true);
 
 	mu_assert_false (r_sandbox_check_path (".gitignore"), "hidden file should require hidden grain");
@@ -645,7 +657,7 @@ bool test_sandbox_symlink_path(void) {
 	mu_assert_eq (symlink ("/etc", "sbx_real/inner"), 0, "cannot create nested symlink");
 
 	bool was_enabled = r_sandbox_enable (false);
-	int old_grain = r_sandbox_grain (R_SANDBOX_GRAIN_FILES);
+	ut32 old_grain = r_sandbox_grain (R_SANDBOX_GRAIN_FILES);
 	r_sandbox_enable (true);
 	const bool real_dir = r_sandbox_check_path ("sbx_real");
 	const bool real_file = r_sandbox_check_path ("sbx_real/file");
@@ -781,6 +793,49 @@ bool test_file_copy(void) {
 	mu_end;
 }
 
+bool test_file_slurp_hexpairs(void) {
+	const char *file = "hexpairs_file";
+	int size = -1;
+	mu_assert_true (r_file_dump (file, (const ut8 *)"# patch\nde4db33f\n", -1, false), "cannot create hexpairs file");
+	ut8 *data = r_file_slurp_hexpairs (file, &size);
+	mu_assert_notnull (data, "hexpairs with a comment");
+	mu_assert_eq (size, 4, "hexpairs size");
+	mu_assert_memeq (data, (const ut8 *)"\xde\x4d\xb3\x3f", 4, "hexpairs contents");
+	free (data);
+
+	// 24 bytes in 47 chars
+	RStrBuf *sb = r_strbuf_new ("1");
+	int i;
+	for (i = 1; i < 24; i++) {
+		r_strbuf_append (sb, " 1");
+	}
+	mu_assert_true (r_file_dump (file, (const ut8 *)r_strbuf_get (sb), -1, false), "cannot create single digits file");
+	data = r_file_slurp_hexpairs (file, &size);
+	mu_assert_notnull (data, "single digits without a trailing newline");
+	mu_assert_eq (size, 24, "single digits size");
+	for (i = 0; i < 24; i++) {
+		mu_assert_eq (data[i], 1, "single digits contents");
+	}
+	mu_assert_eq (data[24], 0, "single digits terminator");
+	free (data);
+
+	// scanf takes "1-1" as two bytes in three chars
+	r_strbuf_set (sb, "");
+	for (i = 0; i < 190; i++) {
+		r_strbuf_append (sb, "1-1");
+	}
+	for (i = 0; i < 94; i++) {
+		r_strbuf_append (sb, "41");
+	}
+	mu_assert_true (r_file_dump (file, (const ut8 *)r_strbuf_get (sb), -1, false), "cannot create signed file");
+	data = r_file_slurp_hexpairs (file, &size);
+	r_strbuf_free (sb);
+	unlink (file);
+	mu_assert_null (data, "more bytes than hexpairs fit in the file");
+	mu_assert_eq (size, 0, "no size for a refused file");
+	mu_end;
+}
+
 bool test_sys_cmdf_long(void) {
 #if R2__UNIX__ && !__wasi__
 	// a command line longer than 4096 bytes
@@ -801,6 +856,54 @@ bool test_sys_cmdf_long(void) {
 	mu_assert_eq (strlen (str), 5000, "r_sys_cmd_strf passes the whole argument");
 	free (data);
 	free (str);
+#endif
+	mu_end;
+}
+
+bool test_sys_cmd_str_full_drains_both_pipes(void) {
+#if R2__UNIX__ && !__wasi__
+	// each command closes one stream before writing to the other
+	char *out = NULL;
+	char *err = NULL;
+	r_sys_cmd_str_full ("printf out; exec 1>&-; sleep 0.2; printf err >&2", NULL, 0, &out, NULL, &err);
+	mu_assert_streq (out, "out", "stdout is kept when it closes first");
+	mu_assert_streq (err, "err", "stderr is read after stdout closes");
+	R_FREE (out);
+	R_FREE (err);
+	r_sys_cmd_str_full ("printf err >&2; exec 2>&-; sleep 0.2; printf out", NULL, 0, &out, NULL, &err);
+	mu_assert_streq (out, "out", "stdout is read after stderr closes");
+	mu_assert_streq (err, "err", "stderr is kept when it closes first");
+	free (out);
+	free (err);
+#elif R2__WINDOWS__
+	// stderr outgrows the pipe buffer while stdout is still open
+	char *out = NULL;
+	char *err = NULL;
+	r_sys_cmd_str_full ("powershell -NoProfile -Command \"[Console]::Error.Write('e' * 100000); [Console]::Out.Write('out')\"", NULL, 0, &out, NULL, &err);
+	mu_assert_streq (out, "out", "stdout is read after stderr fills its pipe");
+	mu_assert_eq (err? strlen (err): 0, 100000, "stderr is drained while stdout is open");
+	free (out);
+	free (err);
+#endif
+	mu_end;
+}
+
+bool test_sys_cmd_str_full_writes_all_input(void) {
+#if R2__UNIX__ && !__wasi__
+	const int ilen = 1024 * 1024;
+	char *input = malloc (ilen);
+	mu_assert_notnull (input, "input allocation");
+	memset (input, 'A', ilen);
+	char *out = NULL;
+	// the child closes both output streams before reading its input
+	bool ok = r_sys_cmd_str_full ("exec 1>&- 2>&-; test \"$(wc -c)\" -eq 1048576", input, ilen, &out, NULL, NULL);
+	mu_assert_true (ok, "the child reads every input byte after closing its outputs");
+	R_FREE (out);
+	free (input);
+	ok = r_sys_cmd_str_full ("head -c 4194304 /dev/zero >&2; printf out", NULL, 0, &out, NULL, NULL);
+	mu_assert_true (ok, "stderr is drained when not requested");
+	mu_assert_streq (out, "out", "stdout is kept when stderr is discarded");
+	free (out);
 #endif
 	mu_end;
 }
@@ -835,7 +938,34 @@ bool test_mem_bits(void) {
 	mu_end;
 }
 
+static bool test_xml_dom(void) {
+	RXmlNode *doc = rxml_dom_parse ("<map><item name = 'A &amp; B' id=\"1\">before<b/>after</item><item id='2'/></map>");
+	mu_assert_notnull (doc, "parse XML document");
+	RXmlNode *map = rxml_dom_child (doc, "map");
+	RXmlNode *first = rxml_dom_child (map, "item");
+	mu_assert_streq (rxml_dom_get_attribute (first, "name"), "A & B", "decode XML attribute");
+	mu_assert_streq (rxml_dom_get_attribute (first, "id"), "1", "preserve attributes");
+	RXmlNode *text = rxml_dom_first_child (first);
+	mu_assert_streq (rxml_dom_text (text), "before", "preserve text before child");
+	RXmlNode *child = rxml_dom_next_sibling (text);
+	mu_assert_streq (rxml_dom_name (child), "b", "preserve child order");
+	mu_assert_streq (rxml_dom_text (rxml_dom_next_sibling (child)), "after", "preserve text after child");
+	mu_assert_streq (rxml_dom_get_attribute (rxml_dom_next_sibling (first), "id"), "2", "preserve siblings");
+	rxml_dom_free (doc);
+	mu_assert_null (rxml_dom_parse ("<map><item/>"), "reject truncated XML");
+	mu_assert_null (rxml_dom_parse ("<map><item></map>"), "reject mismatched closing tag");
+	mu_end;
+}
+
+static bool test_round_precedence(void) {
+	mu_assert_eq (1 + R_ROUND (4, 4), 5, "add to an aligned value");
+	mu_assert_eq (R_ROUND (5, 4) * 2, 16, "multiply a rounded value");
+	mu_end;
+}
+
 int all_tests(void) {
+	mu_run_test (test_round_precedence);
+	mu_run_test (test_xml_dom);
 	mu_run_test (test_ignore_prefixes);
 	mu_run_test (test_remove_r2_prefixes);
 	mu_run_test (test_dll_names);
@@ -863,7 +993,10 @@ int all_tests(void) {
 	mu_run_test (test_file_rm_rf_symlink);
 	mu_run_test (test_session_pidfile_symlink);
 	mu_run_test (test_file_copy);
+	mu_run_test (test_file_slurp_hexpairs);
 	mu_run_test (test_sys_cmdf_long);
+	mu_run_test (test_sys_cmd_str_full_drains_both_pipes);
+	mu_run_test (test_sys_cmd_str_full_writes_all_input);
 	return tests_passed != tests_run;
 }
 

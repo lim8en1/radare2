@@ -1048,8 +1048,12 @@ static bool esil_poke_some(REsil *esil) {
 					}
 					r_esil_get_parm_size (esil, foo, &tmp, &regsize);
 					isregornum (esil, foo, &num64);
-					r_write_ble (b, num64, esil_is_big_endian (esil), regsize);
 					const int size_bytes = regsize / 8;
+					if (size_bytes < 1 || size_bytes > (int)sizeof (b)) {
+						R_LOG_DEBUG ("Invalid register size in poke");
+						return false;
+					}
+					r_write_ble (b, num64, esil_is_big_endian (esil), regsize);
 					if (!r_esil_mem_write (esil, ptr, b, size_bytes)) {
 						return false;
 					}
@@ -1125,7 +1129,7 @@ static bool esil_peek16(REsil *esil) {
 
 static bool esil_peek_some(REsil *esil) {
 	int i;
-	ut64 ptr, regs, tmp;
+	ut64 ptr, regs;
 	// pop ptr
 	const RStrs dst = r_esil_pop (esil);
 	if (!r_strs_empty (dst)) {
@@ -1142,8 +1146,8 @@ static bool esil_peek_some(REsil *esil) {
 						R_LOG_DEBUG ("Cannot pop in peek");
 						return false;
 					}
-					int regsize = 0;
-					r_esil_get_parm_size (esil, foo, &tmp, &regsize);
+					// the destination is written, look up only its size
+					const ut32 regsize = esil_internal_sizeof_reg (esil, foo.a);
 					const int size_bytes = regsize / 8;
 					if (size_bytes < 1 || size_bytes > (int)sizeof (a)) {
 						R_LOG_DEBUG ("Invalid register size in peek");

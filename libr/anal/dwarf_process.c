@@ -5,6 +5,10 @@
 #include <r_anal_priv.h>
 #include <r_bin_dwarf.h>
 
+#ifndef DW_OP_GNU_parameter_ref
+#define DW_OP_GNU_parameter_ref 0xfa
+#endif
+
 typedef struct dwarf_parse_context_t {
 	const RAnal *anal;
 	const RBinDwarfDie *all_dies;
@@ -19,19 +23,28 @@ typedef struct dwarf_parse_context_t {
 	ut64 scope_hi;
 	const char *lang; // for demangling
 	RArena *arena;
+	Sdb *cxx_methods; // linkage name to binary method attributes
 	HtUP/*<offset, DwarfType*>*/ *types; // rendered once per load
 	HtUP/*<unit, size_t*>*/ *siblings; // per unit, index of the DIE after each subtree
 	HtUP/*<key, LocMemo*>*/ *picks; // location list picks, many DIEs can share one list
+	ut32 type_depth; // references from the root type to this one
+	ut32 type_reach; // deepest type_depth met below this type
+	bool parameter_ref; // the last location named a parameter the caller passed, not a register
 } Context;
 
 typedef struct {
 	ut64 size;
 	st32 tag;
+	ut32 height; // longest reference chain below, or the part walked
 	char str[];
 } DwarfType;
 
 // compilers never nest a declarator this deep, a longer DW_AT_type chain is crafted
 #define DWARF_TYPE_MAX_DEPTH 64
+// not a DW_TAG: the chain below passed the cap from where it was walked
+#define DWARF_TYPE_TOO_DEEP (-2)
+// not a DW_TAG: the render of this type is on the call stack, a reference to it is a cycle
+#define DWARF_TYPE_IN_PROGRESS (-3)
 // every DIE referring to a type keeps its own copy of the text, real declarations never get this long
 #define DWARF_TYPE_MAX_LEN 4096
 
@@ -40,11 +53,15 @@ typedef struct dwarf_function_t {
 	const char *name;
 	char *signature;
 	bool prototype_complete;
+	bool has_external;
 	bool is_external;
+	bool noreturn;
+	bool declared_inline;
 	bool is_method;
 	bool is_virtual;
 	bool is_trampoline; // intermediary in making call to another func
-	ut8 access; // public = 1, protected = 2, private = 3, if not set assume private
+	bool is_clone; // an optimiser clone whose registers differ from its abstract origin
+	ut8 access; // DW_ACCESS_* or unknown
 	ut64 vtable_addr; // location description
 	ut64 call_conv; // normal || program || nocall
 } Function;
@@ -78,6 +95,7 @@ typedef struct dwarf_variable_t {
 	char *type;
 	VariableKind kind;
 	bool is_result;
+	bool no_convention; // its location is known not to be the convention's slot
 } Variable;
 
 static void variable_free(Variable *var) {
@@ -91,7 +109,7 @@ static void variable_free(Variable *var) {
 
 /**
  * @brief Pasted from r_strbuf_*
- *        Prepends string before a last occurence of character c
+ *        Prepends string before a last occurrence of character c
  * 	      Used to replicate proper C declaration for function pointers
  * @param sb
  * @param s
@@ -125,7 +143,7 @@ static bool strbuf_rev_prepend_char(RStrBuf *sb, const char *s, int c) {
 }
 /**
  * @brief Pasted from r_strbuf_*
- * 	      Appends string after a first occurence of character c
+ * 	      Appends string after a first occurrence of character c
  * 	      Used to replicate proper C declaration for function pointers
  * @param sb
  * @param s
@@ -188,7 +206,8 @@ static ut64 get_die_size(const RBinDwarfCompUnit *cu, const RBinDwarfDie *die) {
 	RBinDwarfAttrValue *av = r_bin_dwarf_die_find_attr (cu, die, DW_AT_byte_size);
 
 	if (av) {
-		size = av->uconstant * CHAR_BIT;
+		// the size is in bits, do not wrap on a crafted byte size
+		size = av->uconstant <= UT64_MAX / CHAR_BIT? av->uconstant * CHAR_BIT: 0;
 	} else {
 		av = r_bin_dwarf_die_find_attr (cu, die, DW_AT_bit_size);
 
@@ -210,6 +229,7 @@ static size_t die_next_sibling(Context *ctx, const RBinDwarfCompUnit *unit, size
 	if (!next) {
 		next = R_NEWS (size_t, count);
 		if (!next) {
+			R_LOG_WARN ("anal.dwarf: cannot index the DIE tree, children are skipped");
 			return count;
 		}
 		const RBinDwarfDie *dies = unit->dies->_start;
@@ -248,17 +268,24 @@ static void parse_array_type(Context *ctx, const RBinDwarfCompUnit *unit, const 
 			// can be also DW_TAG_suprogram for class methods or tag for templates
 			if (child_die->tag == DW_TAG_subrange_type) {
 				RBinDwarfAttrValue *value;
+				bool has_extent = false; // a subrange carries only one of the two
 				R_BIN_DWARF_DIE_FOREACH_ATTR (unit, child_die, value) {
 					switch (value->attr_name) {
 					case DW_AT_upper_bound:
 						// The last index, so the extent is one more than it.
-						r_strbuf_appendf (strbuf, "[%" PFMT64d "]", value->uconstant + 1);
+						if (!has_extent && value->uconstant != UT64_MAX) {
+							r_strbuf_appendf (strbuf, "[%" PFMT64d "]", value->uconstant + 1);
+							has_extent = true;
+						}
 						break;
 					case DW_AT_count:
 						// Already the extent. Adding one to it as well made every
 						// clang-built array import one element too large, so
 						// `int32_t r[8]` came back as `int32_t[9]`.
-						r_strbuf_appendf (strbuf, "[%" PFMT64d "]", value->uconstant);
+						if (!has_extent) {
+							r_strbuf_appendf (strbuf, "[%" PFMT64d "]", value->uconstant);
+							has_extent = true;
+						}
 						break;
 					default:
 						break;
@@ -284,6 +311,27 @@ static const char *type_qualifier(ut16 tag) {
 	}
 }
 
+static bool is_cxx_unit(const RBinDwarfCompUnit *unit) {
+	const RBinDwarfDie *cu = RVecDwarfDie_at (unit->dies, 0);
+	RBinDwarfAttrValue *lang = cu? r_bin_dwarf_die_find_attr (unit, cu, DW_AT_language): NULL;
+	if (lang && lang->kind == DW_AT_KIND_CONSTANT) {
+		switch (lang->uconstant) {
+		case DW_LANG_C_plus_plus:
+		case DW_LANG_C_plus_plus_03:
+		case DW_LANG_C_plus_plus_11:
+		case DW_LANG_C_plus_plus_14:
+		case DW_LANG_C_plus_plus_17:
+		case DW_LANG_C_plus_plus_20:
+		case DW_LANG_C_plus_plus_23:
+		case DW_LANG_ObjC_plus_plus:
+			return true;
+		}
+	}
+	return false;
+}
+
+static st32 parse_type(Context *ctx, const ut64 offset, RStrBuf *strbuf, ut64 *size);
+
 /**
  * @brief Recursively parses type entry of a certain offset into strbuf
  *        saves type size into *size
@@ -293,15 +341,8 @@ static const char *type_qualifier(ut16 tag) {
  * @param strbuf string to store the type into
  * @param size ptr to size of a type to fill up (can be NULL if unwanted)
  * @return st32 -1 if error else DW_TAG of the entry
- *
- * TODO make cache for type entries, one type is usually referenced
- * multiple times which means it's parsed multiple times instead of once
  */
-static st32 parse_type_at(Context *ctx, const ut64 offset, RStrBuf *strbuf, ut64 *size, int depth) {
-	if (depth > DWARF_TYPE_MAX_DEPTH) {
-		R_LOG_DEBUG ("anal.dwarf.parse_type: type chain too deep at 0x%" PFMT64x, offset);
-		return -1;
-	}
+static st32 parse_type_at(Context *ctx, const ut64 offset, RStrBuf *strbuf, ut64 *size) {
 	RBinDwarfCompUnit *unit;
 	RBinDwarfDie *die = r_bin_dwarf_find_die (ctx->info, offset, &unit);
 	if (!die) {
@@ -341,7 +382,7 @@ static st32 parse_type_at(Context *ctx, const ut64 offset, RStrBuf *strbuf, ut64
 			r_strbuf_append (strbuf, "void");
 			r_strbuf_append (strbuf, " *");
 		} else {
-			tag = parse_type_at (ctx, type_attr->reference, strbuf, size, depth + 1);
+			tag = parse_type (ctx, type_attr->reference, strbuf, size);
 			if (tag < 0) {
 				return -1;
 			}
@@ -374,7 +415,7 @@ static st32 parse_type_at(Context *ctx, const ut64 offset, RStrBuf *strbuf, ut64
 		if (!type_attr) {
 			r_strbuf_append (strbuf, "void");
 		} else {
-			tag = parse_type_at (ctx, type_attr->reference, strbuf, size, depth + 1);
+			tag = parse_type (ctx, type_attr->reference, strbuf, size);
 			// Returning another callable needs a nested C declarator, not concatenation.
 			if (tag < 0 || strchr (r_strbuf_get (strbuf), '(')) {
 				return -1;
@@ -382,25 +423,7 @@ static st32 parse_type_at(Context *ctx, const ut64 offset, RStrBuf *strbuf, ut64
 		}
 		r_strbuf_append (strbuf, " (");
 		RBinDwarfAttrValue *prototyped = r_bin_dwarf_die_find_attr (unit, die, DW_AT_prototyped);
-		bool prototype_known = prototyped && prototyped->flag;
-		const RBinDwarfDie *cu_die = RVecDwarfDie_at (unit->dies, 0);
-		RBinDwarfAttrValue *language = cu_die? r_bin_dwarf_die_find_attr (unit, cu_die, DW_AT_language): NULL;
-		if (language) {
-			switch (language->uconstant) {
-			case DW_LANG_C_plus_plus:
-			case DW_LANG_C_plus_plus_03:
-			case DW_LANG_C_plus_plus_11:
-			case DW_LANG_C_plus_plus_14:
-			case DW_LANG_C_plus_plus_17:
-			case DW_LANG_C_plus_plus_20:
-			case DW_LANG_C_plus_plus_23:
-			case DW_LANG_ObjC_plus_plus:
-				prototype_known = true;
-				break;
-			default:
-				break;
-			}
-		}
+		bool prototype_known = (prototyped && prototyped->flag) || is_cxx_unit (unit);
 		bool first_parameter = true;
 		if (die->has_children) {
 			size_t j;
@@ -428,7 +451,7 @@ static st32 parse_type_at(Context *ctx, const ut64 offset, RStrBuf *strbuf, ut64
 						RBinDwarfAttrValue *parameter_type = r_bin_dwarf_die_find_attr (unit, child, DW_AT_type);
 						RStrBuf parameter;
 						r_strbuf_init (&parameter);
-						if (!parameter_type || parse_type_at (ctx, parameter_type->reference, &parameter, NULL, depth + 1) < 0 || !parameter.len) {
+						if (!parameter_type || parse_type (ctx, parameter_type->reference, &parameter, NULL) < 0 || !parameter.len) {
 							r_strbuf_append (strbuf, "?");
 						} else {
 							r_strbuf_append (strbuf, r_strbuf_get (&parameter));
@@ -454,7 +477,7 @@ static st32 parse_type_at(Context *ctx, const ut64 offset, RStrBuf *strbuf, ut64
 	case DW_TAG_reference_type:
 		type_attr = r_bin_dwarf_die_find_attr (unit, die, DW_AT_type);
 		if (type_attr) {
-			if (parse_type_at (ctx, type_attr->reference, strbuf, size, depth + 1) < 0) {
+			if (parse_type (ctx, type_attr->reference, strbuf, size) < 0) {
 				return -1;
 			}
 		}
@@ -472,31 +495,54 @@ static st32 parse_type_at(Context *ctx, const ut64 offset, RStrBuf *strbuf, ut64
 
 // a type is rendered once per load, every DIE referring to it reuses the text
 static st32 parse_type(Context *ctx, const ut64 offset, RStrBuf *strbuf, ut64 *size) {
-	R_RETURN_VAL_IF_FAIL (strbuf, -1);
+	const ut32 depth = ctx->type_depth;
+	const ut32 outer = ctx->type_reach;
 	DwarfType *t = ht_up_find (ctx->types, offset, NULL);
-	if (!t) {
+	ut32 reach = depth + (t? t->height: 0);
+	if ((!t || t->tag == DWARF_TYPE_TOO_DEEP) && reach <= DWARF_TYPE_MAX_DEPTH) {
+		// a reference back into a render still in progress is a cycle
+		// the shared sentinel is replaced before the function returns
+		static DwarfType in_progress = { .tag = DWARF_TYPE_IN_PROGRESS };
+		ht_up_update (ctx->types, offset, &in_progress);
 		RStrBuf text;
 		r_strbuf_init (&text);
 		ut64 tsize = 0;
-		st32 tag = parse_type_at (ctx, offset, &text, &tsize, 0);
-		if (text.len > DWARF_TYPE_MAX_LEN) {
-			R_LOG_DEBUG ("anal.dwarf.parse_type: type too long at 0x%" PFMT64x, offset);
-			r_strbuf_set (&text, "");
-			tag = -1;
-		}
-		t = r_arena_alloc (ctx->arena, sizeof (DwarfType) + text.len + 1);
-		if (t) {
-			t->size = tsize;
-			t->tag = tag;
-			memcpy (t->str, r_strbuf_get (&text), text.len + 1);
-			ht_up_insert (ctx->types, offset, t);
+		ctx->type_reach = depth;
+		ctx->type_depth++;
+		st32 tag = parse_type_at (ctx, offset, &text, &tsize);
+		ctx->type_depth--;
+		reach = ctx->type_reach;
+		if (reach > DWARF_TYPE_MAX_DEPTH) {
+			// a shallower reference may still render it
+			DwarfType *deep = r_arena_calloc (ctx->arena, sizeof (DwarfType) + 1);
+			if (deep) {
+				deep->tag = DWARF_TYPE_TOO_DEEP;
+				deep->height = reach - depth;
+				ht_up_update (ctx->types, offset, deep);
+			}
+			t = NULL;
+		} else {
+			if (text.len > DWARF_TYPE_MAX_LEN) {
+				R_LOG_DEBUG ("anal.dwarf.parse_type: type too long at 0x%" PFMT64x, offset);
+				r_strbuf_set (&text, "");
+				tag = -1;
+			}
+			DwarfType *rendered = r_arena_alloc (ctx->arena, sizeof (DwarfType) + text.len + 1);
+			if (rendered) {
+				rendered->size = tsize;
+				rendered->tag = tag;
+				rendered->height = reach - depth;
+				memcpy (rendered->str, r_strbuf_get (&text), text.len + 1);
+				ht_up_update (ctx->types, offset, rendered);
+				t = rendered;
+			} else {
+				t = NULL;
+			}
 		}
 		r_strbuf_fini (&text);
-		if (!t) {
-			return -1;
-		}
 	}
-	if (strbuf->len > DWARF_TYPE_MAX_LEN) {
+	ctx->type_reach = R_MAX (outer, reach);
+	if (!t || t->tag == DWARF_TYPE_IN_PROGRESS || strbuf->len > DWARF_TYPE_MAX_LEN) {
 		return -1;
 	}
 	r_strbuf_append (strbuf, t->str);
@@ -567,7 +613,8 @@ static RAnalStructMember *parse_struct_member(Context *ctx, ut64 idx, RAnalStruc
 		// If the size of a data member is not the same as the
 		//  size of the type given for the data member
 		case DW_AT_byte_size:
-			size = value->uconstant * CHAR_BIT;
+			// the size is in bits, do not wrap on a crafted byte size
+			size = value->uconstant <= UT64_MAX / CHAR_BIT? value->uconstant * CHAR_BIT: 0;
 			break;
 		case DW_AT_bit_size:
 			size = value->uconstant;
@@ -625,6 +672,13 @@ static RAnalEnumCase *parse_enumerator(Context *ctx, ut64 idx, RAnalEnumCase *re
 			break;
 		case DW_AT_const_value:
 			// ?? can be block, sdata, data, string w/e
+			if (value->attr_form == DW_FORM_data16) {
+				// 16 bytes in the target byte order, the low half is what an int can hold
+				const bool be = R_ARCH_CONFIG_IS_BIG_ENDIAN (ctx->anal->config);
+				val = (value->block.length == 16 && value->block.data)
+					? r_read_ble64 (value->block.data + (be? 8: 0), be): 0;
+				break;
+			}
 			val = value->uconstant; // TODO solve the encoding, I don't know in which union member is it store
 			break;
 		default:
@@ -643,6 +697,83 @@ static RAnalEnumCase *parse_enumerator(Context *ctx, ut64 idx, RAnalEnumCase *re
 	return result;
 cleanup:
 	return NULL;
+}
+
+static const char *method_linkage(const RBinDwarfCompUnit *unit, const RBinDwarfDie *die) {
+	RBinDwarfAttrValue *link = r_bin_dwarf_die_find_attr (unit, die, DW_AT_linkage_name);
+	if (!link) {
+		link = r_bin_dwarf_die_find_attr (unit, die, DW_AT_MIPS_linkage_name);
+	}
+	return link && link->kind == DW_AT_KIND_STRING? link->string.content: NULL;
+}
+
+// A constructor or destructor variant can refer to its declaration via an abstract origin.
+static void record_cxx_variant(Context *ctx, const RBinDwarfDie *die, const RBinDwarfCompUnit *unit, const RBinDwarfDie *origin) {
+	if (!ctx->cxx_methods || origin->tag != DW_TAG_subprogram) {
+		return;
+	}
+	const char *impl = method_linkage (ctx->unit, die);
+	if (!impl) {
+		return;
+	}
+	const char *decl = method_linkage (unit, origin);
+	if (!decl) {
+		RBinDwarfAttrValue *spec = r_bin_dwarf_die_find_attr (unit, origin, DW_AT_specification);
+		RBinDwarfCompUnit *spec_unit;
+		RBinDwarfDie *target = spec? r_bin_dwarf_find_die (ctx->info, spec->reference, &spec_unit): NULL;
+		if (target && target->tag == DW_TAG_subprogram) {
+			decl = method_linkage (spec_unit, target);
+		}
+	}
+	if (decl && strcmp (impl, decl)) {
+		ut64 flags = sdb_num_get (ctx->cxx_methods, decl, NULL);
+		if (flags) {
+			sdb_num_set (ctx->cxx_methods, impl, flags, 0);
+		}
+	}
+}
+
+static void record_cxx_method(Context *ctx, const RBinDwarfDie *owner, size_t idx) {
+	const RBinDwarfDie *die = &ctx->all_dies[idx];
+	const RBinDwarfCompUnit *unit = ctx->unit;
+	const char *link = method_linkage (unit, die);
+	if (!link || !r_str_startswith (link, "_ZN")) {
+		return;
+	}
+	RBinDwarfAttrValue *access = r_bin_dwarf_die_find_attr (unit, die, DW_AT_accessibility);
+	ut64 flags = owner->tag == DW_TAG_class_type? R_BIN_ATTR_PRIVATE: R_BIN_ATTR_PUBLIC;
+	if (access) {
+		if (access->kind != DW_AT_KIND_CONSTANT) {
+			return;
+		}
+		switch (access->uconstant) {
+		case DW_ACCESS_private:
+			flags = R_BIN_ATTR_PRIVATE;
+			break;
+		case DW_ACCESS_protected:
+			flags = R_BIN_ATTR_PROTECTED;
+			break;
+		case DW_ACCESS_public:
+			flags = R_BIN_ATTR_PUBLIC;
+			break;
+		default:
+			return;
+		}
+	}
+	RBinDwarfAttrValue *virt = r_bin_dwarf_die_find_attr (unit, die, DW_AT_virtuality);
+	if (virt && virt->kind == DW_AT_KIND_CONSTANT && virt->uconstant == DW_VIRTUALITY_pure_virtual) {
+		flags |= R_BIN_ATTR_VIRTUAL | R_BIN_ATTR_ABSTRACT;
+	} else if (virt && virt->kind == DW_AT_KIND_CONSTANT && virt->uconstant == DW_VIRTUALITY_virtual) {
+		flags |= R_BIN_ATTR_VIRTUAL;
+	} else if (!r_bin_dwarf_die_find_attr (unit, die, DW_AT_object_pointer)) {
+		// Older DWARF producers only mark the implicit this parameter as artificial.
+		const RBinDwarfDie *first = die->has_children && idx + 1 < ctx->count? &ctx->all_dies[idx + 1]: NULL;
+		if (!first || !first->abbrev_code || (first->tag == DW_TAG_formal_parameter
+				&& !r_bin_dwarf_die_find_attr (unit, first, DW_AT_artificial))) {
+			flags |= R_BIN_ATTR_STATIC;
+		}
+	}
+	sdb_num_set (ctx->cxx_methods, link, flags, 0);
 }
 
 /**
@@ -687,8 +818,11 @@ static void parse_structure_type(Context *ctx, ut64 idx) {
 			goto cleanup;
 		}
 		if (r_bin_dwarf_die_find_attr (decl_unit, decl_die, DW_AT_name)) {
-			free (base_type->name);
-			base_type->name = strdup (get_die_name (ctx->arena, decl_unit, decl_die));
+			const char *decl_name = get_die_name (ctx->arena, decl_unit, decl_die);
+			if (decl_name) {
+				free (base_type->name);
+				base_type->name = strdup (decl_name);
+			}
 		}
 	}
 
@@ -700,8 +834,9 @@ static void parse_structure_type(Context *ctx, ut64 idx) {
 		size_t j;
 		DIE_FOREACH_CHILD (ctx, ctx->unit, idx, j, ctx->count) {
 			const RBinDwarfDie *child_die = &ctx->all_dies[j];
-			// can be also DW_TAG_suprogram for class methods or tag for templates
-			if (child_die->tag == DW_TAG_member) {
+			if (child_die->tag == DW_TAG_subprogram && ctx->cxx_methods) {
+				record_cxx_method (ctx, die, j);
+			} else if (child_die->tag == DW_TAG_member) {
 				RAnalStructMember *result = parse_struct_member (ctx, j, &member);
 				if (!result) {
 					goto cleanup;
@@ -760,7 +895,13 @@ static void parse_enum_type(Context *ctx, ut64 idx) {
 				if (!result) {
 					goto cleanup;
 				}
+
 				RAnalEnumCase *slot = RVecAnalEnumCase_emplace_back (&base_type->enum_data.cases);
+				if (!slot) {
+					free (cas.name);
+					cas.name = NULL;
+					goto cleanup;
+				}
 				*slot = cas;
 				cas.name = NULL;
 			}
@@ -885,7 +1026,8 @@ static void parse_atomic_type(Context *ctx, ut64 idx) {
 			}
 			break;
 		case DW_AT_byte_size:
-			size = value->uconstant * CHAR_BIT;
+			// the size is in bits, do not wrap on a crafted byte size
+			size = value->uconstant <= UT64_MAX / CHAR_BIT? value->uconstant * CHAR_BIT: 0;
 			break;
 		case DW_AT_bit_size:
 			size = value->uconstant;
@@ -1378,6 +1520,7 @@ static bool pick_loclist_entry(void *user, ut64 start, ut64 end, const RBinDwarf
 
 typedef struct {
 	const RBinDwarfCompUnit *unit;
+	ut64 reference;
 	ut64 lo;
 	ut64 hi;
 	RBinDwarfBlock block;
@@ -1410,9 +1553,10 @@ static bool pick_location(Context *ctx, const RBinDwarfAttrValue *loc, bool at_e
 		.hi = loclists? ctx->scope_hi: UT64_MAX,
 		.at_entry = at_entry
 	};
+	// the shifted offset is only a hash, two references can land on the same key
 	const ut64 key = (loc->reference << 2) | (loclists << 1) | at_entry;
 	LocMemo *memo = ht_up_find (ctx->picks, key, NULL);
-	if (memo && memo->unit == ctx->unit && memo->lo == pick.lo && memo->hi == pick.hi) {
+	if (memo && memo->reference == loc->reference && memo->unit == ctx->unit && memo->lo == pick.lo && memo->hi == pick.hi) {
 		*block = memo->block;
 		return memo->found;
 	}
@@ -1427,7 +1571,7 @@ static bool pick_location(Context *ctx, const RBinDwarfAttrValue *loc, bool at_e
 		}
 		ht_up_insert (ctx->picks, key, memo);
 	}
-	*memo = (LocMemo){ .unit = ctx->unit, .lo = pick.lo, .hi = pick.hi, .found = found };
+	*memo = (LocMemo){ .unit = ctx->unit, .reference = loc->reference, .lo = pick.lo, .hi = pick.hi, .found = found };
 	if (found) {
 		memo->block = *block;
 	}
@@ -1573,16 +1717,23 @@ static VariableLocation *parse_dwarf_location(Context *ctx, const RBinDwarfAttrV
 			}
 			/* The single operand of the DW_OP_bregn operations provides
 			signed LEB128 offset from the specified register.  */
+			if (reg_name) {
+				// a value combining several registers lives in none of them
+				return NULL;
+			}
 			reg_num = block.data[i] - DW_OP_breg0; // get the reg number
 			const ut8 *buffer = &block.data[++i];
 			offset = r_sleb128 (&buffer, &block.data[block.length]);
-			/* TODO do a proper expression parsing, move by the amount of bytes sleb reads */
-			i += buffer - &block.data[0];
+			// move by the amount of bytes sleb reads, not by the buffer position
+			i += buffer - &block.data[i] - 1;
 			reg_name = get_dwarf_reg_name (arch, reg_num, &kind, bits);
 			break;
 		}
 		case DW_OP_bregx: {
 			if (i == block.length - 1) {
+				return NULL;
+			}
+			if (reg_name) {
 				return NULL;
 			}
 			/* 2 operands, reg_number, offset*/
@@ -1594,6 +1745,8 @@ static VariableLocation *parse_dwarf_location(Context *ctx, const RBinDwarfAttrV
 				return NULL;
 			}
 			offset = r_sleb128 (&buffer, buf_end);
+			// move past both operands, so they are not decoded as opcodes
+			i = (size_t)(buffer - block.data) - 1;
 			reg_name = get_dwarf_reg_name (arch, reg_num, &kind, bits);
 			break;
 		}
@@ -1630,6 +1783,10 @@ static VariableLocation *parse_dwarf_location(Context *ctx, const RBinDwarfAttrV
 		case DW_OP_call_frame_cfa:
 			kind = LOCATION_CFA;
 			break;
+		case DW_OP_GNU_parameter_ref:
+			// its operand is a DIE offset, not an opcode
+			ctx->parameter_ref = true;
+			return NULL;
 		default:
 			break;
 		}
@@ -1638,17 +1795,15 @@ static VariableLocation *parse_dwarf_location(Context *ctx, const RBinDwarfAttrV
 		return NULL;
 	}
 	VariableLocation *location = R_NEW0 (VariableLocation);
-	if (location) {
-		location->reg_name = reg_name;
-		location->reg_num = reg_num;
-		location->kind = kind;
-		location->offset = offset;
-		location->address = address;
-	}
+	location->reg_name = reg_name;
+	location->reg_num = reg_num;
+	location->kind = kind;
+	location->offset = offset;
+	location->address = address;
 	return location;
 }
 
-static bool parse_function_args_and_vars(Context *ctx, ut64 idx, RStrBuf *args, RList/*<Variable*>*/ *variables, bool *has_unspecified_parameters) {
+static bool parse_function_args_and_vars(Context *ctx, ut64 idx, RStrBuf *args, RList/*<Variable*>*/ *variables, bool *has_unspecified_parameters, bool *is_clone, bool *has_const_formal) {
 	const RBinDwarfDie *die = &ctx->all_dies[idx++];
 	bool complete = true;
 
@@ -1658,6 +1813,7 @@ static bool parse_function_args_and_vars(Context *ctx, ut64 idx, RStrBuf *args, 
 		bool get_linkage_name = prefer_linkage_name (ctx->lang);
 		bool has_linkage_name = false;
 		int argNumber = 1;
+		ut64 last_formal_origin = 0;
 		const char *name = NULL;
 		// cache frame_base once instead of looking it up per-variable
 		const RBinDwarfAttrValue *frame_base = r_bin_dwarf_die_find_attr (ctx->unit, die, DW_AT_frame_base);
@@ -1679,6 +1835,8 @@ static bool parse_function_args_and_vars(Context *ctx, ut64 idx, RStrBuf *args, 
 					continue;
 				}
 				Variable *var = R_NEW0 (Variable);
+				bool has_location = false;
+				bool has_const_value = false;
 				name = NULL;
 				has_linkage_name = false;
 				const RBinDwarfAttrValue *val;
@@ -1701,11 +1859,24 @@ static bool parse_function_args_and_vars(Context *ctx, ut64 idx, RStrBuf *args, 
 						break;
 					// abstract origin is supposed to have omitted information
 					case DW_AT_abstract_origin:
+						if (child_die->tag == DW_TAG_formal_parameter && child_depth == 1) {
+							// a clone reorders its formals against the origin, so its registers differ
+							if (val->reference < last_formal_origin) {
+								*is_clone = true;
+							}
+							last_formal_origin = val->reference;
+						}
 						parse_abstract_origin (ctx, val->reference, &type, &name);
 						break;
 					case DW_AT_location:
+						has_location = true;
+						ctx->parameter_ref = false;
 						var->location = parse_dwarf_location (ctx, val, frame_base, false,
 							child_die->tag == DW_TAG_formal_parameter && child_depth == 1);
+						var->no_convention = ctx->parameter_ref;
+						break;
+					case DW_AT_const_value:
+						has_const_value = true;
 						break;
 					case DW_AT_variable_parameter:
 						// go marks a result slot as a formal parameter with this flag set
@@ -1716,6 +1887,10 @@ static bool parse_function_args_and_vars(Context *ctx, ut64 idx, RStrBuf *args, 
 					}
 				}
 				if (child_die->tag == DW_TAG_formal_parameter && child_depth == 1) {
+					if (has_const_value && !has_location) {
+						*has_const_formal = true;
+						var->no_convention = true;
+					}
 					/* arguments sometimes have only type, create generic argX */
 					if (type.len) {
 						var->kind = VARIABLE_KIND_FORMAL_PARAMETER;
@@ -2017,12 +2192,39 @@ static char *dwarf_formal_convention_meta(Context *ctx, int argno, int argc, con
 	return r_str_newf ("r,%s,%s", slot.reg, type);
 }
 
+// rustc can internalize a public item or export a private one. Keep access and linkage independent.
+static void save_rust_attributes(Context *ctx, const Function *fcn) {
+	Sdb *rust = sdb_ns (ctx->sdb, "rust", 1);
+	if (fcn->access) {
+		const char *access = fcn->access == DW_ACCESS_public? "public":
+			fcn->access == DW_ACCESS_private? "private": "protected";
+		sdb_setf (rust, access, 0, "0x%" PFMT64x ".access", fcn->addr);
+	}
+	if (fcn->has_external) {
+		sdb_setf (rust, fcn->is_external? "1": "0", 0, "0x%" PFMT64x ".external", fcn->addr);
+	}
+	if (fcn->call_conv == DW_CC_nocall) {
+		sdb_setf (rust, "1", 0, "0x%" PFMT64x ".nocall", fcn->addr);
+	}
+	ut32 attrs = (fcn->noreturn? R_ANAL_FCN_ATTR_NORETURN: 0)
+		| (fcn->declared_inline? R_ANAL_FCN_ATTR_INLINE: 0)
+		| (fcn->has_external && !fcn->is_external? R_ANAL_FCN_ATTR_STATIC: 0);
+	if (attrs) {
+		char *letters = r_anal_function_attrs_tostring (attrs, false);
+		sdb_setf (rust, letters, 0, "0x%" PFMT64x ".attrs", fcn->addr);
+		free (letters);
+	}
+}
+
 static void sdb_save_dwarf_function(Context *ctx, Function *dwarf_fcn, const char *ret_type, RList/*<Variable*>*/ *variables, bool has_unspecified_parameters) {
 	Sdb *sdb = ctx->sdb;
 	const char *real_name = dwarf_fcn->name;
 	char *sname = r_str_sanitize_sdb_key (real_name);
 	if (!sname) {
 		return;
+	}
+	if (ctx->lang && !strcmp (ctx->lang, "rust")) {
+		save_rust_attributes (ctx, dwarf_fcn);
 	}
 	char *typed_name = dwarf_function_type_name (ctx, sname, dwarf_fcn,
 		ret_type, variables, has_unspecified_parameters);
@@ -2037,6 +2239,9 @@ static void sdb_save_dwarf_function(Context *ctx, Function *dwarf_fcn, const cha
 	sdb_setf (sdb, real_name, 0, "fcn.%s.name", sname);
 
 	sdb_setf (sdb, dwarf_fcn->signature, 0, "fcn.%s.sig", sname);
+	if (dwarf_fcn->is_clone) {
+		sdb_setf (sdb, "1", 0, "fcn.%s.clone", sname);
+	}
 
 	RStrBuf vars_buf;
 	RStrBuf args_buf;
@@ -2075,7 +2280,7 @@ static void sdb_save_dwarf_function(Context *ctx, Function *dwarf_fcn, const cha
 			formal_index++;
 		}
 		char *meta = sdb_variable_data (var);
-		if (!meta && is_formal && !var->location) {
+		if (!meta && is_formal && !var->location && !var->no_convention) {
 			meta = dwarf_formal_convention_meta (ctx, argno, formal_count, var->type);
 		}
 		if (!meta || !var->name) {
@@ -2127,13 +2332,80 @@ static void sdb_save_dwarf_function(Context *ctx, Function *dwarf_fcn, const cha
 	free (sname);
 }
 
-/**
- * @brief Parse function,it's arguments, variables and
- *        save the information into the Sdb
- *
- * @param ctx
- * @param idx Current entry index
- */
+// gcc names a clone <name>.isra.N or, when a formal became a constant, <name>.constprop.N
+static const char *clone_symbol_name(const RAnal *anal, ut64 addr, bool has_const_formal) {
+	RBin *bin = anal->binb.bin;
+	if (!bin || !anal->binb.get_symbol_at) {
+		return NULL;
+	}
+	RIOBind *iob = &bin->iob;
+	if (iob->io && !iob->io->va) {
+		// DWARF addresses stay virtual, but the symbol lookup follows io.va.
+		RBinObject *obj = bin->cur? bin->cur->bo: NULL;
+		if (!obj || !anal->binb.get_vsect_at) {
+			return NULL;
+		}
+		RBinSection *section = anal->binb.get_vsect_at (bin, addr);
+		if (!section) {
+			return NULL;
+		}
+		addr = section->paddr + (addr - section->vaddr - (ut64)obj->baddr_shift);
+	}
+	RBinSymbol *sym = anal->binb.get_symbol_at (bin, addr);
+	if (!sym || !sym->name) {
+		return NULL;
+	}
+	const char *name = sym->name->name? sym->name->name: sym->name->oname;
+	if (!name) {
+		return NULL;
+	}
+	if (strstr (name, ".isra.") || (has_const_formal && strstr (name, ".constprop."))) {
+		return name;
+	}
+	return NULL;
+}
+
+// Read a declaration before its concrete instance so explicit false flags win.
+static void read_rust_attributes(Context *ctx, Function *fcn, const RBinDwarfCompUnit *unit, const RBinDwarfDie *die, int depth) {
+	const RBinDwarfAttrValue *ref = r_bin_dwarf_die_find_attr (unit, die, DW_AT_abstract_origin);
+	if (!ref) {
+		ref = r_bin_dwarf_die_find_attr (unit, die, DW_AT_specification);
+	}
+	if (ref && ref->kind == DW_AT_KIND_REFERENCE && depth < 8) {
+		RBinDwarfCompUnit *origin_unit;
+		const RBinDwarfDie *origin = r_bin_dwarf_find_die (ctx->info, ref->reference, &origin_unit);
+		if (origin && origin != die && origin->tag == DW_TAG_subprogram) {
+			read_rust_attributes (ctx, fcn, origin_unit, origin, depth + 1);
+		}
+	}
+	const RBinDwarfAttrValue *val;
+	R_BIN_DWARF_DIE_FOREACH_ATTR (unit, die, val) {
+		switch (val->attr_name) {
+		case DW_AT_accessibility:
+			if (val->kind == DW_AT_KIND_CONSTANT && val->uconstant >= DW_ACCESS_public && val->uconstant <= DW_ACCESS_private) {
+				fcn->access = val->uconstant;
+			}
+			break;
+		case DW_AT_external:
+			fcn->has_external = val->kind == DW_AT_KIND_FLAG;
+			fcn->is_external = fcn->has_external && val->flag;
+			break;
+		case DW_AT_noreturn:
+			fcn->noreturn = val->kind == DW_AT_KIND_FLAG && val->flag;
+			break;
+		case DW_AT_inline:
+			fcn->declared_inline = val->kind == DW_AT_KIND_CONSTANT &&
+				(val->uconstant == DW_INL_declared_not_inlined || val->uconstant == DW_INL_declared_inlined);
+			break;
+		case DW_AT_calling_convention:
+			if (val->kind == DW_AT_KIND_CONSTANT) {
+				fcn->call_conv = val->uconstant;
+			}
+			break;
+		}
+	}
+}
+
 static void parse_function(Context *ctx, ut64 idx) {
 	const RBinDwarfDie *die = &ctx->all_dies[idx];
 	if (!die->attr_count) {
@@ -2145,6 +2417,7 @@ static void parse_function(Context *ctx, ut64 idx) {
 	bool get_linkage_name = prefer_linkage_name (ctx->lang);
 	bool has_ranges = false;
 	bool has_ret_type = false;
+	bool has_origin = false;
 	ut64 low_pc = 0;
 	ut64 high_pc = 0;
 	ut64 high_pc_delta = 0;
@@ -2178,11 +2451,15 @@ static void parse_function(Context *ctx, ut64 idx) {
 			break;
 		case DW_AT_abstract_origin:
 		{
+			has_origin = true;
 			RStrBuf origin_type;
 			r_strbuf_init (&origin_type);
 			const char *origin_name = NULL;
 			RBinDwarfCompUnit *origin_unit;
 			RBinDwarfDie *origin_die = r_bin_dwarf_find_die (ctx->info, val->reference, &origin_unit);
+			if (origin_die) {
+				record_cxx_variant (ctx, die, origin_unit, origin_die);
+			}
 			has_ret_type |= origin_die && !!r_bin_dwarf_die_find_attr (origin_unit, origin_die, DW_AT_type);
 			parse_abstract_origin (ctx, val->reference, &origin_type, &origin_name);
 			if (!fcn.name) {
@@ -2199,7 +2476,7 @@ static void parse_function(Context *ctx, ut64 idx) {
 			RBinDwarfCompUnit *spec_unit;
 			RBinDwarfDie *spec_die = r_bin_dwarf_find_die (ctx->info, val->reference, &spec_unit);
 			if (spec_die) {
-				/* I assume that if specification has a name, this DIE hasn't */
+				record_cxx_variant (ctx, die, spec_unit, spec_die);
 				fcn.name = get_specification_die_name (spec_unit, spec_die);
 				has_ret_type |= !!r_bin_dwarf_die_find_attr (spec_unit, spec_die, DW_AT_type);
 				get_spec_die_type (ctx, spec_unit, spec_die, &ret_type);
@@ -2220,13 +2497,6 @@ static void parse_function(Context *ctx, ut64 idx) {
 		case DW_AT_vtable_elem_location:
 			fcn.is_method = true;
 			fcn.vtable_addr = 0; /* TODO we might use this information */
-			break;
-		case DW_AT_accessibility:
-			fcn.is_method = true;
-			fcn.access = (ut8)val->uconstant;
-			break;
-		case DW_AT_external:
-			fcn.is_external = true;
 			break;
 		case DW_AT_trampoline:
 			fcn.is_trampoline = true;
@@ -2250,10 +2520,17 @@ static void parse_function(Context *ctx, ut64 idx) {
 		goto cleanup;
 	}
 
+	if (ctx->lang && !strcmp (ctx->lang, "rust")) {
+		read_rust_attributes (ctx, &fcn, ctx->unit, die, 0);
+	}
+
 	RStrBuf args;
 	r_strbuf_init (&args);
 	/* TODO do the same for arguments in future so we can use their location */
 	RList/*<Variable*>*/  *variables = r_list_new ();
+	if (!variables) {
+		goto cleanup;
+	}
 	bool has_unspecified_parameters = false;
 	if (!low_pc) {
 		low_pc = fcn.addr;
@@ -2263,10 +2540,16 @@ static void parse_function(Context *ctx, ut64 idx) {
 	}
 	ctx->scope_lo = low_pc;
 	ctx->scope_hi = high_pc? high_pc: UT64_MAX;
-	bool formals_complete = parse_function_args_and_vars (ctx, idx, &args, variables, &has_unspecified_parameters);
+	bool has_const_formal = false;
+	bool formals_complete = parse_function_args_and_vars (ctx, idx, &args, variables, &has_unspecified_parameters, &fcn.is_clone, &has_const_formal);
+	const char *clone_name = has_origin? clone_symbol_name (ctx->anal, fcn.addr, has_const_formal): NULL;
+	if (clone_name) {
+		fcn.is_clone = true;
+		fcn.name = clone_name;
+	}
 	ctx->scope_lo = 0;
 	ctx->scope_hi = UT64_MAX;
-	fcn.prototype_complete = address_count == 1 && !has_ranges && formals_complete;
+	fcn.prototype_complete = address_count == 1 && !has_ranges && formals_complete && !fcn.is_clone;
 
 	if (ret_type.len == 0) { /* DW_AT_type is omitted in case of `void` ret type */
 		if (has_ret_type) {
@@ -2326,6 +2609,8 @@ static const char *parse_comp_unit_lang(const RBinDwarfCompUnit *cu, const RBinD
 		return "objc";
 	case DW_LANG_D:
 		return "dlang";
+	case DW_LANG_Go:
+		return "go";
 	case DW_LANG_Rust:
 		return "rust";
 	case DW_LANG_C_plus_plus:
@@ -2462,6 +2747,8 @@ R_API void r_anal_dwarf_process_info(const RAnal *anal, RAnalDwarfContext *ctx) 
 	HtUP *types = ht_up_new0 ();
 	HtUP *siblings = ht_up_new (NULL, free_siblings_kv, NULL);
 	HtUP *picks = ht_up_new0 ();
+	RBin *bin = anal->binb.bin;
+	RBinFile *bf = bin? bin->cur: NULL;
 	R_VEC_FOREACH (info->comp_units, unit) {
 		Context dw_context = { // context per unit?
 			.anal = anal,
@@ -2477,6 +2764,7 @@ R_API void r_anal_dwarf_process_info(const RAnal *anal, RAnalDwarfContext *ctx) 
 			.lang = NULL,
 			.arena = arena,
 			.types = types,
+			.cxx_methods = bf && bf->sdb && is_cxx_unit (unit)? sdb_ns (bf->sdb, "dwarf.cxx", 1): NULL,
 			.siblings = siblings,
 			.picks = picks
 		};
@@ -2581,6 +2869,7 @@ static bool integrate_dwarf_var(RAnal *anal, RFlag *flags, RAnalFunction *fcn, c
 			return false;
 		}
 		r_anal_function_set_var (fcn, ri->index, *kind, type, 4, is_arg, var_name);
+		r_unref (ri);
 		return true;
 	}
 	r_anal_function_set_var (fcn, offset - fcn->bp_off, *kind, type, 4, is_arg, var_name);
@@ -2609,6 +2898,7 @@ R_API void r_anal_dwarf_integrate_functions(RAnal *anal, RFlag *flags, Sdb *dwar
 	}
 	ls_free (globals);
 
+	Sdb *rust = sdb_ns (dwarf_sdb, "rust", 0);
 	/* get all entries with value == func */
 	SdbList *sdb_list = sdb_foreach_list_filter (dwarf_sdb, filter_sdb_function_names, false);
 	/* iterate all function entries */
@@ -2620,15 +2910,27 @@ R_API void r_anal_dwarf_integrate_functions(RAnal *anal, RFlag *flags, Sdb *dwar
 		/* if the function is analyzed so we can edit */
 		RAnalFunction *fcn = r_anal_get_function_at (anal, faddr);
 		if (fcn) {
+			const char *letters = rust? sdb_const_getf (rust, NULL, "0x%" PFMT64x ".attrs", faddr): NULL;
+			ut32 attrs;
+			if (letters && r_anal_function_attrs_fromstring (letters, &attrs)) {
+				r_anal_function_set_attr (fcn, attrs, true);
+			}
 			/* prepend dwarf debug info stuff with dbg. */
 			const char *value = sdb_const_getf (dwarf_sdb, NULL, "fcn.%s.name", func_sname);
-			if (value) {
+			// a clone keeps its symbol name so the origin's prototype is not looked up for it
+			if (value && !sdb_const_getf (dwarf_sdb, NULL, "fcn.%s.clone", func_sname)) {
 				char *dwf_name = r_str_newf ("dbg.%s", value);
+				(void)r_ref (fcn);
 				r_anal_function_rename (fcn, dwf_name);
+				const bool registered = r_anal_function_is_registered (fcn);
+				r_unref (fcn);
+				if (!registered) {
+					fcn = NULL;
+				}
 				free (dwf_name);
 			}
 			value = sdb_const_getf (dwarf_sdb, NULL, "fcn.%s.sig", func_sname);
-			if (value) {
+			if (fcn && value) {
 				/* Apply signature as a comment at a function address */
 				r_meta_set_string (anal, R_META_TYPE_COMMENT, faddr, value);
 			}

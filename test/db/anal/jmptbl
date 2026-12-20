@@ -34,6 +34,10 @@ EXPECT=<<EOF
 0x100004050      add x10, x10, x11
 ;-- switch:
 0x100004054      br x10                                                ; switch table (4 cases) at 0x100004114
+    ; 0x100004058 case 0
+    ; 0x100004060 case 1
+    ; 0x100004074 case 2
+    ; 0x100004080 case 3
 
 ;-- case 0:                                                            ; from 0x100004054
 ; CODE XREF from sym.func.100004000 @ 0x100004054(x)
@@ -392,13 +396,13 @@ EXPECT=<<EOF
 0x100004138      stp x20, x19, [var_120h]
 0x10000413c      stp x29, x30, [var_130h]
 0x100004140      add x29, sp, 0x130
-0x100004144      adrp x8, reloc.Foundation.__DataStorage.bytes.allocator_...itcfc_ ; 0x10000c000
+0x100004144      adrp x8, reloc.Foundation.__DataStorage.init_bytes:_Swift.UnsafeRawPointer___length:_Swift.Int_____Foundation.__DataStorage ; 0x10000c000
 0x100004148      ldr x8, [x8, 0x390]                                   ; [0x10000c390:8]=0x8010000000000071
 0x10000414c      ldr x8, [x8]
 0x100004150      stur x8, [var_60h]
 0x100004154      str x1, [var_80h]                                     ; arg2
 0x100004158      lsr x25, x1, 0x3e                                     ; arg2
-0x10000415c      adrp x24, reloc.Foundation.__DataStorage.bytes.allocator_...itcfc_ ; 0x10000c000
+0x10000415c      adrp x24, reloc.Foundation.__DataStorage.init_bytes:_Swift.UnsafeRawPointer___length:_Swift.Int_____Foundation.__DataStorage ; 0x10000c000
 0x100004160      ldr x24, [x24, 0x398]                                 ; [0x10000c398:8]=0x8010000000000072
 0x100004164      mov x19, x21
 0x100004168      adrp x8, sym.func.100004000                           ; 0x100004000
@@ -408,6 +412,10 @@ EXPECT=<<EOF
 0x100004178      add x9, x9, x10
 ;-- switch:
 0x10000417c      br x9                                                 ; switch table (4 cases) at 0x1000044ac
+    ; 0x100004180 case 0
+    ; 0x10000418c case 1
+    ; 0x1000041a0 case 2
+    ; 0x100004438 case 3
 
 ;-- case 0:                                                            ; from 0x10000417c
 ; CODE XREF from sym.func.100004124 @ 0x10000417c(x)
@@ -431,7 +439,7 @@ EXPECT=<<EOF
 0x1000041a8      b.vs 0x10000449c
 | // true: 0x10000449c  false: 0x1000041ac
 ; CODE XREFS from sym.func.100004124 @ 0x100004188(x), 0x10000419c(x)
-0x1000041ac      adrp x24, reloc.Foundation.__DataStorage.bytes.allocator_...itcfc_ ; 0x10000c000
+0x1000041ac      adrp x24, reloc.Foundation.__DataStorage.init_bytes:_Swift.UnsafeRawPointer___length:_Swift.Int_____Foundation.__DataStorage ; 0x10000c000
 0x1000041b0      ldr x24, [x24, 0x398]                                 ; [0x10000c398:8]=0x8010000000000072
 0x1000041b4      cbz x26, case.0x10000417c.3
 | // true: 0x100004438  false: 0x1000041b8
@@ -510,11 +518,11 @@ EXPECT=<<EOF
 0x1000042a0      cmp x23, x8
 0x1000042a4      b.ge 0x10000447c
 | // true: 0x10000447c  false: 0x1000042a8
-0x1000042a8      bl sym.imp.Foundation.__DataStorage._bytes.allocator__UnsafeMutableRawPointer______.Sgvg ; Foundation.__DataStorage._bytes.allocator__UnsafeMutableRawPointer -> ().Sgvg
+0x1000042a8      bl sym.imp.Foundation.__DataStorage._bytes.getter_:_Swift.UnsafeMutableRawPointer_ ; Foundation.__DataStorage._bytes.getter : Swift.UnsafeMutableRawPointer?
 0x1000042ac      cbz x0, 0x1000044a0
 | // true: 0x1000044a0  false: 0x1000042b0
 0x1000042b0      mov x19, x0
-0x1000042b4      bl sym.imp.getter_Foundation.__DataStorage._offset.allocator__Swift.Int______:_allocator_offsetallocatorS_...vg_ ; getter Foundation.__DataStorage._offset.allocator__Swift.Int -> (): allocator_offsetallocatorS(...vg)
+0x1000042b4      bl sym.imp.Foundation.__DataStorage._offset.getter_:_Swift.Int ; Foundation.__DataStorage._offset.getter : Swift.Int
 0x1000042b8      subs x8, x23, x0
 0x1000042bc      b.vc 0x100004378
 | // true: 0x100004378  false: 0x1000042c0
@@ -563,11 +571,11 @@ EXPECT=<<EOF
 0x100004358      cmp x23, x8
 0x10000435c      b.ge 0x10000448c
 | // true: 0x10000448c  false: 0x100004360
-0x100004360      bl sym.imp.Foundation.__DataStorage._bytes.allocator__UnsafeMutableRawPointer______.Sgvg ; Foundation.__DataStorage._bytes.allocator__UnsafeMutableRawPointer -> ().Sgvg
+0x100004360      bl sym.imp.Foundation.__DataStorage._bytes.getter_:_Swift.UnsafeMutableRawPointer_ ; Foundation.__DataStorage._bytes.getter : Swift.UnsafeMutableRawPointer?
 0x100004364      cbz x0, 0x1000044a4
 | // true: 0x1000044a4  false: 0x100004368
 0x100004368      mov x19, x0
-0x10000436c      bl sym.imp.getter_Foundation.__DataStorage._offset.allocator__Swift.Int______:_allocator_offsetallocatorS_...vg_ ; getter Foundation.__DataStorage._offset.allocator__Swift.Int -> (): allocator_offsetallocatorS(...vg)
+0x10000436c      bl sym.imp.Foundation.__DataStorage._offset.getter_:_Swift.Int ; Foundation.__DataStorage._offset.getter : Swift.Int
 0x100004370      subs x8, x23, x0
 0x100004374      b.vs 0x100004490
 | // true: 0x100004490  false: 0x100004378
@@ -584,10 +592,10 @@ EXPECT=<<EOF
 0x100004398      mov x2, x0
 0x10000439c      ldr q0, [var_90h]
 0x1000043a0      str q0, [x0, 0x10]
-0x1000043a4      adrp x8, reloc.Foundation.__DataStorage.bytes.allocator_...itcfc_ ; 0x10000c000
+0x1000043a4      adrp x8, reloc.Foundation.__DataStorage.init_bytes:_Swift.UnsafeRawPointer___length:_Swift.Int_____Foundation.__DataStorage ; 0x10000c000
 0x1000043a8      ldr x8, [x8, 0x360]                                   ; [0x10000c360:8]=0x801000000000006b
 0x1000043ac      str x8, [x0, 0x38]
-0x1000043b0      adrp x8, reloc.Foundation.__DataStorage.bytes.allocator_...itcfc_ ; 0x10000c000
+0x1000043b0      adrp x8, reloc.Foundation.__DataStorage.init_bytes:_Swift.UnsafeRawPointer___length:_Swift.Int_____Foundation.__DataStorage ; 0x10000c000
 0x1000043b4      ldr x8, [x8, 0x368]                                   ; [0x10000c368:8]=0x801000000000006c
 0x1000043b8      str x8, [x0, 0x40]
 0x1000043bc      strb w19, [x0, 0x20]
@@ -595,7 +603,7 @@ EXPECT=<<EOF
 0x1000043c4      movk x0, 0x6832, lsl 16                               ; '2h'
 0x1000043c8      movk x0, 0x7868, lsl 32                               ; 'hx'
 0x1000043cc      mov x1, -0x1a00000000000000
-0x1000043d0      bl sym.imp.FoundationCVarArg_...dtcfC_                ; FoundationCVarArg(...dtcfC)
+0x1000043d0      bl sym.imp._extension_in_Foundation_:Swift.String.init_format:___shared_Swift.String___:_Swift.CVarArg..._____Swift.String ; (extension in Foundation):Swift.String.init(format: __shared Swift.String, _: Swift.CVarArg...) -> Swift.String
 0x1000043d4      mov x27, x0
 0x1000043d8      mov x28, x1
 0x1000043dc      stur x24, [var_68h]
@@ -631,7 +639,7 @@ EXPECT=<<EOF
 ;-- case 3:                                                            ; from 0x10000417c
 ; CODE XREF from sym.func.100004124 @ 0x10000417c(x)
 0x100004438      ldur x8, [var_60h]
-0x10000443c      adrp x9, reloc.Foundation.__DataStorage.bytes.allocator_...itcfc_ ; 0x10000c000
+0x10000443c      adrp x9, reloc.Foundation.__DataStorage.init_bytes:_Swift.UnsafeRawPointer___length:_Swift.Int_____Foundation.__DataStorage ; 0x10000c000
 0x100004440      ldr x9, [x9, 0x390]                                   ; [0x10000c390:8]=0x8010000000000071
 0x100004444      ldr x9, [x9]
 0x100004448      cmp x9, x8
@@ -963,6 +971,66 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=unbounded jump table stops at an adjacent table discovered by a case
+FILE=malloc://4096
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 488d3df9090000488d15f2000000486304824801d0ffe0 @ 0x100
+wx 488d15e1000000486304824801d0ffe0 @ 0x120
+wx 9090909090909090eb1e @ 0x138
+wx 9090909090909090eb0e @ 0x148
+wx c3 @ 0x160
+wx 20ffffff50ffffff38ffffff48ffffff @ 0x200
+wx 60f6ffff @ 0xb00
+af @ 0x100
+afbi @ 0x115~cases:,switch_at,case.
+afbi @ 0x12e~cases:,switch_at,case.
+CC. @ 0x115
+CC. @ 0x12e
+EOF
+EXPECT=<<EOF
+cases: 2
+switch_at: 0x00000115
+case.0: 0x00000120
+case.1: 0x00000150
+cases: 2
+switch_at: 0x0000012e
+case.0: 0x00000140
+case.1: 0x00000150
+switch table (2 cases) at 0x200
+switch table (2 cases) at 0x208
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=bounded jump table respects maxcases and ignores interior references
+FILE=malloc://4096
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+e anal.jmptbl.maxcases=2
+wx 83f803774b488d15f4000000486304824801d0ffe0 @ 0x100
+wx c3 @ 0x120
+wx c3 @ 0x130
+wx c3 @ 0x140
+wx c3 @ 0x150
+wx 20ffffff30ffffff40ffffff50ffffff @ 0x200
+axd 0x204 0x180
+af @ 0x100
+afbi @ 0x113~cases:,switch_at,case.
+CC. @ 0x113
+EOF
+EXPECT=<<EOF
+cases: 2
+switch_at: 0x00000113
+case.0: 0x00000120
+case.1: 0x00000130
+switch table (2 cases) at 0x200
+EOF
+EXPECT_ERR=<<EOF
+WARN: Limiting jump table at 0x00000113 to 2 cases
+EOF
+RUN
+
 NAME=afbt keeps switch cases after a case deletes the dispatch block
 FILE=malloc://1024
 ARGS=-a x86 -b 64
@@ -1026,6 +1094,49 @@ case.3: 0x0000011a
 EOF
 RUN
 
+NAME=switch case at the stub of a loc function keeps the function for its callers
+FILE=malloc://1024
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx e81b000000e846000000e833000000e91c000000 @ 0x100
+wx 488d157900000083f805c390909090b0 @ 0x120
+wx b8ffe09090e906000000 @ 0x130
+wx 48b8e919000000909090c3 @ 0x140
+wx 7401c3e9d9ffffff @ 0x150
+wx e8dbffffffe806000000e891000000c3 @ 0x160
+wx 488d154900000083f801c39090909090ffe0 @ 0x170
+wx 80ffffff80ffffff80ffffff80ffffff80ffffff80ffffff @ 0x1a0
+wx 71ffffff71ffffff @ 0x1c0
+wx c3 @ 0x200
+af @ 0x100
+afl~0x00000131
+afbi @ 0x170~cases:,case.
+EOF
+EXPECT=<<EOF
+0x00000131    1      9 switch.0x00000131
+cases: 2
+case.0: 0x00000131
+case.1: 0x00000131
+EOF
+RUN
+
+NAME=afbt keeps a loc function whose only block is the switch case
+FILE=malloc://1024
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx c0035fd6 @ 0x10
+wx 10000000 @ 0x100
+af+ 0x10 f l
+afb+ 0x10 0x10 4
+s 0x10
+afbt tbl=0x100 esz=4 n=1 base=0
+afl
+EOF
+EXPECT=<<EOF
+0x00000010    1      4 f
+EOF
+RUN
+
 NAME=arm64 byte jump table in a readable map
 FILE=malloc://0x1000
 ARGS=-a arm -b 64
@@ -1060,5 +1171,135 @@ EXPECT=<<EOF
 0
 0
 num-bbs: 3
+EOF
+RUN
+
+NAME=x86 jump table size, ja guard on cmp 3, lea after cmp
+FILE=hex://89f883f8037740488d1542000000486304824801d0ffe0b80a000000c3b80b000000c3b80c000000c3b80d000000c3b80e000000c3b80f000000c3b810000000c3b811000000c3b863000000c30f1f00c7ffffffcdffffffd3ffffffd9ffffffdfffffffe5ffffffebfffffff1ffffff0000000000000000000000000000000000000000000000000000000000000000
+ARGS=-n -a x86 -b 64
+CMDS=<<EOF
+af
+afb~j 0x,s 0x
+EOF
+EXPECT=<<EOF
+0x00000000 0x00000007 00:0000 7 j 0x00000047 f 0x00000007
+0x00000007 0x00000017 00:0000 16 s 0x00000017 s 0x0000001d s 0x00000023 s 0x00000029
+EOF
+RUN
+
+NAME=x86 jump table size, jae guard on cmp 3, lea after cmp
+FILE=hex://89f883f8037340488d1542000000486304824801d0ffe0b80a000000c3b80b000000c3b80c000000c3b80d000000c3b80e000000c3b80f000000c3b810000000c3b811000000c3b863000000c30f1f00c7ffffffcdffffffd3ffffffd9ffffffdfffffffe5ffffffebfffffff1ffffff0000000000000000000000000000000000000000000000000000000000000000
+ARGS=-n -a x86 -b 64
+CMDS=<<EOF
+af
+afb~j 0x,s 0x
+EOF
+EXPECT=<<EOF
+0x00000000 0x00000007 00:0000 7 j 0x00000047 f 0x00000007
+0x00000007 0x00000017 00:0000 16 s 0x00000017 s 0x0000001d s 0x00000023
+EOF
+RUN
+
+NAME=x86 jump table size, jbe guard on cmp 3, lea after cmp
+FILE=hex://89f883f8037602eb40488d1540000000486304824801d0ffe0b80a000000c3b80b000000c3b80c000000c3b80d000000c3b80e000000c3b80f000000c3b810000000c3b811000000c3b863000000c390c9ffffffcfffffffd5ffffffdbffffffe1ffffffe7ffffffedfffffff3ffffff0000000000000000000000000000000000000000000000000000000000000000
+ARGS=-n -a x86 -b 64
+CMDS=<<EOF
+af
+afb~j 0x,s 0x
+EOF
+EXPECT=<<EOF
+0x00000000 0x00000007 00:0000 7 j 0x00000009 f 0x00000007
+0x00000007 0x00000009 00:0000 2 j 0x00000049
+0x00000009 0x00000019 00:0000 16 s 0x00000019 s 0x0000001f s 0x00000025 s 0x0000002b
+EOF
+RUN
+
+NAME=x86 jump table size, jb guard on cmp 3, lea after cmp
+FILE=hex://89f883f8037202eb40488d1540000000486304824801d0ffe0b80a000000c3b80b000000c3b80c000000c3b80d000000c3b80e000000c3b80f000000c3b810000000c3b811000000c3b863000000c390c9ffffffcfffffffd5ffffffdbffffffe1ffffffe7ffffffedfffffff3ffffff0000000000000000000000000000000000000000000000000000000000000000
+ARGS=-n -a x86 -b 64
+CMDS=<<EOF
+af
+afb~j 0x,s 0x
+EOF
+EXPECT=<<EOF
+0x00000000 0x00000007 00:0000 7 j 0x00000009 f 0x00000007
+0x00000007 0x00000009 00:0000 2 j 0x00000049
+0x00000009 0x00000019 00:0000 16 s 0x00000019 s 0x0000001f s 0x00000025
+EOF
+RUN
+
+NAME=x86 jump table size, ja guard on cmp 3, lea before cmp
+FILE=hex://89f8488d154700000083f8037739486304824801d0ffe0b80a000000c3b80b000000c3b80c000000c3b80d000000c3b80e000000c3b80f000000c3b810000000c3b811000000c3b863000000c30f1f00c7ffffffcdffffffd3ffffffd9ffffffdfffffffe5ffffffebfffffff1ffffff0000000000000000000000000000000000000000000000000000000000000000
+ARGS=-n -a x86 -b 64
+CMDS=<<EOF
+af
+afb~j 0x,s 0x
+EOF
+EXPECT=<<EOF
+0x00000000 0x0000000e 00:0000 14 j 0x00000047 f 0x0000000e
+0x0000000e 0x00000017 00:0000 9 s 0x00000017 s 0x0000001d s 0x00000023 s 0x00000029
+EOF
+RUN
+
+NAME=x86 jump table size, jae guard on cmp 3, lea before cmp
+FILE=hex://89f8488d154700000083f8037339486304824801d0ffe0b80a000000c3b80b000000c3b80c000000c3b80d000000c3b80e000000c3b80f000000c3b810000000c3b811000000c3b863000000c30f1f00c7ffffffcdffffffd3ffffffd9ffffffdfffffffe5ffffffebfffffff1ffffff0000000000000000000000000000000000000000000000000000000000000000
+ARGS=-n -a x86 -b 64
+CMDS=<<EOF
+af
+afb~j 0x,s 0x
+EOF
+EXPECT=<<EOF
+0x00000000 0x0000000e 00:0000 14 j 0x00000047 f 0x0000000e
+0x0000000e 0x00000017 00:0000 9 s 0x00000017 s 0x0000001d s 0x00000023
+EOF
+RUN
+
+NAME=x86 jump table size, jbe guard on cmp 3, lea before cmp
+FILE=hex://89f8488d154700000083f8037602eb39486304824801d0ffe0b80a000000c3b80b000000c3b80c000000c3b80d000000c3b80e000000c3b80f000000c3b810000000c3b811000000c3b863000000c390c9ffffffcfffffffd5ffffffdbffffffe1ffffffe7ffffffedfffffff3ffffff0000000000000000000000000000000000000000000000000000000000000000
+ARGS=-n -a x86 -b 64
+CMDS=<<EOF
+af
+afb~j 0x,s 0x
+EOF
+EXPECT=<<EOF
+0x00000000 0x0000000e 00:0000 14 j 0x00000010 f 0x0000000e
+0x0000000e 0x00000010 00:0000 2 j 0x00000049
+0x00000010 0x00000019 00:0000 9 s 0x00000019 s 0x0000001f s 0x00000025 s 0x0000002b
+EOF
+RUN
+
+NAME=x86 jump table size, jb guard on cmp 3, lea before cmp
+FILE=hex://89f8488d154700000083f8037202eb39486304824801d0ffe0b80a000000c3b80b000000c3b80c000000c3b80d000000c3b80e000000c3b80f000000c3b810000000c3b811000000c3b863000000c390c9ffffffcfffffffd5ffffffdbffffffe1ffffffe7ffffffedfffffff3ffffff0000000000000000000000000000000000000000000000000000000000000000
+ARGS=-n -a x86 -b 64
+CMDS=<<EOF
+af
+afb~j 0x,s 0x
+EOF
+EXPECT=<<EOF
+0x00000000 0x0000000e 00:0000 14 j 0x00000010 f 0x0000000e
+0x0000000e 0x00000010 00:0000 2 j 0x00000049
+0x00000010 0x00000019 00:0000 9 s 0x00000019 s 0x0000001f s 0x00000025
+EOF
+RUN
+
+NAME=x86 conditional jumps keep the unsigned and signed condition apart
+FILE=hex://72027302760277027c027d027e027f02780279027002710274027502
+ARGS=-n -a x86 -b 64
+CMDS=aoj 14~{}~cond
+EXPECT=<<EOF
+    "cond": "lo",
+    "cond": "hs",
+    "cond": "ls",
+    "cond": "hi",
+    "cond": "lt",
+    "cond": "ge",
+    "cond": "le",
+    "cond": "gt",
+    "cond": "mi",
+    "cond": "pl",
+    "cond": "vs",
+    "cond": "vc",
+    "cond": "eq",
+    "cond": "ne",
 EOF
 RUN

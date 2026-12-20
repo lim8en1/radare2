@@ -15,6 +15,34 @@ static bool test_equ_tokens(void) {
 	mu_end;
 }
 
+static bool test_assembly_imports(void) {
+	RAsm *a = r_asm_new ();
+	RAsmLink link = {0};
+	RAsmCode *code = r_asm_assemble_link (a, ".byte 0x12; .library \"libone.so\"; .uint64 value; "
+		".extern value; .extern other, \"libtwo.so\"; .uint64 other; .uint64 42; .library \"libone.so\"", &link);
+	mu_assert_notnull (code, "assemble external pointer slots");
+	mu_assert_eq (code->len, 25, "two import slots and byte and integer data");
+	mu_assert_eq (r_read_le64 (code->bytes + 1), 0, "first import placeholder");
+	mu_assert_eq (r_read_le64 (code->bytes + 9), 0, "second import placeholder");
+	mu_assert_eq (r_read_le64 (code->bytes + 17), 42, "ordinary integer data");
+	mu_assert_eq (r_list_length (link.libraries), 2, "ordered unique dependencies");
+	mu_assert_streq (r_list_first (link.libraries), "libone.so", "declared dependency");
+	mu_assert_streq (r_list_last (link.libraries), "libtwo.so", "explicit provider is a dependency");
+	mu_assert_eq (r_list_length (link.imports), 2, "two pointer imports");
+	RAsmImport *first = r_list_first (link.imports);
+	RAsmImport *second = r_list_last (link.imports);
+	mu_assert_streq (first->name, "value", "forward declaration");
+	mu_assert_null (first->library, "unqualified symbol");
+	mu_assert_eq (first->offset, 1, "first slot offset");
+	mu_assert_streq (second->name, "other", "qualified symbol");
+	mu_assert_streq (second->library, "libtwo.so", "qualified provider");
+	mu_assert_eq (second->offset, 9, "second slot offset");
+	r_asm_code_free (code);
+	r_asm_link_fini (&link);
+	r_asm_free (a);
+	mu_end;
+}
+
 static bool test_equ_aliases(void) {
 	RAsmCode *code = r_asm_code_new ();
 	r_asm_code_set_equ (code, "outer", "inner+2");
@@ -438,7 +466,55 @@ static bool test_preprocessor_nesting(void) {
 	mu_end;
 }
 
+static bool test_encoder_token_case(void) {
+	const struct {
+		const char *arch;
+		int bits;
+		const char *source;
+		const char *hex;
+	} cases[] = {
+		{ "riscv", 32, "ADDI A0, X11, 1", "13851500" },
+		{ "riscv", 64, "Jr A5", "67800700" },
+		{ "riscv", 64, "JINF", "01a0" },
+		{ "riscv", 64, "ADDI A0, ZERO, 'A'", "13051004" },
+		{ "avr", 16, "NOP", "0000" },
+		{ "avr", 16, "LDD R9, Z+1", "9180" },
+		{ "avr", 16, "MoVw R1:R0, R3:R2", "0101" },
+		{ "avr", 16, "OUT SPH, R25", "9ebf" },
+	};
+	RArch *arch = r_arch_new ();
+	RArchConfig *config = r_arch_config_new ();
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		if (!r_arch_find (arch, cases[i].arch)) {
+			continue;
+		}
+		r_arch_config_set_bits (config, cases[i].bits);
+		mu_assert_true (r_arch_use (arch, config, cases[i].arch), cases[i].arch);
+		RAnalOp op = {0};
+		mu_assert_true (r_anal_op_set_mnemonic (&op, 0, cases[i].source), cases[i].source);
+		mu_assert_true (r_arch_encode (arch, &op, 0), cases[i].source);
+		mu_assert_streq (op.mnemonic, cases[i].source, "encoding preserves the source text");
+		mu_assert_streq_free (r_hex_bin2strdup (op.bytes, op.size), cases[i].hex, cases[i].source);
+		r_anal_op_fini (&op);
+	}
+	r_arch_free (arch);
+	r_arch_config_free (config);
+	mu_end;
+}
+
+static bool test_conditional_call_type(void) {
+	const char *name = r_arch_optype_tostring (R_ANAL_OP_TYPE_UCCALL);
+	mu_assert_streq (name, "uccall", "conditional indirect call name");
+	mu_assert_eq (r_arch_optype_from_string (name), (int)R_ANAL_OP_TYPE_UCCALL, "architecture operation round trip");
+	mu_assert_eq (r_anal_optype_from_string (name), (int)R_ANAL_OP_TYPE_UCCALL, "analysis agrees with architecture");
+	mu_end;
+}
+
 int all_tests(void) {
+	mu_run_test (test_conditional_call_type);
+	mu_run_test (test_encoder_token_case);
+	mu_run_test (test_assembly_imports);
 	mu_run_test (test_equ_tokens);
 	mu_run_test (test_equ_aliases);
 	mu_run_test (test_equ_long_names);

@@ -118,6 +118,7 @@ typedef struct operand_t {
 		};
 	};
 	bool explicit_size;
+	bool addr64;
 	ut32 dest_size;
 	ut32 reg_size;
 } Operand;
@@ -134,10 +135,24 @@ typedef struct r_x86nz_opcode_t {
 	bool has_bnd;
 	bool has_notrack;
 	bool has_lock;
+	ut8 prefix_size;
 } Opcode;
 
 static bool immediate_out_of_range(int bits, ut64 immediate) {
 	return bits == 32 && (immediate >> 32);
+}
+
+static bool fits_rel32(ut64 value) {
+	return value <= ST32_MAX || value >= (ut64)ST32_MIN;
+}
+
+static bool fits_signed32_operand(ut64 magnitude, st8 sign) {
+	return sign < 0? magnitude <= (ut64)ST32_MAX + 1: fits_rel32 (magnitude);
+}
+
+static st32 signed_low32(ut64 value) {
+	const ut32 low = (ut32)value;
+	return low <= ST32_MAX? (st32)low: -1 - (st32)(UT32_MAX - low);
 }
 
 static inline bool is_debug_or_control(Operand op) {
@@ -169,289 +184,85 @@ static int oprep(RArchSession *a, ut8 *data, const Opcode *op);
 static int op_reg_mem(int bits, ut8 *data, const Operand *reg, const Operand *mem, ut8 opcode);
 static bool use_op_reg_mem(int bits, const Operand *mem);
 static int encode_mem(ut8 *data, int reg, const Operand *mem, ut8 *rex);
-static int op_rm_ext(int bits, ut8 *data, const Operand *rm, int ext, ut8 opcode8, ut8 opcode);
+static int encode_rm(int bits, ut8 *data, int reg, const Operand *rm, ut8 *rex);
+static int op_rm_ext(int bits, ut8 *data, const Operand *rm, int ext, ut16 opcode8, ut16 opcode);
 static int op_rm_near(int bits, ut8 *data, const Operand *rm, int ext, ut8 opcode);
 static int op_alu_imm(int bits, ut8 *data, const Opcode *op, int ext);
 
-// Minimal VEX.3 prefix emission for selected BMI2 GPR ops (SHLX/SHRX/SARX)
-// Encodes: VEX.NDS.LZ.0F38.Wx with computed R', X', B', vvvv'
-static int emit_vex3_prefix_bmi2(ut8 *data, int w, int pp, int vreg, const Operand *dst, const Operand *src) {
-	int l = 0;
-	// VEX 3-byte: C4, RXBmmmmm, WvvvvLpp
-	data[l++] = 0xC4;
-	// m-mmmm = 0x02 -> 0F 38 map
-	const int mmmmm = 0x02;
-	// R' X' B' are inverted bits, always 1 for this assembler
-	ut8 vex2 = (1 << 7) | (1 << 6) | (1 << 5) | (mmmmm & 0x1f);
-	data[l++] = vex2;
-	// vvvv is first source (count register), encode 1's complement in bits 6..3
-	int vvvv = vreg & 0x0f; // include high bit via extended flag in caller
-	ut8 vex3 = ((w & 1) << 7) | (((~vvvv) & 0x0f) << 3) | (0 << 2) | (pp & 3);
-	data[l++] = vex3;
-	return l;
+// 0x66 selects the operand size the mode does not default to: dword in 16-bit mode, word otherwise
+static bool opsize_prefix(int bits, ut32 size) {
+	return bits == 16? size == OT_DWORD: size == OT_WORD;
 }
 
-// Encode SHLX/SHRX/SARX (BMI2):
-//   SHLX r32a, r/m32, r32b  => VEX.NDS.LZ.0F38.W0 F7 /r
-//   SHRX r32a, r/m32, r32b  => VEX.NDS.LZ.0F38.W0 F7 /r (pp distinguishes)
-//   SARX r32a, r/m32, r32b  => VEX.NDS.LZ.0F38.W0 F7 /r (pp distinguishes)
-// Same for r64 with W1. We use VEX.pp to distinguish the variants:
-//   SHLX: pp = 0 (none)
-//   SARX: pp = 2 (F3)
-//   SHRX: pp = 3 (F2)
-static int opshiftx(RArchSession *a, ut8 *data, const Opcode *op) {
-	if (op->operands_count != 3) {
-		return -1;
-	}
-	// Validate operand classes
-	const Operand *dst = &op->operands[0];
-	const Operand *src = &op->operands[1];
-	const Operand *cnt = &op->operands[2];
-	if (!(dst->type & OT_GPREG) || (dst->type & OT_MEMORY)) {
-		return -1;
-	}
-	if (!((src->type & OT_GPREG) || (src->type & OT_MEMORY))) {
-		return -1;
-	}
-	if (!(cnt->type & OT_GPREG) || (cnt->type & OT_MEMORY)) {
-		return -1;
-	}
-
-	// Size checks: only 32/64-bit are valid
-	const bool is64 = (dst->type & OT_QWORD) || (src->type & OT_QWORD) || (cnt->type & OT_QWORD);
-	if (!((dst->type & (OT_DWORD | OT_QWORD)) && (src->type & (OT_DWORD | OT_QWORD)) && (cnt->type & (OT_DWORD | OT_QWORD)))) {
-		return -1;
-	}
-
-	int l = 0;
-	int pp;
-	if (!strcmp (op->mnemonic, "shlx")) {
-		pp = 1; // 66 prefix (Capstone/R2 expect pp = 01 for SHLX)
-	} else if (!strcmp (op->mnemonic, "sarx")) {
-		pp = 2; // F3
-	} else if (!strcmp (op->mnemonic, "shrx")) {
-		pp = 3; // F2
-	} else {
-		return -1;
-	}
-
-	// Build VEX.3 prefix
-	int vreg = (cnt->extended ? 8 : 0) | (cnt->reg & 7);
-	l += emit_vex3_prefix_bmi2 (data + l, is64 ? 1 : 0, pp, vreg, dst, src);
-
-	// Opcode byte (map is carried by VEX): F7
-	data[l++] = 0xf7;
-
-	// ModRM/SIB for (dst, src)
-	int modrm = 0;
-	if (src->type & OT_MEMORY) {
-		// Only simple [base + disp] addressing here
-		int base = src->regs[0];
-		int disp = (int)(src->offset * src->offset_sign);
-		int mod = 0;
-		if (base == X86R_UNDEFINED) {
-			// rip-relative unsupported here for VEX; use absolute disp32
-			modrm = (0 << 6) | ((dst->reg & 7) << 3) | 5;
-			data[l++] = (ut8)modrm;
-			data[l++] = (ut8)disp;
-			data[l++] = (ut8)(disp >> 8);
-			data[l++] = (ut8)(disp >> 16);
-			data[l++] = (ut8)(disp >> 24);
-			return l;
-		}
-		if (disp != 0) {
-			if (disp >= -128 && disp <= 127) mod = 1; else mod = 2;
-		}
-		modrm = (mod << 6) | ((dst->reg & 7) << 3) | (base & 7);
-		data[l++] = (ut8)modrm;
-		if (base == X86R_ESP) {
-			data[l++] = 0x24; // SIB for [esp]
-		}
-		if (mod) {
-			data[l++] = (ut8)disp;
-			if (mod == 2) {
-				data[l++] = (ut8)(disp >> 8);
-				data[l++] = (ut8)(disp >> 16);
-				data[l++] = (ut8)(disp >> 24);
-			}
-		}
-	} else {
-		// register source
-		modrm = 0xC0 | ((dst->reg & 7) << 3) | (src->reg & 7);
-		data[l++] = (ut8)modrm;
-	}
-	return l;
+static inline bool is_gpr(const Operand *o) {
+	return !(o->type & OT_MEMORY) && (o->type & OT_REGTYPE) == (OT_GPREG & OT_REGTYPE)
+		&& o->reg >= X86R_EAX && o->reg < X86R_RIP;
 }
 
-// Encode ANDN/BEXTR (BMI1):
-//   ANDN r32a, r32b, r/m32  => VEX.NDS.LZ.0F38.W0 F2 /r
-//   BEXTR r32a, r/m32, r32b => VEX.NDS.LZ.0F38.W0 F7 /r
-// Same for r64 with W1
-static int opandn_bextr(RArchSession *a, ut8 *data, const Opcode *op) {
-	if (op->operands_count != 3) {
+static inline bool rm_size_matches(const Operand *rm, ut32 size) {
+	if (rm->type & OT_MEMORY) {
+		return !rm->dest_size || rm->dest_size == size;
+	}
+	return (rm->type & ALL_SIZE) == size;
+}
+
+static inline bool addrsize_prefix(int bits, const Operand *rm) {
+	return bits == 64 && (rm->type & OT_MEMORY) && (rm->reg_size & OT_DWORD);
+}
+
+// BMI uses VEX.0F38 with the count, first ANDN source or BLS destination in vvvv.
+static int op_bmi(RArchSession *a, ut8 *data, const Opcode *op) {
+	const char *m = op->mnemonic;
+	const bool bls = r_str_startswith (m, "bls");
+	if (op->operands_count != (bls? 2: 3)) {
 		return -1;
 	}
-	// Validate operand classes
 	const Operand *dst = &op->operands[0];
-	const Operand *src1 = &op->operands[1];
-	const Operand *src2 = &op->operands[2];
-	if (!(dst->type & OT_GPREG) || (dst->type & OT_MEMORY)) {
+	const ut32 size = dst->type & ALL_SIZE;
+	if (!is_gpr (dst) || (size != OT_DWORD && size != OT_QWORD)) {
 		return -1;
 	}
-	if (!((src1->type & OT_GPREG) || (src1->type & OT_MEMORY))) {
-		return -1;
-	}
-	if (!(src2->type & OT_GPREG) || (src2->type & OT_MEMORY)) {
-		return -1;
-	}
-
-	// Size checks: only 32/64-bit are valid
-	if (!((dst->type & (OT_DWORD | OT_QWORD)) && (src1->type & (OT_DWORD | OT_QWORD)) && (src2->type & (OT_DWORD | OT_QWORD)))) {
-		return -1;
-	}
-
-	int l = 0;
-	int pp = 0; // no prefix
-	int opcode;
-	const Operand *vvvv_op;
-	const Operand *rm_op;
-	if (!strcmp (op->mnemonic, "andn")) {
+	const Operand *rm = &op->operands[1];
+	const Operand *vreg = &op->operands[2];
+	ut8 opcode = 0xf7; // BEXTR and BMI2 shifts
+	ut8 pp = 0;
+	int reg = dst->reg;
+	if (bls) {
+		opcode = 0xf3;
+		reg = !strcmp (m, "blsi")? 3: !strcmp (m, "blsmsk")? 2: 1;
+		vreg = dst;
+	} else if (!strcmp (m, "andn")) {
 		opcode = 0xf2;
-		vvvv_op = src1;
-		rm_op = src2;
-	} else if (!strcmp (op->mnemonic, "bextr")) {
-		opcode = 0xf7;
-		vvvv_op = src2;
-		rm_op = src1;
-	} else {
+		vreg = &op->operands[1];
+		rm = &op->operands[2];
+	} else if (!strcmp (m, "shlx")) {
+		pp = 1;
+	} else if (!strcmp (m, "sarx")) {
+		pp = 2;
+	} else if (!strcmp (m, "shrx")) {
+		pp = 3;
+	}
+	if (!is_gpr (vreg) || (vreg->type & ALL_SIZE) != size || !rm_size_matches (rm, size)) {
 		return -1;
 	}
-
-	// Build VEX.3 prefix
-	int vreg = (vvvv_op->extended ? 8 : 0) | (vvvv_op->reg & 7);
-	l += emit_vex3_prefix_bmi2 (data + l, 0, pp, vreg, dst, rm_op);
-
-	// Opcode byte (map is carried by VEX)
-	data[l++] = opcode;
-
-	// ModRM/SIB for (dst, rm_op)
-	int modrm = 0;
-	if (rm_op->type & OT_MEMORY) {
-		// Only simple [base + disp] addressing here
-		int base = rm_op->regs[0];
-		int disp = (int)(rm_op->offset * rm_op->offset_sign);
-		int mod = 0;
-		if (base == X86R_UNDEFINED) {
-			// rip-relative unsupported here for VEX; use absolute disp32
-			modrm = (0 << 6) | ((dst->reg & 7) << 3) | 5;
-			data[l++] = (ut8)modrm;
-			data[l++] = (ut8)disp;
-			data[l++] = (ut8)(disp >> 8);
-			data[l++] = (ut8)(disp >> 16);
-			data[l++] = (ut8)(disp >> 24);
-			return l;
-		}
-		if (disp != 0) {
-			if (disp >= -128 && disp <= 127) mod = 1; else mod = 2;
-		}
-		int rm = base & 7;
-		modrm = (mod << 6) | ((dst->reg & 7) << 3) | rm;
-		data[l++] = (ut8)modrm;
-		if (mod == 1) {
-			data[l++] = (ut8)disp;
-		} else if (mod == 2) {
-			data[l++] = (ut8)disp;
-			data[l++] = (ut8)(disp >> 8);
-			data[l++] = (ut8)(disp >> 16);
-			data[l++] = (ut8)(disp >> 24);
-		}
-	} else {
-		modrm = 0xC0 | ((dst->reg & 7) << 3) | (rm_op->reg & 7);
-		data[l++] = (ut8)modrm;
-	}
-	return l;
-}
-
-// Encode BLSI/BLSMSK/BLSR (BMI1):
-//   BLSI r32a, r/m32  => VEX.LZ.0F38.W0 F3 /3
-//   BLSMSK r32a, r/m32 => VEX.LZ.0F38.W0 F3 /2
-//   BLSR r32a, r/m32  => VEX.LZ.0F38.W0 F3 /1
-// Same for r64 with W1
-static int opblsi_blsmsk_blsr(RArchSession *a, ut8 *data, const Opcode *op) {
-	if (op->operands_count != 2) {
+	const int bits = a->config->bits;
+	ut8 modrm[6];
+	ut8 rex = !bls && dst->extended? 4: 0;
+	const int n = encode_rm (bits, modrm, reg, rm, &rex);
+	if (n < 0 || (bits != 64 && (rex || size == OT_QWORD || vreg->extended))) {
 		return -1;
 	}
-	// Validate operand classes
-	const Operand *dst = &op->operands[0];
-	const Operand *src = &op->operands[1];
-	if (!(dst->type & OT_GPREG) || (dst->type & OT_MEMORY)) {
-		return -1;
-	}
-	if (!((src->type & OT_GPREG) || (src->type & OT_MEMORY))) {
-		return -1;
-	}
-
-	// Size checks: only 32/64-bit are valid
-	if (!((dst->type & (OT_DWORD | OT_QWORD)) && (src->type & (OT_DWORD | OT_QWORD)))) {
-		return -1;
-	}
-
 	int l = 0;
-	int pp = 2; // F3 prefix
-	int reg_code;
-	if (!strcmp (op->mnemonic, "blsi")) {
-		reg_code = 3;
-	} else if (!strcmp (op->mnemonic, "blsmsk")) {
-		reg_code = 2;
-	} else if (!strcmp (op->mnemonic, "blsr")) {
-		reg_code = 1;
-	} else {
-		return -1;
+	if (addrsize_prefix (bits, rm)) {
+		data[l++] = 0x67;
 	}
-
-	// Build VEX.3 prefix (LZ, so vvvv = 0)
-	int vreg = 0; // LZ
-	l += emit_vex3_prefix_bmi2 (data + l, 0, pp, vreg, dst, src);
-
-	// Opcode byte (map is carried by VEX): F3
-	data[l++] = 0xf3;
-
-	// ModRM/SIB for (reg_code, src)
-	int modrm = 0;
-	if (src->type & OT_MEMORY) {
-		// Only simple [base + disp] addressing here
-		int base = src->regs[0];
-		int disp = (int)(src->offset * src->offset_sign);
-		int mod = 0;
-		if (base == X86R_UNDEFINED) {
-			// rip-relative unsupported here for VEX; use absolute disp32
-			modrm = (0 << 6) | (reg_code << 3) | 5;
-			data[l++] = (ut8)modrm;
-			data[l++] = (ut8)disp;
-			data[l++] = (ut8)(disp >> 8);
-			data[l++] = (ut8)(disp >> 16);
-			data[l++] = (ut8)(disp >> 24);
-			return l;
-		}
-		if (disp != 0) {
-			if (disp >= -128 && disp <= 127) mod = 1; else mod = 2;
-		}
-		int rm = base & 7;
-		modrm = (mod << 6) | (reg_code << 3) | rm;
-		data[l++] = (ut8)modrm;
-		if (mod == 1) {
-			data[l++] = (ut8)disp;
-		} else if (mod == 2) {
-			data[l++] = (ut8)disp;
-			data[l++] = (ut8)(disp >> 8);
-			data[l++] = (ut8)(disp >> 16);
-			data[l++] = (ut8)(disp >> 24);
-		}
-	} else {
-		modrm = 0xC0 | (reg_code << 3) | (src->reg & 7);
-		data[l++] = (ut8)modrm;
-	}
-	return l;
+	const int vvvv = vreg->reg | (vreg->extended? 8: 0);
+	data[l++] = 0xc4;
+	data[l++] = ((~rex & 7) << 5) | 2;
+	data[l++] = (size == OT_QWORD? 0x80: 0) | ((~vvvv & 15) << 3) | pp;
+	data[l++] = opcode;
+	memcpy (data + l, modrm, n);
+	return l + n;
 }
 
 // CRC32 r{32,64}, r/m{8,16,32,64}
@@ -585,53 +396,53 @@ static int oprdseed(RArchSession *a, ut8 *data, const Opcode *op) {
 	return l;
 }
 
-// [prefix] 0f opcode /r with a general purpose register and a register or memory
-// operand in 64-bit mode (bsf, bsr, popcnt, lzcnt, tzcnt). prefix 0 for none.
-static int op_0f_reg_rm64(ut8 *data, ut8 prefix, ut8 opcode, const Operand *reg, const Operand *rm) {
-	if (!(reg->type & OT_GPREG & OT_REGTYPE) || (reg->type & (OT_MEMORY | OT_BYTE))) {
+static inline bool is_high_byte(const Operand *o) {
+	return !(o->type & OT_MEMORY) && (o->type & OT_BYTE) && o->reg >= X86R_AH && !o->rex_prefixed && !o->extended;
+}
+
+// [prefix] 0f [38] opcode /r with a general purpose register and a register or memory.
+static int op_0f_modrm(int bits, ut8 *data, ut8 prefix, ut16 opcode, const Operand *reg, const Operand *rm) {
+	const ut32 size = reg->type & ALL_SIZE;
+	if (!is_gpr (reg)) {
 		return -1;
 	}
-	ut8 modrm[16];
-	ut8 rex = 0;
+	const bool selector = opcode == 0x02 || opcode == 0x03; // LAR, LSL
+	const bool adx = opcode == 0x38f6; // ADCX, ADOX
+	if (size == OT_BYTE && opcode != 0xc0 && opcode != 0xb0) { // XADD, CMPXCHG
+		return -1;
+	}
+	if (selector && !(rm->type & OT_MEMORY)) {
+		// Only the low 16 bits of a register selector are read.
+		if (!(rm->type & (OT_WORD | OT_DWORD | OT_QWORD))) {
+			return -1;
+		}
+	} else if (!rm_size_matches (rm, selector? OT_WORD: size)) {
+		return -1;
+	}
+	ut8 modrm[6];
+	ut8 rex = (size == OT_QWORD? 8: 0) | (reg->extended? 4: 0);
+	const int n = encode_rm (bits, modrm, reg->reg, rm, &rex);
+	const bool rex_needed = rex || reg->rex_prefixed || rm->rex_prefixed;
+	if (n < 0 || (rex_needed && (bits != 64 || is_high_byte (reg) || is_high_byte (rm)))) {
+		return -1;
+	}
 	int l = 0;
-	int n;
-	if (reg->type & OT_QWORD) {
-		rex |= 8;
+	if (addrsize_prefix (bits, rm)) {
+		data[l++] = 0x67;
 	}
-	if (reg->extended) {
-		rex |= 4;
-	}
-	if (rm->type & OT_MEMORY) {
-		if (rm->explicit_size && !(rm->dest_size & reg->type & ALL_SIZE)) {
-			return -1;
-		}
-		n = encode_mem (modrm, reg->reg, rm, &rex);
-		if (rm->regs[0] != X86R_UNDEFINED && !(rm->reg_size & OT_QWORD)) {
-			data[l++] = 0x67; // 32-bit address registers
-		}
-	} else {
-		if (!(rm->type & OT_GPREG & OT_REGTYPE) || !(rm->type & reg->type & ALL_SIZE)) {
-			return -1;
-		}
-		if (rm->extended) {
-			rex |= 1;
-		}
-		modrm[0] = 0xc0 | (reg->reg & 7) << 3 | (rm->reg & 7);
-		n = 1;
-	}
-	if (n < 0) {
-		return -1;
-	}
-	if (reg->type & OT_WORD) {
+	if (!adx && opsize_prefix (bits, size)) {
 		data[l++] = 0x66;
 	}
 	if (prefix) {
 		data[l++] = prefix;
 	}
-	if (rex) {
+	if (rex_needed) {
 		data[l++] = 0x40 | rex;
 	}
 	data[l++] = 0x0f;
+	if (opcode > UT8_MAX) {
+		data[l++] = opcode >> 8;
+	}
 	data[l++] = opcode;
 	memcpy (data + l, modrm, n);
 	return l + n;
@@ -648,7 +459,7 @@ static int oppopcnt(RArchSession *a, ut8 *data, const Opcode *op) {
 		return -1;
 	}
 	if (a->config->bits == 64) {
-		return op_0f_reg_rm64 (data, 0xf3, 0xb8, dst, src);
+		return op_0f_modrm (64, data, 0xf3, 0xb8, dst, src);
 	}
 	int l = 0;
 	// operand-size prefix for 16-bit
@@ -706,7 +517,7 @@ static int opcntz(RArchSession *a, ut8 *data, const Opcode *op) {
 	// select opcode byte from mnemonic
 	ut8 opc = (!strcmp (op->mnemonic, "lzcnt")) ? 0xbd : 0xbc;
 	if (a->config->bits == 64) {
-		return op_0f_reg_rm64 (data, 0xf3, opc, dst, src);
+		return op_0f_modrm (64, data, 0xf3, opc, dst, src);
 	}
 	int l = 0;
 	if (dst->type & OT_WORD) {
@@ -750,33 +561,7 @@ static int opcntz(RArchSession *a, ut8 *data, const Opcode *op) {
 
 static int process_16bit_group_1(RArchSession *a, ut8 *data, const Opcode *op, int op1) {
 	is_valid_registers (op);
-	if (a->config->bits != 16) {
-		return op_alu_imm (a->config->bits, data, op, op1 >> 3);
-	}
-	int l = 0;
-	int immediate = op->operands[1].immediate * op->operands[1].sign;
-
-	data[l++] = 0x66;
-	if (op->operands[0].extended) {
-		data[l++] = 0x41;
-	}
-	if (op->operands[1].immediate < 128) {
-		data[l++] = 0x83;
-		data[l++] = op->operands[0].reg | (0xc0 + op1 + op->operands[0].reg);
-	} else {
-		if (op->operands[0].reg == X86R_AX) {
-			data[l++] = 0x05 + op1;
-		} else {
-			data[l++] = 0x81;
-			data[l++] = (0xc0 + op1) | op->operands[0].reg;
-		}
-	}
-	data[l++] = immediate;
-	if (op->operands[1].immediate > 127) {
-		data[l++] = immediate >> 8;
-	}
-
-	return l;
+	return op_alu_imm (a->config->bits, data, op, op1 >> 3);
 }
 
 // add, or, adc, sbb, and, sub, xor and cmp with a register or memory operand and an immediate
@@ -803,7 +588,7 @@ static int op_alu_imm(int bits, ut8 *data, const Opcode *op, int ext) {
 			data[l++] = (ut8)imm;
 			return l;
 		}
-		if (size == OT_WORD) {
+		if (opsize_prefix (bits, size)) {
 			data[l++] = 0x66;
 		} else if (size == OT_QWORD) {
 			if (bits != 64) {
@@ -832,6 +617,14 @@ static int op_alu_imm(int bits, ut8 *data, const Opcode *op, int ext) {
 
 static int process_group_1(RArchSession *a, ut8 *data, const Opcode *op) {
 	is_valid_registers (op);
+	if (a->config->bits == 16 && (op->operands[0].type & OT_GPREG) && !(op->operands[0].type & OT_MEMORY)) {
+		const char *m = op->mnemonic;
+		const int ext = !strcmp (m, "add")? 0: !strcmp (m, "or")? 1: !strcmp (m, "adc")? 2: !strcmp (m, "sbb")? 3
+			: !strcmp (m, "and")? 4: !strcmp (m, "sub")? 5: !strcmp (m, "xor")? 6: !strcmp (m, "cmp")? 7: -1;
+		if (ext >= 0) {
+			return op_alu_imm (16, data, op, ext);
+		}
+	}
 	int l = 0;
 	int modrm = 0;
 	int mod_byte = 0;
@@ -1160,7 +953,7 @@ static int process_1byte_op(RArchSession *a, ut8 *data, const Opcode *op, int op
 				}
 				data[l++] = op1;
 			} else if (op->operands[0].type & (OT_WORD | OT_DWORD) && op->operands[1].type & (OT_WORD | OT_DWORD)) {
-				if (op->operands[0].type & OT_WORD) {
+				if (opsize_prefix (bits, op->operands[0].type & ALL_SIZE)) {
 					data[l++] = 0x66;
 				}
 				if (rex_rb) {
@@ -1278,71 +1071,13 @@ static int opor(RArchSession *a, ut8 *data, const Opcode *op) {
 	return process_1byte_op (a, data, op, 0x08);
 }
 
-// r/m, reg: 0f opcode8 /r for bytes, 0f opcode8+1 /r otherwise (xadd, cmpxchg)
 static int op_0f_rm_reg(RArchSession *a, ut8 *data, const Opcode *op, ut8 opcode8) {
-	is_valid_registers (op);
-	const int bits = a->config->bits;
-	const Operand *rm = &op->operands[0];
+	if (op->operands_count != 2) {
+		return -1;
+	}
 	const Operand *reg = &op->operands[1];
-	if (op->operands_count != 2 || !(reg->type & OT_GPREG & OT_REGTYPE) || (reg->type & OT_MEMORY)) {
-		return -1;
-	}
-	ut8 modrm[16];
-	ut8 rex = 0;
-	int l = 0;
-	int n;
-	if (reg->type & OT_QWORD) {
-		rex |= 8;
-	}
-	if (reg->extended) {
-		rex |= 4;
-	}
-	if (rm->type & OT_MEMORY) {
-		// the parser leaves explicit_size unset when the address has no register
-		const bool absolute = rm->regs[0] == X86R_UNDEFINED && rm->regs[1] == X86R_UNDEFINED;
-		if ((rm->explicit_size || (absolute && rm->dest_size)) && !(rm->dest_size & reg->type & ALL_SIZE)) {
-			return -1;
-		}
-		if (bits == 32 && absolute) {
-			modrm[0] = (reg->reg & 7) << 3 | 5;
-			r_write_le32 (modrm + 1, (ut32)(rm->offset * rm->offset_sign));
-			n = 5;
-		} else if (use_op_reg_mem (bits, rm)) {
-			n = encode_mem (modrm, reg->reg, rm, &rex);
-		} else {
-			return -1;
-		}
-		if (bits == 64 && rm->regs[0] != X86R_UNDEFINED && !(rm->reg_size & OT_QWORD)) {
-			data[l++] = 0x67; // 32-bit address registers
-		}
-	} else {
-		if (!(rm->type & OT_GPREG & OT_REGTYPE) || !(rm->type & reg->type & ALL_SIZE)) {
-			return -1;
-		}
-		if (rm->extended) {
-			rex |= 1;
-		}
-		modrm[0] = 0xc0 | (reg->reg & 7) << 3 | (rm->reg & 7);
-		n = 1;
-	}
-	const bool rex_needed = rex || reg->rex_prefixed || rm->rex_prefixed;
-	if (n < 0 || (bits != 64 && rex_needed)) {
-		return -1;
-	}
-	if (rex_needed && (((reg->type & OT_BYTE) && reg->reg >= 4 && !reg->rex_prefixed && !reg->extended)
-			|| (!(rm->type & OT_MEMORY) && (rm->type & OT_BYTE) && rm->reg >= 4 && !rm->rex_prefixed && !rm->extended))) {
-		return -1; // ah, ch, dh and bh can't be encoded with a REX prefix
-	}
-	if (!(reg->type & OT_BYTE) && ((bits == 16) != !!(reg->type & OT_WORD))) {
-		data[l++] = 0x66;
-	}
-	if (rex_needed) {
-		data[l++] = 0x40 | rex;
-	}
-	data[l++] = 0x0f;
-	data[l++] = (reg->type & OT_BYTE)? opcode8: opcode8 + 1;
-	memcpy (data + l, modrm, n);
-	return l + n;
+	const ut8 opcode = (reg->type & OT_BYTE)? opcode8: opcode8 + 1;
+	return op_0f_modrm (a->config->bits, data, 0, opcode, reg, &op->operands[0]);
 }
 
 static int opxadd(RArchSession *a, ut8 *data, const Opcode *op) {
@@ -1351,6 +1086,39 @@ static int opxadd(RArchSession *a, ut8 *data, const Opcode *op) {
 
 static int opcmpxchg(RArchSession *a, ut8 *data, const Opcode *op) {
 	return op_0f_rm_reg (a, data, op, 0xb0);
+}
+
+static int op_double_shift(RArchSession *a, ut8 *data, const Opcode *op) {
+	if (op->operands_count != 3) {
+		return -1;
+	}
+	const Operand *count = &op->operands[2];
+	const bool imm = count->type & OT_CONSTANT;
+	if (imm) {
+		if (count->sign < 0 || count->immediate > UT8_MAX) {
+			return -1;
+		}
+	} else if (!is_gpr (count) || !(count->type & OT_BYTE) || count->extended || count->reg != X86R_CL) {
+		return -1;
+	}
+	const ut8 opcode = !strcmp (op->mnemonic, "shrd")? 0xac: 0xa4;
+	int n = op_0f_modrm (a->config->bits, data, 0, opcode + !imm, &op->operands[1], &op->operands[0]);
+	if (imm && n > 0) {
+		data[n++] = count->immediate;
+	}
+	return n;
+}
+
+static int opmovbe(RArchSession *a, ut8 *data, const Opcode *op) {
+	const Operand *dst = &op->operands[0];
+	const Operand *src = &op->operands[1];
+	if (op->operands_count != 2 || !((dst->type | src->type) & OT_MEMORY)) {
+		return -1;
+	}
+	if (dst->type & OT_MEMORY) {
+		return op_0f_modrm (a->config->bits, data, 0, 0x38f1, src, dst);
+	}
+	return op_0f_modrm (a->config->bits, data, 0, 0x38f0, dst, src);
 }
 
 static int opxor(RArchSession *a, ut8 *data, const Opcode *op) {
@@ -1378,7 +1146,7 @@ static int opxor(RArchSession *a, ut8 *data, const Opcode *op) {
 
 static int opneg(RArchSession *a, ut8 *data, const Opcode *op) {
 	is_valid_registers (op);
-	if (op->operands_count == 1 && a->config->bits != 16) {
+	if (op->operands_count == 1 && (a->config->bits != 16 || !(op->operands[0].type & OT_MEMORY))) {
 		return op_rm_ext (a->config->bits, data, &op->operands[0], 3, 0xf6, 0xf7);
 	}
 	int l = 0;
@@ -1413,7 +1181,7 @@ static int endbr32(RArchSession *a, ut8 *data, const Opcode *op) {
 
 static int opnot(RArchSession *a, ut8 *data, const Opcode *op) {
 	is_valid_registers (op);
-	if (op->operands_count == 1 && a->config->bits != 16) {
+	if (op->operands_count == 1 && (a->config->bits != 16 || !(op->operands[0].type & OT_MEMORY))) {
 		return op_rm_ext (a->config->bits, data, &op->operands[0], 2, 0xf6, 0xf7);
 	}
 	int l = 0;
@@ -1474,7 +1242,7 @@ static int opbs(RArchSession *a, ut8 *data, const Opcode *op) {
 		return -1;
 	}
 	if (a->config->bits == 64) {
-		return op_0f_reg_rm64 (data, strcmp (op->mnemonic, "tzcnt")? 0: 0xf3,
+		return op_0f_modrm (64, data, strcmp (op->mnemonic, "tzcnt")? 0: 0xf3,
 			strcmp (op->mnemonic, "bsr")? 0xbc: 0xbd, &op->operands[0], &op->operands[1]);
 	}
 
@@ -1594,7 +1362,6 @@ static int opbswap(RArchSession *a, ut8 *data, const Opcode *op) {
 static int opcall(RArchSession *a, ut8 *data, const Opcode *op) {
 	is_valid_registers (op);
 	int l = 0;
-	int immediate = 0;
 	int offset = 0;
 	int mod = 0;
 
@@ -1664,14 +1431,14 @@ static int opcall(RArchSession *a, ut8 *data, const Opcode *op) {
 			}
 		}
 	} else {
-		ut64 instr_offset = op->addr;
+		const ut64 target = op->operands[0].immediate * op->operands[0].sign;
+		const ut64 rel = target - (op->addr + op->prefix_size + 5);
+		if (a->config->bits == 64 && !fits_rel32 (rel)) {
+			return -1;
+		}
 		data[l++] = 0xe8;
-		immediate = op->operands[0].immediate * op->operands[0].sign;
-		immediate -= instr_offset + 5;
-		data[l++] = immediate;
-		data[l++] = immediate >> 8;
-		data[l++] = immediate >> 16;
-		data[l++] = immediate >> 24;
+		r_write_le32 (data + l, (ut32)rel);
+		l += 4;
 	}
 	return l;
 }
@@ -2050,13 +1817,16 @@ static int opmovx(RArchSession *a, ut8 *data, const Opcode *op) {
 static int opaam(RArchSession *a, ut8 *data, const Opcode *op) {
 	is_valid_registers (op);
 	int l = 0;
-	int immediate = op->operands[0].immediate * op->operands[0].sign;
-	data[l++] = 0xd4;
-	if (immediate == 0) {
+	data[l++] = strcmp (op->mnemonic, "aad")? 0xd4: 0xd5;
+	if (op->operands_count == 0) {
 		data[l++] = 0x0a;
-	} else if (immediate < 256 && immediate > -129) {
-		data[l++] = immediate;
+		return l;
 	}
+	st64 immediate = op->operands[0].immediate * op->operands[0].sign;
+	if (!(op->operands[0].type & OT_CONSTANT) || immediate > 255 || immediate < -128) {
+		return -1;
+	}
+	data[l++] = immediate;
 	return l;
 }
 
@@ -2075,7 +1845,9 @@ static int opdec(RArchSession *a, ut8 *data, const Opcode *op) {
 		size = op->operands[0].dest_size;
 	}
 
-	if (size & OT_WORD) {
+	if ((size & OT_WORD) && a->config->bits != 16) {
+		data[l++] = 0x66;
+	} else if ((size & OT_DWORD) && a->config->bits == 16) {
 		data[l++] = 0x66;
 	}
 
@@ -2109,7 +1881,7 @@ static int opdec(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (a->config->bits > 32 || size & OT_BYTE) {
 			data[l++] = opcode;
 		}
-		if (a->config->bits == 32 && size & (OT_DWORD | OT_WORD)) {
+		if (a->config->bits <= 32 && size & (OT_DWORD | OT_WORD)) {
 			data[l++] = 0x48 | op->operands[0].reg;
 		} else {
 			data[l++] = 0xc8 | op->operands[0].reg;
@@ -2215,7 +1987,7 @@ static int opdec(RArchSession *a, ut8 *data, const Opcode *op) {
 
 static int opidiv(RArchSession *a, ut8 *data, const Opcode *op) {
 	is_valid_registers (op);
-	if (op->operands_count == 1 && a->config->bits != 16) {
+	if (op->operands_count == 1 && (a->config->bits != 16 || !(op->operands[0].type & OT_MEMORY))) {
 		return op_rm_ext (a->config->bits, data, &op->operands[0], 7, 0xf6, 0xf7);
 	}
 	int l = 0;
@@ -2247,7 +2019,7 @@ static int opidiv(RArchSession *a, ut8 *data, const Opcode *op) {
 
 static int opdiv(RArchSession *a, ut8 *data, const Opcode *op) {
 	is_valid_registers (op);
-	if (op->operands_count == 1 && a->config->bits != 16) {
+	if (op->operands_count == 1 && (a->config->bits != 16 || !(op->operands[0].type & OT_MEMORY))) {
 		return op_rm_ext (a->config->bits, data, &op->operands[0], 6, 0xf6, 0xf7);
 	}
 	int l = 0;
@@ -2365,7 +2137,7 @@ static int op_imul_reg(int bits, ut8 *data, const Opcode *op) {
 
 static int opimul(RArchSession *a, ut8 *data, const Opcode *op) {
 	is_valid_registers (op);
-	if (op->operands_count == 1 && a->config->bits != 16) {
+	if (op->operands_count == 1 && (a->config->bits != 16 || !(op->operands[0].type & OT_MEMORY))) {
 		return op_rm_ext (a->config->bits, data, &op->operands[0], 5, 0xf6, 0xf7);
 	}
 	if ((op->operands_count == 2 || op->operands_count == 3)
@@ -2594,7 +2366,9 @@ static int opinc(RArchSession *a, ut8 *data, const Opcode *op) {
 		size = op->operands[0].dest_size;
 	}
 
-	if (size & OT_WORD) {
+	if ((size & OT_WORD) && a->config->bits != 16) {
+		data[l++] = 0x66;
+	} else if ((size & OT_DWORD) && a->config->bits == 16) {
 		data[l++] = 0x66;
 	}
 
@@ -2628,7 +2402,7 @@ static int opinc(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (a->config->bits > 32 || size & OT_BYTE) {
 			data[l++] = opcode;
 		}
-		if (a->config->bits == 32 && size & (OT_DWORD | OT_WORD)) {
+		if (a->config->bits <= 32 && size & (OT_DWORD | OT_WORD)) {
 			data[l++] = 0x40 | op->operands[0].reg;
 		} else {
 			data[l++] = 0xc0 | op->operands[0].reg;
@@ -2899,6 +2673,15 @@ static int opjc(RArchSession *a, ut8 *data, const Opcode *op) {
 	return l;
 }
 
+static bool get_disp32(const Operand *mem, st32 *disp) {
+	const ut64 magnitude = mem->offset;
+	if (mem->addr64? !fits_signed32_operand (magnitude, mem->offset_sign): magnitude > UT32_MAX) {
+		return false;
+	}
+	*disp = signed_low32 (mem->offset_sign < 0? -magnitude: magnitude);
+	return true;
+}
+
 // ModRM, SIB and displacement for a [base + index * scale + disp] operand in 32 or 64-bit mode
 static int encode_mem(ut8 *data, int reg, const Operand *mem, ut8 *rex) {
 	int l = 0;
@@ -2934,7 +2717,10 @@ static int encode_mem(ut8 *data, int reg, const Operand *mem, ut8 *rex) {
 	if (scale != 1 && scale != 2 && scale != 4 && scale != 8) {
 		return -1;
 	}
-	st64 disp = (st64)mem->offset * mem->offset_sign;
+	st32 disp;
+	if (!get_disp32 (mem, &disp)) {
+		return -1;
+	}
 	if (index == X86R_RIP || (index == X86R_ESP && !index_ext)) {
 		return -1;
 	}
@@ -2995,19 +2781,15 @@ static int op_reg_mem(int bits, ut8 *data, const Operand *reg, const Operand *me
 		rex |= 4;
 	}
 	int n;
-	if (absolute) {
-		// [disp32]: no SIB byte in 32-bit mode, 64-bit mode needs one (without it the address is rip-relative)
-		st64 disp = (st64)(mem->offset * mem->offset_sign);
-		if (bits == 32? (disp < -(st64)UT32_MAX || disp > UT32_MAX): (disp < ST32_MIN || disp > ST32_MAX)) {
+	if (bits == 32 && absolute) {
+		// [disp32] without a SIB byte, which 64-bit mode reads as rip-relative
+		st32 disp;
+		if (!get_disp32 (mem, &disp)) {
 			return -1;
 		}
-		if (bits == 32) {
-			modrm[0] = (reg->reg & 7) << 3 | 5;
-			r_write_le32 (modrm + 1, (ut32)disp);
-			n = 5;
-		} else {
-			n = encode_mem (modrm, reg->reg, mem, &rex);
-		}
+		modrm[0] = (reg->reg & 7) << 3 | 5;
+		r_write_le32 (modrm + 1, (ut32)disp);
+		n = 5;
 	} else {
 		n = encode_mem (modrm, reg->reg, mem, &rex);
 	}
@@ -3040,67 +2822,63 @@ static bool use_op_reg_mem(int bits, const Operand *mem) {
 	return bits == 64 || (bits == 32 && (mem->reg_size & OT_DWORD) && mem->regs[0] != X86R_RIP);
 }
 
-// opcode /ext with a general purpose register or memory operand in 32 or 64-bit mode,
-// opcode8 for byte operands. A memory operand without a size takes the address size.
-static int op_rm_ext(int bits, ut8 *data, const Operand *rm, int ext, ut8 opcode8, ut8 opcode) {
-	ut8 modrm[16];
-	ut8 rex = 0;
-	int n = 1;
-	int l = 0;
-	ut32 size = rm->type & ALL_SIZE;
-	if (bits != 32 && bits != 64) {
-		return -1;
-	}
-	if (rm->type & OT_MEMORY) {
-		// a 32-bit address wraps around, a 64-bit one takes a sign-extended disp32
-		const bool addr32 = bits == 32 || (rm->regs[0] != X86R_UNDEFINED && !(rm->reg_size & OT_QWORD));
-		st64 disp = (st64)(rm->offset * rm->offset_sign);
-		if (addr32? (disp < -(st64)UT32_MAX || disp > UT32_MAX): (disp < ST32_MIN || disp > ST32_MAX)) {
-			return -1;
-		}
-		Operand mem = *rm;
-		if (addr32) {
-			disp = (st32)(ut32)disp;
-			mem.offset = (disp < 0)? -disp: disp;
-			mem.offset_sign = (disp < 0)? -1: 1;
-		}
-		if (rm->dest_size) {
-			size = rm->dest_size & ALL_SIZE;
-		}
-		if (bits == 32 && rm->regs[0] == X86R_UNDEFINED && rm->regs[1] == X86R_UNDEFINED) {
-			// [disp32] without a SIB byte, which 64-bit mode reads as rip-relative
-			modrm[0] = ext << 3 | 5;
-			r_write_le32 (modrm + 1, (ut32)disp);
-			n = 5;
-		} else {
-			n = encode_mem (modrm, ext, &mem, &rex);
-		}
-		if (n < 0) {
-			return -1;
-		}
-		if (rm->regs[0] != X86R_UNDEFINED) {
-			if ((rm->reg_size & OT_REGTYPE) != (OT_GPREG & OT_REGTYPE)
-					|| !(rm->reg_size & (bits == 64? (OT_DWORD | OT_QWORD): OT_DWORD))
-					|| (bits == 32 && rm->regs[0] == X86R_RIP)) {
-				return -1;
-			}
-			if (bits == 64 && !(rm->reg_size & OT_QWORD)) {
-				data[l++] = 0x67;
-			}
-		}
-	} else {
-		if ((rm->type & OT_REGTYPE) != (OT_GPREG & OT_REGTYPE) || rm->reg == X86R_RIP) {
+// Encode the ModRM, optional SIB and displacement, collecting REX.B and REX.X.
+static int encode_rm(int bits, ut8 *data, int reg, const Operand *rm, ut8 *rex) {
+	if (!(rm->type & OT_MEMORY)) {
+		if (!is_gpr (rm)) {
 			return -1;
 		}
 		if (rm->extended) {
-			rex |= 1;
+			*rex |= 1;
 		}
-		modrm[0] = 0xc0 | ext << 3 | (rm->reg & 7);
+		data[0] = 0xc0 | (reg << 3) | rm->reg;
+		return 1;
 	}
+	if (bits == 16) {
+		return -1;
+	}
+	const bool absolute = rm->regs[0] == X86R_UNDEFINED && rm->regs[1] == X86R_UNDEFINED;
+	if (absolute && bits == 32) {
+		// Absolute disp32 needs no SIB in 32-bit mode.
+		st32 disp;
+		if (!get_disp32 (rm, &disp)) {
+			return -1;
+		}
+		data[0] = (reg << 3) | 5;
+		r_write_le32 (data + 1, (ut32)disp);
+		return 5;
+	}
+	if (!absolute && (!(rm->reg_size & (bits == 64? (OT_DWORD | OT_QWORD): OT_DWORD))
+			|| (bits == 32 && rm->regs[0] == X86R_RIP))) {
+		return -1;
+	}
+	return encode_mem (data, reg, rm, rex);
+}
+
+// opcode /ext with a general purpose register or memory operand in 32 or 64-bit mode,
+// opcode8 for byte operands. A memory operand without a size takes the address size.
+static int op_rm_ext(int bits, ut8 *data, const Operand *rm, int ext, ut16 opcode8, ut16 opcode) {
+	ut8 modrm[6];
+	ut8 rex = 0;
+	int l = 0;
+	if (bits != 16 && bits != 32 && bits != 64) {
+		return -1;
+	}
+	const int n = encode_rm (bits, modrm, ext, rm, &rex);
+	if (n < 0) {
+		return -1;
+	}
+	if (addrsize_prefix (bits, rm)) {
+		data[l++] = 0x67;
+	}
+	const ut32 size = rm->dest_size? rm->dest_size: (rm->type & ALL_SIZE);
 	if (size != OT_BYTE && size != OT_WORD && size != OT_DWORD && size != OT_QWORD) {
 		return -1;
 	}
-	if (size == OT_WORD) {
+	if (size == OT_QWORD && bits == 16) {
+		return -1;
+	}
+	if (opsize_prefix (bits, size)) {
 		data[l++] = 0x66;
 	} else if (size == OT_QWORD) {
 		rex |= 8;
@@ -3111,9 +2889,138 @@ static int op_rm_ext(int bits, ut8 *data, const Operand *rm, int ext, ut8 opcode
 		}
 		data[l++] = 0x40 | rex;
 	}
-	data[l++] = (size == OT_BYTE)? opcode8: opcode;
+	const ut16 code = (size == OT_BYTE)? opcode8: opcode;
+	if (code > UT8_MAX) {
+		data[l++] = code >> 8;
+	}
+	data[l++] = code;
 	memcpy (data + l, modrm, n);
 	return l + n;
+}
+
+static int oppshift(RArchSession *a, ut8 *data, const Opcode *op) {
+	if (op->operands_count != 2) {
+		return -1;
+	}
+	const Operand *dst = &op->operands[0];
+	const Operand *src = &op->operands[1];
+	if ((dst->type & OT_MEMORY) || dst->reg == X86R_UNDEFINED) {
+		return -1;
+	}
+	const bool xmm = (dst->type & OT_REGTYPE) == (OT_XMMREG & ~OT_REGALL);
+	if (!xmm && (dst->type & OT_REGTYPE) != (OT_MMXREG & ~OT_REGALL)) {
+		return -1;
+	}
+	ut8 opimm = 0x71;
+	ut8 opreg = 0;
+	int ext = -1;
+	const char *suffix = op->mnemonic + 2;
+	if (!strcmp (suffix, "llw")) {
+		ext = 6; opreg = 0xf1;
+	} else if (!strcmp (suffix, "lld")) {
+		opimm = 0x72; ext = 6; opreg = 0xf2;
+	} else if (!strcmp (suffix, "llq")) {
+		opimm = 0x73; ext = 6; opreg = 0xf3;
+	} else if (!strcmp (suffix, "rlw")) {
+		ext = 2; opreg = 0xd1;
+	} else if (!strcmp (suffix, "rld")) {
+		opimm = 0x72; ext = 2; opreg = 0xd2;
+	} else if (!strcmp (suffix, "rlq")) {
+		opimm = 0x73; ext = 2; opreg = 0xd3;
+	} else if (!strcmp (suffix, "raw")) {
+		ext = 4; opreg = 0xe1;
+	} else if (!strcmp (suffix, "rad")) {
+		opimm = 0x72; ext = 4; opreg = 0xe2;
+	} else if (!strcmp (suffix, "lldq")) {
+		opimm = 0x73; ext = 7;
+	} else if (!strcmp (suffix, "rldq")) {
+		opimm = 0x73; ext = 3;
+	}
+	if (ext == -1) {
+		return -1;
+	}
+	const int bits = a->config->bits;
+	const bool high_dst = dst->reg >= 8;
+	ut8 modrm[16];
+	ut8 rex = high_dst? 4: 0;
+	int n = 1;
+	int l = 0;
+	if (src->type & OT_CONSTANT) {
+		// the pslldq/psrldq byte shifts only exist for xmm registers
+		if (src->immediate > UT8_MAX || (src->sign < 0 && src->immediate) || (!opreg && !xmm)) {
+			return -1;
+		}
+		rex = high_dst? 1: 0;
+		opreg = opimm;
+		modrm[0] = 0xc0 | (ext << 3) | (dst->reg & 7);
+		modrm[1] = (ut8)src->immediate;
+		n = 2;
+	} else if (!opreg) {
+		return -1;
+	} else if (src->type & OT_MEMORY) {
+		const ut32 size = src->dest_size & ALL_SIZE;
+		if (bits == 16 || (size && size != (xmm? OT_OWORD: OT_QWORD))) {
+			return -1;
+		}
+		const bool absolute = src->regs[0] == X86R_UNDEFINED && src->regs[1] == X86R_UNDEFINED;
+		if (bits == 32 && absolute) {
+			// [disp32] without a SIB byte, which 64-bit mode reads as rip-relative
+			st32 disp;
+			if (!get_disp32 (src, &disp)) {
+				return -1;
+			}
+			modrm[0] = ((dst->reg & 7) << 3) | 5;
+			r_write_le32 (modrm + 1, (ut32)disp);
+			n = 5;
+		} else {
+			if (!absolute && (!(src->reg_size & (bits == 64? (OT_DWORD | OT_QWORD): OT_DWORD))
+					|| (bits == 32 && src->regs[0] == X86R_RIP))) {
+				return -1;
+			}
+			n = encode_mem (modrm, dst->reg & 7, src, &rex);
+			if (n < 0) {
+				return -1;
+			}
+			if (!absolute && bits == 64 && (src->reg_size & OT_DWORD)) {
+				data[l++] = 0x67;
+			}
+		}
+	} else {
+		if ((src->type & OT_REGTYPE) != (dst->type & OT_REGTYPE) || src->reg == X86R_UNDEFINED) {
+			return -1;
+		}
+		if (src->reg >= 8) {
+			rex |= 1;
+		}
+		modrm[0] = 0xc0 | ((dst->reg & 7) << 3) | (src->reg & 7);
+	}
+	if (rex && bits != 64) {
+		return -1;
+	}
+	if (xmm) {
+		data[l++] = 0x66;
+	}
+	if (rex) {
+		data[l++] = 0x40 | rex;
+	}
+	data[l++] = 0x0f;
+	data[l++] = opreg;
+	memcpy (data + l, modrm, n);
+	l += n;
+	return l;
+}
+
+static int opprefetch(RArchSession *a, ut8 *data, const Opcode *op) {
+	const Operand *src = &op->operands[0];
+	if (op->operands_count != 1 || !(src->type & OT_MEMORY)
+			|| (src->dest_size && src->dest_size != OT_BYTE)) {
+		return -1;
+	}
+	Operand mem = *src;
+	mem.dest_size = OT_BYTE;
+	const char *suffix = op->mnemonic + 8;
+	const int hint = !r_str_casecmp (suffix, "nta")? 0: suffix[1] - '0' + 1;
+	return op_rm_ext (a->config->bits, data, &mem, hint, 0x0f18, 0x0f18);
 }
 
 // push, pop, call and jmp with a register or memory operand: the stack width needs no REX.W
@@ -3259,23 +3166,41 @@ static int oplea(RArchSession *a, ut8 *data, const Opcode *op) {
 		return op_reg_mem (a->config->bits, data, &op->operands[0], &op->operands[1], 0x8d);
 	}
 	if (op->operands[0].type & OT_REGALL && op->operands[1].type & (OT_MEMORY | OT_CONSTANT)) {
+		if (a->config->bits == 64 && op->operands[1].regs[0] == X86R_UNDEFINED) {
+			const Operand *dst = &op->operands[0];
+			const Operand *src = &op->operands[1];
+			if (!(dst->type & OT_REGTYPE & OT_GPREG) || (dst->type & (OT_BYTE | OT_MEMORY)) || dst->reg == X86R_RIP) {
+				return -1;
+			}
+			const Operand rip = {
+				.type = OT_MEMORY,
+				.regs = { X86R_RIP, X86R_UNDEFINED },
+				.reg_size = OT_QWORD,
+				.addr64 = true,
+			};
+			const int len = op_reg_mem (64, data, dst, &rip, 0x8d);
+			if (len < 0) {
+				return -1;
+			}
+			const st8 sign = (src->type & OT_MEMORY)? src->offset_sign: src->sign;
+			const ut64 target = sign < 0? -src->offset: src->offset;
+			const ut64 disp = target - (op->addr + op->prefix_size + len);
+			if (!fits_rel32 (disp)) {
+				return -1;
+			}
+			r_write_le32 (data + len - 4, (ut32)disp);
+			return len;
+		}
 		if (a->config->bits == 64) {
 			data[l++] = 0x48;
 		}
 		data[l++] = 0x8d;
 		if (op->operands[1].regs[0] == X86R_UNDEFINED) {
 			// RIP-relative LEA
-			ut64 offset = op->operands[1].offset - op->addr;
-			if (data[0] == 0x48) {
-				offset -= 7;
-			}
-			ut32 high = 0xff00 & offset;
+			const ut64 disp = op->operands[1].offset - op->addr;
 			data[l++] = op->operands[0].reg << 3 | 5;
-			data[l++] = offset;
-			data[l++] = high >> 8;
-			data[l++] = offset >> 16;
-			data[l++] = offset >> 24;
-			return l;
+			r_write_le32 (data + l, (ut32)disp);
+			return l + 4;
 		} else {
 			reg = op->operands[0].reg;
 			rm = op->operands[1].regs[0];
@@ -3353,6 +3278,49 @@ static int oples(RArchSession *a, ut8* data, const Opcode *op) {
 	return l;
 }
 
+// mov sreg, r/m16 is 8e /r, the other direction (8c) is handled in opmov
+static int opmov_to_seg(const Opcode *op, ut8 *data) {
+	const Operand *dst = &op->operands[0];
+	const Operand *src = &op->operands[1];
+	const int seg_cs = 1;
+	if (dst->reg < 0 || dst->reg > 5 || dst->reg == seg_cs) {
+		return -1;
+	}
+	ut8 tmp[16];
+	ut8 rex = 0;
+	int n;
+	tmp[0] = 0x8e;
+	if (src->type & OT_MEMORY) {
+		if (src->explicit_size && !(src->type & OT_WORD)) {
+			return -1;
+		}
+		n = encode_mem (tmp + 1, dst->reg, src, &rex);
+		if (n < 0) {
+			return -1;
+		}
+	} else if (src->type & OT_GPREG && !(src->type & (OT_BYTE | OT_QWORD))) {
+		tmp[1] = 0xc0 | (dst->reg & 7) << 3 | (src->reg & 7);
+		rex = src->extended? 1: 0;
+		n = 1;
+	} else {
+		return -1;
+	}
+	int l = 0;
+	if (rex) {
+		data[l++] = 0x40 | rex;
+	}
+	memcpy (data + l, tmp, n + 1);
+	return l + n + 1;
+}
+
+static bool immediate_fits(ut32 size, const Operand *src) {
+	switch (size) {
+	case OT_BYTE: return src->immediate <= (src->sign < 0? -ST8_MIN: UT8_MAX);
+	case OT_WORD: return src->immediate <= (src->sign < 0? -ST16_MIN: UT16_MAX);
+	default: return true;
+	}
+}
+
 static int opmov(RArchSession *a, ut8 *data, const Opcode *op) {
 	int l = 0;
 	st64 offset = 0;
@@ -3361,6 +3329,10 @@ static int opmov(RArchSession *a, ut8 *data, const Opcode *op) {
 	int rex = 0;
 	ut64 immediate = 0;
 	const int bits = a->config->bits;
+	if (op->operands[0].type & OT_REGTYPE & OT_SEGMENTREG && !(op->operands[0].type & OT_MEMORY)
+			&& !(op->operands[1].type & OT_REGTYPE & OT_SEGMENTREG)) {
+		return opmov_to_seg (op, data);
+	}
 	if (op->operands[1].type & OT_CONSTANT) {
 #if 0
 		if (!op->operands[1].is_good_flag) {
@@ -3373,18 +3345,21 @@ static int opmov(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (immediate_out_of_range (bits, op->operands[1].immediate)) {
 			return -1;
 		}
-		immediate = op->operands[1].immediate * op->operands[1].sign;
+		const Operand *src = &op->operands[1];
+		immediate = src->immediate * src->sign;
 		if (op->operands[0].type & OT_GPREG && !(op->operands[0].type & OT_MEMORY)) {
+			const ut32 size = op->operands[0].type & ALL_SIZE;
+			if (!immediate_fits (size, src)) {
+				return -1;
+			}
 			if ((op->operands[0].type & OT_DWORD)
 					&& immediate > UT32_MAX
 					&& immediate < 0xffffffff80000000ULL /* -0x80000000 */) {
 				return -1;
 			}
 			bool imm32in64 = false;
-			if (op->operands[0].type & OT_WORD) {
-				if (bits > 16) {
-					data[l++] = 0x66;
-				}
+			if (opsize_prefix (bits, size)) {
+				data[l++] = 0x66;
 			}
 			if (bits == 64 && (op->operands[0].type & OT_QWORD)) {
 				if (op->operands[0].extended) {
@@ -3431,9 +3406,9 @@ static int opmov(RArchSession *a, ut8 *data, const Opcode *op) {
 			if (bits == 64 || (bits == 32 && (use_op_reg_mem (bits, dst) || dst->regs[0] == X86R_UNDEFINED))) {
 				// c6 /0 ib, c7 /0 iw/id; a qword takes a sign-extended imm32
 				const ut32 size = dst->dest_size? (dst->dest_size & ALL_SIZE): (dst->type & ALL_SIZE);
-				// byte, word and dword immediates are truncated, like the old memory path
 				const st64 imm = (st64)immediate;
-				if (op->operands_count != 2 || (size == OT_DWORD && (imm < -(st64)UT32_MAX || imm > UT32_MAX))
+				if (op->operands_count != 2 || !immediate_fits (size, src)
+						|| (size == OT_DWORD && (imm < -(st64)UT32_MAX || imm > UT32_MAX))
 						|| (size == OT_QWORD && (imm < ST32_MIN || imm > ST32_MAX))) {
 					return -1;
 				}
@@ -3452,15 +3427,14 @@ static int opmov(RArchSession *a, ut8 *data, const Opcode *op) {
 				}
 				return l;
 			}
-			if (!op->operands[0].explicit_size) {
-				if (op->operands[0].type & OT_GPREG) {
-					((Opcode *)op)->operands[0].dest_size = op->operands[0].reg_size;
-				} else {
-					return -1;
-				}
+			if (!dst->explicit_size && !(dst->type & OT_GPREG)) {
+				return -1;
 			}
-
-			int dest_bits = 8 * ((op->operands[0].dest_size & ALL_SIZE) >> OPSIZE_SHIFT);
+			const ut32 size = (dst->explicit_size? dst->dest_size: dst->reg_size) & ALL_SIZE;
+			if (!immediate_fits (size, src)) {
+				return -1;
+			}
+			int dest_bits = 8 * (size >> OPSIZE_SHIFT);
 			int reg_bits = 8 * ((op->operands[0].reg_size & ALL_SIZE) >> OPSIZE_SHIFT);
 			int offset = op->operands[0].offset * op->operands[0].offset_sign;
 
@@ -3689,6 +3663,10 @@ static int opmov(RArchSession *a, ut8 *data, const Opcode *op) {
 			}
 		} else if (op->operands[0].extended && op->operands[1].extended) {
 			data[l++] = 0x45;
+		}
+		if (bits == 16 && !(dst->type & OT_MEMORY) && (dst->type & OT_REGTYPE) == (OT_GPREG & OT_REGTYPE)
+				&& (src->type & OT_REGTYPE) == (OT_GPREG & OT_REGTYPE) && (dst->type & OT_DWORD)) {
+			data[l++] = 0x66;
 		}
 		offset = op->operands[0].offset * op->operands[0].offset_sign;
 		if (op->operands[1].type & OT_REGTYPE & OT_SEGMENTREG) {
@@ -3963,7 +3941,7 @@ static int opmovabs(RArchSession *a, ut8 *data, const Opcode *op) {
 
 static int opmul(RArchSession *a, ut8 *data, const Opcode *op) {
 	is_valid_registers (op);
-	if (op->operands_count == 1 && a->config->bits != 16) {
+	if (op->operands_count == 1 && (a->config->bits != 16 || !(op->operands[0].type & OT_MEMORY))) {
 		return op_rm_ext (a->config->bits, data, &op->operands[0], 4, 0xf6, 0xf7);
 	}
 	int l = 0;
@@ -4054,7 +4032,6 @@ static int oppush(RArchSession *a, ut8 *data, const Opcode *op) {
 	is_valid_registers (op);
 	int l = 0;
 	int mod = 0;
-	st32 immediate = 0;
 	st32 offset = 0;
 	if (op->operands[0].type & OT_GPREG
 			&& !(op->operands[0].type & OT_MEMORY)) {
@@ -4110,16 +4087,20 @@ static int oppush(RArchSession *a, ut8 *data, const Opcode *op) {
 			}
 		}
 	} else {
-		if (immediate_out_of_range (a->config->bits, op->operands[0].immediate)) {
+		const Operand *src = &op->operands[0];
+		if (immediate_out_of_range (a->config->bits, src->immediate)) {
 			return -1;
 		}
-		immediate = op->operands[0].immediate * op->operands[0].sign;
-		if (immediate >= 128 || immediate < -128) {
+		// Accept raw imm32 patterns and their sign extensions in 64-bit mode.
+		const bool raw32 = src->sign >= 0 && src->immediate <= UT32_MAX;
+		if (a->config->bits == 64 && !raw32 && !fits_signed32_operand (src->immediate, src->sign)) {
+			return -1;
+		}
+		const st32 immediate = signed_low32 (src->immediate * src->sign);
+		if (immediate > ST8_MAX || immediate < ST8_MIN) {
 			data[l++] = 0x68;
-			data[l++] = immediate;
-			data[l++] = immediate >> 8;
-			data[l++] = immediate >> 16;
-			data[l++] = immediate >> 24;
+			r_write_le32 (data + l, (ut32)immediate);
+			l += 4;
 		} else {
 			data[l++] = 0x6a;
 			data[l++] = immediate;
@@ -4172,44 +4153,47 @@ static int opout(RArchSession *a, ut8 *data, const Opcode *op) {
 }
 
 static int oploop(RArchSession *a, ut8 *data, const Opcode *op) {
-	is_valid_registers (op);
-	int l = 0;
-	data[l++] = 0xe2;
-	st8 delta = op->operands[0].immediate - op->addr - 2;
-	data[l++] = (ut8)delta;
-	return l;
+	const Operand *operand = &op->operands[0];
+	if (op->operands_count != 1 || operand->type != OT_CONSTANT) {
+		return -1;
+	}
+	const ut64 target = operand->immediate * operand->sign;
+	const ut64 delta = target - (op->addr + op->prefix_size + 2);
+	if (delta > ST8_MAX && delta < (ut64)ST8_MIN) {
+		return -1;
+	}
+	if (!strcmp (op->mnemonic, "loope") || !strcmp (op->mnemonic, "loopz")) {
+		data[0] = 0xe1;
+	} else if (!strcmp (op->mnemonic, "loopne") || !strcmp (op->mnemonic, "loopnz")) {
+		data[0] = 0xe0;
+	} else {
+		data[0] = 0xe2;
+	}
+	data[1] = (ut8)delta;
+	return 2;
 }
 
 static int opret(RArchSession *a, ut8 *data, const Opcode *op) {
-	int l = 0;
-	int immediate = 0;
-	if (a->config->bits == 16) {
-		data[l++] = 0xc3;
-		return l;
+	const bool far_ret = op->mnemonic[3] == 'f';
+	const bool rex_w = !strcmp (op->mnemonic, "retfq");
+	const Operand *arg = &op->operands[0];
+	if ((rex_w && a->config->bits != 64) || op->operands_count > 1 ||
+			(op->operands_count && (!(arg->type & OT_CONSTANT) || !immediate_fits (OT_WORD, arg)))) {
+		return -1;
 	}
-	if (op->operands[0].type == OT_UNKNOWN) {
-		data[l++] = 0xc3;
-	} else if (op->operands[0].type & (OT_CONSTANT | OT_WORD)) {
-		data[l++] = 0xc2;
-		immediate = op->operands[0].immediate * op->operands[0].sign;
-		data[l++] = immediate;
-		data[l++] = 0; // always zero and UB shifts (immediate << 8);
+	int len = 0;
+	if (rex_w) {
+		data[len++] = 0x48;
+	} else if (op->mnemonic[3] == 'w' && a->config->bits != 16) {
+		data[len++] = 0x66;
 	}
-	return l;
-}
-
-static int opretf(RArchSession *a, ut8 *data, const Opcode *op) {
-	int l = 0;
-	st32 immediate = 0;
-	if (op->operands[0].type & OT_CONSTANT) {
-		immediate = op->operands[0].immediate * op->operands[0].sign;
-		data[l++] = 0xca;
-		data[l++] = immediate;
-		data[l++] = immediate >> 8;
-	} else if (op->operands[0].type == OT_UNKNOWN) {
-		data[l++] = 0xcb;
+	if (!op->operands_count) {
+		data[len++] = far_ret? 0xcb: 0xc3;
+		return len;
 	}
-	return l;
+	data[len++] = far_ret? 0xca: 0xc2;
+	r_write_le16 (data + len, arg->immediate * arg->sign);
+	return len + 2;
 }
 
 // movsq, cmpsq, stosq, lodsq and scasq: REX.W and the dword form's opcode, 64-bit mode only
@@ -4225,7 +4209,7 @@ static int opstrq(RArchSession *a, ut8 *data, const Opcode *op) {
 	}
 	size_t i;
 	for (i = 0; i < R_ARRAY_SIZE (ops); i++) {
-		if (!r_str_casecmp (op->mnemonic, ops[i].mnemonic)) {
+		if (!strcmp (op->mnemonic, ops[i].mnemonic)) {
 			data[0] = 0x48;
 			data[1] = ops[i].opcode;
 			return 2;
@@ -4307,7 +4291,7 @@ static int opset(RArchSession *a, ut8 *data, const Opcode *op) {
 		return -1;
 	}
 	if (a->config->bits != 16) {
-		// setcc always writes a byte: op_rm_ext adds REX, SIB and displacement, then 0x0f goes before the opcode
+		// setcc always writes a byte
 		Operand rm = op->operands[0];
 		if (rm.type & OT_MEMORY) {
 			if (rm.dest_size & ALL_SIZE & ~OT_BYTE) {
@@ -4317,20 +4301,8 @@ static int opset(RArchSession *a, ut8 *data, const Opcode *op) {
 		} else if (!(rm.type & OT_BYTE)) {
 			return -1;
 		}
-		ut8 enc[16];
-		const ut8 cc = data[1];
-		int n = op_rm_ext (a->config->bits, enc, &rm, 0, cc, cc);
-		if (n < 0) {
-			return -1;
-		}
-		int p = 0;
-		while (enc[p] != cc) {
-			data[p] = enc[p]; // 0x67 and REX
-			p++;
-		}
-		data[p] = 0x0f;
-		memcpy (data + p + 1, enc + p, n - p);
-		return n + 1;
+		const ut16 code = 0x0f00 | data[1];
+		return op_rm_ext (a->config->bits, data, &rm, 0, code, code);
 	}
 	if (!(op->operands[0].type & OT_MEMORY)) {
 		mod = 3;
@@ -4359,13 +4331,17 @@ static int op_reg_mem_either(int bits, ut8 *data, const Opcode *op, ut8 op8) {
 			if (mem->explicit_size && !(mem->dest_size & reg->type & ALL_SIZE)) {
 				return -1;
 			}
+			st32 disp;
+			if (!get_disp32 (mem, &disp)) {
+				return -1;
+			}
 			int l = 0;
 			if (reg->type & OT_WORD) {
 				data[l++] = 0x66;
 			}
 			data[l++] = opcode;
 			data[l++] = (reg->reg & 7) << 3 | 5;
-			r_write_le32 (data + l, (ut32)(mem->offset * mem->offset_sign));
+			r_write_le32 (data + l, (ut32)disp);
 			return l + 4;
 		}
 		return use_op_reg_mem (bits, mem)? op_reg_mem (bits, data, reg, mem, opcode): 0;
@@ -4376,16 +4352,21 @@ static int op_reg_mem_either(int bits, ut8 *data, const Opcode *op, ut8 op8) {
 // test r/m, imm in 32 or 64-bit mode: f6 /0 ib, f7 /0 iw/id
 static int optest_imm(int bits, ut8 *data, const Opcode *op) {
 	const Operand *rm = &op->operands[0];
+	const Operand *src = &op->operands[1];
 	ut32 size = rm->type & ALL_SIZE;
 	if ((rm->type & OT_MEMORY) && rm->dest_size) {
 		size = rm->dest_size & ALL_SIZE;
 	}
-	// byte, word and dword immediates are truncated, like mov
-	const st64 imm = (st64)op->operands[1].immediate * op->operands[1].sign;
-	if (op->operands_count != 2 || (size == OT_DWORD && (imm < -(st64)UT32_MAX || imm > UT32_MAX))
-			|| (size == OT_QWORD && (imm < ST32_MIN || imm > ST32_MAX))) {
+	const ut64 magnitude = src->immediate;
+	const bool negative = src->sign < 0;
+	if (op->operands_count != 2
+			|| (size == OT_BYTE && magnitude > (negative? ST8_MAX + 1: UT8_MAX))
+			|| (size == OT_WORD && magnitude > (negative? ST16_MAX + 1: UT16_MAX))
+			|| (size == OT_DWORD && magnitude > UT32_MAX)
+			|| (size == OT_QWORD && !fits_signed32_operand (magnitude, src->sign))) {
 		return -1;
 	}
+	const ut64 imm = negative? -magnitude: magnitude;
 	int l = op_rm_ext (bits, data, rm, 0, 0xf6, 0xf7);
 	if (l < 0) {
 		return -1;
@@ -4415,7 +4396,7 @@ static int optest(RArchSession *a, ut8 *data, const Opcode *op) {
 	}
 	const int bits = a->config->bits;
 	const Operand *dst = &op->operands[0];
-	if ((op->operands[1].type & OT_CONSTANT) && (bits == 64 || (bits == 32 && (!(dst->type & OT_MEMORY)
+	if ((op->operands[1].type & OT_CONSTANT) && (bits == 64 || (bits == 16 && !(dst->type & OT_MEMORY)) || (bits == 32 && (!(dst->type & OT_MEMORY)
 			|| use_op_reg_mem (bits, dst) || dst->regs[0] == X86R_UNDEFINED)))) {
 		return optest_imm (bits, data, op);
 	}
@@ -4559,7 +4540,7 @@ static int opxchg(RArchSession *a, ut8 *data, const Opcode *op) {
 				&& !op->operands[0].extended
 				&& !(op->operands[0].type & OT_BYTE)
 				&& op->operands[1].type & OT_GPREG) {
-			if (op->operands[0].type & OT_WORD) {
+			if (opsize_prefix (a->config->bits, op->operands[0].type & ALL_SIZE)) {
 				data[l++] = 0x66;
 			} else if (op->operands[0].type & OT_DWORD
 					&& op->operands[1].extended) {
@@ -4577,7 +4558,7 @@ static int opxchg(RArchSession *a, ut8 *data, const Opcode *op) {
 				&& !op->operands[1].extended
 				&& !(op->operands[1].type & OT_BYTE)
 				&& op->operands[0].type & OT_GPREG) {
-			if (op->operands[1].type & OT_WORD) {
+			if (opsize_prefix (a->config->bits, op->operands[1].type & ALL_SIZE)) {
 				data[l++] = 0x66;
 			} else if (op->operands[1].type & OT_DWORD
 					&& op->operands[0].extended) {
@@ -4593,7 +4574,7 @@ static int opxchg(RArchSession *a, ut8 *data, const Opcode *op) {
 			return l;
 		} else if (op->operands[0].type & OT_GPREG
 				&& op->operands[1].type & OT_GPREG) {
-			if (op->operands[0].type & OT_WORD) {
+			if (opsize_prefix (a->config->bits, op->operands[0].type & ALL_SIZE)) {
 				data[l++] = 0x66;
 			}
 			ut8 rex = 0x40
@@ -4633,6 +4614,57 @@ static int opcdqe(RArchSession *a, ut8 *data, const Opcode *op) {
 	}
 	data[l++] = 0x98;
 	return l;
+}
+
+// the x87 memory forms only differ in the opcode and the modrm reg field
+static int fpu_mem(ut8 *data, int ext, const Operand *mem) {
+	ut8 rex = 0;
+	int n = encode_mem (data, ext, mem, &rex);
+	return rex? -1: n;
+}
+
+static int op_mem_ext(RArchSession *a, ut8 *data, const Opcode *op, ut32 size, int ext, ut16 opcode) {
+	Operand mem = op->operands[0];
+	if (op->operands_count != 1 || !(mem.type & OT_MEMORY) || !rm_size_matches (&mem, size)) {
+		return -1;
+	}
+	// Only CMPXCHG16B needs REX.W.
+	mem.dest_size = size == OT_OWORD? OT_QWORD: OT_DWORD;
+	return op_rm_ext (a->config->bits, data, &mem, ext, opcode, opcode);
+}
+
+static int opcmpxchg8b(RArchSession *a, ut8 *data, const Opcode *op) {
+	const bool wide = !strcmp (op->mnemonic, "cmpxchg16b");
+	return op_mem_ext (a, data, op, wide? OT_OWORD: OT_QWORD, 1, 0x0fc7);
+}
+
+static int opinvlpg(RArchSession *a, ut8 *data, const Opcode *op) {
+	return op_mem_ext (a, data, op, OT_BYTE, 7, 0x0f01);
+}
+
+static int oplseg(RArchSession *a, ut8 *data, const Opcode *op) {
+	if (op->operands_count != 2 || !(op->operands[1].type & OT_MEMORY)) {
+		return -1;
+	}
+	const char *m = op->mnemonic;
+	const ut8 opcode = !strcmp (m, "lfs")? 0xb4: !strcmp (m, "lgs")? 0xb5: 0xb2;
+	return op_0f_modrm (a->config->bits, data, 0, opcode, &op->operands[0], &op->operands[1]);
+}
+
+static int oplar_lsl(RArchSession *a, ut8 *data, const Opcode *op) {
+	if (op->operands_count != 2) {
+		return -1;
+	}
+	const ut8 opcode = !strcmp (op->mnemonic, "lar")? 0x02: 0x03;
+	return op_0f_modrm (a->config->bits, data, 0, opcode, &op->operands[0], &op->operands[1]);
+}
+
+static int opadcx_adox(RArchSession *a, ut8 *data, const Opcode *op) {
+	if (op->operands_count != 2 || !(op->operands[0].type & (OT_DWORD | OT_QWORD))) {
+		return -1;
+	}
+	const ut8 prefix = !strcmp (op->mnemonic, "adcx")? 0x66: 0xf3;
+	return op_0f_modrm (a->config->bits, data, prefix, 0x38f6, &op->operands[0], &op->operands[1]);
 }
 
 static int opfcmov(RArchSession *a, ut8 *data, const Opcode *op) {
@@ -4702,7 +4734,11 @@ static int opfrstor(RArchSession *a, ut8 *data, const Opcode *op) {
 	case 1:
 		if (op->operands[0].type & OT_MEMORY) {
 			data[l++] = 0xdd;
-			data[l++] = 0x20 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 4, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -4806,10 +4842,18 @@ static int opfiadd(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_WORD) {
 				data[l++] = 0xde;
-				data[l++] = 0x00 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 0, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xda;
-				data[l++] = 0x00 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 0, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -4830,10 +4874,18 @@ static int opfadd(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_QWORD) {
 				data[l++] = 0xdc;
-				data[l++] = 0x00 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 0, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xd8;
-				data[l++] = 0x00 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 0, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -4869,10 +4921,18 @@ static int opficom(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_WORD) {
 				data[l++] = 0xde;
-				data[l++] = 0x10 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 2, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xda;
-				data[l++] = 0x10 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 2, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -4893,10 +4953,18 @@ static int opficomp(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_WORD) {
 				data[l++] = 0xde;
-				data[l++] = 0x18 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 3, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xda;
-				data[l++] = 0x18 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 3, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -4917,13 +4985,25 @@ static int opfild(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_WORD) {
 				data[l++] = 0xdf;
-				data[l++] = 0x00 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 0, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xdb;
-				data[l++] = 0x00 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 0, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_QWORD) {
 				data[l++] = 0xdf;
-				data[l++] = 0x28 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 5, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -4937,13 +5017,114 @@ static int opfild(RArchSession *a, ut8 *data, const Opcode *op) {
 	return l;
 }
 
+// x87 load, store and compare: fld, fst, fstp, fcom, fcomp, fcomi, fcomip, fucomi, fucomip
+// {mnemonic, st(i) opcode, st(i) base, memory ext for dword, qword, tbyte (-1 when invalid), memory opcodes}
+typedef struct {
+	const char *name;
+	ut8 reg_op;
+	ut8 reg_base;
+	int ext[3]; // dword, qword, tbyte
+	ut8 mem_op[3];
+} X87Mem;
+
+static const X87Mem x87mem_table[] = {
+	{ "fld", 0xd9, 0xc0, { 0, 0, 5 }, { 0xd9, 0xdd, 0xdb } },
+	{ "fst", 0xdd, 0xd0, { 2, 2, -1 }, { 0xd9, 0xdd, 0 } },
+	{ "fstp", 0xdd, 0xd8, { 3, 3, 7 }, { 0xd9, 0xdd, 0xdb } },
+	{ "fcom", 0xd8, 0xd0, { 2, 2, -1 }, { 0xd8, 0xdc, 0 } },
+	{ "fcomp", 0xd8, 0xd8, { 3, 3, -1 }, { 0xd8, 0xdc, 0 } },
+	{ "fcomi", 0xdb, 0xf0, { -1, -1, -1 }, { 0, 0, 0 } },
+	{ "fcomip", 0xdf, 0xf0, { -1, -1, -1 }, { 0, 0, 0 } },
+	{ "fcompi", 0xdf, 0xf0, { -1, -1, -1 }, { 0, 0, 0 } },
+	{ "fucomi", 0xdb, 0xe8, { -1, -1, -1 }, { 0, 0, 0 } },
+	{ "fucomip", 0xdf, 0xe8, { -1, -1, -1 }, { 0, 0, 0 } },
+	{ "fucompi", 0xdf, 0xe8, { -1, -1, -1 }, { 0, 0, 0 } },
+};
+
+static int opx87mem(RArchSession *a, ut8 *data, const Opcode *op) {
+	is_valid_registers (op);
+	const X87Mem *t = NULL;
+	size_t i;
+	for (i = 0; i < sizeof (x87mem_table) / sizeof (x87mem_table[0]); i++) {
+		if (!strcmp (x87mem_table[i].name, op->mnemonic)) {
+			t = &x87mem_table[i];
+			break;
+		}
+	}
+	if (!t) {
+		return -1;
+	}
+	int l = 0;
+	const bool is_cmp = !strcmp (t->name, "fcom") || !strcmp (t->name, "fcomp");
+	const bool fpureg0 = op->operands[0].type & OT_FPUREG & ~OT_REGALL;
+	if (op->operands_count == 0) {
+		if (!is_cmp) {
+			return -1;
+		}
+		data[l++] = t->reg_op;
+		data[l++] = t->reg_base | 1;
+		return l;
+	}
+	if (op->operands_count == 2 && t->mem_op[0] == 0 && fpureg0 && op->operands[0].reg == 0
+			&& (op->operands[1].type & OT_FPUREG & ~OT_REGALL)) {
+		// fcomi st0, sti
+		data[l++] = t->reg_op;
+		data[l++] = t->reg_base | op->operands[1].reg;
+		return l;
+	}
+	if (op->operands_count != 1) {
+		return -1;
+	}
+	const Operand *src = &op->operands[0];
+	if (src->type & OT_MEMORY) {
+		int k;
+		if (src->type & OT_DWORD) {
+			k = 0;
+		} else if (src->type & OT_QWORD) {
+			k = 1;
+		} else if (src->type & OT_TBYTE) {
+			k = 2;
+		} else {
+			return -1;
+		}
+		if (t->ext[k] < 0) {
+			return -1;
+		}
+		ut8 modrm[16];
+		ut8 rex = 0;
+		int n = encode_mem (modrm, t->ext[k], src, &rex);
+		if (n < 0) {
+			return -1;
+		}
+		if (src->regs[0] != X86R_UNDEFINED && a->config->bits == 64 && !(src->reg_size & OT_QWORD)) {
+			data[l++] = 0x67;
+		}
+		if (rex) {
+			data[l++] = 0x40 | rex;
+		}
+		data[l++] = t->mem_op[k];
+		memcpy (data + l, modrm, n);
+		return l + n;
+	}
+	if (fpureg0) {
+		data[l++] = t->reg_op;
+		data[l++] = t->reg_base | src->reg;
+		return l;
+	}
+	return -1;
+}
+
 static int opfldcw(RArchSession *a, ut8 *data, const Opcode *op) {
 	int l = 0;
 	switch (op->operands_count) {
 	case 1:
 		if (op->operands[0].type & OT_MEMORY && op->operands[0].type & OT_WORD) {
 			data[l++] = 0xd9;
-			data[l++] = 0x28 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 5, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -4960,7 +5141,11 @@ static int opfldenv(RArchSession *a, ut8 *data, const Opcode *op) {
 	case 1:
 		if (op->operands[0].type & OT_MEMORY) {
 			data[l++] = 0xd9;
-			data[l++] = 0x20 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 4, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -4977,7 +5162,11 @@ static int opfbld(RArchSession *a, ut8 *data, const Opcode *op) {
 	case 1:
 		if (op->operands[0].type & OT_MEMORY && op->operands[0].type & OT_TBYTE) {
 			data[l++] = 0xdf;
-			data[l++] = 0x20 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 4, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -4994,7 +5183,11 @@ static int opfbstp(RArchSession *a, ut8 *data, const Opcode *op) {
 	case 1:
 		if (op->operands[0].type & OT_MEMORY && op->operands[0].type & OT_TBYTE) {
 			data[l++] = 0xdf;
-			data[l++] = 0x30 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 6, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5012,7 +5205,11 @@ static int opfxrstor(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			data[l++] = 0x0f;
 			data[l++] = 0xae;
-			data[l++] = 0x08 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 1, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5030,7 +5227,11 @@ static int opfxsave(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			data[l++] = 0x0f;
 			data[l++] = 0xae;
-			data[l++] = 0x00 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 0, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5048,10 +5249,18 @@ static int opfist(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_WORD) {
 				data[l++] = 0xdf;
-				data[l++] = 0x10 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 2, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xdb;
-				data[l++] = 0x10 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 2, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -5072,13 +5281,25 @@ static int opfistp(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_WORD) {
 				data[l++] = 0xdf;
-				data[l++] = 0x18 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 3, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xdb;
-				data[l++] = 0x18 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 3, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_QWORD) {
 				data[l++] = 0xdf;
-				data[l++] = 0x38 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 7, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -5099,13 +5320,25 @@ static int opfisttp(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_WORD) {
 				data[l++] = 0xdf;
-				data[l++] = 0x08 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 1, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xdb;
-				data[l++] = 0x08 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 1, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_QWORD) {
 				data[l++] = 0xdd;
-				data[l++] = 0x08 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 1, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -5126,7 +5359,11 @@ static int opfstenv(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			data[l++] = 0x9b;
 			data[l++] = 0xd9;
-			data[l++] = 0x30 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 6, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5143,7 +5380,11 @@ static int opfnstenv(RArchSession *a, ut8 *data, const Opcode *op) {
 	case 1:
 		if (op->operands[0].type & OT_MEMORY) {
 			data[l++] = 0xd9;
-			data[l++] = 0x30 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 6, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5161,10 +5402,18 @@ static int opfdiv(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xd8;
-				data[l++] = 0x30 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 6, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_QWORD) {
 				data[l++] = 0xdc;
-				data[l++] = 0x30 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 6, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -5223,10 +5472,18 @@ static int opfidiv(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xda;
-				data[l++] = 0x30 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 6, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_WORD) {
 				data[l++] = 0xde;
-				data[l++] = 0x30 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 6, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -5247,10 +5504,18 @@ static int opfdivr(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xd8;
-				data[l++] = 0x38 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 7, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_QWORD) {
 				data[l++] = 0xdc;
-				data[l++] = 0x38 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 7, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -5309,10 +5574,18 @@ static int opfidivr(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xda;
-				data[l++] = 0x38 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 7, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_WORD) {
 				data[l++] = 0xde;
-				data[l++] = 0x38 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 7, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -5333,10 +5606,18 @@ static int opfmul(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xd8;
-				data[l++] = 0x08 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 1, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_QWORD) {
 				data[l++] = 0xdc;
-				data[l++] = 0x08 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 1, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -5395,10 +5676,18 @@ static int opfimul(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xda;
-				data[l++] = 0x08 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 1, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_WORD) {
 				data[l++] = 0xde;
-				data[l++] = 0x08 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 1, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -5419,10 +5708,18 @@ static int opfsub(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xd8;
-				data[l++] = 0x20 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 4, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_QWORD) {
 				data[l++] = 0xdc;
-				data[l++] = 0x20 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 4, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -5481,10 +5778,18 @@ static int opfisub(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xda;
-				data[l++] = 0x20 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 4, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_WORD) {
 				data[l++] = 0xde;
-				data[l++] = 0x20 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 4, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -5505,10 +5810,18 @@ static int opfsubr(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xd8;
-				data[l++] = 0x28 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 5, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_QWORD) {
 				data[l++] = 0xdc;
-				data[l++] = 0x28 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 5, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -5564,10 +5877,18 @@ static int opfisubr(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			if (op->operands[0].type & OT_DWORD) {
 				data[l++] = 0xda;
-				data[l++] = 0x28 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 5, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else if (op->operands[0].type & OT_WORD) {
 				data[l++] = 0xde;
-				data[l++] = 0x28 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 5, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				return -1;
 			}
@@ -5587,7 +5908,11 @@ static int opfnstcw(RArchSession *a, ut8 *data, const Opcode *op) {
 	case 1:
 		if (op->operands[0].type & OT_MEMORY && op->operands[0].type & OT_WORD) {
 			data[l++] = 0xd9;
-			data[l++] = 0x38 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 7, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5605,7 +5930,11 @@ static int opfstcw(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY && op->operands[0].type & OT_WORD) {
 			data[l++] = 0x9b;
 			data[l++] = 0xd9;
-			data[l++] = 0x38 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 7, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5622,7 +5951,11 @@ static int opfnstsw(RArchSession *a, ut8 *data, const Opcode *op) {
 	case 1:
 		if (op->operands[0].type & OT_MEMORY && op->operands[0].type & OT_WORD) {
 			data[l++] = 0xdd;
-			data[l++] = 0x38 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 7, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else if (op->operands[0].type & OT_GPREG
 			&& op->operands[0].type & OT_WORD
 			&& op->operands[0].reg == X86R_AX) {
@@ -5645,7 +5978,11 @@ static int opfstsw(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY && op->operands[0].type & OT_WORD) {
 			data[l++] = 0x9b;
 			data[l++] = 0xdd;
-			data[l++] = 0x38 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 7, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else if (op->operands[0].type & OT_GPREG
 				&& op->operands[0].type & OT_WORD
 				&& op->operands[0].reg == X86R_AX) {
@@ -5668,7 +6005,11 @@ static int opfnsave(RArchSession *a, ut8 *data, const Opcode *op) {
 	case 1:
 		if (op->operands[0].type & OT_MEMORY && op->operands[0].type & OT_DWORD) {
 			data[l++] = 0xdd;
-			data[l++] = 0x30 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 6, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5686,7 +6027,11 @@ static int opfsave(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY && op->operands[0].type & OT_DWORD) {
 			data[l++] = 0x9b;
 			data[l++] = 0xdd;
-			data[l++] = 0x30 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 6, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5705,7 +6050,11 @@ static int oplldt(RArchSession *a, ut8 *data, const Opcode *op) {
 			data[l++] = 0x0f;
 			data[l++] = 0x00;
 			if (op->operands[0].type & OT_MEMORY) {
-				data[l++] = 0x10 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 2, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				data[l++] = 0xd0 | op->operands[0].reg;
 			}
@@ -5727,7 +6076,11 @@ static int oplmsw(RArchSession *a, ut8 *data, const Opcode *op) {
 			data[l++] = 0x0f;
 			data[l++] = 0x01;
 			if (op->operands[0].type & OT_MEMORY) {
-				data[l++] = 0x30 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 6, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				data[l++] = 0xf0 | op->operands[0].reg;
 			}
@@ -5748,7 +6101,11 @@ static int oplgdt(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			data[l++] = 0x0f;
 			data[l++] = 0x01;
-			data[l++] = 0x10 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 2, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5766,7 +6123,11 @@ static int oplidt(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			data[l++] = 0x0f;
 			data[l++] = 0x01;
-			data[l++] = 0x18 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 3, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5784,7 +6145,11 @@ static int opsgdt(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			data[l++] = 0x0f;
 			data[l++] = 0x01;
-			data[l++] = 0x00 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 0, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5802,7 +6167,11 @@ static int opstmxcsr(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY && op->operands[0].type & OT_DWORD) {
 			data[l++] = 0x0f;
 			data[l++] = 0xae;
-			data[l++] = 0x18 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 3, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5820,7 +6189,11 @@ static int opstr(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY && op->operands[0].type & OT_WORD) {
 			data[l++] = 0x0f;
 			data[l++] = 0x00;
-			data[l++] = 0x08 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 1, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else if (op->operands[0].type & OT_GPREG && op->operands[0].type & OT_DWORD) {
 			data[l++] = 0x0f;
 			data[l++] = 0x00;
@@ -5842,7 +6215,11 @@ static int opsidt(RArchSession *a, ut8 *data, const Opcode *op) {
 		if (op->operands[0].type & OT_MEMORY) {
 			data[l++] = 0x0f;
 			data[l++] = 0x01;
-			data[l++] = 0x08 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 1, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5863,7 +6240,11 @@ static int opsldt(RArchSession *a, ut8 *data, const Opcode *op) {
 		data[l++] = 0x0f;
 		data[l++] = 0x00;
 		if (op->operands[0].type & OT_MEMORY) {
-			data[l++] = 0x00 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 0, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			data[l++] = 0xc0 | op->operands[0].reg;
 		}
@@ -5884,7 +6265,11 @@ static int opsmsw(RArchSession *a, ut8 *data, const Opcode *op) {
 		data[l++] = 0x0f;
 		data[l++] = 0x01;
 		if (op->operands[0].type & OT_MEMORY) {
-			data[l++] = 0x20 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 4, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			data[l++] = 0xe0 | op->operands[0].reg;
 		}
@@ -5903,7 +6288,11 @@ static int opverr(RArchSession *a, ut8 *data, const Opcode *op) {
 			data[l++] = 0x0f;
 			data[l++] = 0x00;
 			if (op->operands[0].type & OT_MEMORY) {
-				data[l++] = 0x20 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 4, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				data[l++] = 0xe0 | op->operands[0].reg;
 			}
@@ -5925,7 +6314,11 @@ static int opverw(RArchSession *a, ut8 *data, const Opcode *op) {
 			data[l++] = 0x0f;
 			data[l++] = 0x00;
 			if (op->operands[0].type & OT_MEMORY) {
-				data[l++] = 0x28 | op->operands[0].regs[0];
+				int mlen = fpu_mem (data + l, 5, &op->operands[0]);
+				if (mlen < 0) {
+					return -1;
+				}
+				l += mlen;
 			} else {
 				data[l++] = 0xe8 | op->operands[0].reg;
 			}
@@ -5947,7 +6340,11 @@ static int opvmclear(RArchSession *a, ut8 *data, const Opcode *op) {
 			data[l++] = 0x66;
 			data[l++] = 0x0f;
 			data[l++] = 0xc7;
-			data[l++] = 0x30 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 6, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5966,7 +6363,11 @@ static int opvmon(RArchSession *a, ut8 *data, const Opcode *op) {
 			data[l++] = 0xf3;
 			data[l++] = 0x0f;
 			data[l++] = 0xc7;
-			data[l++] = 0x30 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 6, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -5985,7 +6386,11 @@ static int opvmptrld(RArchSession *a, ut8 *data, const Opcode *op) {
 			&& op->operands[0].type & OT_QWORD) {
 			data[l++] = 0x0f;
 			data[l++] = 0xc7;
-			data[l++] = 0x30 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 6, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -6004,7 +6409,11 @@ static int opvmptrst(RArchSession *a, ut8 *data, const Opcode *op) {
 			&& op->operands[0].type & OT_QWORD) {
 			data[l++] = 0x0f;
 			data[l++] = 0xc7;
-			data[l++] = 0x38 | op->operands[0].regs[0];
+			int mlen = fpu_mem (data + l, 7, &op->operands[0]);
+			if (mlen < 0) {
+				return -1;
+			}
+			l += mlen;
 		} else {
 			return -1;
 		}
@@ -6013,6 +6422,57 @@ static int opvmptrst(RArchSession *a, ut8 *data, const Opcode *op) {
 		return -1;
 	}
 	return l;
+}
+
+// x87 arithmetic with a single st(i) operand: fOP st(i) is st(0) = st(0) OP st(i)
+// and fOPp st(i) is st(i) = st(i) OP st(0), as the disassembler prints them.
+// Everything else is left to the per mnemonic handlers.
+typedef int (*X87AsmFn)(RArchSession *a, ut8 *data, const Opcode *op);
+
+typedef struct {
+	const char *name;
+	ut8 opcode;
+	ut8 base;
+	X87AsmFn fallback;
+} X87Arith;
+
+static int opffreep(RArchSession *a, ut8 *data, const Opcode *op) {
+	if (op->operands_count == 1 && (op->operands[0].type & OT_FPUREG & ~OT_REGALL)) {
+		data[0] = 0xdf;
+		data[1] = 0xc0 | op->operands[0].reg;
+		return 2;
+	}
+	return -1;
+}
+
+static int opx87arith(RArchSession *a, ut8 *data, const Opcode *op) {
+	static const X87Arith table[] = {
+		{ "fadd", 0xd8, 0xc0, opfadd },
+		{ "fmul", 0xd8, 0xc8, opfmul },
+		{ "fsub", 0xd8, 0xe0, opfsub },
+		{ "fsubr", 0xd8, 0xe8, opfsubr },
+		{ "fdiv", 0xd8, 0xf0, opfdiv },
+		{ "fdivr", 0xd8, 0xf8, opfdivr },
+		{ "faddp", 0xde, 0xc0, opfaddp },
+		{ "fmulp", 0xde, 0xc8, opfmulp },
+		{ "fsubrp", 0xde, 0xe0, opfsubrp },
+		{ "fsubp", 0xde, 0xe8, opfsubp },
+		{ "fdivrp", 0xde, 0xf0, opfdivrp },
+		{ "fdivp", 0xde, 0xf8, opfdivp },
+	};
+	size_t i;
+	for (i = 0; i < sizeof (table) / sizeof (table[0]); i++) {
+		if (strcmp (table[i].name, op->mnemonic)) {
+			continue;
+		}
+		if (op->operands_count == 1 && (op->operands[0].type & OT_FPUREG & ~OT_REGALL)) {
+			data[0] = table[i].opcode;
+			data[1] = table[i].base | op->operands[0].reg;
+			return 2;
+		}
+		return table[i].fallback (a, data, op);
+	}
+	return -1;
 }
 
 typedef struct lookup_t {
@@ -6025,19 +6485,21 @@ typedef struct lookup_t {
 
 static const LookupTable oplookup[] = {
 	{ "aaa", 0, NULL, 0x37, 1},
-	{ "aad", 0, NULL, 0xd50a, 2},
+	{ "aad", 0, opaam, 0},
 	{ "aam", 0, opaam, 0},
 	{ "aas", 0, NULL, 0x3f, 1},
 	{ "adc", 0, &opadc, 0},
+	{ "adcx", 0, &opadcx_adox, 0},
 	{ "add", 0, &opadd, 0},
+	{ "adox", 0, &opadcx_adox, 0},
 	{ "adx", 0, NULL, 0xd4, 1},
 	{ "amx", 0, NULL, 0xd5, 1},
 	{ "and", 0, &opand, 0},
-	{ "andn", 0, &opandn_bextr, 0},
-	{ "bextr", 0, &opandn_bextr, 0},
-	{ "blsi", 0, &opblsi_blsmsk_blsr, 0},
-	{ "blsmsk", 0, &opblsi_blsmsk_blsr, 0},
-	{ "blsr", 0, &opblsi_blsmsk_blsr, 0},
+	{ "andn", 0, &op_bmi, 0},
+	{ "bextr", 0, &op_bmi, 0},
+	{ "blsi", 0, &op_bmi, 0},
+	{ "blsmsk", 0, &op_bmi, 0},
+	{ "blsr", 0, &op_bmi, 0},
 	{ "bsf", 0, &opbs, 0},
 	{ "bsr", 0, &opbs, 0},
 	{ "tzcnt", 0, &opbs, 0},
@@ -6097,6 +6559,8 @@ static const LookupTable oplookup[] = {
 	{ "cmpsq", 0, &opstrq, 0},
 	{ "cmpsw", 0, NULL, 0x66a7, 2},
 	{ "cmpxchg", 0, &opcmpxchg, 0},
+	{ "cmpxchg16b", 0, &opcmpxchg8b, 0},
+	{ "cmpxchg8b", 0, &opcmpxchg8b, 0},
 	{ "cpuid", 0, NULL, 0x0fa2, 2},
 	{ "crc32", 0, &opcrc32, 0},
 	{ "cwd", 0, NULL, 0x6699, 2},
@@ -6111,8 +6575,8 @@ static const LookupTable oplookup[] = {
 	{ "enter", 0, &openter, 0},
 	{ "f2xm1", 0, NULL, 0xd9f0, 2},
 	{ "fabs", 0, NULL, 0xd9e1, 2},
-	{ "fadd", 0, &opfadd, 0},
-	{ "faddp", 0, &opfaddp, 0},
+	{ "fadd", 0, &opx87arith, 0},
+	{ "faddp", 0, &opx87arith, 0},
 	{ "fbld", 0, &opfbld, 0},
 	{ "fbstp", 0, &opfbstp, 0},
 	{ "fchs", 0, NULL, 0xd9e0, 2},
@@ -6127,12 +6591,13 @@ static const LookupTable oplookup[] = {
 	{ "fcmovnu", 0, &opfcmov, 0},
 	{ "fcos", 0, NULL, 0xd9ff, 2},
 	{ "fdecstp", 0, NULL, 0xd9f6, 2},
-	{ "fdiv", 0, &opfdiv, 0},
-	{ "fdivp", 0, &opfdivp, 0},
-	{ "fdivr", 0, &opfdivr, 0},
-	{ "fdivrp", 0, &opfdivrp, 0},
+	{ "fdiv", 0, &opx87arith, 0},
+	{ "fdivp", 0, &opx87arith, 0},
+	{ "fdivr", 0, &opx87arith, 0},
+	{ "fdivrp", 0, &opx87arith, 0},
 	{ "femms", 0, NULL, 0x0f0e, 2},
 	{ "ffree", 0, &opffree, 0},
+	{ "ffreep", 0, &opffreep, 0},
 	{ "fiadd", 0, &opfiadd, 0},
 	{ "ficom", 0, &opficom, 0},
 	{ "ficomp", 0, &opficomp, 0},
@@ -6147,6 +6612,17 @@ static const LookupTable oplookup[] = {
 	{ "fisttp", 0, &opfisttp, 0},
 	{ "fisub", 0, &opfisub, 0},
 	{ "fisubr", 0, &opfisubr, 0},
+	{ "fld", 0, &opx87mem, 0},
+	{ "fst", 0, &opx87mem, 0},
+	{ "fstp", 0, &opx87mem, 0},
+	{ "fcom", 0, &opx87mem, 0},
+	{ "fcomp", 0, &opx87mem, 0},
+	{ "fcomi", 0, &opx87mem, 0},
+	{ "fcomip", 0, &opx87mem, 0},
+	{ "fcompi", 0, &opx87mem, 0},
+	{ "fucomi", 0, &opx87mem, 0},
+	{ "fucomip", 0, &opx87mem, 0},
+	{ "fucompi", 0, &opx87mem, 0},
 	{ "fld1", 0, NULL, 0xd9e8, 2},
 	{ "fldcw", 0, &opfldcw, 0},
 	{ "fldenv", 0, &opfldenv, 0},
@@ -6156,8 +6632,8 @@ static const LookupTable oplookup[] = {
 	{ "fldln2", 0, NULL, 0xd9ed, 2},
 	{ "fldpi", 0, NULL, 0xd9eb, 2},
 	{ "fldz", 0, NULL, 0xd9ee, 2},
-	{ "fmul", 0, &opfmul, 0},
-	{ "fmulp", 0, &opfmulp, 0},
+	{ "fmul", 0, &opx87arith, 0},
+	{ "fmulp", 0, &opx87arith, 0},
 	{ "fnclex", 0, NULL, 0xdbe2, 2},
 	{ "fninit", 0, NULL, 0xdbe3, 2},
 	{ "fnop", 0, NULL, 0xd9d0, 2},
@@ -6179,10 +6655,10 @@ static const LookupTable oplookup[] = {
 	{ "fstcw", 0, &opfstcw, 0},
 	{ "fstenv", 0, &opfstenv, 0},
 	{ "fstsw", 0, &opfstsw, 0},
-	{ "fsub", 0, &opfsub, 0},
-	{ "fsubp", 0, &opfsubp, 0},
-	{ "fsubr", 0, &opfsubr, 0},
-	{ "fsubrp", 0, &opfsubrp, 0},
+	{ "fsub", 0, &opx87arith, 0},
+	{ "fsubp", 0, &opx87arith, 0},
+	{ "fsubr", 0, &opx87arith, 0},
+	{ "fsubrp", 0, &opx87arith, 0},
 	{ "ftst", 0, NULL, 0xd9e4, 2},
 	{ "fucom", 0, &opfucom, 0},
 	{ "fucomp", 0, &opfucomp, 0},
@@ -6210,6 +6686,7 @@ static const LookupTable oplookup[] = {
 	{ "int3", 0, NULL, 0xcc, 1},
 	{ "into", 0, NULL, 0xce, 1},
 	{ "invd", 0, NULL, 0x0f08, 2},
+	{ "invlpg", 0, &opinvlpg, 0},
 	{ "iret", 0, NULL, 0x66cf, 2},
 	{ "iretd", 0, NULL, 0xcf, 1},
 	{ "ja", 0, &opjc, 0},
@@ -6247,11 +6724,14 @@ static const LookupTable oplookup[] = {
 	{ "jecxz", 0, &opjc, 0},
 	{ "jrcxz", 0, &opjc, 0},
 	{ "lahf", 0, NULL, 0x9f, 1},
+	{ "lar", 0, &oplar_lsl, 0},
 	{ "lea", 0, &oplea, 0},
 	{ "leave", 0, NULL, 0xc9, 1},
 	{ "les", 0, &oples, 0},
 	{ "lfence", 0, NULL, 0x0faee8, 3},
+	{ "lfs", 0, &oplseg, 0},
 	{ "lgdt", 0, &oplgdt, 0},
+	{ "lgs", 0, &oplseg, 0},
 	{ "lidt", 0, &oplidt, 0},
 	{ "lldt", 0, &oplldt, 0},
 	{ "lmsw", 0, &oplmsw, 0},
@@ -6260,9 +6740,16 @@ static const LookupTable oplookup[] = {
 	{ "lodsq", 0, &opstrq, 0},
 	{ "lodsw", 0, NULL, 0x66ad, 2},
 	{ "loop", 0, &oploop, 0},
+	{ "loope", 0, &oploop, 0},
+	{ "loopne", 0, &oploop, 0},
+	{ "loopnz", 0, &oploop, 0},
+	{ "loopz", 0, &oploop, 0},
+	{ "lsl", 0, &oplar_lsl, 0},
+	{ "lss", 0, &oplseg, 0},
 	{ "mfence", 0, NULL, 0x0faef0, 3},
 	{ "monitor", 0, NULL, 0x0f01c8, 3},
 	{ "mov", 0, &opmov, 0},
+	{ "movbe", 0, &opmovbe, 0},
 	{ "movsb", 0, NULL, 0xa4, 1},
 	{ "movsd", 0, NULL, 0xa5, 1},
 	{ "movsq", 0, &opstrq, 0},
@@ -6291,6 +6778,20 @@ static const LookupTable oplookup[] = {
 	{ "popaw", 1, NULL, 0x6661, 2},
 	{ "popfd", 1, NULL, 0x9d, 1},
 	{ "prefetch", 0, NULL, 0x0f0d, 2},
+	{ "prefetchnta", 0, &opprefetch, 0},
+	{ "prefetcht0", 0, &opprefetch, 0},
+	{ "prefetcht1", 0, &opprefetch, 0},
+	{ "prefetcht2", 0, &opprefetch, 0},
+	{ "pslld", 0, &oppshift, 0},
+	{ "pslldq", 0, &oppshift, 0},
+	{ "psllq", 0, &oppshift, 0},
+	{ "psllw", 0, &oppshift, 0},
+	{ "psrad", 0, &oppshift, 0},
+	{ "psraw", 0, &oppshift, 0},
+	{ "psrld", 0, &oppshift, 0},
+	{ "psrldq", 0, &oppshift, 0},
+	{ "psrlq", 0, &oppshift, 0},
+	{ "psrlw", 0, &oppshift, 0},
 	{ "push", 0, &oppush, 0},
 	{ "pusha", 1, NULL, 0x60, 1},
 	{ "pushad", 1, NULL, 0x60, 1},
@@ -6314,8 +6815,9 @@ static const LookupTable oplookup[] = {
 	{ "rdrand", 0, &oprdrand, 0},
 	{ "rdseed", 0, &oprdseed, 0},
 	{ "ret", 0, &opret, 0},
-	{ "retf", 0, &opretf, 0},
-	{ "retw", 0, NULL, 0x66c3, 2},
+	{ "retf", 0, &opret, 0},
+	{ "retfq", 0, &opret, 0},
+	{ "retw", 0, &opret, 0},
 	{ "rol", 0, &process_group_2, 0},
 	{ "ror", 0, &process_group_2, 0},
 	{ "rsm", 0, NULL, 0x0faa, 2},
@@ -6361,10 +6863,12 @@ static const LookupTable oplookup[] = {
 	{ "sfence", 0, NULL, 0x0faef8, 3},
 	{ "sgdt", 0, &opsgdt, 0},
 	{ "shl", 0, &process_group_2, 0},
+	{ "shld", 0, &op_double_shift, 0},
 	{ "shr", 0, &process_group_2, 0},
-	{ "shlx", 0, &opshiftx, 0},
-	{ "shrx", 0, &opshiftx, 0},
-	{ "sarx", 0, &opshiftx, 0},
+	{ "shrd", 0, &op_double_shift, 0},
+	{ "shlx", 0, &op_bmi, 0},
+	{ "shrx", 0, &op_bmi, 0},
+	{ "sarx", 0, &op_bmi, 0},
 	{ "lzcnt", 0, &opcntz, 0},
 	{ "tzcnt", 0, &opcntz, 0},
 	{ "popcnt", 0, &oppopcnt, 0},
@@ -6620,18 +7124,16 @@ static Register parseReg(RArchSession *a, const char *str, size_t *pos, ut32 *ty
 			}
 		}
 	}
-	if (token[0] == 'r') {
+	if (token[0] == 'r' && a->config->bits == 64) {
 		for (i = 0; regs64[i]; i++) {
 			if (exactmatch (regs64[i], token, length)) {
 				*type = (OT_GPREG & OT_REG (i)) | OT_QWORD;
-				a->config->bits = 64;
 				return i;
 			}
 		}
 		for (i = 0; regs64ext[i]; i++) {
 			if (exactmatch (regs64ext[i], token, length)) {
 				*type = (OT_GPREG & OT_REG (i)) | OT_QWORD;
-				a->config->bits = 64;
 				*extended = true;
 				return i;
 			}
@@ -6639,9 +7141,6 @@ static Register parseReg(RArchSession *a, const char *str, size_t *pos, ut32 *ty
 		for (i = 0; regsext[i]; i++) {
 			if (exactmatch (regsext[i], token, length)) {
 				*type = (OT_GPREG & OT_REG (i)) | OT_DWORD;
-				if (a->config->bits < 32) {
-					a->config->bits = 32;
-				}
 				*extended = true;
 				return i;
 			}
@@ -6749,6 +7248,7 @@ static int parseOperand(RArchSession *a, const char *str, Operand *op, bool isre
 	int reg_index = 0;
 	// Reset type
 	op->type = 0;
+	op->addr64 = a->config->bits == 64;
 	// Consume tokens denoting the operand size
 	while (size_token) {
 		pos = nextpos;
@@ -6781,6 +7281,10 @@ static int parseOperand(RArchSession *a, const char *str, Operand *op, bool isre
 		} else if (!r_str_ncasecmp (str + pos, "xmmword", 7)) {
 			op->type |= OT_MEMORY | OT_OWORD | OT_XMMREG;
 			op->dest_size = OT_OWORD;
+			explicit_size = true;
+		} else if (!r_str_ncasecmp (str + pos, "xword", 5)) {
+			op->type |= OT_MEMORY | OT_TBYTE | OT_GPREG;
+			op->dest_size = OT_TBYTE;
 			explicit_size = true;
 		} else if (!r_str_ncasecmp (str + pos, "tbyte", 5)) {
 			op->type |= OT_MEMORY | OT_TBYTE | OT_GPREG;
@@ -6868,17 +7372,17 @@ static int parseOperand(RArchSession *a, const char *str, Operand *op, bool isre
 					return nextpos;
 				}
 
+				if ((reg_type & OT_REGTYPE) != (OT_GPREG & OT_REGTYPE)) {
+					return -1;
+				}
 				// Still going to need to know the size if not specified
 				if (!explicit_size) {
 					op->type |= reg_type;
 				}
 				op->reg_size = reg_type;
+				op->addr64 = a->config->bits == 64 && (reg_type & OT_QWORD);
 				op->explicit_size = explicit_size;
 
-				// Addressing only via general purpose registers
-				if (!(reg_type & OT_GPREG)) {
-					op->type = 0;	// Make the result invalid
-				}
 				// Base and index must have the same width
 				if (addr_size && (reg_type & ALL_SIZE) != addr_size) {
 					op->type = 0;
@@ -6904,8 +7408,9 @@ static int parseOperand(RArchSession *a, const char *str, Operand *op, bool isre
 					*bracket = 0;
 				}
 				bool berr;
-				st64 read = getnum (a, tmp, &berr);
+				const ut64 read = getnum (a, tmp, &berr);
 				if (berr) {
+					free (tmp);
 					return -1;
 				}
 				if (bracket) {
@@ -7039,6 +7544,10 @@ static int parseOpcode(RArchSession *a, const char *op, Opcode *out) {
 	}
 	const char *args = strchr (op, ' ');
 	out->mnemonic = args? r_str_ndup (op, args - op): strdup (op);
+	if (!out->mnemonic) {
+		return -1;
+	}
+	r_str_case (out->mnemonic, false);
 	out->operands[0].type = out->operands[1].type = out->operands[2].type = 0;
 	out->operands[0].extended = out->operands[1].extended = out->operands[2].extended = false;
 	out->operands[0].rex_prefixed = out->operands[1].rex_prefixed = out->operands[2].rex_prefixed = false;
@@ -7066,10 +7575,13 @@ static int parseOpcode(RArchSession *a, const char *op, Opcode *out) {
 		goto err;
 	}
 	out->operands_count = 1;
-	while (out->operands_count < MAX_OPERANDS) {
+	while (true) {
 		args = strchr (args, ',');
 		if (!args) {
 			break;
+		}
+		if (out->operands_count == MAX_OPERANDS) {
+			goto err;
 		}
 		args++;
 		if (parseOperand (a, args, &(out->operands[out->operands_count]), isrepop) == -1) {
@@ -7087,14 +7599,15 @@ err:
 static bool is_lockable(const Opcode *op) {
 	static const char *const lockable[] = {
 		"add", "adc", "and", "btc", "btr", "bts", "dec", "inc", "neg",
-		"not", "or", "sbb", "sub", "xadd", "xchg", "xor", "cmpxchg", NULL
+		"not", "or", "sbb", "sub", "xadd", "xchg", "xor", "cmpxchg", "cmpxchg8b",
+		"cmpxchg16b", NULL
 	};
 	if (!(op->operands[0].type & OT_MEMORY)) {
 		return false;
 	}
 	int i;
 	for (i = 0; lockable[i]; i++) {
-		if (!r_str_casecmp (op->mnemonic, lockable[i])) {
+		if (!strcmp (op->mnemonic, lockable[i])) {
 			return true;
 		}
 	}
@@ -7131,7 +7644,7 @@ static int oprep(RArchSession *a, ut8 *data, const Opcode *op) {
 	}
 
 	for (lt_ptr = oplookup; strcmp (lt_ptr->mnemonic, "null"); lt_ptr++) {
-		if (!r_str_casecmp (instr.mnemonic, lt_ptr->mnemonic)) {
+		if (!strcmp (instr.mnemonic, lt_ptr->mnemonic)) {
 			if (lt_ptr->opcode > 0) {
 				if (lt_ptr->only_x32 && a->config->bits == 64) {
 					free (instr.mnemonic);
@@ -7245,8 +7758,9 @@ R_API int x86nz_assemble(RArchSession *a, RAnalOp *ao, const char *str) {
 	if (parseOpcode (a, op, &instr) == -1) {
 		return -1;
 	}
+	const bool with_segment = seg && !is_default_segment (&instr, seg);
 	for (lt_ptr = oplookup; strcmp (lt_ptr->mnemonic, "null"); lt_ptr++) {
-		if (!r_str_casecmp (instr.mnemonic, lt_ptr->mnemonic)) {
+		if (!strcmp (instr.mnemonic, lt_ptr->mnemonic)) {
 			if (instr.has_lock && !is_lockable (&instr)) {
 				break;
 			}
@@ -7281,6 +7795,7 @@ R_API int x86nz_assemble(RArchSession *a, RAnalOp *ao, const char *str) {
 						__data[pl++] = 0x3e;
 						instr.has_notrack = false;
 					}
+					instr.prefix_size = pl + with_segment;
 					data = __data + pl;
 					retval = lt_ptr->opdo (a, data, &instr);
 					if (retval > 0 && instr.has_lock) {
@@ -7292,7 +7807,7 @@ R_API int x86nz_assemble(RArchSession *a, RAnalOp *ao, const char *str) {
 			break;
 		}
 	}
-	if (retval > 0 && seg && !is_default_segment (&instr, seg)) {
+	if (retval > 0 && with_segment) {
 		memmove (__data + 1, __data, retval);
 		__data[0] = seg;
 		retval++;

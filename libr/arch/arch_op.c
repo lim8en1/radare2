@@ -47,9 +47,6 @@ R_API RAnalOp *r_anal_op_new(void) {
 
 R_API RAnalOp *r_anal_op_clone(RAnalOp *op) {
 	RAnalOp *nop = R_NEW0 (RAnalOp);
-	if (!nop) {
-		return NULL;
-	}
 	*nop = *op;
 	if (op->mnemonic) {
 		nop->mnemonic = strdup (op->mnemonic);
@@ -177,7 +174,7 @@ static const struct {
 	{ R_ANAL_OP_TYPE_RCALL, "rcall" },
 	{ R_ANAL_OP_TYPE_ICALL, "icall" },
 	{ R_ANAL_OP_TYPE_IRCALL, "ircall" },
-	{ R_ANAL_OP_TYPE_UCCALL, "ucccall" },
+	{ R_ANAL_OP_TYPE_UCCALL, "uccall" },
 	{ R_ANAL_OP_TYPE_UCJMP, "ucjmp" },
 	{ R_ANAL_OP_TYPE_UJMP, "ujmp" },
 	{ R_ANAL_OP_TYPE_RJMP, "rjmp" },
@@ -297,6 +294,8 @@ R_API const char *r_arch_stackop_tostring(int s) {
 		return "set";
 	case R_ANAL_STACK_RESET:
 		return "reset";
+	case R_ANAL_STACK_ALIGN:
+		return "align";
 	}
 	return "unk";
 }

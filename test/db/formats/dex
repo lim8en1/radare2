@@ -2015,17 +2015,23 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=APK baddr
+NAME=APK DEX base applies to classes, methods and exception handlers
 FILE=apk://bins/dex/14d9.apk
 CMDS=<<EOF
+?e Class and method metadata
 s method.public.Lcom_google_progress_Gps_1.Lcom_google_progress_Gps_1.method.onProviderEnabled_Ljava_lang_String__V
 pd 2
 ?e --
 ic~onProviderEnabled
 ?e --
 is~onProviderEnabled
+
+?e Rebased exception handler
+f~try.0.16914
+pi 1 @ try.0.16914.catch
 EOF
 EXPECT=<<EOF
+Class and method metadata
             ;-- method.public.Lcom_google_progress_Gps_1.Lcom_google_progress_Gps_1.method.onProviderEnabled_Ljava_lang_String__V:
             ;-- Lcom/google/progress/Gps$1.method.onProviderEnabled(Ljava/lang/String;)V:
             0x00022530      0e00           return-void
@@ -2034,6 +2040,11 @@ EXPECT=<<EOF
 0x00022530 java   method   4 p    Lcom/google/progress/Gps$1.method.onProviderEnabled(Ljava/lang/String;)V
 --
 544  0x0001b938 0x00022530 GLOBAL FUNC  2        Lcom/google/progress/Gps$1.method.onProviderEnabled(Ljava/lang/String;)V
+Rebased exception handler
+0x00016924 1 try.0.16914.from
+0x00016950 1 try.0.16914.to
+0x0001695e 1 try.0.16914.catch
+move-exception v2
 EOF
 RUN
 
@@ -2079,10 +2090,27 @@ CMDS=ih
 EXPECT=<<EOF
 0x00000000 0x00000000 0x3533300a786564 dex_magic
 0x00000008 0x00000008 0x5af94f58 dex_checksum
-0x0000000c 0x0000000c 0x00000000 dex_signature
+0x0000000c 0x0000000c 0x00000000 dex_signature; 72d97730899c15f418f0aec7a0d2f0a0a18cc2f0
 0x00000020 0x00000020 0x0004680c dex_size
 0x00000024 0x00000024 0x00000070 dex_header_size
 0x00000028 0x00000028 0x12345678 dex_endian
+0x0000002c 0x0000002c 0x00000000 dex_link_size
+0x00000030 0x00000030 0x00000000 dex_link_off
+0x00000034 0x00000034 0x00009224 dex_map_off
+0x00000038 0x00000038 0x000009b1 dex_string_ids_size
+0x0000003c 0x0000003c 0x00000070 dex_string_ids_off
+0x00000040 0x00000040 0x0000015c dex_type_ids_size
+0x00000044 0x00000044 0x00002734 dex_type_ids_off
+0x00000048 0x00000048 0x00000187 dex_proto_ids_size
+0x0000004c 0x0000004c 0x00002ca4 dex_proto_ids_off
+0x00000050 0x00000050 0x000001d5 dex_field_ids_size
+0x00000054 0x00000054 0x00003ef8 dex_field_ids_off
+0x00000058 0x00000058 0x0000055e dex_method_ids_size
+0x0000005c 0x0000005c 0x00004da0 dex_method_ids_off
+0x00000060 0x00000060 0x0000007d dex_class_defs_size
+0x00000064 0x00000064 0x00007890 dex_class_defs_off
+0x00000068 0x00000068 0x0003d5e8 dex_data_size
+0x0000006c 0x0000006c 0x00009224 dex_data_off
 EOF
 RUN
 
@@ -2244,5 +2272,216 @@ EOF
 EXPECT=<<EOF
 callconv: dyncc:v6+1:
 callconv: dyncc:v0+1:!T0
+EOF
+RUN
+
+NAME=dex: iI checksum ranges and stored values
+FILE=bins/dex/Hello.dex
+CMDS=<<EOF
+iI~sha1,adler32
+iIj~{checksums}
+EOF
+EXPECT=<<EOF
+sha1  32-1000c  3c99817dcd0cc2d8e87b30c4935949c532997f13
+adler32  12-1000c  b5791f1b
+{"sha1":{"hex":"3c99817dcd0cc2d8e87b30c4935949c532997f13","valid":true},"adler32":{"hex":"b5791f1b","valid":true}}
+EOF
+RUN
+
+NAME=dex: iI flags a stored checksum that does not match the data
+FILE=hex://6465780a3033350000000000e584a8de197385d697b0814424c2570b43339125ae0000007000000078563412000000000000000000000000030000007000000000000000000000000000000000000000000000000000000000000000000000000000000000000000320000007c0000007c0000008d0000009d0000000f676f6f645f737472696e675f6f6e65000a6261645f6c656e6774685f737472000f676f6f645f737472696e675f74776f00
+ARGS=-e log.quiet=true
+CMDS=<<EOF
+iI~sha1,adler32
+iIj~{checksums}
+EOF
+EXPECT=<<EOF
+sha1  32-174c  e584a8de197385d697b0814424c2570b43339125
+adler32  12-174c  00000000  mismatch
+{"sha1":{"hex":"e584a8de197385d697b0814424c2570b43339125","valid":true},"adler32":{"hex":"00000000","valid":false}}
+EOF
+RUN
+
+NAME=DEX with code
+FILE=bins/dex/Hello.dex
+CMDS=<<EOF
+iS
+EOF
+EXPECT=<<EOF
+nth paddr        size vaddr       vsize perm flags type name
+------------------------------------------------------------
+0   0x00000000   0x70 0x00000000   0x70 -r-- 0x0   ---- header
+1   0x00000070  0x134 0x00000070  0x134 -r-- 0x0   ---- constpool
+2   0x000001a4   0x7a 0x000001a4   0x7a -r-x 0x0   ---- code
+3   0x0000021e  0x1ca 0x0000021e  0x1ca -r-- 0x0   ---- data
+4   0x00000000  0x3e8 0x00000000  0x3e8 -r-- 0x0   ---- file
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=DEX without code
+FILE=bins/dex/Call.dex
+CMDS=<<EOF
+iS
+EOF
+EXPECT=<<EOF
+nth paddr        size vaddr       vsize perm flags type name
+------------------------------------------------------------
+0   0x00000000   0x70 0x00000000   0x70 -r-- 0x0   ---- header
+1   0x00000070   0xf0 0x00000070   0xf0 -r-- 0x0   ---- constpool
+2   0x00000160  0x2bc 0x00000160  0x2bc -r-- 0x0   ---- data
+3   0x00000000  0x41c 0x00000000  0x41c -r-- 0x0   ---- file
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=DEX empty constpool and data sections are skipped
+FILE=hex://6465780a30333500be0b70d91d9c3f88730d0ed6caa377d4520465e7322d365a8c00000070000000785634120000000000000000700000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001c0000007000000002000000000000000100000000000000001000000100000070000000
+ARGS=-w
+CMDS=<<EOF
+iSj
+wv4 0 @ 0x68
+wv4 0x8c @ 0x6c
+wx `ph sha1 $s-32 @32` @12
+wx `ph adler32 $s-12 @12` @8
+oba 0
+iSj
+EOF
+EXPECT=<<EOF
+[{"name":"header","size":112,"vsize":112,"perm":"-r--","flags":0,"paddr":0,"vaddr":0},{"name":"data","size":28,"vsize":28,"perm":"-r--","flags":0,"paddr":112,"vaddr":112},{"name":"file","size":140,"vsize":140,"perm":"-r--","flags":0,"paddr":0,"vaddr":0}]
+[{"name":"header","size":112,"vsize":112,"perm":"-r--","flags":0,"paddr":0,"vaddr":0},{"name":"constpool","size":28,"vsize":28,"perm":"-r--","flags":0,"paddr":112,"vaddr":112},{"name":"file","size":140,"vsize":140,"perm":"-r--","flags":0,"paddr":0,"vaddr":0}]
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=DEX without code rejects data offsets inside the header or past EOF
+FILE=hex://6465780a30333500be0b70d91d9c3f88730d0ed6caa377d4520465e7322d365a8c00000070000000785634120000000000000000700000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001c0000007000000002000000000000000100000000000000001000000100000070000000
+ARGS=-w
+CMDS=<<EOF
+wv4 0 @ 0x6c
+wx `ph sha1 $s-32 @32` @12
+wx `ph adler32 $s-12 @12` @8
+oba 0
+iSj
+iSSj
+wv4 0x20 @ 0x6c
+wx `ph sha1 $s-32 @32` @12
+wx `ph adler32 $s-12 @12` @8
+oba 0
+iSj
+iSSj
+wv4 0x6f @ 0x6c
+wx `ph sha1 $s-32 @32` @12
+wx `ph adler32 $s-12 @12` @8
+oba 0
+iSj
+iSSj
+wv4 0x8d @ 0x6c
+wx `ph sha1 $s-32 @32` @12
+wx `ph adler32 $s-12 @12` @8
+oba 0
+iSj
+iSSj
+wv4 0xffffffff @ 0x6c
+wx `ph sha1 $s-32 @32` @12
+wx `ph adler32 $s-12 @12` @8
+oba 0
+iSj
+iSSj
+EOF
+EXPECT=<<EOF
+[]
+[]
+[]
+[]
+[]
+[]
+[]
+[]
+[]
+[]
+EOF
+EXPECT_ERR=<<EOF
+WARN: Invalid DEX data offset
+WARN: Invalid DEX data offset
+WARN: Invalid DEX data offset
+WARN: Invalid DEX data offset
+WARN: Invalid DEX data offset
+EOF
+RUN
+
+NAME=dex rebased with -B: try/catch regions follow the DEX base
+FILE=bins/java/Main.dex
+ARGS=-B 0x10000000 -e cfg.json.num=hex
+CMDS=<<EOF
+i~baddr
+?v entry0
+iwj
+af @ entry0
+afij~{0.trycatch}
+EOF
+EXPECT=<<EOF
+baddr    0x10000000
+0x1000023c
+[{"index":"0x0","source":"0x1000023c","from":"0x1000024e","to":"0x1000029e","handler":"0x100002a0","filter":"0x0","kind":"catch","typeFilter":5,"type":"Ljava/lang/Exception;"},{"index":"0x1","source":"0x1000023c","from":"0x100002c4","to":"0x100002ca","handler":"0x100002a0","filter":"0x0","kind":"catch","typeFilter":5,"type":"Ljava/lang/Exception;"}]
+[{"index":"0x0","source":"0x1000023c","from":"0x1000024e","to":"0x1000029e","handler":"0x100002a0","filter":"0x0","kind":"catch","typeFilter":5,"type":"Ljava/lang/Exception;"},{"index":"0x1","source":"0x1000023c","from":"0x100002c4","to":"0x100002ca","handler":"0x100002a0","filter":"0x0","kind":"catch","typeFilter":5,"type":"Ljava/lang/Exception;"}]
+EOF
+RUN
+
+NAME=DEX overlapping annotation tables load quickly
+FILE=malloc://4096
+TIMEOUT=30
+CMDS=<<EOF
+wow 70000000 @!4096
+wx 6465780a30333500000000000000000000000000000000000000000000000000001000007000000078563412000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007c000000700000000000000000000000f80f0000ffffff7f7000000070000000
+oba 0
+iI~^class
+e bin.verbose=true
+e log.quiet=true
+oba 0
+iI~^class
+EOF
+EXPECT=<<EOF
+class    035
+class    035
+EOF
+RUN
+
+NAME=DEX shared annotation set is dumped once
+FILE=malloc://212
+CMDS=<<EOF
+e log.quiet=true
+e bin.verbose=true
+wx 6465780a30333500c21a6a16ce04bc8c3447da07dd3fabcd53c00045f08b3483d400000070000000785634120000000000000000000000000100000070000000010000007400000000000000000000000000000000000000000000000000000001000000780000003c0000009800000098000000000000000000000001000000ffffffff00000000ffffffffb40000000000000000000000034c413b000100020000000000000000020000009d0000009d0000000000000000000000020000000000000000000000a800000001000000a8000000
+oba 0
+iI~arch,bintype
+EOF
+EXPECT=<<EOF
+arch     dalvik
+bintype  class
+EOF
+EXPECT_ERR=<<EOF
+Parse annotations
+0x000000b4  annotationOffset
+0x00000000  classAnnotationOffset
+            className LA;
+            fieldsCount 0
+            annotatedMethodCount  2
+            annotatedParametersCount  0
+        Annotations for methodId 0:
+            set-size: 2
+    Visibility: RUNTIME
+      TypeSize: 0 2 (LA;)
+      Item 0 LA;
+  value size = 1
+      value value = 0 (LA;)
+      value type = 0 (LA;)
+      value BYTE 0x00
+      Item 0 LA;
+  value size = 1
+      value value = 0 (LA;)
+      value type = 0 (LA;)
+      value BYTE 0x00
+        Annotations for methodId 1:
 EOF
 RUN

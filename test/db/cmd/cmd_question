@@ -50,3 +50,31 @@ EXPECT=<<EOF
 
 EOF
 RUN
+
+NAME=?ep rejects oversized pie chart size without crashing
+FILE=malloc://64
+CMDS=<<EOF
+e scr.color=0
+e hex.cols=65536
+?ep 10 20
+e hex.cols=46341
+?ep 10 20
+?e survived
+EOF
+EXPECT=<<EOF
+survived
+EOF
+RUN
+
+NAME=?ep renders aligned slices at an odd diameter
+FILE=malloc://64
+CMDS=<<EOF
+e scr.color=0
+e hex.cols=5
+?ep 50 50,lower upper~lower,upper
+EOF
+EXPECT=<<EOF
+  111111     00 - lower
+  000000     11 - upper
+EOF
+RUN

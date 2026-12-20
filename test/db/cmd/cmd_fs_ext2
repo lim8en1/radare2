@@ -84,7 +84,7 @@ EOF
 EXPECT_ERR=
 RUN
 
-NAME=ext2 rejects truncated directory entries and names
+NAME=ext2 retains inspection with truncated directory entries and names
 FILE=malloc://0x2400
 CMDS=<<EOF
 e log.level=0
@@ -130,11 +130,11 @@ EOF
 EXPECT=<<EOF
 d .
 d ..
-0
-0
-0
-0
-0
+1
+1
+1
+1
+1
 d .
 d ..
 EOF
@@ -177,7 +177,7 @@ m~?
 EOF
 EXPECT=<<EOF
 1
-0
+1
 EOF
 EXPECT_ERR=
 RUN
@@ -424,5 +424,402 @@ d folder2
 d folder3
 f root.txt
 EOF
+EXPECT_ERR=
+RUN
+
+NAME=Filesystem metadata preserves a sparse file size above 4 GiB
+FILE=gzip://bins/fs/ext2-large/large.img.gz
+CMDS=<<EOF2
+mi /root/large~[2]
+mij /root/large~{size}
+EOF2
+EXPECT=<<EOF2
+4294967313
+4294967313
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=Whole buffer filesystem commands reject oversized files without wrapping
+FILE=gzip://bins/fs/ext2-large/large.img.gz
+CMDS=<<EOF2
+e log.level=0
+mc /root/large || echo use-chunked-read
+mo /root/large || echo use-chunked-read
+my /root/large || echo use-chunked-read
+EOF2
+EXPECT=<<EOF2
+use-chunked-read
+use-chunked-read
+use-chunked-read
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext2 lists deleted directory slack with inode IDs
+FILE=gzip://bins/fs/ext2-forensic/recovery.img.gz
+CMDS=<<EOF2
+mdxj /root
+mij /root 13~{size}
+EOF2
+EXPECT=<<EOF2
+[{"type":"file","size":18432,"name":"vanished","id":13,"deleted":true,"flags":3}]
+18432
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext2 maps live and deleted files through indirect blocks
+FILE=gzip://bins/fs/ext2-forensic/recovery.img.gz
+CMDS=<<EOF2
+mie /root/live
+mie /root 13
+EOF2
+EXPECT=<<EOF2
+0x00000000 0x00006800 15 0x2
+0x00000000 0x00006c00 12288 0x1
+0x00003000 0x0000a000 6144 0x1
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext2 recovers retained deleted inode data
+FILE=gzip://bins/fs/ext2-forensic/recovery.img.gz
+CMDS=<<EOF2
+mgx /root 13 -~?
+EOF2
+EXPECT=<<EOF2
+1024
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext2 carves free inodes without directory names
+FILE=gzip://bins/fs/ext2-forensic/recovery.img.gz
+CMDS=<<EOF2
+mdxj /root 0
+mfu /root orphan
+EOF2
+EXPECT=<<EOF2
+[{"type":"file","size":18432,"name":"inode-13","id":13,"deleted":true,"flags":3}]
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext2 finds live and deleted disk ownership by offset
+FILE=gzip://bins/fs/ext2-forensic/recovery.img.gz
+CMDS=<<EOF2
+mfo /root 0x6801
+mix /root 0x6c01
+mie /root/link
+EOF2
+EXPECT=<<EOF2
+/root/live
+/root/vanished
+0x00000000 0x00006800 15 0x2
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext2 inode carving survives erased directory names
+FILE=gzip://bins/fs/ext2-forensic/recovery.img.gz
+CMDS=<<EOF2
+e io.cache=true
+wx 0000000000000000 @ 0x3440
+mdxj /root
+mdxj /root 0
+EOF2
+EXPECT=<<EOF2
+[]
+[{"type":"file","size":18432,"name":"inode-13","id":13,"deleted":true,"flags":3}]
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext2 recovers a deleted fast symlink target as data
+FILE=gzip://bins/fs/ext2-forensic/recovery.img.gz
+CMDS=<<EOF2
+e io.cache=true
+wv2 0xa1ff @ 0x1a00
+wv4 4 @ 0x1a04
+wv4 0 @ 0x1a1c
+wx 6c697665 @ 0x1a28
+mgx /root 13 -
+echo end
+EOF2
+EXPECT=<<EOF2
+liveend
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext4 lists deleted directory names and retained free inodes
+FILE=gzip://bins/fs/ext4-forensic/recovery.img.gz
+CMDS=<<EOF2
+mdxj /root
+mdxj /root 0
+mij /root 13~{size}
+EOF2
+EXPECT=<<EOF2
+[{"type":"file","size":13312,"name":"vanished","id":13,"deleted":true,"flags":3}]
+[{"type":"file","size":13312,"name":"inode-13","id":13,"deleted":true,"flags":3}]
+13312
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext4 maps deleted extent trees and sparse logical gaps
+FILE=gzip://bins/fs/ext4-forensic/recovery.img.gz
+CMDS=<<EOF2
+mie /root 13
+EOF2
+EXPECT=<<EOF2
+0x00000000 0x0004a800 1024 0x1
+0x00000400 0xffffffffffffffff 1024 0x60
+0x00000800 0x0004ac00 1024 0x1
+0x00000c00 0xffffffffffffffff 1024 0x60
+0x00001000 0x0004b000 1024 0x1
+0x00001400 0xffffffffffffffff 1024 0x60
+0x00001800 0x0004b400 1024 0x1
+0x00001c00 0xffffffffffffffff 1024 0x60
+0x00002000 0x0004b800 1024 0x1
+0x00002400 0xffffffffffffffff 1024 0x60
+0x00002800 0x0004c000 1024 0x1
+0x00002c00 0xffffffffffffffff 1024 0x60
+0x00003000 0x0004c400 1024 0x1
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext4 marks unwritten extents while preserving their physical storage
+FILE=gzip://bins/fs/ext4-forensic/recovery.img.gz
+CMDS=<<EOF2
+mie /root/unwritten
+EOF2
+EXPECT=<<EOF2
+0x00000000 0x0004c800 1024 0x2
+0x00000400 0x0004cc00 3072 0x82
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext4 resolves live and deleted disk ownership and lazy allocation groups
+FILE=gzip://bins/fs/ext4-forensic/recovery.img.gz
+CMDS=<<EOF2
+mfo /root 0x4a401
+mix /root 0x4a801
+mfu /root orphan
+mie /root/link
+mc /root/live
+EOF2
+EXPECT=<<EOF2
+/root/live
+/root/vanished
+0x00000000 0x0004a400 15 0x2
+Live ext4 file
+
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext4 search.in=fs.unwritten finds stale bytes under preallocated extents
+FILE=gzip://bins/fs/ext4-unwritten/unwritten.img.gz
+CMDS=<<EOF2
+e search.verbose=false
+e fs.cwd=/root
+mfu /root unwritten
+mie /root/prealloc
+e search.in=fs.unwritten
+/xj 4c6976652065787434
+e search.maxhits=1
+/xj 5374616c6520736563726574
+e search.in=fs.free
+/xj 5374616c6520736563726574
+e search.in=fs.allocated
+/xj 4c6976652065787434
+EOF2
+EXPECT=<<EOF2
+0x00004800 0x00004800 1024 0x82
+0x00005000 0x00005000 3072 0x82
+0x00000000 0x00004800 1024 0x82
+0x00000400 0x00005000 3072 0x82
+[]
+[{"addr":18432,"type":"hexpair","data":"5374616c6520736563726574"}]
+[]
+[{"addr":17408,"type":"hexpair","data":"4c6976652065787434"}]
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext2 search.in=fs.deleted follows the retained block map of deleted inodes
+FILE=gzip://bins/fs/ext2-forensic/recovery.img.gz
+CMDS=<<EOF2
+e search.verbose=false
+e fs.cwd=/root
+e search.in=fs.deleted
+e search.maxhits=1
+/xj 5265636f76657220657874322064617461
+/xj 4c6976652065787432
+EOF2
+EXPECT=<<EOF2
+[{"addr":27648,"type":"hexpair","data":"5265636f76657220657874322064617461"}]
+[]
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext2 fs.deleted salvages retained blocks past a reused block
+FILE=gzip://bins/fs/ext2-forensic/recovery.img.gz
+CMDS=<<EOF2
+e io.cache=true
+# Point the first direct block of deleted inode 13 at block 26, owned by /live.
+wv4 26 @ 0x1a28
+e search.verbose=false
+e fs.cwd=/root
+mdxr /root
+miej /root 13
+e search.in=fs.deleted
+e search.align=1024
+e search.from=0x6800
+e search.to=0x7c00
+/xj ..
+/xj 4c6976652065787432
+miej /root 13
+EOF2
+EXPECT=<<EOF2
+0xd f 18432 /root/vanished
+{"ranges":[],"status":"error","flags":13}
+[{"addr":28672,"type":"hexpair","data":"61"},{"addr":29696,"type":"hexpair","data":"61"},{"addr":30720,"type":"hexpair","data":"20"}]
+[]
+{"ranges":[],"status":"error","flags":13}
+EOF2
+EXPECT_ERR=<<EOF2
+ERROR: Filesystem range enumeration: error
+ERROR: Filesystem range enumeration: error
+EOF2
+RUN
+
+NAME=ext4 search.in=fs.slack finds bytes in file slack and excludes live file data
+FILE=gzip://bins/fs/ext4-unwritten/unwritten.img.gz
+CMDS=<<EOF2
+e io.cache=true
+wx 534c41434b5f4d41524b4552 @ 0x440f
+e search.verbose=false
+e fs.cwd=/root
+mfu /root slack
+e search.in=fs.slack
+/xj 534c41434b5f4d41524b4552
+/xj 4c6976652065787434
+e search.in=fs.allocated
+/xj 534c41434b5f4d41524b4552
+EOF2
+EXPECT=<<EOF2
+0x0000440f 0x0000440f 1009 0x102
+[{"addr":17423,"type":"hexpair","data":"534c41434b5f4d41524b4552"}]
+[]
+[{"addr":17423,"type":"hexpair","data":"534c41434b5f4d41524b4552"}]
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext2 slack covers the live file and skips deleted inodes and fast symlinks
+FILE=gzip://bins/fs/ext2-forensic/recovery.img.gz
+CMDS=<<EOF2
+mfu /root slack
+EOF2
+EXPECT=<<EOF2
+0x0000680f 0x0000680f 1009 0x102
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=fs.slack reports unsupported on filesystems without slack support
+FILE=malloc://1024
+CMDS=<<EOF2
+m /mnt io 0
+mfu /mnt slack
+EOF2
+EXPECT=
+EXPECT_ERR=<<EOF2
+ERROR: Filesystem range enumeration: unsupported
+EOF2
+RUN
+
+NAME=ext4 slack skips free inodes and blocks and excludes aligned EOF
+FILE=gzip://bins/fs/ext4-unwritten/unwritten.img.gz
+CMDS=<<EOF2
+e io.cache=true
+# Only /live has slack; /prealloc ends on a block boundary.
+mfu /root slack
+# Disable checksums and free inode 9, the first slot in /live's inode table block.
+wv4 0x6b @ 0x464
+wx 1e @ 0x4c01
+mfu /root slack
+# Free /live's data block.
+wx 3e @ 0xc02
+mfuj /root slack
+EOF2
+EXPECT=<<EOF2
+0x0000440f 0x0000440f 1009 0x102
+0x0000440f 0x0000440f 1009 0x102
+{"ranges":[],"status":"complete"}
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext4 search.in=fs.slack finds bytes in KEEP_SIZE extents past EOF
+FILE=gzip://bins/fs/ext4-unwritten/unwritten.img.gz
+CMDS=<<EOF2
+e io.cache=true
+e search.verbose=false
+e fs.cwd=/root
+# Clear METADATA_CSUM (0x464: 0x46b -> 0x6b) and shrink /prealloc i_size (at 0x9204) from 4096 to 100 bytes
+wv4 0x6b @ 0x464
+wv4 100 @ 0x9204
+wx 534c41434b5f4b4545505f53495a45 @ 0x5400
+mfu /root slack
+e search.in=fs.slack
+/xj 534c41434b5f4b4545505f53495a45
+EOF2
+EXPECT=<<EOF2
+0x0000440f 0x0000440f 1009 0x102
+0x00004864 0x00004864 924 0x102
+0x00005000 0x00005000 3072 0x102
+[{"addr":21504,"type":"hexpair","data":"534c41434b5f4b4545505f53495a45"}]
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext2 mdxv distinguishes stale names, free inodes and conflicting metadata
+FILE=gzip://bins/fs/ext2-forensic/recovery.img.gz
+CMDS=<<EOF2
+mdxv /root
+mdxvj /root 0~{[0].name_lost}
+e io.cache=true
+wv4 0 @ 0x1a14
+mdxv /root~?conflict
+mdxv /root~?id=0x
+mdxvj /root 0
+EOF2
+EXPECT=<<EOF2
+deleted dirent-slack vanished id=0xd size=18432 modified=1795464897 record=13 parent=2 metadata=6656 generation=0 deleted_at=1795464897 uid=0 gid=0 protection=436 heuristic
+true
+1
+0
+[]
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext4 mdxv verifies the checksum of a carved inode
+FILE=gzip://bins/fs/ext4-forensic/recovery.img.gz
+CMDS=<<EOF2
+mdxvj /root 0~{[0].checksum_valid}
+mdxvj /root 0~{[0].metadata}
+EOF2
+EXPECT=<<EOF2
+true
+276480
+EOF2
 EXPECT_ERR=
 RUN

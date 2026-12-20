@@ -13,16 +13,20 @@
 #define SBPF_PROGRAM_ADDR 	0x100000000ULL
 #define SBPF_STACK_ADDR 	0x200000000ULL
 
-#define R_BIN_ELF_SCN_IS_EXECUTABLE(x) x & SHF_EXECINSTR
-#define R_BIN_ELF_SCN_IS_READABLE(x)   x & SHF_ALLOC
-#define R_BIN_ELF_SCN_IS_WRITABLE(x)   x & SHF_WRITE
-#define R_BIN_ELF_SCN_IS_COMPRESSED(x)   x & SHF_COMPRESSED
+#define R_BIN_ELF_SCN_IS_EXECUTABLE(x) ((x) & SHF_EXECINSTR)
+#define R_BIN_ELF_SCN_IS_READABLE(x)   ((x) & SHF_ALLOC)
+#define R_BIN_ELF_SCN_IS_WRITABLE(x)   ((x) & SHF_WRITE)
+#define R_BIN_ELF_SCN_IS_COMPRESSED(x)   ((x) & SHF_COMPRESSED)
 
-#define R_BIN_ELF_SYMTAB_SYMBOLS 1 << 0
-#define R_BIN_ELF_DYNSYM_SYMBOLS 1 << 1
+#define R_BIN_ELF_SYMTAB_SYMBOLS (1 << 0)
+#define R_BIN_ELF_DYNSYM_SYMBOLS (1 << 1)
 #define R_BIN_ELF_IMPORT_SYMBOLS (1 << 2 | (eo->ehdr.e_type == ET_REL ? R_BIN_ELF_SYMTAB_SYMBOLS : R_BIN_ELF_DYNSYM_SYMBOLS))
 #define R_BIN_ELF_ALL_SYMBOLS (R_BIN_ELF_SYMTAB_SYMBOLS | R_BIN_ELF_DYNSYM_SYMBOLS)
 #define ELFOBJ struct Elf_(obj_t)
+
+#define R_BIN_ELF_EXPORTS_UNKNOWN 0
+#define R_BIN_ELF_EXPORTS_NONE 1
+#define R_BIN_ELF_EXPORTS_SOME 2
 
 #if R_BIN_ELF64
 #define R_BIN_ELF_WORDSIZE 0x8
@@ -69,6 +73,7 @@ typedef struct r_bin_elf_symbol_t {
 // an SHN_ABS or common symbol, whose st_value is not an address
 typedef struct r_bin_elf_special_sym_t {
 	ut64 value;
+	ut64 size;
 	bool common;
 } RBinElfSpecialSym;
 
@@ -77,6 +82,7 @@ typedef struct r_bin_elf_reloc_t {
 	int type;
 	Elf_(Xword) mode;
 	bool implicit_addend;
+	bool uses_section_symtab;
 	st64 addend;
 	ut64 offset;
 	ut64 rva;
@@ -125,6 +131,7 @@ typedef struct Elf_(dynamic_info) {
 	bool dt_android_is_rela;      // true for DT_ANDROID_RELA, false for DT_ANDROID_REL
 	bool dt_bind_now;
 	bool dt_aarch64_pac_plt; /* AArch64 -z pac-plt: 24 byte plt entries */
+	bool dt_soname;
 	Elf_(Xword) dt_flags;
 	Elf_(Xword) dt_flags_1;
 	// the dt_*sz above as declared, these cut to the bytes that are loaded
@@ -165,6 +172,7 @@ struct Elf_(obj_t) {
 	char *shstrtab;
 
 	RBinElfDynamicInfo dyn_info;
+	ut8 dyn_exports; // R_BIN_ELF_EXPORTS_*, filled by the dynsym walk or the export scan
 
 	ut64 version_info[DT_VERSIONTAGNUM];
 
@@ -176,6 +184,9 @@ struct Elf_(obj_t) {
 	RBinSymbol **symbols_by_ord;
 	size_t symbols_by_ord_size;
 	HtUP *special_by_ord; // ordinal -> RBinElfSpecialSym
+	RBinSymbol **section_symbols_by_ord;
+	size_t section_symbols_by_ord_size;
+	HtUP *section_special_by_ord;
 
 	int bss;
 	ut64 size;

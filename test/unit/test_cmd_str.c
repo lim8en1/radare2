@@ -29,6 +29,53 @@ static int cmd_capture_failure(void *user, const char *input) {
 	return -1;
 }
 
+#if WANT_THREADS
+static RCmdResult channel_probe(RCmdContext *ctx) {
+	RCore *core = ctx->user;
+	RCoreTask *task = *(RCoreTask **)ctx->handler_user;
+#if HAVE_PTHREAD
+	if (!core->chan || !r_th_tid_equal (r_th_self (), core->chan->consumer->tid)) {
+		return (RCmdResult) { 0 };
+	}
+#endif
+	if (r_core_task_self (&core->tasks) == task) {
+		r_cons_println (ctx->cons, r_str_bool (r_sandbox_check (R_SANDBOX_GRAIN_EXEC)));
+	}
+	return (RCmdResult) { 0 };
+}
+
+static void *sandbox_channel_probe(void *user) {
+	return r_core_cmd_str_r (user, "channelprobe");
+}
+#endif
+
+bool test_cmd_str_channel(void) {
+#if WANT_THREADS
+	RCore *core = r_core_new ();
+	RCoreTask *task = r_core_task_new (core, R_CORE_TASK_MODE_THREAD, true, "::channelprobe", NULL, NULL);
+	mu_assert_notnull (task, "create channel caller");
+	mu_assert_true (r_cmd_register (core->rcmd, "channelprobe", channel_probe, &task), "register channel command");
+	r_core_task_run_threaded (&core->tasks, task);
+	r_core_task_join (&core->tasks, core->tasks.main_task, task->id);
+	mu_assert_streq (task->res, "true\n", "worker preserves the calling task and its output");
+	RThreadChannel *chan = core->chan;
+	mu_assert_notnull (chan, "command starts a channel");
+	task = core->tasks.main_task;
+	r_cmd_add (core->rcmd, "z", cmd_capture_failure);
+	char *failed = r_core_cmd_str_r (core, "z");
+	mu_assert_null (failed, "failed command returns NULL");
+	char *empty = r_core_cmd_str_r (core, "?e drop~keep");
+	mu_assert_streq_free (empty, "", "empty output is an owned string");
+	mu_assert_ptreq (core->chan, chan, "successive commands reuse the channel");
+	char *restricted = r_sandbox_run (R_SANDBOX_GRAIN_NONE, sandbox_channel_probe, core);
+	mu_assert_streq_free (restricted, "false\n", "worker follows a narrower sandbox");
+	char *output = r_core_cmd_str_r (core, "channelprobe");
+	r_core_free (core);
+	mu_assert_streq_free (output, "true\n", "reply survives scope restoration and channel teardown");
+#endif
+	mu_end;
+}
+
 bool test_cmd_str_capture_lifetime(void) {
 	RCore *core = r_core_new ();
 	r_config_set_i (core->config, "scr.color", 0);
@@ -504,7 +551,7 @@ typedef struct {
 	char *nested;
 	char *descriptor;
 	bool enabled;
-	int grain;
+	ut32 grain;
 } SandboxCaptureProbe;
 
 static void *sandbox_capture_probe(void *user) {
@@ -531,11 +578,11 @@ bool test_cmd_str_pipe_sandbox(void) {
 	mu_assert_streq_free (output, "true\n", "unsandboxed capture permits execution");
 	mu_assert_false (r_sandbox_enable (false), "capture preserves disabled sandbox");
 
-	int old_grain = r_sandbox_grain (R_SANDBOX_GRAIN_ENVIRON);
+	ut32 old_grain = r_sandbox_grain (R_SANDBOX_GRAIN_ENVIRON);
 	SandboxCaptureProbe probe = { .core = core };
 	void *result = r_sandbox_run (R_SANDBOX_GRAIN_NONE, sandbox_capture_probe, &probe);
 	bool restored_enabled = r_sandbox_enable (false);
-	int restored_grain = r_sandbox_grain (old_grain);
+	ut32 restored_grain = r_sandbox_grain (old_grain);
 	r_core_free (core);
 	mu_assert_ptreq (result, &probe, "scope returns the callback result");
 	mu_assert_streq_free (probe.output, "false\n", "capture preserves execution restriction");
@@ -559,7 +606,7 @@ bool test_cmd_str_pipe_sandbox_exec(const char *command, const char *expected) {
 	mu_assert_true (r_core_write_at (core, 0, bytes, sizeof (bytes)), "write binary pipeline input");
 	char *input = r_core_cmd_str (core, "p8 4");
 	mu_assert_streq_free (input, "00610062\n", "pipeline fixture contains leading and embedded NULs");
-	int old_grain = r_sandbox_grain (R_SANDBOX_GRAIN_ALL);
+	ut32 old_grain = r_sandbox_grain (R_SANDBOX_GRAIN_ALL);
 	r_sandbox_enable (true);
 	char *output = r_core_cmd_str_pipe (core, command);
 	bool enabled = r_sandbox_enable (false);
@@ -588,13 +635,13 @@ bool test_cmd_str_pipe_capture_failure(void) {
 #if !LIBC_HAVE_PLEDGE && !HAVE_CAPSICUM && !LIBC_HAVE_PRIV_SET
 	RCore *core = r_core_new ();
 	r_cmd_add (core->rcmd, "!", sandbox_enable_probe);
-	int old_grain = r_sandbox_grain (R_SANDBOX_GRAIN_ALL);
+	ut32 old_grain = r_sandbox_grain (R_SANDBOX_GRAIN_ALL);
 	sandbox_capture_calls = 0;
 	char *output = r_core_cmd_str_pipe (core, "!enable");
 	bool capture_failed = !output;
 	free (output);
 	bool enabled = r_sandbox_enable (false);
-	int resulting_grain = r_sandbox_grain (old_grain);
+	ut32 resulting_grain = r_sandbox_grain (old_grain);
 	r_sandbox_disable (true);
 	r_sandbox_disable (true);
 	r_core_free (core);
@@ -607,7 +654,7 @@ bool test_cmd_str_pipe_capture_failure(void) {
 }
 
 static void *sandbox_mutation_probe(void *user) {
-	int *grain = user;
+	ut32 *grain = user;
 	r_sandbox_disable (true);
 	r_sandbox_enable (true);
 	r_sandbox_grain (R_SANDBOX_GRAIN_NONE);
@@ -617,10 +664,10 @@ static void *sandbox_mutation_probe(void *user) {
 }
 
 typedef struct {
-	int before;
-	int narrower;
-	int broader;
-	int after;
+	ut32 before;
+	ut32 narrower;
+	ut32 broader;
+	ut32 after;
 	bool exec;
 	bool environ_allowed;
 } SandboxPolicyProbe;
@@ -647,23 +694,23 @@ static void *sandbox_disjoint_probe(void *user) {
 }
 
 bool test_sandbox_scope_policy(void) {
-	int old_grain = r_sandbox_grain (R_SANDBOX_GRAIN_FILES);
-	int requested = R_SANDBOX_GRAIN_EXEC | R_SANDBOX_GRAIN_ENVIRON;
+	ut32 old_grain = r_sandbox_grain (R_SANDBOX_GRAIN_FILES);
+	ut32 requested = R_SANDBOX_GRAIN_EXEC | R_SANDBOX_GRAIN_ENVIRON;
 	SandboxPolicyProbe probe = { 0 };
 	void *result = r_sandbox_run (requested, sandbox_policy_probe, &probe);
-	int all = R_SANDBOX_GRAIN_NONE;
+	ut32 all = R_SANDBOX_GRAIN_NONE;
 	r_sandbox_run (R_SANDBOX_GRAIN_ALL, sandbox_mutation_probe, &all);
 	bool disjoint_denied = false;
 	r_sandbox_run (R_SANDBOX_GRAIN_FILES, sandbox_disjoint_probe, &disjoint_denied);
 	bool restored_enabled = r_sandbox_enable (false);
-	int restored_grain = r_sandbox_grain (old_grain);
+	ut32 restored_grain = r_sandbox_grain (old_grain);
 	mu_assert_ptreq (result, &probe, "scope returns callback result");
 	mu_assert_eq (probe.before, requested, "disabled base grain does not restrict scope");
 	mu_assert_eq (probe.narrower, R_SANDBOX_GRAIN_ENVIRON, "nested partial scopes intersect permissions");
 	mu_assert_eq (probe.broader, requested, "nested all cannot grant permissions");
 	mu_assert_eq (probe.after, requested, "nested scope restores outer policy");
 	mu_assert_true (probe.exec && probe.environ_allowed, "granted permissions remain usable");
-	mu_assert_eq (all, (int)R_SANDBOX_GRAIN_ALL, "all-permissions scope remains immutable");
+	mu_assert_eq (all, R_SANDBOX_GRAIN_ALL, "all-permissions scope remains immutable");
 	mu_assert_true (disjoint_denied, "disjoint scopes deny combined alternative permissions");
 	mu_assert_false (restored_enabled, "scope mutations do not enable the base sandbox");
 	mu_assert_eq (restored_grain, R_SANDBOX_GRAIN_FILES, "scope mutations preserve disabled base grain");
@@ -672,7 +719,7 @@ bool test_sandbox_scope_policy(void) {
 
 bool test_sandbox_scope_restoration(void) {
 #if !LIBC_HAVE_PLEDGE && !HAVE_CAPSICUM && !LIBC_HAVE_PRIV_SET
-	int old_grain = r_sandbox_grain (R_SANDBOX_GRAIN_ENVIRON);
+	ut32 old_grain = r_sandbox_grain (R_SANDBOX_GRAIN_ENVIRON);
 	r_sandbox_enable (true);
 	SandboxPolicyProbe probe = { 0 };
 	r_sandbox_run (R_SANDBOX_GRAIN_EXEC | R_SANDBOX_GRAIN_ENVIRON, sandbox_policy_probe, &probe);
@@ -680,11 +727,11 @@ bool test_sandbox_scope_restoration(void) {
 	bool grain_restored = r_sandbox_check (R_SANDBOX_GRAIN_ENVIRON)
 		&& !r_sandbox_check (R_SANDBOX_GRAIN_EXEC);
 	r_sandbox_disable (true);
-	int disabled_grain = R_SANDBOX_GRAIN_NONE;
+	ut32 disabled_grain = R_SANDBOX_GRAIN_NONE;
 	r_sandbox_run (R_SANDBOX_GRAIN_EXEC, sandbox_mutation_probe, &disabled_grain);
 	bool disabled_restored = !r_sandbox_enable (false);
 	bool restore_slot_preserved = r_sandbox_disable (false);
-	int restored_grain = r_sandbox_grain (old_grain);
+	ut32 restored_grain = r_sandbox_grain (old_grain);
 	r_sandbox_disable (true);
 	r_sandbox_disable (true);
 	mu_assert_eq (probe.before, R_SANDBOX_GRAIN_ENVIRON, "scope intersects enabled base permissions");
@@ -737,7 +784,7 @@ bool test_sandbox_scope_threads(void) {
 	r_th_start (thread);
 	r_th_sem_wait (probe.ready);
 	bool unaffected = !r_sandbox_enable (false) && r_sandbox_check (R_SANDBOX_GRAIN_EXEC);
-	int main_grain = R_SANDBOX_GRAIN_ALL;
+	ut32 main_grain = R_SANDBOX_GRAIN_ALL;
 	r_sandbox_run (R_SANDBOX_GRAIN_NONE, sandbox_mutation_probe, &main_grain);
 	r_th_sem_post (probe.resume);
 	r_th_wait (thread);
@@ -867,6 +914,57 @@ bool test_project_name_script_format(void) {
 	free (script);
 	free (dir);
 #endif
+	mu_end;
+}
+
+bool test_binary_project_eval_approval(void) {
+	const char strings[] =
+		"scr.prompt.format\0Project prompt\0"
+		"scr.vprompt.format\0\0"
+		"dbg.profile\0project.rr2\0"
+		"http.upload\0true\0"
+		"asm.bytes\0false";
+	enum { EVAL_COUNT = 5 };
+	ut8 project[8 + 8 + sizeof (strings) + 12 + EVAL_COUNT * 8] = "RPRJ\6";
+	r_write_le32 (project + 8, 8 + sizeof (strings));
+	r_write_le32 (project + 12, 7); // STRS
+	memcpy (project + 16, strings, sizeof (strings));
+	ut8 *eval = project + 16 + sizeof (strings);
+	r_write_le32 (eval, 12 + EVAL_COUNT * 8);
+	r_write_le32 (eval + 4, 10); // EVAL
+	r_write_le32 (eval + 8, EVAL_COUNT);
+	ut32 i, offset = 0;
+	for (i = 0; i < 2 * EVAL_COUNT; i++) {
+		r_write_le32 (eval + 12 + i * 4, offset);
+		offset += strlen (strings + offset) + 1;
+	}
+	char *path = r_file_temp ("r2-project-eval");
+	mu_assert_true (r_file_dump (path, project, sizeof (project), false), "write binary project fixture");
+	char *load = r_str_newf ("prj load \"%s\"", path);
+	RCore *core = r_core_new ();
+	r_config_set (core->config, "scr.prompt.format", "Local prompt");
+	r_config_set (core->config, "scr.vprompt.format", "Local visual prompt");
+	r_config_set_b (core->config, "http.upload", false);
+	r_config_set_b (core->config, "asm.bytes", true);
+	r_config_set_b (core->config, "scr.interactive", false);
+	mu_assert_eq (r_core_cmd0 (core, load), 0, "load without approval");
+	mu_assert_streq (r_config_get (core->config, "scr.prompt.format"), "Local prompt", "keep local prompt");
+	mu_assert_streq (r_config_get (core->config, "scr.vprompt.format"), "Local visual prompt", "keep local visual prompt");
+	mu_assert_streq (r_config_get (core->config, "dbg.profile"), "", "keep local debugger profile");
+	mu_assert_false (r_config_get_b (core->config, "http.upload"), "keep local HTTP settings");
+	mu_assert_false (r_config_get_b (core->config, "asm.bytes"), "restore disassembly setting");
+
+	r_config_set_b (core->config, "scr.interactive", true);
+	mu_assert_true (r_cons_readpush (core->cons, "y", 1), "queue approval");
+	mu_assert_eq (r_core_cmd0 (core, load), 0, "load with approval");
+	mu_assert_streq (r_config_get (core->config, "scr.prompt.format"), "Project prompt", "restore approved prompt");
+	mu_assert_streq (r_config_get (core->config, "scr.vprompt.format"), "", "clear approved visual prompt");
+	mu_assert_streq (r_config_get (core->config, "dbg.profile"), "project.rr2", "restore approved debugger profile");
+	mu_assert_true (r_config_get_b (core->config, "http.upload"), "restore approved HTTP settings");
+	r_core_free (core);
+	r_file_rm (path);
+	free (load);
+	free (path);
 	mu_end;
 }
 
@@ -1045,6 +1143,7 @@ int all_tests(void) {
 	mu_run_test (test_global_symbol_export_special_chars);
 	mu_run_test (test_foreach_instruction_bounds);
 	mu_run_test (test_cmd_str_issue_18799);
+	mu_run_test (test_cmd_str_channel);
 	mu_run_test (test_cmd_str_capture_lifetime);
 	mu_run_test (test_multiple_cores_share_terminal);
 	mu_run_test (test_echo_context_binding_and_depth);
@@ -1066,6 +1165,7 @@ int all_tests(void) {
 	mu_run_test (test_sandbox_scope_readonly_file);
 	mu_run_test (test_project_save_failure_preserves_state);
 	mu_run_test (test_project_name_script_format);
+	mu_run_test (test_binary_project_eval_approval);
 	mu_run_test (test_w32_cmd_str_stdin_binary_roundtrip);
 	mu_run_test (test_w32_cmd_str_negative_input_length);
 	mu_run_test (test_w32_cmd_str_stdin_early_exit);

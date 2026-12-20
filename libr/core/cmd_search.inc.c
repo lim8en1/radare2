@@ -3,16 +3,15 @@
 #if R_INCLUDE_BEGIN
 
 #include <sdb/ht_uu.h>
+#include "refsearch.h"
 
 static int cmd_search(void *data, const char *input);
-
-R_VEC_TYPE (RVecSearchAddr, ut64);
 
 #define AES_SEARCH_LENGTH 40
 #define SM4_SEARCH_LENGTH 24
 #define ASN1_PRIVATE_KEY_SEARCH_LENGTH 11
 #define RAW_PRIVATE_KEY_SEARCH_LENGTH 32
-#define ED25519_PUBKEY_LENGTH 32*2
+#define ED25519_PUBKEY_LENGTH (32 * 2)
 
 // clang-format off
 
@@ -80,7 +79,7 @@ static RCoreHelpMessage help_msg_slash_ad = {
 };
 
 static RCoreHelpMessage help_msg_slash_magic = {
-	"/m", "", "search for known magic patterns",
+	"/m", "[j]", "search for known magic patterns, optionally in JSON",
 	"/m", " [file]", "same as above but using the given magic file",
 	"/mt", " [file]", "search for text-based magic patterns",
 	"/me", " [msg]", "like ?e similar to IRC's /me",
@@ -117,7 +116,7 @@ static RCoreHelpMessage help_msg_slash = {
 	"/p", "[?][p] patternsize", "search for pattern of given size",
 	"/P", " patternsize", "search similar blocks",
 	"/s", "[*] [threshold]", "find sections by grouping blocks with similar entropy",
-	"/r", "[?][aerscwx] [addr ..]", "search for code references",
+	"/r", "[?][aercswx][l[j]] [targets...]", "search for code references",
 	// moved into /as "/s", "", "search for all syscalls in a region (EXPERIMENTAL)",
 	"/v", "[1248] value", "look for an `cfg.bigendian` 32bit value",
 	"/V", "[1248] min max", "look for an `cfg.bigendian` 32bit value in range",
@@ -213,7 +212,7 @@ static RCoreHelpMessage help_msg_slash_k = {
 };
 
 static RCoreHelpMessage help_msg_slash_r = {
-	"Usage:", "/r[acerswx] [address]", " search references to one or more addresses",
+	"Usage:", "/r[acerswx][l[j]] [targets...]", "search references to one or more addresses",
 	"/r", " [addr ..]", "search all references or limit them to the given addresses",
 	"/ra", " [addr ..]", "search all references or limit them to the given addresses",
 	"/rc", " [addr ..]", "search call references or limit them to the given addresses",
@@ -223,6 +222,15 @@ static RCoreHelpMessage help_msg_slash_r = {
 	"/ru", "[*qj]", "search for UDS CAN database tables (binbloom)",
 	"/rw", "", "find write references",
 	"/rx", "", "find exec references",
+	"/rl[j]", " [targets...]", "list code and data references without registering them",
+	"/ral[j]", " [targets...]", "list code and data references without registering them",
+	"/rcl[j]", " [targets...]", "list call references, or unique call destinations without targets",
+	"/rel[j]", " [targets...]", "list references found with ESIL",
+	"/rsl[j]", " [targets...]", "list string references found with ESIL",
+	"/rrl[j]", " [targets...]", "list read references",
+	"/rwl[j]", " [targets...]", "list write references",
+	"/rxl[j]", " [targets...]", "list exec references",
+	"", "", "Listing targets accept address expressions and inclusive A..B ranges",
 	NULL
 };
 
@@ -429,7 +437,6 @@ next:;
 
 typedef struct {
 	RCore *core;
-	bool forward;
 	int preludecnt;
 } UserPrelude;
 
@@ -438,11 +445,18 @@ static int cmp_prelude_range(const void *a, const void *b) {
 	return (ma->itv.addr > mb->itv.addr) - (ma->itv.addr < mb->itv.addr);
 }
 
-static int __backward_prelude_cb_hit(RSearchKeyword *kw, void *user, ut64 addr) {
-	UserPrelude *up = (UserPrelude*) user;
-	r_flag_set (up->core->flags, "hit.prelude", addr, kw->keyword_length);
-	if (up->forward) {
-		return 0;
+typedef struct {
+	ut64 addr;
+	ut64 last;
+	ut32 size;
+	bool forward;
+} PreludeHit;
+
+static int prelude_nearest_hit(RSearchKeyword *kw, void *user, ut64 addr) {
+	PreludeHit *hit = user;
+	if (addr <= hit->last && (!hit->size || (hit->forward? addr < hit->addr: addr > hit->addr))) {
+		hit->addr = addr;
+		hit->size = kw->keyword_length;
 	}
 	return 1;
 }
@@ -540,7 +554,7 @@ static int search_prelude(RCore *core, RSearch *search, ut64 from, ut64 to) {
 	search->overlap = core->search->overlap;
 	search->distance = core->search->distance;
 	r_search_begin (search);
-	UserPrelude up = { core, false, 0 };
+	UserPrelude up = { core, 0 };
 	r_search_set_callback (search, &__prelude_cb_hit, &up);
 	ut64 at = from;
 	int ret = 0;
@@ -655,6 +669,15 @@ R_API int r_core_search_uds(RCore *core, int mode) {
 	return ret;
 }
 
+static void search_add_arch_preludes(RSearch *search, RAnal *anal) {
+	RList *preludes = r_anal_preludes (anal);
+	RSearchKeyword *kw;
+	while (preludes && (kw = r_list_pop_head (preludes))) {
+		r_search_kw_add (search, kw);
+	}
+	r_list_free (preludes);
+}
+
 R_API int r_core_search_preludes(RCore *core, bool log) {
 	const char *where = r_config_get (core->config, "anal.in");
 	RList *list = r_core_get_boundaries_prot (core, R_PERM_X, where, "search");
@@ -673,12 +696,7 @@ R_API int r_core_search_preludes(RCore *core, bool log) {
 		}
 		r_search_kw_add (search, kw);
 	} else {
-		RList *preds = r_anal_preludes (core->anal);
-		RSearchKeyword *kw;
-		while (preds && (kw = r_list_pop_head (preds))) {
-			r_search_kw_add (search, kw);
-		}
-		r_list_free (preds);
+		search_add_arch_preludes (search, core->anal);
 	}
 	int ret = 0;
 	size_t fc0 = r_list_length (core->anal->fcns);
@@ -754,9 +772,8 @@ static int _cb_hit_sz(RSearchKeyword *kw, int klen, void *user, ut64 addr) {
 	bool use_color = core->print->flags & R_PRINT_FLAGS_COLOR;
 
 	if (param->searchshow && kw && kw->keyword_length > 0) {
-		int len, i, extra, mallocsize;
+		int len, i, mallocsize;
 		char *s = NULL, *str = NULL, *p = NULL;
-		extra = (param->outmode == R_MODE_JSON)? 3: 1;
 		const char *type = "hexpair";
 		ut8 *buf = malloc (klen);
 		if (!buf) {
@@ -794,7 +811,7 @@ static int _cb_hit_sz(RSearchKeyword *kw, int klen, void *user, ut64 addr) {
 			break;
 		default:
 			len = klen; // 8 byte context
-			mallocsize = (len * 2) + extra;
+			mallocsize = (len * 2) + 4; // hexpairs, "..." and the terminator
 			str = (len > 0xffff)? NULL: malloc (mallocsize);
 			if (str) {
 				p = str;
@@ -905,6 +922,104 @@ static void append_bound(RList *list, RIO *io, RInterval search_itv, ut64 from, 
 	}
 }
 
+typedef struct {
+	RCore *core;
+	RList *list;
+	RInterval interval;
+} FSSearchBounds;
+
+static bool fs_search_bound(const RFSRange *range, void *user) {
+	FSSearchBounds *bounds = user;
+	if (r_cons_is_breaked (bounds->core->cons)) {
+		return false;
+	}
+	// sparse holes and wrapping ranges have no bytes to search
+	if (range->physical == UT64_MAX || !range->size || range->size > UT64_MAX - range->physical) {
+		return true;
+	}
+	append_bound (bounds->list, bounds->core->io, bounds->interval, range->physical, range->size, R_PERM_R);
+	return true;
+}
+
+static bool fs_search_deleted(FSSearchBounds *bounds, const char *path, ut64 id, int depth, int *budget) {
+	RCore *core = bounds->core;
+	RList *list = r_fs_dir (core->fs, path, id, R_FS_VIEW_NORMAL | R_FS_VIEW_DELETED);
+	if (!list) {
+		return false;
+	}
+	bool ok = true;
+	RListIter *iter;
+	RFSFile *entry;
+	r_list_foreach (list, iter, entry) {
+		if (!strcmp (entry->name, ".") || !strcmp (entry->name, "..")) {
+			continue;
+		}
+		if (--(*budget) < 0 || r_cons_is_breaked (core->cons)) {
+			ok = false;
+			break;
+		}
+		if ((entry->flags & R_FS_FILE_DELETED) && entry->id != UT64_MAX) {
+			// salvage skips reused storage instead of stopping at it
+			RFSFile *file = r_fs_open_id (core->fs, entry->root->path, entry->id, R_FS_OPEN_RECOVER | R_FS_OPEN_SALVAGE);
+			if (file) {
+				r_fs_extents (file, fs_search_bound, bounds);
+				r_fs_close (core->fs, file);
+				r_fs_file_free (file);
+			}
+		}
+		if (entry->type == R_FS_FILE_TYPE_DIRECTORY && depth > 1) {
+			char *child = entry->id == UT64_MAX? r_str_newf ("%s/%s", !strcmp (path, "/")? "": path, entry->name): NULL;
+			ok &= fs_search_deleted (bounds, child? child: entry->root->path, entry->id, depth - 1, budget);
+			free (child);
+		}
+	}
+	r_list_free (list);
+	return ok;
+}
+
+static int search_bound_cmp(const void *a, const void *b) {
+	const RIOMap *ma = a, *mb = b;
+	return ma->itv.addr < mb->itv.addr? -1: ma->itv.addr > mb->itv.addr;
+}
+
+static void search_merge_bounds(RList *list, bool adjacent) {
+	r_list_sort (list, search_bound_cmp);
+	RListIter *iter, *tmp;
+	RIOMap *map, *last = NULL;
+	r_list_foreach_safe (list, iter, tmp, map) {
+		const ut64 end = last? r_itv_end (last->itv): 0;
+		if (last && (map->itv.addr < end || (adjacent && map->itv.addr == end))) {
+			const ut64 merged_end = R_MAX (end, r_itv_end (map->itv));
+			last->itv.size = merged_end - last->itv.addr;
+			r_list_delete (list, iter);
+		} else {
+			last = map;
+		}
+	}
+}
+
+static ut32 fs_search_flags(const char *state) {
+	static const struct {
+		const char *name;
+		ut32 flags;
+	} modes[] = {
+		{ "free", R_FS_RANGE_FREE },
+		{ "lost", R_FS_RANGE_ORPHAN },
+		{ "allocated", R_FS_RANGE_ALLOCATED },
+		{ "bad", R_FS_RANGE_BAD },
+		{ "unknown", R_FS_RANGE_UNKNOWN },
+		{ "unwritten", R_FS_RANGE_UNWRITTEN },
+		{ "slack", R_FS_RANGE_SLACK },
+	};
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (modes); i++) {
+		if (!strcmp (state, modes[i].name)) {
+			return modes[i].flags;
+		}
+	}
+	return 0;
+}
+
 static bool maskMatches(int perm, int mask, bool only) {
 	if (mask) {
 		if (only) {
@@ -943,7 +1058,44 @@ R_API RList *r_core_get_boundaries_prot(RCore *core, R_UNUSED int perm, const ch
 	if (perm == -1) {
 		perm = R_PERM_RWX;
 	}
-	if (!strcmp (mode, "flag")) {
+	if (!strcmp (mode, "fs.deleted")) {
+		FSSearchBounds bounds = { core, list, search_itv };
+		const char *mountpoint = r_config_get (core->config, "fs.cwd");
+		int budget = 0x4000;
+		r_cons_break_push (core->cons, NULL, NULL);
+		r_fs_batch (core->fs, true);
+		bool ok = fs_search_deleted (&bounds, mountpoint, UT64_MAX, 64, &budget);
+		r_fs_batch (core->fs, false);
+		bool breaked = r_cons_is_breaked (core->cons);
+		r_cons_break_pop (core->cons);
+		if (breaked) {
+			r_list_free (list);
+			return NULL;
+		}
+		if (!ok) {
+			R_LOG_WARN ("Deleted entry walk in %s is incomplete", mountpoint);
+		}
+		search_merge_bounds (list, true);
+	} else if (r_str_startswith (mode, "fs.")) {
+		ut32 flags = fs_search_flags (mode + strlen ("fs."));
+		if (!flags) {
+			R_LOG_ERROR ("Unknown filesystem search mode: %s", mode);
+			r_list_free (list);
+			return NULL;
+		}
+		FSSearchBounds bounds = { core, list, search_itv };
+		const char *mountpoint = r_config_get (core->config, "fs.cwd");
+		int status = r_fs_ranges (core->fs, mountpoint, flags, fs_search_bound, &bounds);
+		if (status != R_FS_WALK_COMPLETE) {
+			R_LOG_ERROR ("Cannot enumerate %s in %s (%s)", mode, mountpoint,
+				status == R_FS_WALK_UNSUPPORTED? "unsupported": "incomplete");
+			r_list_free (list);
+			return NULL;
+		}
+		if (flags == R_FS_RANGE_SLACK) {
+			search_merge_bounds (list, true);
+		}
+	} else if (!strcmp (mode, "flag")) {
 		const RVecFlagItemPtr *ls = r_flag_get_vec (core->flags, core->addr);
 		RFlagItem *fi;
 		RFlagItem **iter;
@@ -1123,7 +1275,7 @@ R_API RList *r_core_get_boundaries_prot(RCore *core, R_UNUSED int perm, const ch
 				}
 				ut64 addr = core->io->va? s->vaddr: s->paddr;
 				ut64 size = core->io->va? s->vsize: s->size;
-				if (R_BETWEEN (addr, core->addr, addr + size)) {
+				if (core->addr >= addr && core->addr < addr + size) {
 					append_bound (list, core->io, search_itv, addr, size, s->perm);
 				}
 			}
@@ -1138,7 +1290,7 @@ R_API RList *r_core_get_boundaries_prot(RCore *core, R_UNUSED int perm, const ch
 				}
 				ut64 addr = core->io->va? s->vaddr: s->paddr;
 				ut64 size = core->io->va? s->vsize: s->size;
-				if (R_BETWEEN (addr, core->addr, addr + size)) {
+				if (core->addr >= addr && core->addr < addr + size) {
 					append_bound (list, core->io, search_itv, addr, size, s->perm);
 				}
 			}
@@ -2001,7 +2153,6 @@ static void do_esil_search(RCore *core, RSearchParameters *param, const char *in
 		r_cons_cmd_help (core->cons, help_msg_slash_esil);
 		return;
 	}
-	const ut32 addrsize = r_config_get_i (core->config, "esil.addr.size");
 	const int iotrap = r_config_get_i (core->config, "esil.iotrap");
 	const bool nonull = r_config_get_b (core->config, "esil.nonull");
 	const int stacksize = R_MAX (r_config_get_i (core->config, "esil.stack.size"), 16);
@@ -2009,11 +2160,11 @@ static void do_esil_search(RCore *core, RSearchParameters *param, const char *in
 	REsilOptions opt = r_esil_options (NULL, NULL);
 	opt.stacksize = stacksize;
 	opt.iotrap = iotrap;
-	opt.addrsize = addrsize;
 	if (!r_esil_init (&esil, &opt)) {
 		R_LOG_ERROR ("Cannot initialize search esil instance");
 		return;
 	}
+	r_core_esil_init_mem (core, core->anal->arch, &esil);
 	if (!r_reg_arena_push (core->anal->reg)) {
 		r_esil_fini (&esil);
 		R_LOG_ERROR ("Cannot push reg arena instance");
@@ -2167,9 +2318,9 @@ static void print_ref_search(RCore *core, ut64 addr, ut64 from, ut64 to, RSearch
 	}
 }
 
-static bool parse_targets(RCore *core, const char *args, RVecSearchAddr *targets) {
+static bool parse_targets(RCore *core, const char *args, RVecRefSearchAddr *targets) {
 	R_RETURN_VAL_IF_FAIL (core && targets, false);
-	RVecSearchAddr_init (targets);
+	RVecRefSearchAddr_init (targets);
 	char *str = r_str_trim_dup (args);
 	if (R_STR_ISEMPTY (str)) {
 		free (str);
@@ -2188,11 +2339,11 @@ static bool parse_targets(RCore *core, const char *args, RVecSearchAddr *targets
 			ut64 addr = r_num_math (core->num, word);
 			if (!addr || addr == UT64_MAX || core->num->nc.errors) {
 				R_LOG_ERROR ("Invalid address (%s)", word);
-				RVecSearchAddr_fini (targets);
+				RVecRefSearchAddr_fini (targets);
 				ok = false;
 				break;
 			}
-			RVecSearchAddr_push_back (targets, &addr);
+			RVecRefSearchAddr_push_back (targets, &addr);
 		}
 	}
 	r_list_free (words);
@@ -2200,11 +2351,15 @@ static bool parse_targets(RCore *core, const char *args, RVecSearchAddr *targets
 	return ok;
 }
 
-static void refsearch_targets(RCore *core, int mode, bool print_hits, RSearchParameters *param, const RVecSearchAddr *targets) {
-	const size_t target_count = RVecSearchAddr_length (targets);
+static void refsearch_targets(RCore *core, int mode, bool print_hits, RSearchParameters *param, RVecRefSearchAddr *targets) {
+	const size_t target_count = RVecRefSearchAddr_length (targets);
+	const bool targeted_calls = mode == 'c' && target_count;
+	if (targeted_calls) {
+		RVecRefSearchAddr_sort (targets, refsearch_addr_cmp);
+	}
 	ut64 scan_addr = UT64_MAX;
 	if (target_count == 1) {
-		ut64 *addr = RVecSearchAddr_at (targets, 0);
+		ut64 *addr = RVecRefSearchAddr_at (targets, 0);
 		scan_addr = *addr;
 	}
 	RListIter *iter;
@@ -2213,7 +2368,11 @@ static void refsearch_targets(RCore *core, int mode, bool print_hits, RSearchPar
 		const ut64 from = r_io_map_begin (map);
 		const ut64 to = r_io_map_end (map);
 		R_LOG_DEBUG ("-- 0x%"PFMT64x" 0x%"PFMT64x, from, to);
-		r_core_anal_search (core, from, to, scan_addr, mode);
+		if (targeted_calls) {
+			r_core_anal_search_calls (core, from, to, targets);
+		} else {
+			r_core_anal_search (core, from, to, scan_addr, mode);
+		}
 		if (print_hits) {
 			if (target_count > 0) {
 				ut64 *addr;
@@ -2230,11 +2389,11 @@ static void refsearch_targets(RCore *core, int mode, bool print_hits, RSearchPar
 	}
 }
 
-static void esilsearch_targets(RCore *core, RSearchParameters *param, const RVecSearchAddr *targets, bool strings) {
+static void esilsearch_targets(RCore *core, RSearchParameters *param, const RVecRefSearchAddr *targets, bool strings) {
 	const ut64 curseek = core->addr;
 	RListIter *iter;
 	RIOMap *map;
-	const size_t target_count = RVecSearchAddr_length (targets);
+	const size_t target_count = RVecRefSearchAddr_length (targets);
 	r_list_foreach (param->boundaries, iter, map) {
 		ut64 from = r_io_map_begin (map);
 		R_LOG_DEBUG ("-- 0x%"PFMT64x" 0x%"PFMT64x, from, r_io_map_end (map));
@@ -2259,6 +2418,60 @@ static void esilsearch_targets(RCore *core, RSearchParameters *param, const RVec
 		}
 	}
 	r_core_seek (core, curseek, true);
+}
+
+static bool refsearch_list(RCore *core, RSearchParameters *param, int mode, const char *args) {
+	RStrBuf text = {0};
+	RefSearch search = { .json = param->pj, .text = &text, .cons = core->cons, .maxhits = core->search->maxhits };
+	int argc = 0;
+	char **argv = *args? r_str_argv (args, &argc): NULL;
+	bool ok = !*args || argv;
+	int i;
+	for (i = 0; ok && i < argc; i++) {
+		RefSearchRange range;
+		if (refsearch_parse_range (core->num, argv[i], &range)) {
+			ok = refsearch_add_range (&search.ranges, range);
+		} else {
+			R_LOG_ERROR ("Invalid target '%s'", argv[i]);
+			ok = false;
+		}
+	}
+	r_str_argv_free (argv);
+	refsearch_ranges_sort (&search.ranges);
+	if (ok && mode == 'c' && !argc) {
+		search.seen = ht_uu_new0 ();
+		ok = search.seen != NULL;
+	}
+	if (search.json) {
+		pj_a (search.json);
+	}
+	if (ok) {
+		search_merge_bounds (param->boundaries, false);
+		r_cons_break_push (core->cons, NULL, NULL);
+		const bool backwards = core->search->bckwrds;
+		RListIter *iter = backwards? param->boundaries->tail: param->boundaries->head;
+		for (; iter && !refsearch_stopped (&search) && !r_cons_is_breaked (core->cons);
+				iter = backwards? iter->p: iter->n) {
+			RIOMap *map = iter->data;
+			const ut64 from = r_io_map_begin (map);
+			ut64 to = r_io_map_end (map);
+			if (backwards && core->addr) {
+				to = R_MIN (to, core->addr);
+			}
+			if (to > from) {
+				if (mode == 'e' || mode == 's') {
+					r_core_esil_ref_search (core, &search, from, to, mode == 's');
+				} else {
+					r_core_ref_search (core, &search, from, to, mode);
+				}
+			}
+		}
+		r_cons_break_pop (core->cons);
+	}
+	refsearch_finish (&search);
+	r_strbuf_fini (&text);
+	core->search->nhits = search.hits;
+	return ok && !search.failed;
 }
 
 static void cmd_search_aF(RCore *core, const char *input) {
@@ -3289,10 +3502,12 @@ static void do_sparse_search(RCore *core, RSearchParameters *param) {
 	if (r_mul_overflow_ut64 (gap_lines, R_MAX (2, core->print->cols), &gap_size)) {
 		gap_size = UT64_MAX;
 	}
-	if (core->blocksize < 1) {
+	// cmd.hit can change core->blocksize while searching
+	const ut32 bsize = core->blocksize;
+	if (bsize < 1) {
 		return;
 	}
-	ut8 *buf = malloc (core->blocksize);
+	ut8 *buf = malloc (bsize);
 	if (!buf) {
 		return;
 	}
@@ -3315,7 +3530,7 @@ static void do_sparse_search(RCore *core, RSearchParameters *param) {
 		ut8 run_value = 0;
 		ut64 at;
 		for (at = from; at < to && !r_cons_is_breaked (core->cons); ) {
-			int len = R_MIN ((ut64)core->blocksize, to - at);
+			int len = R_MIN ((ut64)bsize, to - at);
 			if (!r_io_read_at (core->io, at, buf, len)) {
 				break;
 			}
@@ -3379,7 +3594,10 @@ static void do_string_search(RCore *core, RInterval search_itv, RSearchParameter
 		/* TODO: launch search in background support */
 		// REMOVE OLD FLAGS r_core_cmdf (core, "f-%s*", r_config_get (core->config, "search.prefix"));
 		r_search_set_callback (core->search, &_cb_hit, param);
-		if (!(buf = malloc (core->blocksize))) {
+		// cmd.hit can change core->blocksize while searching
+		const bool filter_noise = search->mode == R_SEARCH_STRING && search->string_noise < 100;
+		const ut32 bsize = filter_noise? R_MAX (core->blocksize, R_STR_NOISE_WINDOW): core->blocksize;
+		if (!(buf = malloc (bsize))) {
 			return;
 		}
 		if (search->bckwrds) {
@@ -3428,14 +3646,14 @@ static void do_string_search(RCore *core, RInterval search_itv, RSearchParameter
 					break;
 				}
 				if (search->bckwrds) {
-					len = R_MIN (core->blocksize, at - from);
+					len = R_MIN (bsize, at - from);
 					// TODO prefix_read_at
 					if (!r_io_is_valid_offset (core->io, at - len, 0)) {
 						break;
 					}
 					(void)r_io_read_at (core->io, at - len, buf, len);
 				} else {
-					len = R_MIN (core->blocksize, to - at);
+					len = R_MIN (bsize, to - at);
 					if (!r_io_is_valid_offset (core->io, at, 0)) {
 						break;
 					}
@@ -3444,7 +3662,7 @@ static void do_string_search(RCore *core, RInterval search_itv, RSearchParameter
 				r_search_update (core->search, at, buf, len);
 				if (param->key_search) {
 					// Adjust length to search between blocks.
-					if (len == core->blocksize) {
+					if (len == bsize) {
 						len -= param->key_search_len - 1;
 					}
 				}
@@ -3530,26 +3748,11 @@ static void search_similar_pattern(RCore *core, int count, RSearchParameters *pa
 	r_cons_break_pop (core->cons);
 }
 
-static bool isArm(RCore *core) {
-	RAsm *as = core->rasm;
-	if (as->config && r_str_startswith (as->config->arch, "arm")) {
-		if (as->config->bits < 64) {
-			return true;
-		}
-	}
-	return false;
-}
-
-void _CbInRangeSearchV(RCore *core, ut64 from, ut64 to, int vsize, void *user) {
+static void value_search_hit(RCore *core, ut64 from, ut64 to, int vsize, void *user) {
 	RSearchParameters *param = user;
-	const bool isarm = isArm (core);
-	// this is expensive operation that could be cached but is a callback
-	// and for not messing adding a new param
-	const char *prefix = r_config_get (core->config, "search.prefix");
-	if (isarm) {
-		if (to & 1) {
-			to--;
-		}
+	const RArchConfig *config = core->rasm->config;
+	if (config && config->bits < 64 && r_str_startswith (config->arch, "arm")) {
+		to &= ~(ut64)1;
 	}
 	if (param->outmode != R_MODE_JSON) {
 		r_cons_printf (core->cons, "0x%"PFMT64x ": 0x%"PFMT64x"\n", from, to);
@@ -3559,14 +3762,20 @@ void _CbInRangeSearchV(RCore *core, ut64 from, ut64 to, int vsize, void *user) {
 		pj_kn (param->pj, "value", to);
 		pj_end (param->pj);
 	}
-	r_core_cmdf (core, "f %s.value.0x%08"PFMT64x" %d = 0x%08"PFMT64x, prefix, to, vsize, to); // flag at value of hit
-	r_core_cmdf (core, "f %s.offset.0x%08"PFMT64x" %d = 0x%08"PFMT64x, prefix, from, vsize, from); // flag at offset of hit
-	const char *cmdHit = r_config_get (core->config, "cmd.hit");
-	if (cmdHit && *cmdHit) {
-		ut64 addr = core->addr;
-		r_core_seek (core, from, true);
-		r_core_cmd (core, cmdHit, 0);
-		r_core_seek (core, addr, true);
+	const char *prefix = r_str_get (r_config_get (core->config, "search.prefix"));
+	RStrBuf flag_name = {0};
+	const char *name = r_strbuf_setf (&flag_name, "%s.value.0x%08"PFMT64x, prefix, to);
+	if (name) {
+		r_flag_set (core->flags, name, to, vsize);
+	}
+	name = r_strbuf_setf (&flag_name, "%s.offset.0x%08"PFMT64x, prefix, from);
+	if (name) {
+		r_flag_set (core->flags, name, from, vsize);
+	}
+	r_strbuf_fini (&flag_name);
+	const char *cmdhit = r_config_get (core->config, "cmd.hit");
+	if (R_STR_ISNOTEMPTY (cmdhit)) {
+		r_core_cmdf_at (core, from, "%s", cmdhit);
 	}
 }
 
@@ -3756,6 +3965,7 @@ static void search_collisions(RCore *core, const char *hashName, const ut8 *hash
 			break;
 		default: // binary
 			incBuffer (buf, bufsz);
+			mode = 0; // not a string, hexpairs only
 			break;
 		}
 
@@ -3764,7 +3974,7 @@ static void search_collisions(RCore *core, const char *hashName, const ut8 *hash
 			eprintf ("%02x", buf[i]);
 		}
 		if (mode) {
-			eprintf (" \"%s\"", buf);
+			eprintf (" \"%.*s\"", bufsz, buf);
 		}
 
 		r_muta_session_update (ms, buf, bufsz);
@@ -3949,66 +4159,70 @@ static void cmd_search_xv(RCore *core, const char *input) {
 	free (s);
 }
 
-static void __core_cmd_search_backward_prelude(RCore *core, bool doseek, bool forward) {
-	RList *preds = r_anal_preludes (core->anal);
-	int bs = core->blocksize;
-	ut8 *bf = calloc (bs, 1);
-	if (preds) {
-		RListIter *iter;
-		RSearchKeyword *kw;
-		ut64 addr = core->addr;
-		if (forward) {
-			addr -= bs;
-			addr += 4;
-		}
-		r_cons_break_push (core->cons, NULL, NULL);
-		while (addr > bs) {
-			if (r_cons_is_breaked (core->cons)) {
-				break;
-			}
-			if (forward) {
-				addr += bs;
-			} else {
-				addr -= bs;
-			}
-			(void)r_io_read_at (core->io, addr, bf, bs);
-			r_flag_unset_name (core->flags, "hit.prelude");
-			// swap memory to search preludes backward
-			bool fail = false;
-			r_list_foreach (preds, iter, kw) {
-				UserPrelude up = { core, forward };
-				r_search_reset (core->search, R_SEARCH_KEYWORD);
-				r_search_kw_add (core->search, r_search_keyword_new (kw->bin_keyword, kw->keyword_length, kw->bin_binmask, kw->binmask_length, NULL));
-				r_search_begin (core->search);
-				r_search_set_callback (core->search, &__backward_prelude_cb_hit, &up);
-				if (r_search_update (core->search, addr, bf, bs) == -1) {
-					if (forward) {
-						// do nothing
-					} else {
-						R_LOG_ERROR ("search update read failed at 0x%08"PFMT64x, addr);
-						r_flag_unset_name (core->flags, "hit.prelude");
-						fail = true;
-					}
-					break;
-				}
-			}
-			if (fail) {
-				break;
-			}
-			RFlagItem *fi = r_flag_get (core->flags, "hit.prelude");
-			if (fi) {
-				if (doseek) {
-					r_core_seek (core, fi->addr, true);
-					r_flag_unset (core->flags, fi);
-				}
-				break;
-			}
-		}
-		r_cons_break_pop (core->cons);
-		r_search_kw_reset (core->search);
-		r_list_free (preds);
+static void cmd_search_adjacent_prelude(RCore *core, bool doseek, bool forward) {
+	r_flag_unset_name (core->flags, "hit.prelude");
+	const ut64 cursor = core->addr;
+	const RInterval bounds = forward? (RInterval) { cursor + 1, UT64_MAX - cursor }: (RInterval) { 0, cursor };
+	if (!bounds.size) {
+		return;
 	}
-	free (bf);
+	RSearch *search = r_search_new (R_SEARCH_KEYWORD);
+	if (!search) {
+		return;
+	}
+	search_add_arch_preludes (search, core->anal);
+	const int blocksize = R_MAX (core->blocksize, search->longest);
+	ut8 *buf = search->longest? malloc (blocksize): NULL;
+	if (!buf) {
+		r_search_free (search);
+		return;
+	}
+	const int overlap = search->longest - 1;
+	const int step = blocksize - overlap;
+	PreludeHit hit = { .forward = forward };
+	search->align = r_config_get_i (core->config, "search.align");
+	search->distance = core->search->distance;
+	search->contiguous = true;
+	search->overlap = true;
+	r_search_set_callback (search, prelude_nearest_hit, &hit);
+	RIO *io = core->io;
+	RVecRIORegion *regions = io->va? r_io_bank_get_regions (io, io->bank, bounds): NULL;
+	const RIORegion file = { .itv = { 0, io->va? 0: r_io_size (io) }, .perm = R_PERM_R };
+	const size_t count = io->va? (regions? RVecRIORegion_length (regions): 0): 1;
+	r_cons_break_push (core->cons, NULL, NULL);
+	size_t i;
+	for (i = 0; i < count && !hit.size && !r_cons_is_breaked (core->cons); i++) {
+		const RIORegion *region = regions? RVecRIORegion_at (regions, forward? i: count - i - 1): &file;
+		if (!(region->perm & R_PERM_R) || !region->itv.size || !r_itv_overlap (bounds, region->itv)) {
+			continue;
+		}
+		const RInterval range = r_itv_intersect (bounds, region->itv);
+		ut64 scanned = 0;
+		while (scanned < range.size && !hit.size && !r_cons_is_breaked (core->cons)) {
+			const int starts = R_MIN (step, range.size - scanned);
+			const ut64 addr = range.addr + (forward? scanned: range.size - scanned - starts);
+			// Read enough bytes for a prelude starting in this block, including across adjacent maps.
+			hit.last = addr + (starts - 1);
+			const int bytes = starts + R_MIN (overlap, UT64_MAX - hit.last);
+			const int n = r_io_nread_at (io, addr, buf, bytes);
+			if (n > 0 && r_search_update (search, addr, buf, n) < 0) {
+				goto done;
+			}
+			scanned += starts;
+		}
+	}
+	if (hit.size && !r_cons_is_breaked (core->cons)) {
+		if (doseek) {
+			r_core_seek (core, hit.addr, true);
+		} else {
+			r_flag_set (core->flags, "hit.prelude", hit.addr, hit.size);
+		}
+	}
+done:
+	r_cons_break_pop (core->cons);
+	RVecRIORegion_free (regions);
+	r_search_free (search);
+	free (buf);
 }
 
 static void cmd_slash_ab(RCore *core, int delta, bool infunc) {
@@ -4341,6 +4555,12 @@ static bool cmd_search_gadget(RCore *core, RInterval search_itv, const char *inp
 }
 
 static void cmd_search_magic(RCore *core, RSearchParameters *param, const char *file, bool text) {
+	// Look ahead far enough for signatures such as the ISO volume descriptor.
+	ut8 *window = malloc (2 * HOWMANY);
+	if (!window) {
+		R_LOG_ERROR ("Cannot allocate magic search window");
+		return;
+	}
 	if (core->magic) {
 		r_magic_free (core->magic);
 		core->magic = NULL;
@@ -4366,26 +4586,49 @@ static void cmd_search_magic(RCore *core, RSearchParameters *param, const char *
 	RListIter *iter;
 	RIOMap *map;
 	r_list_foreach (param->boundaries, iter, map) {
+		if (r_str_startswith (param->mode, "fs.")) {
+			mc.from = r_io_map_begin (map);
+			mc.to = r_io_map_end (map);
+		}
 		if (param->outmode != R_MODE_JSON) {
 			eprintf ("-- %"PFMT64x" %"PFMT64x"\n", r_io_map_begin (map), r_io_map_end (map));
 		}
 		r_cons_break_push (core->cons, NULL, NULL);
-		for (addr = r_io_map_begin (map); addr < r_io_map_end (map); addr++) {
+		ut64 start = r_io_map_begin (map);
+		const ut64 end = r_io_map_end (map);
+		int n = 0;
+		for (addr = start; addr < end;) {
 			if (r_cons_is_breaked (core->cons)) {
 				break;
 			}
+			if (!n || addr - start >= R_MIN (n, HOWMANY)) {
+				start = addr;
+				const int len = mc.to? R_MIN (mc.to - addr, 2 * HOWMANY): 2 * HOWMANY;
+				n = r_io_nread_at (core->io, addr, window, len);
+				if (n < 1) {
+					R_LOG_ERROR ("Cannot read magic search range at 0x%" PFMT64x, addr);
+					break;
+				}
+			}
+			const int delta = addr - start;
+			mc.bytes = window + delta;
+			mc.available = R_MIN (n - delta, HOWMANY);
 			int ret = magic_at (&mc, kw, file, addr, 0, false,
 					param->outmode == R_MODE_JSON? param->pj: NULL);
-			if (ret == -1) {
+			if (ret < 1 || (maxHits > 0 && mc.hits >= maxHits) || (ut64)ret >= end - addr) {
 				break;
 			}
-			if (maxHits && mc.hits >= maxHits) {
-				break;
-			}
-			addr += ret - 1;
+			addr += ret;
 		}
-		r_cons_clear_line (core->cons, true, true);
+		if (param->outmode != R_MODE_JSON) {
+			r_cons_clear_line (core->cons, true, true);
+		}
 		r_cons_break_pop (core->cons);
+	}
+	free (window);
+	if (core->magic) {
+		r_magic_free (core->magic);
+		core->magic = NULL;
 	}
 	free (mc.ofile);
 	if (param->outmode == R_MODE_JSON) {
@@ -4401,7 +4644,6 @@ static int cmd_search(void *data, const char *input) {
 	RCore *core = (RCore *) data;
 	RSearchParameters param = {
 		.core = core,
-		.cmd_hit = r_config_get (core->config, "cmd.hit"),
 		.outmode = 0,
 		.inverse = false,
 		.key_search = false,
@@ -4412,9 +4654,6 @@ static int cmd_search(void *data, const char *input) {
 		.count = 0,
 		.c = 0
 	};
-	if (!param.cmd_hit) {
-		param.cmd_hit = "";
-	}
 	RSearch *search = core->search;
 	int ignorecase = false;
 	char *inp;
@@ -4433,6 +4672,22 @@ static int cmd_search(void *data, const char *input) {
 		free (core->lastsearch);
 		core->lastsearch = strdup (input);
 	}
+	// Keep the initial command across hits even if it changes cmd.hit.
+	const char *cmdhit = r_config_get (core->config, "cmd.hit");
+	char *hit_command = NULL;
+	if (R_STR_ISNOTEMPTY (cmdhit)) {
+		hit_command = strdup (cmdhit);
+		if (!hit_command) {
+			return R_CMD_RC_FAILURE;
+		}
+	}
+	param.cmd_hit = r_str_get (hit_command);
+	// hit listings are replayable r2 commands, print the name r_flag_set () gives the flags
+	char *searchprefix = r_config_get_b (core->config, "search.named")
+		? r_str_newf ("hit.%s.", r_str_trim_head_ro (input))
+		: strdup (r_str_get (param.searchprefix));
+	r_flag_name_filter (core->flags, searchprefix);
+	param.searchprefix = searchprefix;
 
 	core->in_search = true;
 	r_flag_space_push (core->flags, "search");
@@ -4459,6 +4714,11 @@ static int cmd_search(void *data, const char *input) {
 
 	param.mode = r_config_get (core->config, "search.in");
 	param.boundaries = r_core_get_boundaries_prot (core, -1, param.mode, "search");
+	if (!param.boundaries) {
+		errcode = 1;
+		status = R_CMD_RC_FAILURE;
+		goto beach;
+	}
 	param.progressbar = r_config_get_b (core->config, "scr.progressbar");
 	if (param.progressbar) {
 		param.progressbar = r_config_get_b (core->config, "scr.interactive");
@@ -4478,9 +4738,6 @@ static int cmd_search(void *data, const char *input) {
 
 	core->search->align = r_config_get_i (core->config, "search.align");
 	core->search->maxhits = r_config_get_i (core->config, "search.maxhits");
-	if (r_config_get_b (core->config, "search.named")) {
-		param.searchprefix = r_str_newf ("hit.%s.", r_str_trim_head_ro (input));
-	}
 	core->search->overlap = r_config_get_i (core->config, "search.overlap");
 	core->search->bckwrds = false;
 
@@ -4509,7 +4766,7 @@ reread:
 		}
 		param_offset--;
 		if (*input == 'p') { // "/bp" backward prelude
-			__core_cmd_search_backward_prelude (core, false, false);
+			cmd_search_adjacent_prelude (core, false, false);
 			goto beach;
 		}
 		search->bckwrds = true;
@@ -4572,14 +4829,42 @@ reread:
 		break;
 	case 'r': // "/r" and "/re"
 		{
-		RVecSearchAddr targets;
-		const char *args = r_str_trim_head_ro (input + 2);
+		const char *suffix = input + 1;
+		int mode = 0;
+		if (*suffix && strchr ("acesrwx", *suffix)) {
+			mode = *suffix++;
+		}
+		if (*suffix == 'l') {
+			suffix++;
+			const bool json = *suffix == 'j';
+			suffix += json;
+			if (*suffix == '?') {
+				r_cons_cmd_help (core->cons, help_msg_slash_r);
+			} else if (*suffix && !isspace ((ut8)*suffix)) {
+				r_core_return_invalid_command (core, "/r", *suffix);
+				status = R_CMD_RC_FAILURE;
+			} else {
+				if (json != (param.outmode == R_MODE_JSON)) {
+					pj_free (param.pj);
+					param.pj = json? r_core_pj_new (core): NULL;
+					param.outmode = json? R_MODE_JSON: 0;
+				}
+				if (!refsearch_list (core, &param, mode, r_str_trim_head_ro (suffix))) {
+					status = R_CMD_RC_FAILURE;
+				}
+				param.outmode = 0;
+			}
+			dosearch = false;
+			break;
+		}
+		RVecRefSearchAddr targets;
+		const char *args = r_str_trim_head_ro (input[1]? input + 2: input + 1);
 		switch (input[1]) {
 		case 'a': // "/ra"
 		case 'c': // "/rc"
 			if (parse_targets (core, args, &targets)) {
 				refsearch_targets (core, input[1], false, &param, &targets);
-				RVecSearchAddr_fini (&targets);
+				RVecRefSearchAddr_fini (&targets);
 			}
 			break;
 		case 'e': // "/re"
@@ -4593,14 +4878,14 @@ reread:
 			}
 			if (parse_targets (core, args, &targets)) {
 				esilsearch_targets (core, &param, &targets, input[1] == 's');
-				RVecSearchAddr_fini (&targets);
+				RVecRefSearchAddr_fini (&targets);
 			}
 			break;
 		case ' ': // "/r $$"
 		case 0: // "/r"
 			if (parse_targets (core, args, &targets)) {
 				refsearch_targets (core, 0, true, &param, &targets);
-				RVecSearchAddr_fini (&targets);
+				RVecRefSearchAddr_fini (&targets);
 			}
 			break;
 		case 'u': // "/ru"
@@ -4859,10 +5144,8 @@ reread:
 					ut8 *hashValue = (ut8*)strdup (sp);
 					if (!r_str_startswith ((const char *)hashValue, "0x")) {
 						// TODO: support bigger hashes
-						int hashLength = 4;
-						ut32 n = (ut32)r_num_get (NULL, (const char *)hashValue);
-						memcpy (hashValue, (const ut8*)&n, sizeof (ut32));
-						search_collisions (core, hashName, hashValue, hashLength, mode);
+						const ut32 n = (ut32)r_num_get (NULL, sp);
+						search_collisions (core, hashName, (const ut8 *)&n, sizeof (n), mode);
 					} else {
 						int hashLength = r_hex_str2bin (sp, hashValue);
 						if (hashLength > 0) {
@@ -5122,7 +5405,9 @@ reread:
 		} else {
 			r_cons_cmd_help (core->cons, help_msg_slash_magic);
 		}
-		r_cons_clear_line (core->cons, true, true);
+		if (param.outmode != R_MODE_JSON) {
+			r_cons_clear_line (core->cons, true, true);
+		}
 		break;
 	case 'p': // "/p"
 		if (input[1] == '?') { // "/p" -- find next pattern
@@ -5131,7 +5416,7 @@ reread:
 			if (input[2] == '?') {
 				r_cons_cmd_help_match (core->cons, help_msg_slash_pattern, "/pp", 0, true);
 			} else {
-				__core_cmd_search_backward_prelude (core, false, true);
+				cmd_search_adjacent_prelude (core, false, true);
 			}
 		} else if (input[param_offset - 1]) {
 			int ps = atoi (input + param_offset);
@@ -5171,7 +5456,7 @@ reread:
 							err = 0;
 							int hits = r_core_search_value_in_range (core, false, map->itv,
 									vmin, vmax, vsize,
-									_CbInRangeSearchV, &param);
+									value_search_hit, &param);
 							if (param.outmode != R_MODE_JSON) {
 								R_LOG_INFO ("hits: %d", hits);
 							}
@@ -5251,6 +5536,10 @@ reread:
 			r_cons_cmd_help (core->cons, help_msg_slash_wide_string);
 			break;
 		}
+		if (!input[1]) {
+			R_LOG_ERROR ("Missing keyword");
+			break;
+		}
 		if (input[2]) {
 			if (input[2] == '?') { // "/w?"
 				r_cons_cmd_help (core->cons, help_msg_slash_wide_string);
@@ -5304,7 +5593,11 @@ reread:
 	case ' ': // "/ " search string
 		{
 			const int distance = r_config_get_i (core->config, "search.distance");
-			inp = strdup (input + 1 + ignorecase + (param.outmode == R_MODE_JSON ? 1 : 0));
+			const char *keyword = input + 1 + ignorecase;
+			if (param.outmode == R_MODE_JSON && *keyword) {
+				keyword++;
+			}
+			inp = strdup (keyword);
 			len = r_str_unescape (inp);
 			r_search_reset (core->search, R_SEARCH_KEYWORD);
 			r_search_set_distance (core->search, distance);
@@ -5583,12 +5876,13 @@ again:
 		break;
 	case 'z': // "/z" search strings of min-max range
 	{
-		const char *p = input[1]? strchr (input + 2, ' '): NULL;
+		const char *limits = r_str_trim_head_ro (input + param_offset);
+		const char *p = strchr (limits, ' ');
 		if (!p) {
 			r_cons_cmd_help_match (core->cons, help_msg_slash, "/z", 0, true);
 			break;
 		}
-		char *minstr = r_str_ndup (input + 2, p - (input + 2));
+		char *minstr = r_str_ndup (limits, p - limits);
 		const char *maxstr = r_str_trim_head_ro (p + 1);
 		ut32 min = r_num_math (core->num, minstr);
 		ut32 max = r_num_math (core->num, maxstr);
@@ -5603,6 +5897,7 @@ again:
 			break;
 		}
 		r_search_reset (core->search, R_SEARCH_STRING);
+		search->string_noise = core->bin->options.strnoise;
 		r_search_set_distance (core->search, (int)
 			r_config_get_i (core->config, "search.distance"));
 		// respect bin.str.align for string alignment filtering
@@ -5637,7 +5932,8 @@ again:
 		if (search->mode != R_SEARCH_PATTERN) {
 			r_search_set_read_cb (search, &_cb_hit_sz, &param);
 		}
-		r_search_maps (search, param.boundaries);
+		const RBreakBind brk = r_cons_break_bind (core->cons);
+		r_search_maps_with_break (search, param.boundaries, &brk);
 		if (param.outmode == R_MODE_JSON) {
 			pj_end (param.pj);
 		}
@@ -5656,6 +5952,8 @@ beach:
 	pj_free (param.pj);
 	r_list_free (param.boundaries);
 	r_search_kw_reset (search);
+	free (searchprefix);
+	free (hit_command);
 	return status;
 }
 

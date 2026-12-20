@@ -398,3 +398,255 @@ case.90: 0x1000040f8
 case.91: 0x100003cf4
 EOF
 RUN
+
+NAME=/rc arm64 finds backward and far forward bl
+FILE=malloc://0x1000
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+o malloc://0x1000 0x5000000
+wx 40000094 @ 0x0
+wx f4ffff97 @ 0x40
+wx 00004095 @ 0x80
+/rc 0x100 0x10 0x5000080
+axtq @ 0x100
+?e --
+axtq @ 0x10
+?e --
+axtq @ 0x5000080
+EOF
+EXPECT=<<EOF
+0x0
+--
+0x40
+--
+0x80
+EOF
+RUN
+
+NAME=a:sixc registers call xrefs to many targets, with tail calls
+FILE=malloc://0x1000
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+wx 40000094 @ 0x0
+wx 7f000094 @ 0x4
+wx 3e000014 @ 0x8
+wx f4ffff97 @ 0x40
+a:sixc 0x0 0x100 0x100 0x10
+axt @ 0x100
+?e --
+axtq @ 0x10
+?e --
+axtq @ 0x200
+?e ==
+ax-*
+a:sixc 0x0 0x100
+axtq @ 0x100
+?e --
+axtq @ 0x10
+?e --
+axtq @ 0x200
+?e ==
+ax-*
+a:sixc 0x4 0x8 0x200
+axtq @ 0x200
+?e --
+a:sixcx
+EOF
+EXPECT=<<EOF
+(nofunc) 0x0 [CALL:--x] bl 0x100
+(nofunc) 0x8 [JUMP:--x] b 0x100
+--
+0x40
+--
+==
+0x0
+--
+0x40
+--
+0x4
+==
+0x4
+--
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid command 'a:sixcx'. See 'a:six?' for help
+EOF
+RUN
+
+NAME=a:sixc scans each mapped region of a range with gaps
+FILE=malloc://0x100
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+o malloc://0x100 0x200
+wx 80000094 @ 0x10
+wx 84ffff97 @ 0x210
+a:sixc 0x0 0x300 0x210 0x20
+axtq @ 0x210
+?e --
+axtq @ 0x20
+EOF
+EXPECT=<<EOF
+0x10
+--
+0x210
+EOF
+RUN
+
+NAME=a:sixc keeps instructions straddling adjacent maps
+FILE=malloc://0x1000
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+wx 40000094
+om-1
+om 3 0 2 0
+om 3 2 0xffe 2
+a:sixc 0 0x100 0x100
+axt @ 0x100
+EOF
+EXPECT=<<EOF
+(nofunc) 0x0 [CALL:--x] bl 0x100
+EOF
+RUN
+
+NAME=a:six registers bl as call and b as code
+FILE=malloc://0x1000
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+wx 400000943f000014
+a:six
+axt @ 0x100
+EOF
+EXPECT=<<EOF
+(nofunc) 0x0 [CALL:--x] bl 0x100
+(nofunc) 0x4 [CODE:--x] b 0x100
+EOF
+RUN
+
+NAME=a:six registers adrp xrefs to the address built by add and ldr/str
+FILE=malloc://0x3000
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+wx 080000b0081d40f9090000d029410091200940b90a0000b04b010191c0035fd60c0000d01f2003d5800d00f90d0000b0a1815ff80e0000d0c0035fd6
+a:six
+axq
+EOF
+EXPECT=<<EOF
+0x00000000 -> 0x00001038  DATA:r--
+0x00000008 -> 0x00002018  DATA:r--
+0x00000014 -> 0x00001040  DATA:r--
+0x00000020 -> 0x00002018  DATA:r--
+0x0000002c -> 0x00000ff8  DATA:r--
+0x00000034 -> 0x00002000  DATA:r--
+EOF
+RUN
+
+NAME=a:sixl lists batched code and data refs without registering
+FILE=malloc://0x3000
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+wx 400000947f0000943e000014080000b0081d40f9
+f target=0x100
+axd 0x300 0x20
+a:sixl target 0x200 0x1038
+a:sixlj 0x100..0x200 target 0x1038
+a:sixlj 0x1000 0x1038
+a:sixlj 0x300
+omb+empty
+omb=empty
+a:sixlj target
+omb=default
+axq
+ah
+EOF
+EXPECT=<<EOF
+0x0 -> 0x100 CALL
+0x4 -> 0x200 CALL
+0x8 -> 0x100 CODE
+0xc -> 0x1038 DATA
+[{"from":0,"target":256,"type":"CALL"},{"from":4,"target":512,"type":"CALL"},{"from":8,"target":256,"type":"CODE"},{"from":12,"target":4152,"type":"DATA"}]
+[{"from":12,"target":4096,"type":"DATA"},{"from":12,"target":4152,"type":"DATA"}]
+[]
+[]
+0x00000020 -> 0x00000300  DATA:r--
+EOF
+RUN
+
+NAME=a:sixcl lists matching calls and unique direct destinations
+FILE=malloc://0x1000
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+wx 800000943f0000943e0000147d000094
+a:sixcl 0 0xc 0x100
+a:sixcl 0 0x10
+a:sixclj 4 0xc 0x100
+a:sixclj 0 0x10
+axq
+EOF
+EXPECT=<<EOF
+0x4 -> 0x100 CALL
+0x8 -> 0x100 JUMP
+0x100
+0x200
+[{"from":4,"target":256,"type":"CALL"},{"from":8,"target":256,"type":"JUMP"}]
+[256,512]
+EOF
+RUN
+
+NAME=a:six listings resolve rebased import flags in the active bank
+FILE=bins/mach0/ls-sequoia
+ARGS=-B 0x200000000 -a arm -b 64
+CMDS=<<EOF
+a:sixlj 0x200008198
+a:sixclj 0x200005488 0x20000548c sym.imp.printf
+EOF
+EXPECT=<<EOF
+[{"from":8589965048,"target":8589967768,"type":"DATA"}]
+[{"from":8589956232,"target":8589965048,"type":"CALL"}]
+EOF
+RUN
+
+NAME=a:six listings reject unknown imports in raw sessions
+FILE=malloc://0x100
+ARGS=-n
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+a:sixlj missing_import
+a:sixclj 0 0x20 missing_import
+EOF
+EXPECT=<<EOF
+[]
+[]
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid target 'missing_import'
+ERROR: Invalid target 'missing_import'
+EOF
+RUN
+
+NAME=a:sixc scans the bytes returned by a short read
+FILE=malloc://0x1000
+CMDS=<<EOF
+e asm.arch=arm
+e asm.bits=64
+wx 40000094
+mkdir .tmp
+wtf .tmp/six-short-read 0x1000 @ 0
+o .tmp/six-short-read
+e io.va=false
+a:sixc 0 0x2000 0x100
+axtq @ 0x100
+rm .tmp/six-short-read
+EOF
+EXPECT=<<EOF
+0x0
+EOF
+RUN

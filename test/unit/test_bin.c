@@ -3,8 +3,96 @@
 #include "minunit.h"
 #include <r_bin.h>
 #include <r_muta.h>
+#include "../../libr/bin/format/mach0/coresymbolication.h"
+#include "../../libr/bin/format/pe/pe.h"
 
 //TODO test r_str_chop_path
+
+static bool test_swift_resume_roles(void) {
+	mu_assert_eq (r_bin_demangle_swift_roles ("_$s4Demo5StoreC4loadyyYaKF"), R_BIN_SWIFT_ROLE_SELF, "async method entry");
+	mu_assert_eq (r_bin_demangle_swift_roles ("_$s4Demo5StoreC4loadyyYaKFTQ0_"), 0, "await resume");
+	mu_assert_eq (r_bin_demangle_swift_roles ("$s4Demo5StoreC4loadyyYaKFTY12_Tm"), 0, "merged suspend resume");
+	mu_assert_eq (r_bin_demangle_swift_roles ("$s4Demo5StoreC4loadyyYaKFTY_"), 0, "zero index");
+	mu_assert_eq (r_bin_demangle_swift_roles ("$s4Demo5StoreC4loadyyYaKFTQ0_TA"), R_BIN_SWIFT_ROLE_ANY, "partial apply forwarder");
+	mu_assert_eq (r_bin_demangle_swift_roles ("$s4Demo5StoreC4loadyyYaKFTQx_"), R_BIN_SWIFT_ROLE_ANY, "invalid index");
+	mu_end;
+}
+
+static bool test_swift_nominal_typerefs(void) {
+	const ut8 registrar[] = "11Observation0A9RegistrarVMn";
+	const ut8 result[] = "6Speech0A11TranscriberC6ResultV";
+	mu_assert_streq_free (r_bin_demangle_swift_typeref (registrar, sizeof (registrar) - 3, 0, NULL, NULL), "Observation.ObservationRegistrar", "descriptor without Mn suffix");
+	mu_assert_streq_free (r_bin_demangle_swift_typeref (result, sizeof (result) - 1, 0, NULL, NULL), "Speech.SpeechTranscriber.Result", "substituted parent name");
+	mu_end;
+}
+
+static bool test_swift_concurrency_typerefs(void) {
+	const ut8 task[] = "ScTyyts5NeverOGSg";
+	const ut8 throwing[] = "ScTy10Foundation3URLVs5Error_pGSg";
+	const ut8 continuation[] = "ScCySis5NeverOG";
+	const ut8 actor[] = "SbyYbScMYcc";
+	const ut8 truncated[] = "Sc";
+	mu_assert_streq_free (r_bin_demangle_swift_typeref (task, sizeof (task) - 1, 0, NULL, NULL), "Swift.Task<(), Swift.Never>?", "optional task and its failure type");
+	mu_assert_streq_free (r_bin_demangle_swift_typeref (throwing, sizeof (throwing) - 1, 0, NULL, NULL), "Swift.Task<Foundation.URL, Swift.Error>?", "existential failure type keeps the enclosing task");
+	mu_assert_streq_free (r_bin_demangle_swift_typeref (continuation, sizeof (continuation) - 1, 0, NULL, NULL), "Swift.CheckedContinuation<Swift.Int, Swift.Never>", "continuation type arguments");
+	mu_assert_streq_free (r_bin_demangle_swift_typeref (actor, sizeof (actor) - 1, 0, NULL, NULL), "@Swift.MainActor () -> Swift.Bool", "the actor qualifies the function");
+	mu_assert_null (r_bin_demangle_swift_typeref (truncated, sizeof (truncated) - 1, 0, NULL, NULL), "missing concurrency substitution");
+	mu_end;
+}
+
+static RVecRBinReloc *test_plugin_relocs(RBinFile *bf) {
+	return bf->bo->bin_obj;
+}
+
+static bool test_r_bin_reloc_order(void) {
+	const struct {
+		ut64 addresses[6];
+		ut64 order[6];
+	} cases[] = {
+		{ { 1, 2, 2, 3, 4, 5 }, { 0, 1, 2, 3, 4, 5 } },
+		{ { 1, 3, 3, 2, 3, 4 }, { 0, 3, 1, 2, 4, 5 } },
+		{ { 2, 3, 4, 5, 6, 1 }, { 5, 0, 1, 2, 3, 4 } },
+		{ { 3, 1, 4, 2, 3, 1 }, { 1, 5, 3, 0, 4, 2 } },
+	};
+	RBin bin = { .filter_rules = R_BIN_REQ_RELOCS };
+	RBinPlugin plugin = { .relocs = test_plugin_relocs };
+	RBinFile bf = { .rbin = &bin };
+	size_t i, j;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		RVecRBinReloc *relocs = RVecRBinReloc_new ();
+		RBinObject bo = { .plugin = &plugin, .bin_obj = relocs };
+		for (j = 0; j < R_ARRAY_SIZE (cases[i].addresses); j++) {
+			RBinReloc *r = RVecRBinReloc_emplace_back (relocs);
+			r->vaddr = cases[i].addresses[j];
+			r->paddr = j;
+		}
+		mu_assert_true (r_bin_object_set_items (&bf, &bo), "load plugin relocations");
+		mu_assert_eq (RVecRBinReloc_length (bo.relocs), R_ARRAY_SIZE (cases[i].order), "relocation count");
+		for (j = 0; j < R_ARRAY_SIZE (cases[i].order); j++) {
+			mu_assert_eq (RVecRBinReloc_at (bo.relocs, j)->paddr, cases[i].order[j], "stable relocation order");
+		}
+		RVecRBinReloc_free (bo.relocs);
+	}
+	mu_end;
+}
+
+bool test_r_bin_symbol_physical_fallback(void) {
+	RBinInfo info = {0};
+	RBinObject object = {0};
+	RBinFile file = {0};
+	RBinSymbol symbol = {0};
+	object.info = &info;
+	file.bo = &object;
+	symbol.vaddr = UT64_MAX;
+	symbol.paddr = 0xf8;
+	mu_assert_eq (r_bin_file_get_symbol_vaddr (&file, &symbol), 0xf8, "physical-only symbol keeps its file offset");
+	symbol.paddr = UT64_MAX;
+	object.baddr = 0x1000;
+	object.baddr_shift = 0x1000 - 0x08000000;
+	info.has_va = true;
+	mu_assert_eq (r_bin_file_get_symbol_vaddr (&file, &symbol), UT64_MAX, "unplaced symbol stays addressless under a load bias");
+	mu_end;
+}
 
 bool test_r_bin(void) {
 	RBin *bin = r_bin_new ();
@@ -817,16 +905,152 @@ bool test_r_bin_elf_pn_xnum_phdr(void) {
 }
 
 
+static const RBufferMethods *string_buffer_methods;
+static int string_buffer_reads;
+static ut64 string_buffer_read_limit;
+
+static st64 string_buffer_read(RBuffer *buf, ut8 *bytes, ut64 size) {
+	string_buffer_reads++;
+	return string_buffer_methods->read (buf, bytes, R_MIN (size, string_buffer_read_limit));
+}
+
+static RIODescInfo string_debug_desc_info(RIODesc *desc) {
+	RIODescInfo info = r_io_desc_info (desc);
+	info.isdbg = true;
+	return info;
+}
+
+bool test_r_bin_debugger_buffer_layout(void) {
+	const char *files[] = { "malloc://16", "bins/elf/ioli/crackme0x00" };
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (files); i++) {
+		RBin *bin = r_bin_new ();
+		RIO *io = r_io_new ();
+		r_io_bind (io, &bin->iob);
+		bin->iob.desc_info = string_debug_desc_info;
+		RIODesc *desc = r_io_open (io, files[i], R_PERM_R, 0);
+		mu_assert_notnull (desc, "debugger test descriptor");
+		RBinFileOptions options;
+		r_bin_file_options_init (&options, desc->fd, UT64_MAX, 0, 0);
+		options.pluginname = "null";
+		options.inmem = i != 0;
+		mu_assert_true (r_bin_open_io (bin, &options), "load debugger binary information");
+		RBinFile *bf = r_bin_cur (bin);
+		mu_assert_notnull (bf, "debugger binary file");
+		mu_assert_eq (bf->inmem, i == 0, "only process-backed buffers use memory layout");
+		r_bin_free (bin);
+		r_io_free (io);
+	}
+	mu_end;
+}
+
+bool test_r_bin_string_pointers(void) {
+	const struct {
+		const char *name;
+		ut64 pointer, vaddr, native_base, vsize;
+		st64 shift;
+		int bits;
+		bool big_endian, inmem, segment, loaded, overlap;
+		ut8 offset, size, read_limit;
+		const char *expected;
+	} cases[] = {
+		{ .name = "native little-endian pointer" },
+		{ .name = "rebased disk pointer", .shift = 0x40000000 },
+		{ .name = "disk pointer with negative load bias", .shift = -0x100000000 },
+		{ .name = "relocated live pointer", .pointer = 0x150414141, .inmem = true, .shift = 0x10000000, .vaddr = 0x140414000 },
+		{ .name = "live pointer with negative load bias", .inmem = true, .shift = -0x10000000, .native_base = 0x150000000, .vaddr = 0x150414000 },
+		{ .name = "big-endian pointer suffix", .big_endian = true, .pointer = 0x0000014041414243 },
+		{ .name = "canonical big-endian live pointer", .big_endian = true, .inmem = true,
+			.pointer = 0xffff804041414243ULL, .vaddr = 0x141414000,
+			.shift = (st64)(0xffff804040000000ULL - 0x140000000ULL) },
+		{ .name = "low-address 64bit string", .pointer = 0x41414241, .expected = "ABAA" },
+		{ .name = "low-address big-endian string", .big_endian = true, .pointer = 0x41414243, .expected = "AABC" },
+		{ .name = "32bit string", .bits = 32, .expected = "AAA@" },
+		{ .name = "unaligned string", .offset = 1, .expected = "AAA@" },
+		{ .name = "truncated little-endian slot", .size = 7, .expected = "AAA@" },
+		{ .name = "truncated big-endian slot", .big_endian = true, .pointer = 0x0000014041414243, .size = 7, .expected = "@AAB" },
+		{ .name = "complete big-endian slot at buffer end", .big_endian = true, .pointer = 0x0000014041414243, .size = 8 },
+		{ .name = "short backend read", .read_limit = 5, .expected = "AAA@" },
+		{ .name = "pointer at exclusive range end", .vaddr = 0x140413141, .expected = "AAA@" },
+		{ .name = "overflowing address range", .vsize = UT64_MAX, .expected = "AAA@" },
+		{ .name = "loadable segment pointer", .segment = true, .loaded = true, .inmem = true },
+		{ .name = "unmapped segment string", .segment = true, .expected = "AAA@" },
+		{ .name = "overlapping pointer ranges", .overlap = true },
+	};
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		ut8 bytes[16] = {0};
+		const ut64 pointer = cases[i].pointer? cases[i].pointer: 0x140414141;
+		r_write_ble64 (bytes + cases[i].offset, pointer, cases[i].big_endian);
+		const ut64 size = cases[i].size? cases[i].size: sizeof (bytes);
+		RBuffer *buf = r_buf_new_with_bytes (bytes, size);
+		RBufferMethods methods = *buf->methods;
+		string_buffer_methods = buf->methods;
+		string_buffer_reads = 0;
+		string_buffer_read_limit = cases[i].read_limit? cases[i].read_limit: UT64_MAX;
+		methods.read = string_buffer_read;
+		buf->methods = &methods;
+		RBin *bin = r_bin_new ();
+		RIO *io = r_io_new ();
+		r_io_bind (io, &bin->iob);
+		RBinInfo info = { .bits = cases[i].bits? cases[i].bits: 64, .big_endian = cases[i].big_endian, .has_va = true };
+		const ut64 native_base = cases[i].native_base? cases[i].native_base: 0x140000000;
+		RBinObject object = { .info = &info, .baddr = native_base + (ut64)cases[i].shift, .baddr_shift = cases[i].shift };
+		RVecRBinSection_init (&object.sections_vec);
+		RBinSection *section = RVecRBinSection_emplace_back (&object.sections_vec);
+		*section = (RBinSection) {0};
+		section->vaddr = cases[i].vaddr? cases[i].vaddr: pointer & ~0xfffULL;
+		section->vsize = cases[i].vsize? cases[i].vsize: 0x1000;
+		section->size = size;
+		section->is_segment = cases[i].segment;
+		section->add = cases[i].loaded;
+		if (cases[i].overlap) {
+			RBinSection copy = *section;
+			section = RVecRBinSection_emplace_back (&object.sections_vec);
+			*section = copy;
+			section->vaddr -= 0x1000;
+			section->vsize += 0x2000;
+		}
+		RBinFile file = { .rbin = bin, .bo = &object, .buf = buf, .size = size, .inmem = cases[i].inmem };
+		RVecRBinString *strings = r_bin_raw_strings (&file, 4);
+		mu_assert_notnull (strings, cases[i].name);
+		mu_assert_eq (RVecRBinString_length (strings), cases[i].expected? 1: 0, cases[i].name);
+		if (cases[i].expected) {
+			mu_assert_streq (RVecRBinString_at (strings, 0)->string, cases[i].expected, cases[i].name);
+		}
+		mu_assert_eq (string_buffer_reads, 1, "pointer filtering reuses the scan snapshot");
+		RVecRBinString_free (strings);
+		RVecRBinSection_fini (&object.sections_vec);
+		buf->methods = string_buffer_methods;
+		r_unref (buf);
+		r_bin_free (bin);
+		r_io_free (io);
+	}
+	mu_end;
+}
+
 bool test_r_bin_string_charset(void) {
-	const ut8 bytes[] = { 0xc8, 0xc5, 0xd3, 0xd3, 0xd6, 0 };
+	const ut8 bytes[] = { 0xc8, 0xc5, 0xd3, 0xd3, 0xd6, 0, 0, 0 };
 	RBin *bin = r_bin_new ();
 	RIO *io = r_io_new ();
 	r_io_bind (io, &bin->iob);
 	RMuta *muta = r_muta_new ();
 	r_muta_bind (muta, &bin->mb);
 	RBuffer *buf = r_buf_new_with_bytes (bytes, sizeof (bytes));
-	RBinInfo info = { .charset = "ebcdic37" };
+	RBufferMethods methods = *buf->methods;
+	string_buffer_methods = buf->methods;
+	string_buffer_reads = 0;
+	string_buffer_read_limit = UT64_MAX;
+	methods.read = string_buffer_read;
+	buf->methods = &methods;
+	RBinInfo info = { .bits = 64, .charset = "ebcdic37" };
 	RBinObject object = { .info = &info };
+	RVecRBinSection_init (&object.sections_vec);
+	RBinSection *section = RVecRBinSection_emplace_back (&object.sections_vec);
+	*section = (RBinSection) {0};
+	section->vaddr = 0x4f4c4c4500;
+	section->vsize = 0x100;
+	section->size = sizeof (bytes);
 	RBinFile file = { .rbin = bin, .bo = &object, .buf = buf, .size = sizeof (bytes) };
 	char *old_charset = r_sys_getenv ("RABIN2_CHARSET");
 	r_sys_setenv ("RABIN2_CHARSET", NULL);
@@ -836,6 +1060,7 @@ bool test_r_bin_string_charset(void) {
 	mu_assert_notnull (strings, "plugin charset strings");
 	mu_assert_eq (RVecRBinString_length (strings), 1, "plugin charset string count");
 	mu_assert_streq (RVecRBinString_at (strings, 0)->string, "HELLO", "plugin charset used without core settings");
+	mu_assert_eq (string_buffer_reads, 1, "charset pointer filtering reuses raw scan bytes");
 	RVecRBinString_free (strings);
 	sdb_set (bin->sdb, "bin.charset", "ascii", 0);
 	strings = r_bin_raw_strings (&file, 4);
@@ -843,6 +1068,8 @@ bool test_r_bin_string_charset(void) {
 	mu_assert_eq (RVecRBinString_length (strings), 1, "explicit charset string count");
 	mu_assert ("explicit charset overrides plugin default", strcmp (RVecRBinString_at (strings, 0)->string, "HELLO"));
 	RVecRBinString_free (strings);
+	RVecRBinSection_fini (&object.sections_vec);
+	buf->methods = string_buffer_methods;
 	r_unref (buf);
 	r_bin_free (bin);
 	r_muta_free (muta);
@@ -850,7 +1077,491 @@ bool test_r_bin_string_charset(void) {
 	mu_end;
 }
 
+bool test_r_bin_te_bounds(void) {
+	ut8 te[80] = {0};
+	r_write_le16 (te, 0x5a56); // "VZ" signature
+	r_write_le16 (te + 2, 0x014c); // Machine
+	te[4] = 1; // NumberOfSections = 1
+	r_write_le16 (te + 6, 0xffff); // StrippedSize: delta larger than the section addresses
+	r_write_le32 (te + 8, 0x1000); // AddressOfEntryPoint
+	// Section header at offset 40
+	memcpy (te + 40, "_TEXT_RE", 8); // 8-byte non-null-terminated name
+	r_write_le32 (te + 48, 0x01020304); // VirtualSize
+	r_write_le32 (te + 52, 0x1000); // VirtualAddress
+	r_write_le32 (te + 56, 0x01020304); // SizeOfRawData
+	r_write_le32 (te + 60, 0x50); // PointerToRawData
+	r_write_le32 (te + 76, 0x60000020); // Characteristics
+
+	RBuffer *buf = r_buf_new_with_bytes (te, sizeof (te));
+	mu_assert_notnull (buf, "TE buffer creation");
+
+	RBin *bin = r_bin_new ();
+	RIO *io = r_io_new ();
+	r_io_bind (io, &bin->iob);
+
+	RBinFileOptions opt = {0};
+	bool res = r_bin_open_buf (bin, buf, &opt);
+	mu_assert_true (res, "TE binary opened successfully");
+
+	RVecRBinSection *sections = r_bin_get_sections_vec (bin);
+	mu_assert_notnull (sections, "sections vector retrieved");
+	mu_assert_eq (RVecRBinSection_length (sections), 1, "exactly 1 section parsed");
+
+	RBinSection *s = RVecRBinSection_at (sections, 0);
+	mu_assert_notnull (s, "section 0 retrieved");
+	mu_assert_streq (s->name, "_TEXT_RE", "section name preserved without over-read");
+	mu_assert_eq (s->paddr, 0x50, "paddr bounded without underflow");
+
+	r_bin_free (bin);
+	r_io_free (io);
+	r_unref (buf);
+	mu_end;
+}
+
+static bool test_r_bin_create_linked_elf(void) {
+	ut8 code[] = {0xc3};
+	ut8 data[8] = {0};
+	RBinCreateOptions create = {
+		.pluginname = "elf64", .arch = "x86", .bits = 64,
+		.code = code, .codelen = sizeof (code), .data = data, .datalen = sizeof (data),
+	};
+	RBinLinkImport slot = { .name = "example_value", .offset = 4096 };
+	RList *libs = r_list_new ();
+	RList *imports = r_list_new ();
+	r_list_append (libs, "libexample.so.1");
+	r_list_append (imports, &slot);
+	RBuffer *buf = r_bin_create_linked (&create, libs, imports);
+	mu_assert_notnull (buf, "create an ELF with an unqualified import");
+	r_list_free (imports);
+	r_list_free (libs);
+	RBin *bin = r_bin_new ();
+	RBinFileOptions opt;
+	r_bin_file_options_init (&opt, -1, 0, 0, 0);
+	mu_assert_true (r_bin_open_buf (bin, buf, &opt), "open generated ELF");
+	mu_assert_streq (r_list_first (r_bin_get_libs (bin)), "libexample.so.1", "ELF dependency");
+	RVecRBinReloc *relocs = r_bin_get_relocs (bin);
+	mu_assert_eq (RVecRBinReloc_length (relocs), 1, "ELF relocation count");
+	const RBinReloc *reloc = RVecRBinReloc_at (relocs, 0);
+	mu_assert_notnull (reloc->import, "ELF relocated import");
+	mu_assert_streq (reloc->import->name->oname, "example_value", "ELF import name");
+	mu_assert_eq (reloc->paddr, 8192, "ELF relocation points into writable data");
+	r_bin_free (bin);
+	r_unref (buf);
+	mu_end;
+}
+
+static bool test_r_bin_create_linked_mach(void) {
+	ut8 code[] = {0xc0, 0x03, 0x5f, 0xd6};
+	ut8 data[16] = {0};
+	RBinCreateOptions create = {
+		.pluginname = "mach064", .arch = "arm", .bits = 64,
+		.code = code, .codelen = sizeof (code), .data = data, .datalen = sizeof (data),
+	};
+	RBinLinkImport slot = { .name = "_puts", .offset = 16384 };
+	RBinLinkImport qualified = { .name = "_example", .library = "/usr/lib/libexample.dylib", .offset = 16392 };
+	RList *libs = r_list_new ();
+	RList *imports = r_list_new ();
+	r_list_append (libs, qualified.library);
+	r_list_append (imports, &slot);
+	r_list_append (imports, &qualified);
+	RBuffer *buf = r_bin_create_linked (&create, libs, imports);
+	mu_assert_notnull (buf, "create a Mach-O with pointer imports");
+	r_list_free (imports);
+	r_list_free (libs);
+	RBin *bin = r_bin_new ();
+	RBinFileOptions opt;
+	r_bin_file_options_init (&opt, -1, 0, 0, 0);
+	mu_assert_true (r_bin_open_buf (bin, buf, &opt), "open generated Mach-O");
+	mu_assert_streq (r_list_last (r_bin_get_libs (bin)), qualified.library, "declared Mach-O dependency");
+	mu_assert_eq (RVecRBinImport_length (r_bin_get_imports_vec (bin)), 2, "Mach-O import count");
+	RVecRBinReloc *relocs = r_bin_get_relocs (bin);
+	mu_assert_eq (RVecRBinReloc_length (relocs), 2, "Mach-O bind count");
+	mu_assert_eq (RVecRBinReloc_at (relocs, 0)->paddr, 32768, "Mach-O first bind slot");
+	mu_assert_eq (RVecRBinReloc_at (relocs, 1)->paddr, 32776, "Mach-O second bind slot");
+	r_bin_free (bin);
+	r_unref (buf);
+	mu_end;
+}
+
+static bool test_r_bin_create_linked_pe(void) {
+	ut8 code[] = {0xc3};
+	ut8 data[32] = {0};
+	RBinCreateOptions create = {
+		.pluginname = "pe64", .arch = "x86", .bits = 64,
+		.code = code, .codelen = sizeof (code), .data = data, .datalen = sizeof (data),
+	};
+	RBinLinkImport slot = { .name = "GetTickCount", .offset = 4096 };
+	RBinLinkImport second = { .name = "GetCurrentProcessId", .offset = 4112 };
+	RList *libs = r_list_new ();
+	RList *imports = r_list_new ();
+	r_list_append (libs, "bins/pe/dhcpssvc.dll");
+	r_list_append (libs, "bins/pe/kernel32.dll");
+	r_list_append (imports, &slot);
+	r_list_append (imports, &second);
+	RBuffer *buf = r_bin_create_linked (&create, libs, imports);
+	mu_assert_notnull (buf, "resolve PE pointer imports from multiple DLLs");
+	mu_assert_eq (r_buf_read_le16_at (buf, 0x98 + 68), 3, "PE console subsystem");
+	r_list_free (imports);
+	r_list_free (libs);
+	RBin *bin = r_bin_new ();
+	bin->filter_rules = R_BIN_REQ_IMPORTS | R_BIN_REQ_LIBS;
+	RBinFileOptions opt;
+	r_bin_file_options_init (&opt, -1, 0, 0, 0);
+	mu_assert_true (r_bin_open_buf (bin, buf, &opt), "open generated PE");
+	RList *dependencies = r_bin_get_libs (bin);
+	mu_assert_eq (r_list_length (dependencies), 2, "two PE dependencies");
+	mu_assert_streq (r_list_first (dependencies), "dhcpssvc.dll", "PE dependency order");
+	RVecRBinImport *entries = r_bin_get_imports_vec (bin);
+	mu_assert_eq (RVecRBinImport_length (entries), 2, "two PE imports");
+	mu_assert_streq (RVecRBinImport_at (entries, 0)->libname, "kernel32.dll", "PE import provider");
+	mu_assert_streq (RVecRBinImport_at (entries, 0)->name->oname, slot.name, "first PE import name");
+	mu_assert_streq (RVecRBinImport_at (entries, 1)->name->oname, second.name, "second PE import name");
+	r_bin_free (bin);
+	r_unref (buf);
+	mu_end;
+}
+
+bool test_r_bin_mach064_create_arm64(void) {
+	const ut8 code[] = { 0xc0, 0x03, 0x5f, 0xd6 }; // ret
+	const ut8 data[] = { 0xca, 0xfe, 0xba, 0xbe };
+	RBinArchOptions arch;
+	r_bin_arch_options_init (&arch, "arm", 64);
+	RBin *bin = r_bin_new ();
+	RIO *io = r_io_new ();
+	r_io_bind (io, &bin->iob);
+	RMuta *muta = r_muta_new ();
+	r_muta_bind (muta, &bin->mb);
+
+	RBuffer *buf = r_bin_create (bin, "mach064", code, sizeof (code), data, sizeof (data), &arch);
+	mu_assert_notnull (buf, "Created ARM64 executable");
+	RBinFileOptions opt;
+	r_bin_file_options_init (&opt, -1, 0, 0, 0);
+	opt.filename = "arm64.macho";
+	mu_assert_true (r_bin_open_buf (bin, buf, &opt), "Open generated Mach-O");
+	RBinInfo *info = r_bin_get_info (bin);
+	mu_assert_notnull (info, "Mach-O info");
+	mu_assert_streq (info->arch, "arm", "Mach-O architecture");
+	mu_assert_eq (info->bits, 64, "Mach-O bitness");
+	const RList *entries = r_bin_get_entries (bin);
+	const RBinAddr *entry = r_list_first (entries);
+	mu_assert_notnull (entry, "Mach-O entrypoint");
+	mu_assert_eq (r_buf_read_le32_at (buf, entry->paddr), r_read_le32 (code), "Entrypoint points to input code");
+	RVecRBinSection *sections = r_bin_get_sections_vec (bin);
+	mu_assert_notnull (sections, "Mach-O sections");
+	const RBinSection *section;
+	bool found_data = false;
+	R_VEC_FOREACH (sections, section) {
+		if (!section->is_segment && r_str_endswith (section->name, ".__data")) {
+			mu_assert_eq (r_buf_read_le32_at (buf, section->paddr), r_read_le32 (data), "Mach-O data bytes");
+			found_data = true;
+		}
+	}
+	mu_assert_true (found_data, "Mach-O data section");
+	RStrBuf *report = r_strbuf_new ("");
+	mu_assert_eq (r_bin_wr_checksum (bin, report, false), 0, "All ad-hoc signature page hashes match");
+
+	r_strbuf_free (report);
+	r_bin_free (bin);
+	r_io_free (io);
+	r_muta_free (muta);
+	r_unref (buf);
+	mu_end;
+}
+
+bool test_r_bin_mach0_full_segname(void) {
+	ut8 macho[256] = {0};
+	r_write_le32 (macho, 0xfeedfacf);
+	r_write_le32 (macho + 4, 0x01000007); // x86_64
+	r_write_le32 (macho + 8, 3);
+	r_write_le32 (macho + 12, 2); // MH_EXECUTE
+	r_write_le32 (macho + 16, 1); // ncmds
+	r_write_le32 (macho + 20, 152); // sizeofcmds
+	ut8 *seg = macho + 32;
+	r_write_le32 (seg, 0x19); // LC_SEGMENT_64
+	r_write_le32 (seg + 4, 152);
+	memcpy (seg + 8, "__SIXTEENCHARSEG", 16); // segname without null terminator
+	r_write_le64 (seg + 24, 0x4141414141414141ULL); // vmaddr right after segname
+	r_write_le64 (seg + 32, 0x1000); // vmsize
+	r_write_le64 (seg + 48, sizeof (macho)); // filesize
+	r_write_le32 (seg + 56, 7); // maxprot
+	r_write_le32 (seg + 60, 5); // initprot
+	r_write_le32 (seg + 64, 1); // nsects
+	ut8 *sect = seg + 72;
+	memcpy (sect, "__text", 6);
+	memcpy (sect + 16, "__SIXTEENCHARSEG", 16);
+	r_write_le64 (sect + 32, 0x4141414141414141ULL); // addr
+	r_write_le64 (sect + 40, 0x10); // size
+	r_write_le32 (sect + 48, 184); // offset
+
+	RBuffer *buf = r_buf_new_with_bytes (macho, sizeof (macho));
+	mu_assert_notnull (buf, "mach0 buffer creation");
+
+	RBin *bin = r_bin_new ();
+	RIO *io = r_io_new ();
+	r_io_bind (io, &bin->iob);
+
+	RBinFileOptions opt = {0};
+	bool res = r_bin_open_buf (bin, buf, &opt);
+	mu_assert_true (res, "mach0 binary opened successfully");
+
+	RVecRBinSection *sections = r_bin_get_sections_vec (bin);
+	mu_assert_notnull (sections, "sections vector retrieved");
+	bool found = false;
+	RBinSection *s;
+	R_VEC_FOREACH (sections, s) {
+		if (!s->is_segment) {
+			mu_assert_streq (s->name, "0.__SIXTEENCHARSEG.__text", "segment name bounded to 16 bytes");
+			found = true;
+		}
+	}
+	mu_assert_true (found, "section parsed");
+
+	r_bin_free (bin);
+	r_io_free (io);
+	r_unref (buf);
+	mu_end;
+}
+
+bool test_r_bin_pe_characteristics_offset(void) {
+	const char *plugins[] = { "pe", "pe64" };
+	int i;
+	for (i = 0; i < R_ARRAY_SIZE (plugins); i++) {
+		RBin *bin = r_bin_new ();
+		RIO *io = r_io_new ();
+		r_io_bind (io, &bin->iob);
+		RBinArchOptions arch = { .arch = "x86", .bits = i? 64: 32 };
+		RBuffer *buf = r_bin_create (bin, plugins[i], NULL, 0, NULL, 0, &arch);
+		mu_assert_notnull (buf, "PE header buffer");
+		const ut8 flags[] = { 0x40, 0x01 };
+		r_buf_write_at (buf, 0xde, flags, sizeof (flags));
+		RBinFileOptions opt = {0};
+		opt.filename = "characteristics.exe";
+		mu_assert_true (r_bin_open_buf (bin, buf, &opt), "Open PE header");
+		RBinInfo *info = r_bin_get_info (bin);
+		mu_assert_notnull (info, "PE info");
+		mu_assert_true (info->has_nx && info->has_pi, "Read NX and ASLR from optional header");
+		RBinFile *bf = r_bin_cur (bin);
+		RBinPlugin *plugin = r_bin_file_cur_plugin (bf);
+		const ut8 offset[] = { 0xc0, 0xff, 0xff, 0xff };
+		r_buf_write_at (bf->buf, 0x3c, offset, sizeof (offset));
+		r_buf_write_at (bf->buf, 0x1e, flags, sizeof (flags));
+		info = plugin->info (bf);
+		mu_assert_notnull (info, "Refresh PE info after editing e_lfanew");
+		mu_assert_false (info->has_nx || info->has_pi, "Wrapped offset must not read DOS header flags");
+		r_bin_info_free (info);
+		r_bin_free (bin);
+		r_io_free (io);
+		r_unref (buf);
+	}
+	mu_end;
+}
+
+static bool test_r_bin_pe_certificate_entries(void) {
+	const struct {
+		ut32 table_size;
+		ut32 second_length;
+		ut32 expected_count;
+	} cases[] = {
+		{ 32, 10, 2 },
+		{ 24, 8, 2 },
+		{ 32, 0, 1 },
+		{ 32, 7, 1 },
+		{ 20, 10, 1 },
+	};
+	RBuffer *buf = r_buf_new_from_file ("bins/pe/signature.exe");
+	mu_assert_notnull (buf, "PE fixture buffer");
+	ut64 optional = r_buf_read_le32_at (buf, 0x3c) + 24;
+	ut64 directory = optional + offsetof (Pe32_image_optional_header, DataDirectory)
+		+ PE_IMAGE_DIRECTORY_ENTRY_SECURITY * sizeof (Pe32_image_data_directory);
+	ut32 cert_offset = r_buf_read_le32_at (buf, directory);
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		ut8 table[32] = {0};
+		r_write_le32 (table, 9);
+		r_write_le16 (table + 4, PE_WIN_CERT_REVISION_1_0);
+		r_write_le16 (table + 6, PE_WIN_CERT_TYPE_X509);
+		table[8] = 0x41;
+		r_write_le32 (table + 16, cases[i].second_length);
+		r_write_le16 (table + 20, PE_WIN_CERT_REVISION_2_0);
+		r_write_le16 (table + 22, PE_WIN_CERT_TYPE_X509);
+		table[24] = 0x42;
+		table[25] = 0x43;
+		ut8 table_size[4];
+		r_write_le32 (table_size, cases[i].table_size);
+		mu_assert_eq (r_buf_write_at (buf, directory + 4, table_size, sizeof (table_size)), sizeof (table_size), "set certificate table size");
+		mu_assert_eq (r_buf_write_at (buf, cert_offset, table, sizeof (table)), sizeof (table), "write certificate entries");
+
+		RBin *bin = r_bin_new ();
+		RBinFileOptions opt = {0};
+		r_bin_file_options_init (&opt, -1, 0, 0, 0);
+		opt.filename = "certificates.exe";
+		opt.pluginname = "pe";
+		mu_assert_true (r_bin_open_buf (bin, buf, &opt), "load PE with certificate table");
+		RBinPEObj *pe = r_bin_cur (bin)->bo->bin_obj;
+		Pe_image_security_directory *security = pe->security_directory;
+		mu_assert_notnull (security, "parsed certificate table");
+		mu_assert_eq (security->length, cases[i].expected_count, "accepted certificate count");
+		Pe_certificate *first = security->certificates[0];
+		mu_assert_eq (first->dwLength, 9, "first certificate keeps its unaligned length");
+		mu_assert_eq (first->bCertificate[0], 0x41, "first certificate payload");
+		if (security->length == 2) {
+			Pe_certificate *second = security->certificates[1];
+			mu_assert_eq (second->dwLength, cases[i].second_length, "second certificate keeps its length");
+			mu_assert_eq (second->wRevision, PE_WIN_CERT_REVISION_2_0, "second certificate starts after padding");
+			if (cases[i].second_length > 8) {
+				mu_assert_eq (second->bCertificate[0], 0x42, "second certificate payload starts after its header");
+				mu_assert_eq (second->bCertificate[1], 0x43, "second certificate payload ends at its declared length");
+			} else {
+				mu_assert_null (second->bCertificate, "header-only certificate has no payload");
+			}
+		}
+		r_bin_free (bin);
+	}
+	r_unref (buf);
+	mu_end;
+}
+
+bool test_r_bin_pe_lfanew_checks(void) {
+	RBin *bin = r_bin_new ();
+	r_libstore_load (bin->libstore);
+	RBinPlugin *pe = r_libstore_find_name (bin->libstore, "pe");
+	RBinPlugin *pe64 = r_libstore_find_name (bin->libstore, "pe64");
+	RBinPlugin *mz = r_libstore_find_name (bin->libstore, "mz");
+	mu_assert_notnull (pe, "PE32 plugin");
+	mu_assert_notnull (pe64, "PE64 plugin");
+	mu_assert_notnull (mz, "MZ plugin");
+	ut8 dos[0x40] = {0};
+	memcpy (dos, "MZ", 2);
+	r_write_le16 (dos + 8, 4);
+	r_write_le16 (dos + 0x14, 0x10);
+	RBuffer *buf = r_buf_new_empty (0x10200);
+	mu_assert_notnull (buf, "Large DOS stub buffer");
+	RBinFile bf = { .buf = buf };
+	int i;
+	for (i = 0; i < 2; i++) {
+		ut8 header[26] = {0};
+		memcpy (header, "PE", 2);
+		r_write_le16 (header + 24, i? 0x20b: 0x10b);
+		r_write_le32 (dos + 0x3c, 0x10080);
+		r_buf_write_at (buf, 0, dos, sizeof (dos));
+		r_buf_write_at (buf, 0x10080, header, sizeof (header));
+		mu_assert_eq (pe->check (&bf, buf), !i, "PE32 uses the full offset and optional magic");
+		mu_assert_eq (pe64->check (&bf, buf), !!i, "PE64 uses the full offset and optional magic");
+		mu_assert_false (mz->check (&bf, buf), "Large-header PE is not plain DOS MZ");
+		r_buf_write_at (buf, 0x80, header, sizeof (header));
+		r_write_le32 (dos + 0x3c, 0x20080);
+		r_buf_write_at (buf, 0, dos, sizeof (dos));
+		mu_assert_false (pe->check (&bf, buf), "PE32 ignores low-16-bit decoy");
+		mu_assert_false (pe64->check (&bf, buf), "PE64 ignores low-16-bit decoy");
+		mu_assert_true (mz->check (&bf, buf), "DOS MZ survives unrelated low-offset PE bytes");
+	}
+	r_write_le32 (dos + 0x3c, UT32_MAX);
+	r_buf_write_at (buf, 0, dos, sizeof (dos));
+	mu_assert_false (pe->check (&bf, buf), "PE32 rejects maximal offset without wrapping");
+	mu_assert_false (pe64->check (&bf, buf), "PE64 rejects maximal offset without wrapping");
+	for (i = 0x3e; i < 0x40; i++) {
+		r_buf_resize (buf, i);
+		mu_assert_false (pe->check (&bf, buf), "PE32 rejects truncated e_lfanew");
+		mu_assert_false (pe64->check (&bf, buf), "PE64 rejects truncated e_lfanew");
+	}
+	r_unref (buf);
+	r_bin_free (bin);
+	mu_end;
+}
+
+bool test_r_bin_te_truncated(void) {
+	const ut8 te[] = { 'V', 'Z', 0x4c, 0x01, 0xff };
+	RBuffer *buf = r_buf_new_with_bytes (te, sizeof (te));
+	mu_assert_notnull (buf, "TE buffer creation");
+
+	RBin *bin = r_bin_new ();
+	RIO *io = r_io_new ();
+	r_io_bind (io, &bin->iob);
+
+	RBinFileOptions opt = {0};
+	r_bin_open_buf (bin, buf, &opt);
+	RBinPlugin *plugin = r_bin_file_cur_plugin (r_bin_cur (bin));
+	mu_assert_true (!plugin || strcmp (plugin->meta.name, "te"), "truncated header is not loaded as TE");
+
+	r_bin_free (bin);
+	r_io_free (io);
+	r_unref (buf);
+	mu_end;
+}
+
+bool test_r_bin_mach0_coresym_bounds(void) {
+	// 1. pa2va empty element and 64-bit address wraparound
+	RCoreSymCacheElement elem_empty = {0};
+	RCoreSymCacheElementHdr hdr_empty = {0};
+	elem_empty.hdr = &hdr_empty;
+	mu_assert_eq (r_coresym_cache_element_pa2va (&elem_empty, 0x1234), 0x1234, "pa2va with empty element returns pa");
+	RCoreSymCacheElement elem_wrap = {0};
+	RCoreSymCacheElementHdr hdr_wrap = {0};
+	RCoreSymCacheElementSegment seg_wrap = {0};
+	hdr_wrap.n_segments = 1;
+	seg_wrap.paddr = 0xffffffffffffff00ULL;
+	seg_wrap.size = 0x100;
+	seg_wrap.vaddr = 0x1000;
+	elem_wrap.hdr = &hdr_wrap;
+	elem_wrap.segments = &seg_wrap;
+	mu_assert_eq (r_coresym_cache_element_pa2va (&elem_wrap, 0xffffffffffffff00ULL), 0x1000, "pa2va translates segment start without overflow");
+	mu_assert_eq (r_coresym_cache_element_pa2va (&elem_wrap, 0xffffffffffffffffULL), 0x10ff, "pa2va translates last byte without overflow");
+	mu_assert_eq (r_coresym_cache_element_pa2va (&elem_wrap, 0x0ULL), 0x0ULL, "pa2va rejects exclusive upper bound after wraparound");
+
+	// 2. Reject table offsets exceeding buffer size and preserve caller file_name on error
+	ut8 malformed[0x80] = {0};
+	r_write_le32 (malformed, 1); // version = 1
+	r_write_le32 (malformed + 4, sizeof (malformed)); // size = 0x80
+	r_write_le32 (malformed + 8, 0); // n_segments = 0
+	r_write_le32 (malformed + 12, 0); // n_sections = 0
+	r_write_le32 (malformed + 16, 100); // n_symbols = 100 (100 * 24 = 2400 > 0x80)
+	RBuffer *buf_bad = r_buf_new_with_bytes (malformed, sizeof (malformed));
+	mu_assert_notnull (buf_bad, "malformed buffer creation");
+	char *caller_fn = strdup ("test_lib.dylib");
+	mu_assert_notnull (caller_fn, "caller file_name allocation");
+	RCoreSymCacheElement *elem_bad = r_coresym_cache_element_new (NULL, buf_bad, 0, 64, caller_fn);
+	mu_assert_null (elem_bad, "oversized table offsets rejected cleanly");
+	free (caller_fn); // Caller retains ownership on failure; must not double free
+	r_unref (buf_bad);
+
+	// 3. 16-char segment name and inclusive lower bound pa2va translation
+	ut8 cs[0x58 + 64] = {0};
+	r_write_le32 (cs, 1); // version = 1
+	r_write_le32 (cs + 4, sizeof (cs)); // size = 0x98
+	r_write_le32 (cs + 8, 2); // n_segments = 2
+	// Segment 0: __PAGEZERO (size = 0x2000)
+	r_write_le64 (cs + 0x58, 0);
+	r_write_le64 (cs + 0x58 + 8, 0x2000);
+	memcpy (cs + 0x58 + 16, "__PAGEZERO\0\0\0\0\0\0", 16);
+	// Segment 1: 16-char name without null terminator (paddr = 0x1000, size = 0x1000)
+	r_write_le64 (cs + 0x58 + 32, 0x1000);
+	r_write_le64 (cs + 0x58 + 40, 0x1000);
+	memcpy (cs + 0x58 + 48, "1234567890ABCDEF", 16);
+
+	RBuffer *buf_good = r_buf_new_with_bytes (cs, sizeof (cs));
+	mu_assert_notnull (buf_good, "valid coresym buffer creation");
+	char *caller_fn_good = strdup ("valid_lib.dylib");
+	mu_assert_notnull (caller_fn_good, "valid caller file_name allocation");
+	RCoreSymCacheElement *elem_good = r_coresym_cache_element_new (NULL, buf_good, 0, 64, caller_fn_good);
+	mu_assert_notnull (elem_good, "valid coresym element parsed");
+	mu_assert_streq (elem_good->file_name, "valid_lib.dylib", "element takes ownership of file_name on success");
+	mu_assert_streq (elem_good->segments[1].name, "1234567890ABCDEF", "16-char segment name preserved without truncation");
+	// pa = 0x1000 hits seg[1]->paddr inclusive lower bound; vaddr shifted by page_zero_size to 0x3000
+	mu_assert_eq (r_coresym_cache_element_pa2va (elem_good, 0x1000), 0x3000, "lower bound paddr correctly translated");
+	r_coresym_cache_element_free (elem_good);
+	r_unref (buf_good);
+
+	mu_end;
+}
+
 bool all_tests(void) {
+	mu_run_test (test_swift_resume_roles);
+	mu_run_test (test_swift_nominal_typerefs);
+	mu_run_test (test_swift_concurrency_typerefs);
+	mu_run_test (test_r_bin_reloc_order);
+	mu_run_test (test_r_bin_symbol_physical_fallback);
+	mu_run_test (test_r_bin_debugger_buffer_layout);
+	mu_run_test (test_r_bin_string_pointers);
 	mu_run_test (test_r_bin_string_charset);
 	mu_run_test(test_r_bin);
 	mu_run_test(test_r_bin_plan9_symbol_names);
@@ -869,6 +1580,17 @@ bool all_tests(void) {
 	mu_run_test(test_r_bin_resource_raw_extraction);
 	mu_run_test(test_r_bin_cmd);
 	mu_run_test(test_r_bin_elf_pn_xnum_phdr);
+	mu_run_test(test_r_bin_te_bounds);
+	mu_run_test(test_r_bin_te_truncated);
+	mu_run_test (test_r_bin_pe_characteristics_offset);
+	mu_run_test (test_r_bin_pe_certificate_entries);
+	mu_run_test (test_r_bin_pe_lfanew_checks);
+	mu_run_test (test_r_bin_mach064_create_arm64);
+	mu_run_test (test_r_bin_create_linked_elf);
+	mu_run_test (test_r_bin_create_linked_mach);
+	mu_run_test (test_r_bin_create_linked_pe);
+	mu_run_test(test_r_bin_mach0_full_segname);
+	mu_run_test(test_r_bin_mach0_coresym_bounds);
 	return tests_passed != tests_run;
 }
 

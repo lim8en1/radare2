@@ -1554,6 +1554,57 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=ic+ reuses indexed and renamed classes across member updates
+FILE=malloc://512
+CMDS=<<EOF
+ic+A
+ic+é
+ic+Z
+obr
+ic+Z.last
+ic+_1.resolved
+ic+A.first
+ic+Z.last getter
+ic+Z..count int
+ic+Z:Base
+icq~?
+icj~{0.methods[0].name}
+icj~{1.methods[0].name}
+icj~{2.methods[0].name}
+icj~{2.methods[0].flags}
+icj~{2.fields[0].name}
+icj~{2.super[0]}
+EOF
+EXPECT=<<EOF
+3
+first
+resolved
+last
+["getter"]
+count
+Base
+EOF
+RUN
+
+NAME=ic- then ic+ after obr renamed the class
+FILE=malloc://512
+CMDS=<<EOF
+ic+A
+ic+é
+obr
+icq
+ic-_1
+ic+é.meth
+icq
+EOF
+EXPECT=<<EOF
+0x00000000 [0x00000000 - 0x00000000] ? A
+0x00000000 [0x00000000 - 0x00000000] ? _1
+0x00000000 [0x00000000 - 0x00000000] ? A
+0x00000000 [0x00000000 - 0x00000000] ? é
+EOF
+RUN
+
 NAME=ic+ preserves binary names and sanitizes command exports
 FILE=malloc://512
 CMDS=<<EOF
@@ -1676,4 +1727,238 @@ Foo_Bar
 r2name_466f6f3b426172
 r2name_72326e616d655f3436366636663362343236313732
 EOF2
+RUN
+
+NAME=ic. ignores abstract methods for the class range
+FILE=bins/dex/org.radare.radare2installer.dex
+CMDS=<<EOF
+f~0x0000e580~public
+ic. @ 0xe580
+f~0x0000a2ca~abstract
+ic. @ 0xa2ca
+EOF
+EXPECT=<<EOF
+0x0000e580 1 method.public.Lcom_ice_tar_TarEntry.Lcom_ice_tar_TarEntry.method.getDirectoryEntries___Lcom_ice_tar_TarEntry_
+Lcom/ice/tar/TarEntry::Lcom/ice/tar/TarEntry.method.getDirectoryEntries()[Lcom/ice/tar/TarEntry;
+0x0000a2ca 1 method.public.abstract.Lcom_ice_tar_TarInputStream_EntryFactory.Lcom_ice_tar_TarInputStream_EntryFactory.method.createEntry_Ljava_io_File__Lcom_ice_tar_TarEntry_
+Lcom/ice/tar/TarInputStream$EntryFactory::Lcom/ice/tar/TarInputStream$EntryFactory.method.createEntry(Ljava/io/File;)Lcom/ice/tar/TarEntry;
+EOF
+RUN
+
+NAME=ic. ignores native methods for the class range
+FILE=zip://bins/dex/mobipwn-nores.apk//classes.dex
+CMDS=<<EOF
+f~0x00043516~native
+ic. @ 0x43516
+EOF
+EXPECT=<<EOF
+0x00043516 1 method.public.native.Lre_mobipwn_enovella_MainActivity.Lre_mobipwn_enovella_MainActivity.method.init__V
+Lre/mobipwn/enovella/MainActivity::Lre/mobipwn/enovella/MainActivity.method.init()V
+EOF
+RUN
+
+NAME=ic commands follow -B (dex)
+FILE=bins/dex/14d9.dex
+ARGS=-B 0x10000000
+CMDS=<<EOF
+ic~Gps$1$1 ::
+f~class.Lcom_google_progress_Gps_1_1$
+ic Lcom/google/progress/Gps$1$1
+icl~0x1001b878
+ics~Gps$1$1]
+ic,klass/str/Gps$1$1,addr/cols/type
+ick~Gps$1$1.
+ic. @ 0x1001b878
+EOF
+EXPECT=<<EOF
+0x1000e5cc [0x1001b878 - 0x1001b8b0]     56 java class 50 Lcom/google/progress/Gps$1$1 :: Ljava/lang/Object;
+0x1000e5cc 1 class.Lcom_google_progress_Gps_1_1
+class Lcom/google/progress/Gps$1$1
+0x1001b878 method Lcom/google/progress/Gps$1$1 C    Lcom/google/progress/Gps$1$1.method.<init>(Lcom/google/progress/Gps$1;Landroid/location/Location;)V
+0x1001b898 method Lcom/google/progress/Gps$1$1 p    Lcom/google/progress/Gps$1$1.method.run()V
+0x1001b878 0x1001b898
+0x1001b878 [Lcom/google/progress/Gps$1$1] Lcom/google/progress/Gps$1$1.method.<init>(Lcom/google/progress/Gps$1;Landroid/location/Location;)V
+0x1001b898 [Lcom/google/progress/Gps$1$1] Lcom/google/progress/Gps$1$1.method.run()V
+addr       type
+---------------
+0x1001b878 method
+0x1001b898 method
+0x10006bb4 field
+0x10006bbc field
+
+klass.Lcom/google/progress/Gps$1$1.field.var.Lcom/google/progress/Gps$1$1.ifield_this$1:Lcom/google/progress/Gps$1=0x10006bb4
+klass.Lcom/google/progress/Gps$1$1.field.var.Lcom/google/progress/Gps$1$1.ifield_val$location:Landroid/location/Location=0x10006bbc
+klass.Lcom/google/progress/Gps$1$1.method.C.Lcom_google_progress_Gps_1_1.method._init__Lcom_google_progress_Gps_1_Landroid_location_Location__V=0x1001b878
+klass.Lcom/google/progress/Gps$1$1.method.p.Lcom_google_progress_Gps_1_1.method.run__V=0x1001b898
+Lcom/google/progress/Gps$1$1::Lcom/google/progress/Gps$1$1.method.<init>(Lcom/google/progress/Gps$1;Landroid/location/Location;)V
+EOF
+RUN
+
+NAME=ic commands follow the DEX inside an APK
+FILE=apk://bins/dex/14d9.apk
+CMDS=<<EOF
+ic~Gps$1$1 ::
+f~class.Lcom_google_progress_Gps_1_1$
+ic Lcom/google/progress/Gps$1$1
+icl~0x22470
+ics~Gps$1$1]
+ic,klass/str/Gps$1$1,addr/cols/type
+ick~Gps$1$1.
+ic. @ 0x22470
+EOF
+EXPECT=<<EOF
+0x000151c4 [0x00022470 - 0x000224a8]     56 java class 50 Lcom/google/progress/Gps$1$1 :: Ljava/lang/Object;
+0x000151c4 1 class.Lcom_google_progress_Gps_1_1
+class Lcom/google/progress/Gps$1$1
+0x00022470 method Lcom/google/progress/Gps$1$1 C    Lcom/google/progress/Gps$1$1.method.<init>(Lcom/google/progress/Gps$1;Landroid/location/Location;)V
+0x00022490 method Lcom/google/progress/Gps$1$1 p    Lcom/google/progress/Gps$1$1.method.run()V
+0x22470 0x22490
+0x22470 [Lcom/google/progress/Gps$1$1] Lcom/google/progress/Gps$1$1.method.<init>(Lcom/google/progress/Gps$1;Landroid/location/Location;)V
+0x22490 [Lcom/google/progress/Gps$1$1] Lcom/google/progress/Gps$1$1.method.run()V
+addr       type
+---------------
+0x00022470 method
+0x00022490 method
+0x0000d7ac field
+0x0000d7b4 field
+
+klass.Lcom/google/progress/Gps$1$1.field.var.Lcom/google/progress/Gps$1$1.ifield_this$1:Lcom/google/progress/Gps$1=0xd7ac
+klass.Lcom/google/progress/Gps$1$1.field.var.Lcom/google/progress/Gps$1$1.ifield_val$location:Landroid/location/Location=0xd7b4
+klass.Lcom/google/progress/Gps$1$1.method.C.Lcom_google_progress_Gps_1_1.method._init__Lcom_google_progress_Gps_1_Landroid_location_Location__V=0x22470
+klass.Lcom/google/progress/Gps$1$1.method.p.Lcom_google_progress_Gps_1_1.method.run__V=0x22490
+Lcom/google/progress/Gps$1$1::Lcom/google/progress/Gps$1$1.method.<init>(Lcom/google/progress/Gps$1;Landroid/location/Location;)V
+EOF
+RUN
+
+NAME=ic commands follow -B (elf)
+FILE=bins/elf/dwarf3_cpp.elf
+ARGS=-B 0x10000000
+CMDS=<<EOF
+ic~Mammal$
+f~class.Mammal$
+ic Mammal
+icl~0x100011ee
+ics~Mammal]
+ic,klass/str/Mammal,addr/cols/type
+ick~klass.Mammal.
+ic. @ 0x100011ee
+EOF
+EXPECT=<<EOF
+0x1000120c [0x100011ee - 0x1000126d]    127 c++ class 0 Mammal
+0x1000120c 1 class.Mammal
+class Mammal
+0x1000120c method Mammal pvD  ~Mammal()
+0x1000125a method Mammal pv   walk()
+0x100011ee method Mammal pC   Mammal()
+0x1000122a method Mammal pvD  ~Mammal()
+0x1000120c 0x1000125a 0x100011ee 0x1000122a
+0x1000120c [Mammal] ~Mammal()
+0x1000125a [Mammal] walk()
+0x100011ee [Mammal] Mammal()
+0x1000122a [Mammal] ~Mammal()
+addr       type
+---------------
+0x1000120c method
+0x1000125a method
+0x100011ee method
+0x1000122a method
+
+klass.Mammal.method.pvD._Mammal__=0x1000120c
+klass.Mammal.method.pv.walk__=0x1000125a
+klass.Mammal.method.pC.Mammal__=0x100011ee
+klass.Mammal.method.pvD._Mammal__=0x1000122a
+Mammal::Mammal()
+EOF
+RUN
+
+NAME=ic preserves addresses added to a rebased class
+FILE=bins/elf/dwarf3_cpp.elf
+ARGS=-B 0x10000000
+CMDS=<<EOF
+ic+Mammal.manualMethod size=4 @ 0x10003000
+ic+Mammal..manualField int @ 0x10003010
+ic Mammal~manualMethod
+ic 0 **~manualMethod
+ics~manualMethod
+ick~manual
+ic,klass/str/Mammal,addr/cols/type~0x100030
+ic. @ 0x10003000 ~manualMethod
+ic. @ 0x20003000 ~manualMethod
+icj~{0.methods[4].addr}
+icj~{0.fields[0].addr}
+s 0x20000000
+rb 0x10000000
+ick~method.pC.Mammal__
+ick~manual
+e io.va=false
+ick~method.pC.Mammal__
+e io.va=true
+obr 0x30000000
+ick~method.pC.Mammal__
+s 0
+rb 0x20000000
+ick~method.pC.Mammal__
+EOF
+EXPECT=<<EOF
+0x10003000 method Mammal      manualMethod
+'acm Mammal manualMethod 0x10003000
+0x10003000 [Mammal] manualMethod
+klass.Mammal.field.field.manualField=0x10003010
+klass.Mammal.method..manualMethod=0x10003000
+0x10003000 method
+0x10003010 field
+Mammal::manualMethod
+268447744
+268447760
+klass.Mammal.method.pC.Mammal__=0x200011ee
+klass.Mammal.field.field.manualField=0x10003010
+klass.Mammal.method..manualMethod=0x10003000
+klass.Mammal.method.pC.Mammal__=0x11ee
+klass.Mammal.method.pC.Mammal__=0x200011ee
+klass.Mammal.method.pC.Mammal__=0x11ee
+EOF
+RUN
+
+NAME=ic class address 0 stays 0 with -B
+FILE=bins/mach0/WheresMyBrowser
+ARGS=-B 0x10000000
+CMDS=<<EOF
+ic~?^0x10000000 [
+f~?^0x10000000 1 class.
+EOF
+EXPECT=<<EOF
+0
+0
+EOF
+RUN
+
+NAME=ic keeps missing Objective-C property virtual addresses
+FILE=bins/mach0/objc-employee
+ARGS=-B 0x200000000
+CMDS=<<EOF
+ick~property.username
+ic,klass/str/Employee,type/str/field,addr/cols
+icj~{0.fields[5].addr}
+e io.va=false
+ick~property.username
+ic,klass/str/Employee,type/str/field,addr/cols~0x00001e53
+EOF
+EXPECT=<<EOF
+klass.Employee.field.property.username=0x0
+addr
+----
+0x00000000
+0x200003328
+0x200003330
+0x200003338
+0x200003340
+0x00000000
+0x00000000
+0x00000000
+0x00000000
+
+0
+klass.Employee.field.property.username=0x1e53
+0x00001e53
+EOF
 RUN

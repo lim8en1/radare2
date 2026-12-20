@@ -1,0 +1,224 @@
+NAME=thunk x86-64 plt stubs
+FILE=bins/elf/analysis/ls-linux-x86_64-zlul
+CMDS=<<EOF
+aa
+afiaq @ sym.imp.getenv
+afia @ main~thunk
+afl,attrs/str/T~?
+afl,attrs/nostr/T~?
+EOF
+EXPECT=<<EOF
+TKE
+  T thunk       false
+114
+62
+EOF
+RUN
+
+NAME=thunk x86-64 cet plt.sec stub with endbr64
+FILE=bins/elf/analysis/calls_x64-jammy
+CMDS=<<EOF
+aa
+afiaq @ sym.imp.puts
+EOF
+EXPECT=<<EOF
+TKE
+EOF
+RUN
+
+NAME=ARM64 virtual tail thunk needs a known pure target
+FILE=malloc://128
+ARGS=-a arm -b 64
+CMDS=<<EOF
+wx 080040f9020140f940001fd6
+wx c0035fd6 @ 32
+af @ 32
+af
+afiaq
+axC 32 8
+afiaq
+EOF
+EXPECT=<<EOF
+TKE
+PTKE
+EOF
+RUN
+
+NAME=thunk arm64 macho auth stubs
+FILE=bins/mach0/cat-macos-arm64
+CMDS=<<EOF
+aa
+afiaq @ sym.imp.__error
+afiaq @ main
+EOF
+EXPECT=<<EOF
+TKE
+NE
+EOF
+RUN
+
+NAME=thunk arm32 plt stub
+FILE=bins/elf/analysis/hello-arm32
+CMDS=<<EOF
+aa
+afiaq @ sym.imp.puts
+EOF
+EXPECT=<<EOF
+TKE
+EOF
+RUN
+
+NAME=thunk ppc plt stub
+FILE=bins/elf/analysis/elf-ppc-execstack
+CMDS=<<EOF
+aa
+afiaq @ sym.imp.abort
+EOF
+EXPECT=<<EOF
+TKE
+EOF
+RUN
+
+NAME=thunk mips lazy stubs call the resolver
+FILE=bins/elf/analysis/mips-hello
+CMDS=<<EOF
+aa
+afiaq @ sym.imp.__libc_init
+EOF
+EXPECT=<<EOF
+KE
+EOF
+RUN
+
+NAME=thunk lone direct jmp and tail call with setup
+FILE=bins/pdb/SimplePDB.exe
+ARGS=-e io.cache=true
+CMDS=<<EOF
+wx e90b000000 @ 0x401000
+f sym.target @ 0x401010
+af @ 0x401000
+afiaq @ 0x401000
+wx bf05000000e906000000 @ 0x401020
+af @ 0x401020
+afia @ 0x401020~thunk
+EOF
+EXPECT=<<EOF
+TKE
+  T thunk       false
+EOF
+RUN
+
+NAME=afia letters, exact set and afl script
+FILE=malloc://256
+ARGS=-a arm -b 64
+CMDS=<<EOF
+af+ 0x10 fcn.attr
+afb+ 0x10 0x10 8
+s 0x10
+afia+ NT
+afiaq
+afij~{[0].attrs}
+afiJ~{attr[0]}
+afiJ~{attr[2]}
+afia- T
+afiaq
+afia= IL
+afiaq
+afiJ~{attr[0]}
+afia+ thunk,static
+afl*~afia
+afia=
+afiaq
+EOF
+EXPECT=<<EOF
+NPTE
+NPTE
+noreturn
+thunk
+NPE
+IPLE
+inline
+'0x00000010'afia+ ITLS
+PE
+EOF
+RUN
+
+NAME=afia rejects unknown letters and computed attributes
+FILE=malloc://256
+ARGS=-a arm -b 64
+CMDS=<<EOF
+af+ 0x10 fcn.attr
+afb+ 0x10 0x10 8
+s 0x10
+"afia+ E"
+"afia+ TZ"
+afiaq
+EOF
+EXPECT=<<EOF
+PE
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Attribute 'lineal' is read-only: the function blocks are contiguous (computed)
+ERROR: Unknown function attribute letter 'Z'
+EOF
+RUN
+
+NAME=newprj saves and replays thunk and method
+FILE=malloc://256
+ARGS=-a arm -b 64
+CMDS=<<EOF
+mkdir .tmp
+af+ 0x10 fcn.one
+afb+ 0x10 0x10 4
+afia+ thunk,library @ 0x10
+afc dyncc:x0:x0!T0 @ 0x10
+prj save .tmp/newprj-thunk.prj > /dev/null
+afia= @ 0x10
+afc dyncc:x0:x0 @ 0x10
+prj load .tmp/newprj-thunk.prj > /dev/null
+afiaq @ 0x10
+prj r2 .tmp/newprj-thunk.prj~afia
+afia- L @ 0x10
+prj diff .tmp/newprj-thunk.prj~afia
+rm .tmp/newprj-thunk.prj
+EOF
+EXPECT=<<EOF
+PTLEM
+'0x00000010'afia+ TL
+'0x00000010'afia- L
+EOF
+RUN
+
+NAME=afiJ returns one function with structured variables and references
+FILE=malloc://256
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+afiJ
+wx e81b000000c3
+wx c3 @ 0x20
+af @ 0
+af @ 0x20
+afvb -8 local_value int @ 0
+afiJ 0~{vars.bp[0].name}
+afiJ 0~{vars.bp[0].ref.offset}
+afiJ 0~{refs.out[0]}
+afiJ fcn.00000020~{refs.in[0]}
+afiJ fcn.00000020~{refs.out}
+afiJ 5~{addr}
+afiJ not_a_function
+afiJ @ 0x80
+s
+EOF
+EXPECT=<<EOF
+null
+local_value
+-8
+{"from":0,"to":32,"type":"CALL"}
+{"from":0,"to":32,"type":"CALL"}
+[]
+0
+null
+null
+0x0
+EOF
+RUN

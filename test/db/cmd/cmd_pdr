@@ -34,7 +34,7 @@ EOF
 RUN
 
 NAME=pdr ignores asm.bbmiddle while walking blocks
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -78,7 +78,7 @@ EOF
 RUN
 
 NAME=pdrj and pirj ignore asm.bbmiddle
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -522,5 +522,58 @@ EXPECT=<<EOF
 | 0x00005bd0      f30f1efa       endbr64
 | 0x00005bd4      e967ffffff     jmp 0x5b40
 | // true: 0x00005b40
+EOF
+RUN
+
+NAME=pdr stale emu arena after agf and profile change
+FILE=malloc://16
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 31c085c090c3
+e asm.emu=true
+af+ 0 f
+afb+ 0 0 2 2 -1
+afb+ 0 2 2 4 -1
+afb+ 0 4 2 -1 -1
+e graph.few=true
+s 0
+agf~xyzzy
+e graph.few=false
+e asm.bits=64
+afB 64
+pdr
+EOF
+EXPECT=<<EOF
+/ 6: f ();
+| 0x00000000      31c0           xor eax, eax                          ; rax=0x0 ; zf=0x1 -> 0x90c085c0 ; pf=0x1 -> 0x90c085c0 ; sf=0x0 ; cf=0x0 ; of=0x0 ; rax=0x0
+| // true: 0x00000002
+| 0x00000002      85c0           test eax, eax                         ; zf=0x1 -> 0x90c085c0 ; pf=0x1 -> 0x90c085c0 ; sf=0x0 ; cf=0x0 ; of=0x0
+| // true: 0x00000004
+| 0x00000004      90             nop
+\ 0x00000005      c3             ret                                   ; rip=0xc390c085c031 ; rsp=0x8
+
+EOF
+RUN
+
+NAME=pdr with asm.lines.split
+FILE=malloc://64
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+wx 4885c0740548ffc875fbc3
+af
+e asm.lines.split=true
+pdr
+EOF
+EXPECT=<<EOF
+/ 11: fcn.00000000 ();
+| 0x00000000      4885c0         test rax, rax
+| 0x00000003      7405           je 0xa
+| // true: 0x0000000a  false: 0x00000005
+| 0x00000005      48ffc8         dec rax
+| 0x00000008      75fb           jne 5
+| // true: 0x00000005  false: 0x0000000a
+\ 0x0000000a      c3             ret
+
 EOF
 RUN

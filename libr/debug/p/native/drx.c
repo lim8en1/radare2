@@ -59,7 +59,7 @@
 	(control & (1 << (DR_LOCAL_ENABLE_SHIFT + DR_ENABLE_SIZE * (i))))
 /* enable/disable */
 #define I386_DR_IS_ENABLED(control, i)\
-	control & (3 << (DR_ENABLE_SIZE * (i)))
+	((control) & (3 << (DR_ENABLE_SIZE * (i))))
 
 #define I386_DR_ENABLE(control, i)\
 	control |= (3 << (DR_ENABLE_SIZE * (i)))
@@ -85,7 +85,11 @@ int drx_set(drxt *drx, int n, ut64 addr, int len, int rwx, int global) {
 	switch (rwx) {
 	case 1: rwx = 0; break;
 	case 2: rwx = 1; break;
-	case 4: rwx = 3; break;
+	case R_BP_PROT_READ:
+	case R_BP_PROT_ACCESS:
+	case R_PERM_RW:
+		rwx = 3;
+		break;
 	default:
 		rwx = 0;
 	}

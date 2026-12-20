@@ -7,7 +7,9 @@
 
 void lua_header_free(RLuaHeader *lhead) {
 	if (lhead) {
+		ht_up_free (lhead->functionByOffset);
 		r_list_free (lhead->functionList);
+		RVecLuaString_fini (&lhead->strings);
 		RVecRBinSymbol_fini (&lhead->symbols);
 		free (lhead);
 	}
@@ -22,36 +24,14 @@ static void lua_func_free(void *f) {
 static inline RLuaHeader *lua_header_new(void) {
 	RLuaHeader *lh = R_NEW0 (RLuaHeader);
 	lh->functionList = r_list_newf ((RListFree)lua_func_free);
+	lh->functionByOffset = ht_up_new0 ();
 	RVecRBinSymbol_init (&lh->symbols);
+	RVecLuaString_init (&lh->strings);
 	return lh;
 }
 
 static inline bool has_bytes(const ut64 size, const ut64 offset, const ut64 len) {
 	return offset <= size && len <= size - offset;
-}
-
-static ut64 parseProtos(RLuaHeader *lh, const ut8 *data, ut64 offset, const ut64 size, LuaFunction *func, ParseStruct *parseStruct) {
-	if (!has_bytes (size, offset, lh->intSize)) {
-		return 0;
-	}
-	if (lh->depth >= LUA_MAX_PROTO_DEPTH) {
-		R_LOG_WARN ("Function prototypes nested deeper than %d levels", LUA_MAX_PROTO_DEPTH);
-		return 0;
-	}
-	ut64 length = parseInt (data + offset);
-	offset += lh->intSize;
-	R_LOG_DEBUG ("Function has %" PFMT64x " Prototypes", length);
-
-	int i;
-	lh->depth++;
-	for (i = 0; i < length; i++) {
-		offset = lua53parseFunction (lh, data, offset, size, func, parseStruct);
-		if (offset == 0) {
-			break;
-		}
-	}
-	lh->depth--;
-	return offset;
 }
 
 static int storeLuaFunction(RLuaHeader *lh, LuaFunction *function) {
@@ -62,202 +42,254 @@ static int storeLuaFunction(RLuaHeader *lh, LuaFunction *function) {
 		}
 	}
 	r_list_append (lh->functionList, function);
+	ht_up_insert (lh->functionByOffset, function->offset, function);
 	return 1;
 }
 
 static LuaFunction *findLuaFunction(RLuaHeader *lh, ut64 addr) {
-	if (!lh->functionList) {
-		return NULL;
-	}
-	LuaFunction *function = NULL;
-	RListIter *iter = NULL;
-	r_list_foreach (lh->functionList, iter, function) {
-		R_LOG_DEBUG ("Search 0x%" PFMT64x, function->offset);
-		if (function->offset == addr) {
-			return function;
-		}
-	}
-	return NULL;
+	R_LOG_DEBUG ("Search 0x%" PFMT64x, addr);
+	return ht_up_find (lh->functionByOffset, addr, NULL);
 }
 
-static ut64 parseCode(RLuaHeader *lh, const ut8 *data, ut64 offset, const ut64 size, ParseStruct *parseStruct) {
-	if (!has_bytes (size, offset, lh->intSize)) {
-		return 0;
+static bool readCount(RLuaHeader *lh, const ut8 *data, ut64 *offset, ut64 size, ut64 *value, ut8 *width) {
+	const ut64 start = *offset;
+	ut64 n = 0;
+	if (lh->ver >= 0x54) {
+		ut8 b;
+		do {
+			if (!has_bytes (size, *offset, 1) || *offset - start >= 10) {
+				return false;
+			}
+			b = data[(*offset)++];
+			if (n > (UT64_MAX - (b & 0x7f)) / 128) {
+				return false;
+			}
+			n = (n << 7) | (b & 0x7f);
+		} while (lh->ver == 0x55? (b & 0x80) != 0: !(b & 0x80));
+	} else {
+		if (!has_bytes (size, *offset, lh->intSize)) {
+			return false;
+		}
+		int i;
+		for (i = 0; i < lh->intSize; i++) {
+			n |= (ut64)data[*offset + i] << (8 * (lh->isLe? i: lh->intSize - 1 - i));
+		}
+		*offset += lh->intSize;
 	}
-	ut64 length = parseInt (data + offset);
-	offset += lh->intSize;
-
-	ut64 code_size = 0;
-	if (r_mul_overflow (length, (ut64)lh->instructionSize, &code_size) || !has_bytes (size, offset, code_size)) {
-		return 0;
+	*value = n;
+	if (width) {
+		*width = *offset - start;
 	}
-	R_LOG_DEBUG ("Function has %" PFMT64x " Instructions", length);
-
-	return offset + code_size;
+	return true;
 }
 
-static ut64 parseStringR(RLuaHeader *lh, const ut8 *data, ut64 offset, const ut64 size, char **str_ptr, ut64 *str_len, ParseStruct *parseStruct) {
-	if (!has_bytes (size, offset, 1)) {
-		R_LOG_DEBUG ("Prevented oobread");
-		return 0;
-	}
-	ut64 functionNameSize = data[offset];
-	offset += 1;
-	if (functionNameSize == 0xFF) {
-		if (!has_bytes (size, offset, lh->sizeSize)) {
+static ut64 parseStringR(RLuaHeader *lh, const ut8 *data, ut64 offset, ut64 size, char **str, ut64 *length, ParseStruct *ps) {
+	ut64 n;
+	if (lh->ver >= 0x54) {
+		if (!readCount (lh, data, &offset, size, &n, NULL)) {
 			return 0;
 		}
-		functionNameSize = parseSize (data + offset);
-		offset += lh->sizeSize;
-	}
-	if (functionNameSize != 0) {
-		functionNameSize--;
-		if (!has_bytes (size, offset, functionNameSize)) {
+	} else {
+		if (!has_bytes (size, offset, 1)) {
 			return 0;
 		}
-		if (str_ptr) {
-			*str_ptr = r_str_ndup ((char *) (data + offset), functionNameSize);
+		n = data[offset++];
+		if (n == 0xff) {
+			if (!has_bytes (size, offset, lh->sizeSize)) {
+				return 0;
+			}
+			n = parseSize (data + offset);
+			offset += lh->sizeSize;
 		}
-		if (str_len) {
-			*str_len = functionNameSize;
+	}
+	const bool stored_nul = lh->ver == 0x55;
+	ut64 content = offset;
+	bool reference = false;
+	if (!n) {
+		ut64 index;
+		if (!stored_nul) {
+			return offset;
 		}
-		if (parseStruct && parseStruct->onString) {
-			parseStruct->onString (data, offset, functionNameSize, parseStruct);
+		if (!readCount (lh, data, &offset, size, &index, NULL) || index > RVecLuaString_length (&lh->strings)) {
+			return 0;
 		}
-		R_LOG_DEBUG ("String %.*s", (int)R_MIN (functionNameSize, (ut64)ST32_MAX), data + offset);
-		offset += functionNameSize;
+		if (!index) {
+			return offset;
+		}
+		const LuaString *slice = RVecLuaString_at (&lh->strings, index - 1);
+		content = slice->offset;
+		n = slice->length;
+		reference = true;
+	} else {
+		n--;
+		if (!has_bytes (size, offset, n) || (stored_nul && (!has_bytes (size, offset + n, 1) || data[offset + n]))) {
+			return 0;
+		}
+		if (stored_nul && !lh->strings_ready) {
+			LuaString *slice = RVecLuaString_emplace_back (&lh->strings);
+			if (!slice) {
+				return 0;
+			}
+			slice->offset = offset;
+			slice->length = n;
+		}
+		offset += n + stored_nul;
+	}
+	if (str) {
+		*str = r_str_ndup ((const char *)data + content, n);
+	}
+	if (length) {
+		*length = n;
+	}
+	if (!reference && ps && ps->onString) {
+		ps->onString (data, content, n, ps);
 	}
 	return offset;
 }
 
-static ut64 parseString(RLuaHeader *lh, const ut8 *data, ut64 offset, const ut64 size, ParseStruct *parseStruct) {
-	return parseStringR (lh, data, offset, size, 0, 0, parseStruct);
-}
-
-static ut64 parseConstants(RLuaHeader *lh, const ut8 *data, ut64 offset, const ut64 size, ParseStruct *parseStruct) {
-	if (!has_bytes (size, offset, lh->intSize)) {
+static ut64 parseConstants(RLuaHeader *lh, const ut8 *data, ut64 offset, ut64 size, ut8 *width, ParseStruct *ps) {
+	ut64 count;
+	if (!readCount (lh, data, &offset, size, &count, width) || count > size - offset) {
 		return 0;
 	}
-	ut64 length = parseInt (data + offset);
-	offset += lh->intSize;
-	R_LOG_DEBUG ("Function has %" PFMT64x " Constants", length);
-
-	int i;
-	for (i = 0; i < length; i++) {
+	ut64 i;
+	for (i = 0; i < count; i++) {
 		if (!has_bytes (size, offset, 1)) {
 			return 0;
 		}
-		R_LOG_DEBUG ("%d: ", i);
-		ut8 type = data[offset];
-		offset += 1;
+		ut8 type = data[offset++];
+		if (lh->ver >= 0x54) {
+			if (type == 1 || type == 17) {
+				continue;
+			}
+			if (type == 3 || type == 19) {
+				type ^= 16;
+			}
+		}
+		ut64 n = 0;
 		switch (type) {
-		case 0: // Nil
-			R_LOG_DEBUG ("Nil");
+		case 0:
 			break;
-		case 1: // Boolean
-			if (!has_bytes (size, offset, 1)) {
-				return 0;
-			}
-			R_LOG_DEBUG ("Boolean %d", data[offset]);
-			offset += 1;
+		case 1:
+			n = 1;
 			break;
-		case (3 | (0 << 4)): // Number
-			if (!has_bytes (size, offset, lh->luaNumberSize)) {
-				return 0;
-			}
-		{
-#ifdef LUA_DEBUG
-			ut64 num = parseLuaNumber (data + offset);
-			R_LOG_DEBUG ("Number %f", *((double *)&num));
-#endif
-			offset += lh->luaNumberSize;
-			}
+		case 3:
+			n = lh->luaNumberSize;
 			break;
-		case (3 | (1 << 4)): // Integer
-			if (!has_bytes (size, offset, lh->luaIntSize)) {
-				return 0;
+		case 19:
+			if (lh->ver == 0x55) {
+				ut64 ignored;
+				if (!readCount (lh, data, &offset, size, &ignored, NULL)) {
+					return 0;
+				}
+				break;
 			}
-			R_LOG_DEBUG ("Integer %" PFMT64x, parseLuaInt (data + offset));
-			offset += lh->luaIntSize;
+			n = lh->luaIntSize;
 			break;
-		case (4 | (0 << 4)): // Short String
-		case (4 | (1 << 4)): // Long String
-			offset = parseString (lh, data, offset, size, parseStruct);
+		case 4:
+		case 20:
+			offset = parseStringR (lh, data, offset, size, NULL, NULL, ps);
 			if (!offset) {
 				return 0;
 			}
 			break;
 		default:
-			R_LOG_DEBUG ("Invalid");
+			return 0;
+		}
+		if (!has_bytes (size, offset, n)) {
+			return 0;
+		}
+		offset += n;
+	}
+	return offset;
+}
+
+static ut64 parseProtos(RLuaHeader *lh, const ut8 *data, ut64 offset, ut64 size, LuaFunction *func, ParseStruct *ps) {
+	ut64 count;
+	if (!readCount (lh, data, &offset, size, &count, &func->protos_count_size) || count > size - offset) {
+		return 0;
+	}
+	if (lh->depth >= LUA_MAX_PROTO_DEPTH) {
+		R_LOG_WARN ("Function prototypes nested deeper than %d levels", LUA_MAX_PROTO_DEPTH);
+		return 0;
+	}
+	lh->depth++;
+	ut64 i;
+	for (i = 0; i < count; i++) {
+		offset = r_lua_parse_function (lh, data, offset, size, func, ps);
+		if (!offset) {
+			break;
+		}
+	}
+	lh->depth--;
+	return offset;
+}
+
+static bool alignOffset(ut64 *offset, ut64 size, int align) {
+	const ut64 padding = (align - *offset % align) % align;
+	if (!has_bytes (size, *offset, padding)) {
+		return false;
+	}
+	*offset += padding;
+	return true;
+}
+
+static ut64 parseDebug(RLuaHeader *lh, const ut8 *data, ut64 offset, ut64 size, ParseStruct *ps) {
+	ut64 count, bytes, ignored;
+	if (!readCount (lh, data, &offset, size, &count, NULL)
+			|| r_mul_overflow (count, (ut64)(lh->ver >= 0x54? 1: lh->intSize), &bytes)
+			|| !has_bytes (size, offset, bytes)) {
+		return 0;
+	}
+	offset += bytes;
+	ut64 i;
+	if (lh->ver >= 0x54) {
+		if (!readCount (lh, data, &offset, size, &count, NULL) || count > (size - offset) / 2) {
+			return 0;
+		}
+		if (lh->ver == 0x55 && count) {
+			if (!alignOffset (&offset, size, lh->intSize)
+					|| r_mul_overflow (count, (ut64)lh->intSize * 2, &bytes) || !has_bytes (size, offset, bytes)) {
+				return 0;
+			}
+			offset += bytes;
+		} else {
+			for (i = 0; i < count; i++) {
+				if (!readCount (lh, data, &offset, size, &ignored, NULL) || !readCount (lh, data, &offset, size, &ignored, NULL)) {
+					return 0;
+				}
+			}
+		}
+	}
+	if (!readCount (lh, data, &offset, size, &count, NULL) || count > size - offset) {
+		return 0;
+	}
+	for (i = 0; i < count; i++) {
+		offset = parseStringR (lh, data, offset, size, NULL, NULL, ps);
+		if (!offset || !readCount (lh, data, &offset, size, &ignored, NULL) || !readCount (lh, data, &offset, size, &ignored, NULL)) {
+			return 0;
+		}
+	}
+	if (!readCount (lh, data, &offset, size, &count, NULL) || count > size - offset) {
+		return 0;
+	}
+	for (i = 0; i < count; i++) {
+		offset = parseStringR (lh, data, offset, size, NULL, NULL, ps);
+		if (!offset) {
 			return 0;
 		}
 	}
 	return offset;
 }
 
-static ut64 parseDebug(RLuaHeader *lh, const ut8 *data, ut64 offset, const ut64 size, ParseStruct *parseStruct) {
-	if (!has_bytes (size, offset, lh->intSize)) {
+static ut64 parseUpvalues(RLuaHeader *lh, const ut8 *data, ut64 offset, ut64 size, ut8 *width) {
+	ut64 count, bytes;
+	if (!readCount (lh, data, &offset, size, &count, width)
+			|| r_mul_overflow (count, (ut64)(lh->ver >= 0x54? 3: 2), &bytes)
+			|| !has_bytes (size, offset, bytes)) {
 		return 0;
 	}
-	ut64 length = parseInt (data + offset);
-	offset += lh->intSize;
-
-	if (length != 0) {
-		R_LOG_DEBUG ("Instruction-Line Mappings %" PFMT64x, length);
-		ut64 lines_size = 0;
-		if (r_mul_overflow ((ut64)lh->intSize, length, &lines_size) || !has_bytes (size, offset, lines_size)) {
-			return 0;
-		}
-		int i;
-		for (i = 0; i < length; i++) {
-			R_LOG_DEBUG ("Instruction %d Line %" PFMT64x, i, parseInt (data + offset));
-			offset += lh->intSize;
-		}
-	}
-	if (!has_bytes (size, offset, lh->intSize)) {
-		return 0;
-	}
-	length = parseInt (data + offset);
-	offset += lh->intSize;
-	if (length != 0) {
-		R_LOG_DEBUG ("LiveRanges: %" PFMT64x, length);
-		int i;
-		for (i = 0; i < length; i++) {
-			R_LOG_DEBUG ("LiveRange %d:", i);
-			offset = parseString (lh, data, offset, size, parseStruct);
-			if (offset == 0) {
-				return 0;
-			}
-			if (!has_bytes (size, offset, lh->intSize * 2)) {
-				return 0;
-			}
-	#ifdef LUA_DEBUG
-			ut64 num1 = parseInt (data + offset);
-	#endif
-			offset += lh->intSize;
-	#ifdef LUA_DEBUG
-			ut64 num2 = parseInt (data + offset);
-	#endif
-			offset += lh->intSize;
-		}
-	}
-	if (!has_bytes (size, offset, lh->intSize)) {
-		return 0;
-	}
-	length = parseInt (data + offset);
-	offset += lh->intSize;
-	if (length != 0) {
-		R_LOG_DEBUG ("Up-Values: %" PFMT64x, length);
-		int i;
-		for (i = 0; i < length; i++) {
-			R_LOG_DEBUG ("Up-Value %d:", i);
-			offset = parseString (lh, data, offset, size, parseStruct);
-			if (offset == 0) {
-				return 0;
-			}
-		}
-	}
-	return offset;
+	return offset + bytes;
 }
 
 static inline ut64 buf_parse_int(RBuffer *buf, int size, bool le) {
@@ -271,26 +303,6 @@ static inline ut64 buf_parse_int(RBuffer *buf, int size, bool le) {
 	default:
 		return UT64_MAX;
 	}
-}
-
-static ut64 parseUpvalues(RLuaHeader *lh, const ut8 *data, ut64 offset, const ut64 size, ParseStruct *parseStruct) {
-	if (!has_bytes (size, offset, lh->intSize)) {
-		return 0;
-	}
-	ut64 length = parseInt (data + offset);
-	offset += lh->intSize;
-
-	R_LOG_DEBUG ("Function has %" PFMT64x " Upvalues", length);
-
-	if (length > (size - offset) / 2) {
-		return 0;
-	}
-	int i;
-	for (i = 0; i < length; i++) {
-		R_LOG_DEBUG ("%d: inStack: %d id: %d", i, data[offset + 0], data[offset + 1]);
-		offset += 2;
-	}
-	return offset;
 }
 
 static inline double buf_parse_num(RLuaHeader *lh, RBuffer *buf) {
@@ -346,6 +358,20 @@ bool check_header(RBuffer *b) {
 		where = add_symbol (lh, buf, symname, where, "NUM"); \
 	}
 
+static bool checkInteger(RLuaHeader *lh, RBuffer *buf, int size, ut64 expected, bool detect) {
+	const ut64 mask = UT64_MAX >> (64 - size * 8);
+	const ut64 start = r_buf_tell (buf);
+	if (buf_parse_int (buf, size, lh->isLe) == (expected & mask)) {
+		return true;
+	}
+	if (detect) {
+		lh->isLe = !lh->isLe;
+		r_buf_seek (buf, start, R_BUF_SET);
+		return buf_parse_int (buf, size, lh->isLe) == (expected & mask);
+	}
+	return false;
+}
+
 // this function expects buf to be pointing to correct location
 RLuaHeader *r_lua_load_header(RBuffer *buf) {
 	ut64 start = r_buf_tell (buf);
@@ -358,13 +384,8 @@ RLuaHeader *r_lua_load_header(RBuffer *buf) {
 
 	// version
 	lh->ver = r_buf_read8 (buf);
-	if (lh->ver != 0x53) {
-#if 0
-		int mj = lh->ver >> 4;
-		int mn = lh->ver & 0xf;
-		R_LOG_DEBUG ("[0x%08" PFMT64x "] Reported lua version  %d.%d (0x%x) not supported", where, mj, mn, lh->ver);
-#endif
-		goto bad_header_ret; // TODO support more versions
+	if (lh->ver < 0x53 || lh->ver > 0x55) {
+		goto bad_header_ret;
 	}
 	where = add_symbol (lh, buf, "lua-version", where, "NOTYPE");
 
@@ -382,29 +403,39 @@ RLuaHeader *r_lua_load_header(RBuffer *buf) {
 	}
 	where = add_symbol (lh, buf, "stringterminators", where, "NOTYPE");
 
-	GETVALIDSIZE (intSize, "int-size");
-	GETVALIDSIZE (sizeSize, "size-size");
-	GETVALIDSIZE (instructionSize, "instruction-size");
-	GETVALIDSIZE (luaIntSize, "lua-int-size");
-	GETVALIDSIZE (luaNumberSize, "lua-number-size");
-
-	// check-int
-	ut64 first_try = buf_parse_int (buf, lh->luaIntSize, lh->isLe);
-	if (first_try != 0x5678) {
-		lh->isLe = !lh->isLe;
-		r_buf_seek (buf, where, R_BUF_SET);
-		ut64 second_try = buf_parse_int (buf, lh->luaIntSize, lh->isLe);
-		if (second_try != 0x5678) {
-			R_LOG_DEBUG ("[0x%08" PFMT64x "] Can't parse lua num of size %u ([0x%" PFMT64x ", 0x%" PFMT64x " != 0x5678])", where, lh->intSize, first_try, second_try);
-			goto bad_header_ret;
+	if (lh->ver == 0x53 || lh->ver == 0x55) {
+		GETVALIDSIZE (intSize, "int-size");
+		if (lh->ver == 0x53) {
+			GETVALIDSIZE (sizeSize, "size-size");
+		} else {
+			if (!checkInteger (lh, buf, lh->intSize, (ut64)-0x5678, true)) {
+				goto bad_header_ret;
+			}
+			where = add_symbol (lh, buf, "check-c-int", where, "NUM");
 		}
 	}
+	GETVALIDSIZE (instructionSize, "instruction-size");
+	if (lh->instructionSize != 4) {
+		goto bad_header_ret;
+	}
+	if (lh->ver == 0x55) {
+		if (!checkInteger (lh, buf, lh->instructionSize, 0x12345678, false)) {
+			goto bad_header_ret;
+		}
+		where = add_symbol (lh, buf, "check-instruction", where, "NUM");
+	}
+	GETVALIDSIZE (luaIntSize, "lua-int-size");
+	if (lh->ver != 0x55) {
+		GETVALIDSIZE (luaNumberSize, "lua-number-size");
+	}
+	if (!checkInteger (lh, buf, lh->luaIntSize, lh->ver == 0x55? (ut64)-0x5678: 0x5678, lh->ver != 0x55)) {
+		goto bad_header_ret;
+	}
 	where = add_symbol (lh, buf, "check-int", where, "NUM");
-
-	// check numbers
-	double num = buf_parse_num (lh, buf);
-	if (num != 370.5) {
-		R_LOG_DEBUG ("[0x%08" PFMT64x "] Lua test number failed (%lf != 370.5)", where, num);
+	if (lh->ver == 0x55) {
+		GETVALIDSIZE (luaNumberSize, "lua-number-size");
+	}
+	if (buf_parse_num (lh, buf) != (lh->ver == 0x55? -370.5: 370.5)) {
 		goto bad_header_ret;
 	}
 	where = add_symbol (lh, buf, "check-number", where, "NUM");
@@ -421,82 +452,98 @@ bad_header_ret:
 	return 0;
 }
 
-ut64 lua53parseFunction(RLuaHeader *lh, const ut8 *data, ut64 offset, const ut64 size, LuaFunction *parent_func, ParseStruct *parseStruct) {
-	R_LOG_DEBUG ("Function 0x%" PFMT64x, offset);
+ut64 r_lua_parse_function(RLuaHeader *lh, const ut8 *data, ut64 offset, const ut64 size, LuaFunction *parent_func, ParseStruct *ps) {
+	const bool root = !lh->depth && lh->ver == 0x55;
+	if (root && !lh->strings_ready) {
+		RVecLuaString_clear (&lh->strings);
+		r_list_purge (lh->functionList);
+		ht_up_free (lh->functionByOffset);
+		lh->functionByOffset = ht_up_new0 ();
+	}
 	LuaFunction *function = findLuaFunction (lh, offset);
-	if (function) { // if a function object was cached
-		R_LOG_DEBUG ("Found cached Functione: 0x%" PFMT64x, function->offset);
-
-		if (parseStruct != NULL && parseStruct->onString != NULL) {
-			parseConstants (lh, data, function->const_offset, size, parseStruct);
+	if (function) {
+		if (ps && ps->onString) {
+			if (!parseConstants (lh, data, function->const_offset, size, NULL, ps)) {
+				return 0;
+			}
 		}
-
-		parseProtos (lh, data, function->protos_offset, size, function, parseStruct);
-
-		if (parseStruct != NULL && parseStruct->onString != NULL) {
-			parseDebug (lh, data, function->debug_offset, size, parseStruct);
+		if (!parseProtos (lh, data, function->protos_offset, size, function, ps)) {
+			return 0;
 		}
-
-		if (parseStruct != NULL && parseStruct->onFunction != NULL) {
-			parseStruct->onFunction (lh, function, parseStruct);
+		if (lh->ver == 0x55 && ps && ps->onString && !parseStringR (lh, data, function->source_offset, size, NULL, NULL, ps)) {
+			return 0;
+		}
+		if (ps && ps->onString && !parseDebug (lh, data, function->debug_offset, size, ps)) {
+			return 0;
+		}
+		if (ps && ps->onFunction) {
+			ps->onFunction (lh, function, ps);
 		}
 		return offset + function->size;
 	}
-	ut64 baseoffset = offset;
 	function = R_NEW0 (LuaFunction);
 	function->parent_func = parent_func;
 	function->offset = offset;
-	offset = parseStringR (lh, data, offset, size, &function->name_ptr, &function->name_size, parseStruct);
-	if (!offset || !has_bytes (size, offset, lh->intSize * 2 + 3)) {
+	if (lh->ver != 0x55) {
+		offset = parseStringR (lh, data, offset, size, &function->name_ptr, &function->name_size, ps);
+		if (!offset) {
+			goto beach;
+		}
+	}
+	function->line_offset = offset;
+	if (!readCount (lh, data, &offset, size, &function->lineDefined, NULL)) {
 		goto beach;
 	}
-
-	function->lineDefined = parseInt (data + offset);
-	R_LOG_DEBUG ("Line Defined: %" PFMT64x, function->lineDefined);
-	function->lastLineDefined = parseInt (data + offset + lh->intSize);
-	R_LOG_DEBUG ("Last Line Defined: %" PFMT64x, function->lastLineDefined);
-	offset += lh->intSize * 2;
-	function->numParams = data[offset + 0];
-	R_LOG_DEBUG ("Param Count: %d", function->numParams);
-	function->isVarArg = data[offset + 1];
-	R_LOG_DEBUG ("Is VarArgs: %d", function->isVarArg);
-	function->maxStackSize = data[offset + 2];
-	R_LOG_DEBUG ("Max Stack Size: %d", function->maxStackSize);
-	offset += 3;
-
+	function->lastline_offset = offset;
+	if (!readCount (lh, data, &offset, size, &function->lastLineDefined, NULL) || !has_bytes (size, offset, 3)) {
+		goto beach;
+	}
+	function->numParams = data[offset++];
+	function->isVarArg = data[offset++];
+	function->maxStackSize = data[offset++];
 	function->code_offset = offset;
-	offset = parseCode (lh, data, offset, size, parseStruct);
-	if (offset == 0) {
+	ut64 bytes;
+	if (!readCount (lh, data, &offset, size, &function->code_size, &function->code_count_size)
+			|| (lh->ver == 0x55 && !alignOffset (&offset, size, lh->instructionSize))
+			|| r_mul_overflow (function->code_size, (ut64)lh->instructionSize, &bytes)
+			|| !has_bytes (size, offset, bytes)) {
 		goto beach;
 	}
-	function->code_size = parseInt (data + function->code_offset);
+	function->code_start = offset;
+	offset += bytes;
 	function->const_offset = offset;
-	offset = parseConstants (lh, data, offset, size, parseStruct);
-	if (offset == 0) {
+	offset = parseConstants (lh, data, offset, size, &function->const_count_size, ps);
+	if (!offset) {
 		goto beach;
 	}
-	function->const_size = parseInt (data + function->const_offset);
 	function->upvalue_offset = offset;
-	offset = parseUpvalues (lh, data, offset, size, parseStruct);
-	if (offset == 0) {
+	offset = parseUpvalues (lh, data, offset, size, &function->upvalue_count_size);
+	if (!offset) {
 		goto beach;
 	}
-	function->upvalue_size = parseInt (data + function->upvalue_offset);
 	function->protos_offset = offset;
-	offset = parseProtos (lh, data, offset, size, function, parseStruct);
-	if (offset == 0) {
+	offset = parseProtos (lh, data, offset, size, function, ps);
+	if (!offset) {
 		goto beach;
 	}
-	function->protos_size = parseInt (data + function->protos_offset);
+	function->source_offset = offset;
+	if (lh->ver == 0x55) {
+		offset = parseStringR (lh, data, offset, size, &function->name_ptr, &function->name_size, ps);
+		if (!offset) {
+			goto beach;
+		}
+	}
 	function->debug_offset = offset;
-	offset = parseDebug (lh, data, offset, size, parseStruct);
-	if (offset == 0) {
+	offset = parseDebug (lh, data, offset, size, ps);
+	if (!offset) {
 		goto beach;
 	}
-
-	function->size = offset - baseoffset;
-	if (parseStruct && parseStruct->onFunction) {
-		parseStruct->onFunction (lh, function, parseStruct);
+	function->size = offset - function->offset;
+	if (root) {
+		lh->strings_ready = true;
+	}
+	if (ps && ps->onFunction) {
+		ps->onFunction (lh, function, ps);
 	}
 	if (!storeLuaFunction (lh, function)) {
 		lua_func_free (function);

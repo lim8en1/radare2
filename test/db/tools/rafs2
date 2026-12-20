@@ -57,7 +57,7 @@ CMDS=!rafs2 -t fat -l / bins/fs/fat.img 2>/dev/null
 EXPECT=<<EOF
 d          0  etc
 d          0  bin
-f          0  README.md
+f         24  README.md
 EOF
 RUN
 
@@ -65,12 +65,12 @@ NAME=rafs2 -l list ext2 root directory
 FILE=--
 CMDS=!rafs2 -t ext2 -l / bins/fs/ext2.img 2>/dev/null
 EXPECT=<<EOF
-d          0  .
-d          0  ..
-d          0  lost+found
-d          0  bin
-d          0  etc
-f          0  README.md
+d       1024  .
+d       1024  ..
+d      12288  lost+found
+d       1024  bin
+d       1024  etc
+f         26  README.md
 EOF
 RUN
 
@@ -162,9 +162,9 @@ NAME=rafs2 with offset
 FILE=--
 CMDS=!rafs2 -t ext2 -o 0 -l / bins/fs/ext2.img 2>/dev/null | head -3
 EXPECT=<<EOF
-d          0  .
-d          0  ..
-d          0  lost+found
+d       1024  .
+d       1024  ..
+d      12288  lost+found
 EOF
 RUN
 
@@ -181,7 +181,7 @@ FILE=--
 CMDS=!rafs2 -L | grep -E "(ext2|fat|ntfs|iso9660)"
 EXPECT=<<EOF
   ext2         ext2 filesystem
-  fat          FAT filesystem
+  fat          FAT12/16/32 and VFAT filesystem
   fatmacho     Fat Mach-O slice enumeration
   iso9660      ISO9660 filesystem
   ntfs         NTFS filesystem
@@ -200,5 +200,20 @@ done
 EOF
 EXPECT_ERR=<<EOF
 ERROR: Cannot open 'rafs2_sandbox_out.txt' for writing
+EOF
+RUN
+
+NAME=rafs2 -t r2 cannot mount without a core
+FILE=--
+CMDS=<<EOF
+rafs2 -t r2 -c /version malloc://8
+?e done
+EOF
+EXPECT=<<EOF
+done
+EOF
+EXPECT_ERR=<<EOF
+ERROR: The r2 filesystem requires a core instance
+ERROR: Cannot mount r2 filesystem at offset 0x0
 EOF
 RUN

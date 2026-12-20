@@ -39,6 +39,8 @@ void gdbr_invalidate_reg_cache(libgdbr_t *g);
  * \brief gets reason why remote target stopped
  */
 int gdbr_stop_reason(libgdbr_t *g);
+bool gdbr_set_nonstop(libgdbr_t *g, bool enable);
+int gdbr_wait_nonstop(libgdbr_t *g);
 
 /*!
  * \brief checks for extended mode availability
@@ -140,6 +142,10 @@ RList* gdbr_pids_list(libgdbr_t *g, int pid);
  * Get absolute name of file executed to create a process
  */
 char* gdbr_exec_file_read(libgdbr_t *g, int pid);
+char *gdbr_read_xfer(libgdbr_t *g, const char *object, const char *annex, size_t limit, size_t *size);
+bool gdbr_get_tls_addr(libgdbr_t *g, ut64 module, ut64 offset, ut64 *address);
+bool gdbr_get_tib_addr(libgdbr_t *g, ut64 *address);
+bool gdbr_catch_syscalls(libgdbr_t *g, bool enable, const ut32 *numbers, size_t count);
 
 /*!
  * Get offset of lowest segment returned by 'qOffsets'

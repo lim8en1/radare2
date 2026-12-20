@@ -236,23 +236,18 @@ static int cache_prefix_size(RIO *io, ut64 addr, int len) {
 }
 
 // read happens by iterating over all the layers
-static int cache_read_at(RIO *io, ut64 addr, ut8 *buf, int len, bool *overlaid) {
-	*overlaid = false;
+static int cache_read_at(RIO *io, ut64 addr, ut8 *buf, int len, bool count_prefix) {
 	R_RETURN_VAL_IF_FAIL (io && buf && len > 0, 0);
-#if 0
-	// X perm is the io.cache.. this is disabled by bin.cache.. so many tests fail because of this
-	if (!(io->cache.mode & R_PERM_X)) {
-		return false;
-	}
-#endif
 	if ((UT64_MAX - len + 1) < addr) {
 		const int first_len = UT64_MAX - addr + 1;
-		bool first_overlaid, second_overlaid;
-		const int first = cache_read_at (io, addr, buf, first_len, &first_overlaid);
-		const int second = cache_read_at (io, 0, buf + first_len, len - first_len, &second_overlaid);
-		*overlaid = first_overlaid || second_overlaid;
+		const int first = cache_read_at (io, addr, buf, first_len, count_prefix);
+		const int second = cache_read_at (io, 0, buf + first_len, len - first_len, count_prefix);
+		if (!count_prefix) {
+			return first || second;
+		}
 		return first == first_len? first + second: first;
 	}
+	bool overlaid = false;
 	RIOCacheLayer *layer;
 	RListIter *iter;
 	RInterval itv = (RInterval){addr, len};
@@ -261,7 +256,7 @@ static int cache_read_at(RIO *io, ut64 addr, ut8 *buf, int len, bool *overlaid) 
 		if (!node) {
 			continue;
 		}
-		*overlaid = true;
+		overlaid = true;
 		RIOCacheItem *ci = (RIOCacheItem *)node->data;
 		while (ci && r_itv_overlap (ci->tree_itv[0], itv)) {
 			node = r_rbnode_next (node);
@@ -293,18 +288,15 @@ static int cache_read_at(RIO *io, ut64 addr, ut8 *buf, int len, bool *overlaid) 
 			ci = node? (RIOCacheItem *)node->data: NULL;
 		}
 	}
-	return cache_prefix_size (io, addr, len);
+	return count_prefix && overlaid? cache_prefix_size (io, addr, len): overlaid;
 }
 
 R_API bool r_io_cache_read_at(RIO *io, ut64 addr, ut8 *buf, int len) {
-	bool overlaid;
-	(void)cache_read_at (io, addr, buf, len, &overlaid);
-	return overlaid;
+	return cache_read_at (io, addr, buf, len, false);
 }
 
 R_IPI int r_io_cache_nread_at(RIO *io, ut64 addr, ut8 *buf, int len) {
-	bool overlaid;
-	return cache_read_at (io, addr, buf, len, &overlaid);
+	return cache_read_at (io, addr, buf, len, true);
 }
 
 R_API bool r_io_cache_writable(RIO *io) {
@@ -384,20 +376,22 @@ R_API int r_io_cache_invalidate(RIO *io, ut64 from, ut64 to, bool many) {
 					continue;
 				}
 				if (ci->tree_itv) {
-					invalidated_cache_bytes += r_itv_size (ci->tree_itv[0]);
-					if (r_itv_overlap (ci->tree_itv[0], _ci->itv)) {
-						_ci->tree_itv[0] = r_itv_intersect (ci->tree_itv[0], _ci->itv);
-						invalidated_cache_bytes -= r_itv_size (_ci->tree_itv[0]);
-						r_crbtree_insert (layer->tree, _ci, _ci_start_cmp_cb, NULL);
-					} else {
-						R_FREE (_ci->tree_itv);
-					}
-					if (r_itv_overlap (ci->itv, ci->tree_itv[0])) {
-						ci->tree_itv[0] = r_itv_intersect (ci->tree_itv[0], ci->itv);
+					const RInterval tree_itv = ci->tree_itv[0];
+					invalidated_cache_bytes += r_itv_size (tree_itv);
+					// ci leaves the tree before its tail enters it, both can have the same key
+					if (r_itv_overlap (ci->itv, tree_itv)) {
+						ci->tree_itv[0] = r_itv_intersect (tree_itv, ci->itv);
 						invalidated_cache_bytes -= r_itv_size (ci->tree_itv[0]);
 					} else {
 						r_crbtree_delete (layer->tree, ci, _ci_start_cmp_cb, NULL);
 						R_FREE (ci->tree_itv);
+					}
+					if (r_itv_overlap (tree_itv, _ci->itv)) {
+						_ci->tree_itv[0] = r_itv_intersect (tree_itv, _ci->itv);
+						invalidated_cache_bytes -= r_itv_size (_ci->tree_itv[0]);
+						r_crbtree_insert (layer->tree, _ci, _ci_start_cmp_cb, NULL);
+					} else {
+						R_FREE (_ci->tree_itv);
 					}
 				} else {
 					R_FREE (_ci->tree_itv);
@@ -481,6 +475,11 @@ R_API void r_io_cache_commit(RIO *io, ut64 from, ut64 to, bool many) {
 			}
 			if (all_written) {
 				r_crbtree_clear (layer->tree);
+				// tree_itv must only be set while the item is in the tree
+				RIOCacheItem **ci_iter;
+				R_VEC_FOREACH (layer->vec, ci_iter) {
+					R_FREE ((*ci_iter)->tree_itv);
+				}
 			}
 		} else {
 			RInterval itv = (RInterval){from, (to + 1) - from};
@@ -563,9 +562,6 @@ R_API char *r_io_cache_list(RIO *io, int rad, bool many) {
 	PJ *pj = NULL;
 	if (rad == 2 || rad == 'j') {
 		pj = pj_new ();
-		if (!pj) {
-			return NULL;
-		}
 		pj_o (pj);
 		pj_ka (pj, many? "layers": "layer");
 	}

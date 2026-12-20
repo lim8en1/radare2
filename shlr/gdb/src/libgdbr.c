@@ -11,6 +11,7 @@ int gdbr_init(libgdbr_t *g, bool is_server) {
 	}
 	memset (g, 0, sizeof (libgdbr_t));
 	g->no_ack = false;
+	g->ack_retries = -1;
 	g->stub_features.extended_mode = -1;
 	g->stub_features.pkt_sz = 64;
 	g->stub_features.P = true;
@@ -18,7 +19,8 @@ int gdbr_init(libgdbr_t *g, bool is_server) {
 	g->caps.p = GDBR_CAP_UNKNOWN;
 	g->remote_file_fd = -1;
 	g->is_server = is_server;
-	g->send_max = 2500;
+	g->read_max = 4096;
+	g->send_max = is_server? g->read_max + 4: 2500;
 	g->send_buff = (char *) calloc (g->send_max, 1);
 	g->page_size = 4096;
 	g->num_retries = 40; // safe number, should be ~10 seconds
@@ -26,7 +28,6 @@ int gdbr_init(libgdbr_t *g, bool is_server) {
 		return -1;
 	}
 	g->send_len = 0;
-	g->read_max = 4096;
 	g->read_buff = (char *) calloc (g->read_max, 1);
 	if (!g->read_buff) {
 		R_FREE (g->send_buff);
@@ -63,8 +64,9 @@ bool gdbr_set_architecture(libgdbr_t *g, int arch, int bits) {
 		R_LOG_ERROR ("%s: cannot find gdb reg_profile", __func__);
 		return false;
 	}
-	if (!gdbr_set_reg_profile (g, regprofile)) {
-		free (regprofile);
+	int ret = gdbr_set_reg_profile (g, regprofile);
+	free (regprofile);
+	if (ret < 0) {
 		return false;
 	}
 	g->target.arch = arch;
@@ -164,17 +166,29 @@ void gdbr_stop_reason_reset(libgdbr_stop_reason_t *reason) {
 	memset (reason, 0, sizeof (*reason));
 }
 
+void gdbr_nonstop_reset(libgdbr_t *g) {
+	r_list_free (g->stop_events);
+	g->stop_events = NULL;
+	ht_uu_free (g->stopped_threads);
+	g->stopped_threads = NULL;
+	R_FREE (g->stop_notification);
+	g->non_stop = false;
+	g->draining_stops = false;
+}
+
 int gdbr_cleanup(libgdbr_t *g) {
 	if (!g) {
 		return -1;
 	}
 	gdbr_stop_reason_reset (&g->stop_reason);
+	gdbr_nonstop_reset (g);
 	R_FREE (g->regs.buf);
 	R_FREE (g->regs.known);
 	g->regs.cap = 0;
 	gdbr_regs_invalidate (g);
 	R_FREE (g->registers);
 	R_FREE (g->target.regprofile);
+	R_FREE (g->target.osabi);
 	g->target.valid = false;
 	R_FREE (g->data);
 	g->send_len = 0;

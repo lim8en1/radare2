@@ -1,13 +1,39 @@
 NAME=global functions
-FILE=-
+FILE=malloc://512
 CMDS="!rabin2 -D msvc \"?Func@@YAXH@Z\""
 EXPECT=<<EOF
 void __cdecl Func(int)
 EOF
 RUN
 
+NAME=msvc integer type names
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '?f@@YAXFGJK_J_K@Z'
+!rabin2 -D msvc '??0DName@@QAE@PAVUnDecorator@@_J@Z'
+EOF
+EXPECT=<<EOF
+void __cdecl f(short, unsigned short, long, unsigned long, __int64, unsigned __int64)
+public: __thiscall DName::DName(class UnDecorator *, __int64)
+EOF
+RUN
+
+NAME=msvc x64 names without __ptr64
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '?process@@YAXPEBD@Z'
+!rabin2 -D msvc '?getValue@Counter@@QEBAHXZ'
+!rabin2 -D msvc '??_GAnimal@@UEAAPEAXI@Z'
+EOF
+EXPECT=<<EOF
+void __cdecl process(char const *)
+public: int __cdecl Counter::getValue(void) const
+public: virtual void * __cdecl Animal::`scalar deleting dtor'(unsigned int)
+EOF
+RUN
+
 NAME=Namespaced / Class Methods
-FILE=-
+FILE=malloc://512
 CMDS="!rabin2 -D msvc \"?DoWork@Worker@@QAEXH@Z\""
 EXPECT=<<EOF
 public: void __thiscall Worker::DoWork(int)
@@ -15,15 +41,43 @@ EOF
 RUN
 
 NAME=Constructors / Destructors
-FILE=-
+FILE=malloc://512
 CMDS="!rabin2 -D msvc \"??0Foo@@QAE@XZ\""
 EXPECT=<<EOF
-public: void __thiscall Foo::constructor(void)
+public: __thiscall Foo::Foo(void)
+EOF
+RUN
+
+NAME=const methods returning by value
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc "??HVector2D@@QBE?AV0@ABV0@@Z"
+!rabin2 -D msvc "?f@X@@QAE?BVY@@XZ"
+EOF
+EXPECT=<<EOF
+public: class Vector2D __thiscall Vector2D::operator+(class Vector2D const &) const
+public: class Y const __thiscall X::f(void)
+EOF
+RUN
+
+NAME=msvc const and volatile member functions
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '?getValue@Counter@@QBEHXZ'
+!rabin2 -D msvc '?show@?$Container@H@@UBEXXZ'
+!rabin2 -D msvc '?f@A@@QCEXXZ'
+!rabin2 -D msvc '?f@A@@QDEXXZ'
+EOF
+EXPECT=<<EOF
+public: int __thiscall Counter::getValue(void) const
+public: virtual void __thiscall Container<int>::show(void) const
+public: void __thiscall A::f(void) volatile
+public: void __thiscall A::f(void) const volatile
 EOF
 RUN
 
 NAME=Static Class Methods
-FILE=-
+FILE=malloc://512
 CMDS="!rabin2 -D msvc \"?create@Factory@@SA?AVProduct@@XZ\""
 EXPECT=<<EOF
 public: static class Product __cdecl Factory::create(void)
@@ -31,15 +85,31 @@ EOF
 RUN
 
 NAME=NAME=Templates Methods
-FILE=-
+FILE=malloc://512
 CMDS="!rabin2 -D msvc \"?instance@Singleton@@0V1@A\""
 EXPECT=<<EOF
-class Singleton Singleton::instance
+private: static class Singleton Singleton::instance
+EOF
+RUN
+
+NAME=msvc static data members
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '?instances@Counter@@0HA'
+!rabin2 -D msvc '?x@A@@1HB'
+!rabin2 -D msvc '?id@?$ctype@D@std@@2V0locale@2@A'
+!rabin2 -D msvc '?g@@3HA'
+EOF
+EXPECT=<<EOF
+private: static int Counter::instances
+protected: static int const A::x
+public: static class std::locale::id std::ctype<char>::id
+int g
 EOF
 RUN
 
 NAME=NAME=RTTI metadata
-FILE=-
+FILE=malloc://512
 CMDS="!rabin2 -D msvc \"N8CryptoPP19TF_CryptoSystemBaseINS_12PK_DecryptorENS_7TF_BaseINS_23TrapdoorFunctionInverseENS_34PK_EncryptionMessageEncodingMethodEEEEE\""
 EXPECT=<<EOF
 CryptoPP::TF_CryptoSystemBase<CryptoPP::PK_Decryptor,CryptoPP::TF_Base<CryptoPP::TrapdoorFunctionInverse,CryptoPP::PK_EncryptionMessageEncodingMethod>>
@@ -48,7 +118,7 @@ RUN
 
 
 NAME=msvc args overflow past 64K
-FILE=-
+FILE=malloc://512
 CMDS="!rabin2 -D msvc \"?f@@YAXVAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA@@P6AX00000000000000000000@Z111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111@Z\""
 EXPECT=<<EOF
 ?f@@YAXVAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA@@P6AX00000000000000000000@Z111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111@Z
@@ -56,7 +126,7 @@ EOF
 RUN
 
 NAME=msvc function overflow past 64K
-FILE=-
+FILE=malloc://512
 CMDS="!rabin2 -D msvc \"?f@@YAXVAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA@@P6AX00000000000000000000@Z1111111111111111111111111111111111111111@Z\""
 EXPECT=<<EOF
 ?f@@YAXVAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA@@P6AX00000000000000000000@Z1111111111111111111111111111111111111111@Z
@@ -64,19 +134,19 @@ EOF
 RUN
 
 NAME=msvc RTTI base class descriptor
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 !rabin2 -D msvc "??_R10000A@@8"
 !rabin2 -D msvc '??$?_R10000@@YAXXZ'
 EOF
 EXPECT=<<EOF
-A::`RTTI Base Class Descriptor at (1,1,1,1)'
-void __cdecl `RTTI Base Class Descriptor at (1,1,1,1)'(void)
+A::`RTTI Base Class Descriptor at (1, 1, 1, 1)'
+void __cdecl `RTTI Base Class Descriptor at (1, 1, 1, 1)'(void)
 EOF
 RUN
 
 NAME=msvc invalid symbols
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 !rabin2 -D msvc "?f@@YAXH"
 !rabin2 -D msvc "?f@@W4ZAEXXZ"
@@ -88,5 +158,381 @@ EXPECT=<<EOF
 ?f@@W4ZAEXXZ
 ?f@@6B?
 ?f@?$g@$1?h@@3_@@YAXXZ
+EOF
+RUN
+
+NAME=msvc special member functions
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc "??_GFoo@@UAEPAXI@Z"
+!rabin2 -D msvc "??_EFoo@@UAEPAXI@Z"
+!rabin2 -D msvc "??_DFoo@@QAEXXZ"
+!rabin2 -D msvc "??_L@YGXPAXIHP6EX0@Z@Z"
+!rabin2 -D msvc "??_SFoo@@6B@"
+EOF
+EXPECT=<<EOF
+public: virtual void * __thiscall Foo::`scalar deleting dtor'(unsigned int)
+public: virtual void * __thiscall Foo::`vector deleting dtor'(unsigned int)
+public: void __thiscall Foo::`vbase dtor'(void)
+void __stdcall `eh vector ctor iterator'(void *, unsigned int, int, void (__thiscall *)(void *))
+const Foo::`local vftable'
+EOF
+RUN
+
+NAME=msvc RTTI descriptors
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc "??_R2Ex5@@8"
+!rabin2 -D msvc "??_R3Ex5@@8"
+!rabin2 -D msvc "??_R4Ex5@@6BEx2@@@"
+EOF
+EXPECT=<<EOF
+Ex5::`RTTI Base Class Array'
+Ex5::`RTTI Class Hierarchy Descriptor'
+const Ex5::`RTTI Complete Object Locator'{for `Ex2'}
+EOF
+RUN
+
+NAME=msvc virtual tables
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '??_7Animal@@6B@'
+!rabin2 -D msvc '??_8Dog@@7B@'
+!rabin2 -D msvc '??_7Ex5@@6BEx2@@@'
+EOF
+EXPECT=<<EOF
+const Animal::`vftable'
+const Dog::`vbtable'
+const Ex5::`vftable'{for `Ex2'}
+EOF
+RUN
+
+NAME=msvc negative numbers
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc "??_R1A@?0A@EA@Ex5@@8"
+!rabin2 -D msvc '??$f@$0?L@@@YAXXZ'
+!rabin2 -D msvc '??$f@$0??@@YAXXZ'
+EOF
+EXPECT=<<EOF
+Ex5::`RTTI Base Class Descriptor at (0, -1, 0, 64)'
+void __cdecl f<-11>(void)
+??$f@$0??@@YAXXZ
+EOF
+RUN
+
+NAME=msvc virtual member functions and their thunks
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '?speak@Animal@@UAEXXZ'
+!rabin2 -D msvc '?f@A@@MAEXXZ'
+!rabin2 -D msvc '?f@A@@EAEXXZ'
+!rabin2 -D msvc '??_ECollectible@sim@@WBA@AEPAXI@Z'
+!rabin2 -D msvc '?f@A@@OBA@AEXXZ'
+EOF
+EXPECT=<<EOF
+public: virtual void __thiscall Animal::speak(void)
+protected: virtual void __thiscall A::f(void)
+private: virtual void __thiscall A::f(void)
+[thunk]: public: virtual void * __thiscall sim::Collectible::`vector deleting dtor'`adjustor{16}'(unsigned int)
+[thunk]: protected: virtual void __thiscall A::f`adjustor{16}'(void)
+EOF
+RUN
+
+NAME=msvc vtordisp thunks
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '?sound@Dog@@$4PPPPPPPM@A@BEXXZ'
+!rabin2 -D msvc '?f@A@@$1PPPPPPPM@3AEXXZ'
+!rabin2 -D msvc '?f@A@@$R4BA@A@PPPPPPPM@7AEXXZ'
+EOF
+EXPECT=<<EOF
+[thunk]: public: virtual void __thiscall Dog::sound`vtordisp{-4, 0}'(void) const
+[thunk]: private: virtual void __thiscall A::f`vtordisp{-4, 4}'(void)
+[thunk]: public: virtual void __thiscall A::f`vtordispex{16, 0, -4, 8}'(void)
+EOF
+RUN
+
+NAME=msvc template constructors
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '??$?0H@Foo@@QAE@H@Z'
+!rabin2 -D msvc '??$?0ABV?$allocator@H@std@@$0A@@?$_Hash_vec@H@std@@QAE@ABV?$allocator@H@1@@Z'
+EOF
+EXPECT=<<EOF
+public: __thiscall Foo::Foo<int>(int)
+public: __thiscall std::_Hash_vec<int>::_Hash_vec<int><class std::allocator<int> const &, 0>(class std::allocator<int> const &)
+EOF
+RUN
+
+NAME=msvc cv-qualified template arguments
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '??$f@$$CBH@@YAXXZ'
+!rabin2 -D msvc '??$_Find_elem@D$0BL@@std@@YAIAAY0BL@$$CBDD@Z'
+EOF
+EXPECT=<<EOF
+void __cdecl f<int const>(void)
+unsigned int __cdecl std::_Find_elem<char, 27>(char const (&)[27], char)
+EOF
+RUN
+
+NAME=msvc empty template parameter packs
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '??$_Construct_in_place@UBig@@$$V@std@@YAXAAUBig@@@Z'
+!rabin2 -D msvc '??$f@$$V@@YAXXZ'
+!rabin2 -D msvc '??$f@H$$Z@@YAXXZ'
+EOF
+EXPECT=<<EOF
+void __cdecl std::_Construct_in_place<struct Big>(struct Big &)
+void __cdecl f<>(void)
+void __cdecl f<int>(void)
+EOF
+RUN
+
+NAME=msvc auto and charN_t types
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '?f@@YA?A_TXZ'
+!rabin2 -D msvc '?f@@YA?A_PXZ'
+!rabin2 -D msvc '?f@@YAX_S_U_Q@Z'
+!rabin2 -D msvc '?__c16rtomb_utf8@__crt_mbstring@@YAIPAD_SPAU_Mbstatet@@AAV__crt_cached_ptd_host@@@Z'
+EOF
+EXPECT=<<EOF
+decltype(auto) __cdecl f(void)
+auto __cdecl f(void)
+void __cdecl f(char16_t, char32_t, char8_t)
+unsigned int __cdecl __crt_mbstring::__c16rtomb_utf8(char *, char16_t, struct _Mbstatet *, class __crt_cached_ptd_host &)
+EOF
+RUN
+
+NAME=msvc pointer qualifiers are not repeated
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '?x@@3PAHB'
+!rabin2 -D msvc '?x@@3QAHB'
+!rabin2 -D msvc '?f@@YAXABQAH@Z'
+!rabin2 -D msvc '?f@@YAXPCRAH@Z'
+!rabin2 -D msvc '?_Psave@?$_Facetptr@V?$codecvt@DDU_Mbstatet@@@std@@@std@@2PBVfacet@locale@2@B'
+EOF
+EXPECT=<<EOF
+int const *x
+int const *const x
+void __cdecl f(int *const &)
+void __cdecl f(int *volatile *)
+public: static class std::locale::facet const *std::_Facetptr<class std::codecvt<char, char, struct _Mbstatet>>::_Psave
+EOF
+RUN
+
+NAME=msvc cv-qualified array pointers and references
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '?a@@3PEAY01$$CBHEB'
+!rabin2 -D msvc '?b@@3PEAY01$$CCHEC'
+!rabin2 -D msvc '?c@@3PEAY01$$CDHED'
+!rabin2 -D msvc '?d@@3QEAY01$$CBHEB'
+!rabin2 -D msvc '?e@@3PEAY01HEA'
+!rabin2 -D msvc '?m@@3PEAY112$$CBHEB'
+!rabin2 -D msvc '?r@@3AEAY01$$CBHEB'
+!rabin2 -D msvc '?x@@3PAY01$$CBHB'
+!rabin2 -D msvc '?y@@3PAY112$$CDHD'
+EOF
+EXPECT=<<EOF
+int const (*)[2] a
+int volatile (*)[2] b
+int const volatile (*)[2] c
+int const (*const)[2] d
+int (*)[2] e
+int const (*)[2][3] m
+int const (&)[2] r
+int const (*)[2] x
+int const volatile (*)[2][3] y
+EOF
+RUN
+
+NAME=msvc pointer spacing
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '??$_Adl_verify_range@PAPADPAPAD@std@@YAXABQAPAD0@Z'
+!rabin2 -D msvc '?__construct_from_string_literal@__non_rtti_object@std@@SA?AV12@QBD@Z'
+!rabin2 -D msvc '?_Ptr_wclog@std@@3PAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@A'
+!rabin2 -D msvc '?f@@YAXQ6AXXZ@Z'
+EOF
+EXPECT=<<EOF
+void __cdecl std::_Adl_verify_range<char **, char **>(char **const &, char **const &)
+public: static class std::__non_rtti_object __cdecl std::__non_rtti_object::__construct_from_string_literal(char const *const)
+class std::basic_ostream<wchar_t, struct std::char_traits<wchar_t>> *std::_Ptr_wclog
+void __cdecl f(void (__cdecl *const)(void))
+EOF
+RUN
+
+NAME=msvc const volatile function pointers
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '?p@@3S6AXXZEA'
+!rabin2 -D msvc '?f@@YAXS6AXXZ@Z'
+!rabin2 -D msvc '??$f@S6AXXZ@@YAXXZ'
+!rabin2 -D msvc '?p@@3SAHEA'
+!rabin2 -D msvc '?f@@YAXS6@Z'
+!rabin2 -D msvc '?f@@YAXS6AXX@Z'
+!rabin2 -D msvc '?p@@3S6'
+EOF
+EXPECT=<<EOF
+void (__cdecl *const volatile)(void) p
+void __cdecl f(void (__cdecl *const volatile)(void))
+void __cdecl f<void (__cdecl *const volatile)(void)>(void)
+int *const volatile p
+?f@@YAXS6@Z
+?f@@YAXS6AXX@Z
+?p@@3S6
+EOF
+RUN
+
+NAME=msvc string literals
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '??_C@_0BH@ADHIKLDE@?5?5is?5a?5Dog?0?5and?5says?3?5@'
+!rabin2 -D msvc '??_C@_02IMAAIBEM@E?6@'
+!rabin2 -D msvc '??_C@_1BG@GKAGPCGG@?$AAa?$AAu?$AAs?$AAt?$AAr?$AAa?$AAl?$AAi?$AAa?$AAn@'
+!rabin2 -D msvc '??_C@_0BA@ABC@?$AA?a?Z?9?$PP?$IA@'
+!rabin2 -D msvc '??_C@_07ABC@a?$AA?$AA?$AAb?$AA?$AA?$AA?$AA?$AA@'
+EOF
+EXPECT=<<EOF
+"  is a Dog, and says: "...
+"E\n"...
+L"australian"
+"\0\xE1\xDA-\xFF\x80"...
+U"a"
+EOF
+RUN
+
+NAME=msvc back references of the template arguments
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '??$f@P6AXPAH@Z@@YAXPAD0@Z'
+EOF
+EXPECT=<<EOF
+void __cdecl f<void (__cdecl *)(int *)>(char *, char *)
+EOF
+RUN
+
+NAME=msvc RTTI type descriptors of types that are not classes
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '??_R0H@8'
+!rabin2 -D msvc '??_R0PAD@8'
+!rabin2 -D msvc '??_R0PEAX@8'
+!rabin2 -D msvc '??_R0?AUAnimal@@@8'
+EOF
+EXPECT=<<EOF
+int `RTTI Type Descriptor'
+char *`RTTI Type Descriptor'
+void *`RTTI Type Descriptor'
+struct Animal `RTTI Type Descriptor'
+EOF
+RUN
+
+NAME=msvc SIMD unions and their back references
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '?compare_equals@?$__crt_simd_traits@$0A@E@@SA?AT__m128i@@T2@0@Z'
+!rabin2 -D msvc '?f@@YAXU__m128d@@@Z'
+EOF
+EXPECT=<<EOF
+public: static union __m128i __cdecl __crt_simd_traits<0, unsigned char>::compare_equals(union __m128i, union __m128i)
+void __cdecl f(struct __m128d)
+EOF
+RUN
+
+NAME=msvc function types
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '??1?$function@$$A6AHH@Z@std@@QAE@XZ'
+EOF
+EXPECT=<<EOF
+public: __thiscall std::function<int __cdecl(int)>::~function<int __cdecl(int)>(void)
+EOF
+RUN
+
+NAME=msvc vcall thunks
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '??_9WithVirtual@@$BA@AE'
+!rabin2 -D msvc '??_9WithVirtual@@$B7AA'
+EOF
+EXPECT=<<EOF
+[thunk]: __thiscall WithVirtual::`vcall'{0, {flat}}
+[thunk]: __cdecl WithVirtual::`vcall'{8, {flat}}
+EOF
+RUN
+
+NAME=msvc literal operators
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '??__K_l@@YA?AUStringLiteral@@PBDI@Z'
+EOF
+EXPECT=<<EOF
+struct StringLiteral __cdecl operator ""_l(char const *, unsigned int)
+EOF
+RUN
+
+NAME=msvc static variables of extern C functions
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '?_OptionsStorage@?1??__local_stdio_printf_options@@9@4_KA'
+EOF
+EXPECT=<<EOF
+unsigned __int64 `extern "C" __local_stdio_printf_options'::`2'::_OptionsStorage
+EOF
+RUN
+
+NAME=msvc pointers and references to function pointers
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '??$?0P6AXPAH@Z$0A@@?$unique_ptr@HP6AXPAH@Z@std@@QAE@PAH$$QAP6AX0@Z@Z'
+!rabin2 -D msvc '??$?RP6AXXZ@__crt_internal_free_policy@@QBEXQBQ6AXXZ@Z'
+EOF
+EXPECT=<<EOF
+public: __thiscall std::unique_ptr<int, void (__cdecl *)(int *)>::unique_ptr<int, void (__cdecl *)(int *)><void (__cdecl *)(int *), 0>(int *, void (__cdecl *&&)(int *))
+public: void __thiscall __crt_internal_free_policy::operator()<void (__cdecl *)(void)>(void (__cdecl *const *const)(void)) const
+EOF
+RUN
+
+NAME=msvc recursive function pointer declarators
+FILE=malloc://512
+CMDS=<<EOF
+!rabin2 -D msvc '?f@@YAXPEAPEAP6AXXZ@Z'
+!rabin2 -D msvc '?p3@@YAXPAPAPAP6AXPAH@Z@Z'
+!rabin2 -D msvc '?p3@@YAXPEAPEAPEAP6AXPEAH@Z@Z'
+!rabin2 -D msvc '?r2@@YAXAEAPEAPEAP6AXPEAH@Z@Z'
+!rabin2 -D msvc '?rr2@@YAX$$QEAPEAPEAP6AXPEAH@Z@Z'
+!rabin2 -D msvc '?c2@@YAXAEBQEAPEAP6AXPEAH@Z@Z'
+!rabin2 -D msvc '?cv2@@YAXAEDSEAPEAP6AXPEAH@Z@Z'
+!rabin2 -D msvc '?mix1@@YAXPEBQEBQ6AXPEAH@Z@Z'
+!rabin2 -D msvc '?mix2@@YAXPEBQECR6AXPEAH@Z@Z'
+!rabin2 -D msvc '?mix3@@YAXPECREDS6AXPEAH@Z@Z'
+!rabin2 -D msvc '?many@@YAXP6AXPEAH@ZPEAP6AX0@ZPEAPEAP6AX0@Z23@Z'
+!rabin2 -D msvc '??$type@PEAPEAP6AXPEAH@Z@@YAXXZ'
+!rabin2 -D msvc '??$type@AEBQEAPEAP6AXPEAH@Z@@YAXXZ'
+!rabin2 -D msvc '?f@@YAXPAPAP6@Z'
+!rabin2 -D msvc '?f@@YAXPEAPEAP6AXX@Z'
+EOF
+EXPECT=<<EOF
+void __cdecl f(void (__cdecl ***)(void))
+void __cdecl p3(void (__cdecl ****)(int *))
+void __cdecl p3(void (__cdecl ****)(int *))
+void __cdecl r2(void (__cdecl ***&)(int *))
+void __cdecl rr2(void (__cdecl ***&&)(int *))
+void __cdecl c2(void (__cdecl ***const &)(int *))
+void __cdecl cv2(void (__cdecl ***const volatile &)(int *))
+void __cdecl mix1(void (__cdecl *const *const *)(int *))
+void __cdecl mix2(void (__cdecl *volatile *const *)(int *))
+void __cdecl mix3(void (__cdecl *const volatile *volatile *)(int *))
+void __cdecl many(void (__cdecl *)(int *), void (__cdecl **)(int *), void (__cdecl ***)(int *), void (__cdecl **)(int *), void (__cdecl ***)(int *))
+void __cdecl type<void (__cdecl ***)(int *)>(void)
+void __cdecl type<void (__cdecl ***const &)(int *)>(void)
+?f@@YAXPAPAP6@Z
+?f@@YAXPEAPEAP6AXX@Z
 EOF
 RUN

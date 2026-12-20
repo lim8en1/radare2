@@ -1,5 +1,5 @@
 NAME=List Parser Plugins Lp
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 Lp~$
 EOF
@@ -21,6 +21,7 @@ gb
 h8300
 hppa
 java
+lua
 m68k
 mips
 msp430
@@ -34,6 +35,7 @@ riscv
 s1c88
 s390
 sh
+sm5xx
 sparc
 stm8
 tms320
@@ -48,7 +50,7 @@ EOF
 RUN
 
 NAME=Lbq lists names from every bin plugin category
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 Lbq~^elf
 Lbq~^xtr.pemixed
@@ -65,7 +67,7 @@ EOF
 RUN
 
 NAME=Bin plugin lists use shared JSON metadata in every category
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 Lbj~{bin[0]}
 iLj~{xtr[0]}

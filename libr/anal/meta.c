@@ -1,6 +1,7 @@
 /* radare - LGPL - Copyright 2008-2026 - nibble, pancake, thestr4ng3r */
 
 #include <r_core.h>
+#include <r_anal_priv.h>
 
 static bool item_matches_filter(RAnalMetaItem *item, RAnalMetaType type, const RSpace *R_NULLABLE space) {
 	return (type == R_META_TYPE_ANY || item->type == type) && (!space || item->space == space);
@@ -223,6 +224,54 @@ R_API RVecIntervalNodePtr *r_meta_get_all_intersect(RAnal *a, ut64 start, ut64 s
 	return collect_nodes_intersect (a, type, r_spaces_current (&a->meta_spaces), start, end);
 }
 
+static void update_var_names(RAnal *anal, RVecIntervalNodePtr *nodes, const char *name, const char *new_name) {
+	if (!nodes) {
+		return;
+	}
+	RIntervalNode **it;
+	R_VEC_FOREACH (nodes, it) {
+		RAnalMetaItem *item = (*it)->data;
+		if (!item->str || strcmp (item->str, name)) {
+			continue;
+		}
+		if (new_name) {
+			char *text = strdup (new_name);
+			if (!text) {
+				continue;
+			}
+			free (item->str);
+			item->str = text;
+		} else {
+			r_interval_tree_delete (&anal->meta, *it, true);
+		}
+		R_DIRTY_SET (anal);
+	}
+	RVecIntervalNodePtr_free (nodes);
+}
+
+R_IPI void r_meta_update_var_name(RAnal *anal, const RAnalVar *var, const char *new_name) {
+	const RSpace *space = new_name? r_spaces_current (&anal->meta_spaces): NULL;
+	RAnalFunction *fcn = var->fcn;
+	if (!RVecAnalVarAccess_empty (&var->accesses)) {
+		RAnalVarAccess *access;
+		R_VEC_FOREACH (&var->accesses, access) {
+			const ut64 addr = fcn->addr + access->offset;
+			update_var_names (anal, collect_nodes_at (anal, R_META_TYPE_VARTYPE, space, addr), var->name, new_name);
+		}
+		return;
+	}
+	// Older projects can have annotations without recorded accesses.
+	RAnalBlock **it;
+	R_VEC_FOREACH (&fcn->bbs, it) {
+		RAnalBlock *bb = *it;
+		if (bb->size) {
+			const ut64 end = bb->addr + R_MIN (bb->size - 1, UT64_MAX - bb->addr);
+			update_var_names (anal, collect_nodes_intersect (anal, R_META_TYPE_VARTYPE, space, bb->addr, end),
+				var->name, new_name);
+		}
+	}
+}
+
 static const char *meta_type_tags[] = {
 	[R_META_TYPE_BIND] = "Cb",
 	[R_META_TYPE_CODE] = "Cc",
@@ -281,6 +330,8 @@ static void meta_print(RAnal *a, RStrBuf *sb, RAnalMetaItem *d, ut64 start, ut64
 		} else if (d->type == 's') {
 			pstr = str;
 		} else if (d->type == 't') {
+			pstr = str;
+		} else if (d->type == 'r') {
 			pstr = str;
 		} else if (d->type != 'C') {
 			r_name_filter (str, 0);
@@ -462,6 +513,17 @@ static void meta_print(RAnal *a, RStrBuf *sb, RAnalMetaItem *d, ut64 start, ut64
 					// TODO: d->size
 				}
 				break;
+			case R_META_TYPE_RUN:
+				if (rad) {
+					char *command = r_base64_encode_dyn ((const ut8 *)d->str, -1);
+					if (command) {
+						r_strbuf_appendf (sb, "'@0x%08" PFMT64x "'Cr %" PFMT64u " base64:%s\n",
+							start, size, command);
+					}
+					free (command);
+					break;
+				}
+				// fallthrough
 			default:
 				if (rad) {
 					r_strbuf_appendf (sb, "%s %" PFMT64u " 0x%08" PFMT64x " # %s\n",
@@ -522,9 +584,6 @@ static void print_meta_list(RAnal *a, int type, int rad, ut64 addr, ut64 from, u
 		r_table_add_column (t, s, "string", 0);
 	} else if (rad == 'j') {
 		pj = pj_new ();
-		if (!pj) {
-			return;
-		}
 		pj_a (pj);
 	}
 	RStrBuf *sb = r_strbuf_new ("");

@@ -503,6 +503,9 @@ static void r2r_setup_environment(void) {
 	r_sys_setenv ("RABIN2_TRYLIB", "0");
 	r_sys_setenv ("R2_DEBUG_ASSERT", "1");
 	r_sys_setenv ("R2_DEBUG_EPRINT", "0");
+	// Child tools can load user startup scripts even when the outer r2 uses -NN.
+	r_sys_setenv ("R2_RCFILE", R_SYS_DEVNULL);
+	r_sys_setenv ("XDG_CONFIG_HOME", R_SYS_DEVNULL);
 	r_sys_setenv ("TZ", "UTC");
 }
 
@@ -580,7 +583,8 @@ static bool r2r_state_init(R2RState *state, R2ROptions *opt) {
 		pj_a (state->test_results);
 	}
 	state->lock = r_th_lock_new (false);
-	if (state->lock) {
+	state->run_config.asm_lock = r_th_lock_new (false);
+	if (state->lock && state->run_config.asm_lock) {
 		state->cond = r_th_cond_new ();
 		if (state->cond) {
 			return true;
@@ -596,6 +600,7 @@ static void r2r_state_fini(R2RState *state) {
 	r2r_test_database_free (state->db);
 	ht_pp_free (state->path_left);
 	r_th_lock_free (state->lock);
+	r_th_lock_free (state->run_config.asm_lock);
 	r_th_cond_free (state->cond);
 	free (state->run_config.r2_cmd);
 	free (state->run_config.rasm2_cmd);
@@ -730,8 +735,9 @@ static void print_state_counts(R2RState *state) {
 static void test_result_to_json(PJ *pj, R2RTestResultInfo *result) {
 	R_RETURN_IF_FAIL (pj && result);
 	pj_o (pj);
-	pj_k (pj, "type");
 	R2RTest *test = result->test;
+	pj_ks (pj, "path", shortpath (test->path));
+	pj_k (pj, "type");
 	switch (test->type) {
 	case R2R_TEST_TYPE_CMD:
 		pj_s (pj, "cmd");
@@ -814,10 +820,12 @@ static void print_diff(const char *actual, const char *expected, bool diffchar, 
 	}
 	RDiff *d = r_diff_new ();
 #ifdef R2__WINDOWS__
-	d->diff_cmd = "git diff --no-index";
+	free (d->diff_cmd);
+	d->diff_cmd = strdup ("git diff --no-index");
 #endif
 	if (diffchar) {
-		d->diff_cmd = "git diff --no-index --word-diff=porcelain --word-diff-regex=.";
+		free (d->diff_cmd);
+		d->diff_cmd = strdup ("git diff --no-index --word-diff=porcelain --word-diff-regex=.");
 	}
 	char *uni = r_diff_buffers_tostring (d, (const ut8 *)expected, (int)strlen (expected), (const ut8 *)output, (int)strlen (output));
 	r_diff_free (d);
@@ -947,7 +955,30 @@ static void print_asm_test_diff(R2RTestResultInfo *result) {
 	R2RAsmTest *test = result->test->asm_test;
 	R2RAsmTestOutput *out = result->asm_out;
 	printf ("-- %s:%" PFMT64u "\n", shortpath (result->test->path), test->line);
-	if ((test->mode & R2R_ASM_TEST_MODE_ASSEMBLE)
+	if (test->mode & R2R_ASM_TEST_MODE_REJECT_DISASSEMBLE) {
+		char *hex = r_hex_bin2strdup (test->bytes, test->bytes_size);
+		printf ("-- disassembly\n%s\n", r_str_get (hex));
+		printf (Color_RED "- expected disassembly rejection" Color_RESET "\n");
+		printf (Color_GREEN "+ disassembled: %s" Color_RESET "\n", r_str_get (out->disasm));
+		free (hex);
+	} else if (test->mode & R2R_ASM_TEST_MODE_REJECT_ASSEMBLE) {
+		printf ("-- assembly\n%s\n", test->disasm);
+		printf (Color_RED "- expected assembly rejection" Color_RESET "\n");
+		if (out->bytes_size) {
+			char *hex = r_hex_bin2strdup (out->bytes, out->bytes_size);
+			printf (Color_GREEN "+ assembled bytes: %s" Color_RESET "\n", r_str_get (hex));
+			free (hex);
+		} else {
+			printf (Color_GREEN "+ no assembly error reported" Color_RESET "\n");
+		}
+	} else if ((test->mode & R2R_ASM_TEST_MODE_ASSEMBLE) && !test->bytes_size) {
+		printf ("-- assembly\n%s\n", r_str_get (out->as_cmd));
+		printf (Color_RED "- expected assembly rejection" Color_RESET "\n");
+		if (out->as && R_STR_ISNOTEMPTY (out->as->out)) {
+			printf ("-- stdout\n%s%s", out->as->out, r_str_endswith (out->as->out, "\n")? "": "\n");
+		}
+		print_asm_process (out->as);
+	} else if ((test->mode & R2R_ASM_TEST_MODE_ASSEMBLE)
 			&& (!out->bytes || out->bytes_size != test->bytes_size
 				|| memcmp (out->bytes, test->bytes, test->bytes_size))) {
 		char *expected = r_hex_bin2strdup (test->bytes, test->bytes_size);

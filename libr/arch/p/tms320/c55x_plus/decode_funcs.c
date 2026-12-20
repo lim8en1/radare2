@@ -7,11 +7,12 @@
 #include "ins.h"
 #include "utils.h"
 
+extern ut32 ins_buff_len;
+
 char *get_tc2_tc1(ut32 ins_bits) {
 	char *res = "tc1";
 	if (ins_bits) {
 		if (ins_bits != 1) {
-			fprintf(stderr, "Invalid instruction TC2 or TC1 (%d)\n", ins_bits);
 			return NULL;
 		}
 		res = "tc2";
@@ -47,9 +48,6 @@ char *get_trans_reg(ut32 ins_bits) {
 	case 1:
 		res = "trn7";
 		break;
-
-	default:
-		fprintf (stderr, "Invalid transaction instruction 0x%x\n", ins_bits);
 	}
 	return res? strdup (res): NULL;
 }
@@ -62,10 +60,10 @@ char *get_AR_regs_class1(ut32 ins_bits) {
 	}
 	switch (op) {
 	case 0:
-		sprintf(res, "*ar-%ld", (long int)ins_bits & 0xF);
+		sprintf (res, "*ar%ld-", (long int)ins_bits & 0xF);
 		break;
 	case 1:
-		sprintf(res, "*ar+%ld", (long int)ins_bits & 0xF);
+		sprintf (res, "*ar%ld+", (long int)ins_bits & 0xF);
 		break;
 	case 2:
 		sprintf(res, "*ar%ld(t0)", (long int)ins_bits & 0xF);
@@ -91,6 +89,7 @@ char *get_AR_regs_class1(ut32 ins_bits) {
 
 char *get_AR_regs_class2(ut32 ins_bits, ut32 *ret_len, ut32 ins_pos, ut32 idx) {
 	ut8 op, op2, reg_num, type;
+	ut32 displacement;
 	char *res = NULL;
 
 	op = ins_bits >> 6;
@@ -99,8 +98,7 @@ char *get_AR_regs_class2(ut32 ins_bits, ut32 *ret_len, ut32 ins_pos, ut32 idx) {
 	if (ret_len) {
 		*ret_len = 0;
 	}
-	//printf("OP1 %x OP2 0x%x %x\n", op, op2, reg_num);
-	res = malloc(50);
+	res = calloc (1, 50);
 	if (!res) {
 		return NULL;
 	}
@@ -118,8 +116,8 @@ char *get_AR_regs_class2(ut32 ins_bits, ut32 *ret_len, ut32 ins_pos, ut32 idx) {
 		} else if (type == 7) {
 			sprintf(res, "*sp(#0x%lx)", (long int)idx * (reg_num | 16 * (op & 7)));
 		} else {
-			type = idx | 16 * op;
-			switch(type) {
+			type = op | (op2 << 4);
+			switch (type) {
 			case 0:
 				sprintf(res, "*ar%ld-", (long int)reg_num);
 				break;
@@ -188,45 +186,56 @@ char *get_AR_regs_class2(ut32 ins_bits, ut32 *ret_len, ut32 ins_pos, ut32 idx) {
 			case 25:
 			case 26:
 			case 27:
-				idx = get_ins_part(ins_pos, 2);
+				if (ins_pos > ins_buff_len || ins_buff_len - ins_pos < 2) {
+					free (res);
+					return NULL;
+				}
+				displacement = get_ins_part (ins_pos, 2);
 				if (ret_len) {
 					*ret_len = 2;
 				}
 				switch (type) {
 				case 24:
-					sprintf(res, "*ar%ld(#%ld)", (long int)reg_num, (long int)op * idx);
+					sprintf (res, "*ar%ld(#%ld)", (long int)reg_num, (long int)idx * displacement);
 					break;
 				case 25:
-					sprintf(res, "*+ar%ld(#%ld)", (long int)reg_num, (long int)op * idx);
+					sprintf (res, "*+ar%ld(#%ld)", (long int)reg_num, (long int)idx * displacement);
 					break;
 				case 26:
-					sprintf(res, "*abs16(#0x%lx)", (long int)idx);
+					sprintf (res, "*abs16(#0x%lx)", (long int)displacement);
 					break;
 				default:
-					sprintf(res, "*port(#0x%lx)",  (long int)idx);
+					sprintf (res, "*port(#0x%lx)", (long int)displacement);
 					break;
 				}
 				break;
 			case 28:
 			case 29:
 			case 30:
-				idx = get_ins_part(ins_pos, 3);
+				if (ins_pos > ins_buff_len || ins_buff_len - ins_pos < 3) {
+					free (res);
+					return NULL;
+				}
+				displacement = get_ins_part (ins_pos, 3);
 				if (ret_len) {
 					*ret_len = 3;
 				}
 				switch (type) {
 				case 28:
-					sprintf(res, "*ar%ld(#0x%lx)", (long int)reg_num, (long int)idx * op);
+					sprintf (res, "*ar%ld(#0x%lx)", (long int)reg_num, (long int)idx * displacement);
 					break;
 				case 29:
-					sprintf(res, "*+ar%ld(#0x%lx)", (long int)reg_num, (long int)idx * op);
+					sprintf (res, "*+ar%ld(#0x%lx)", (long int)reg_num, (long int)idx * displacement);
 					break;
 				default:
-					sprintf(res, "*(#0x%lx)", (long int)idx);
+					sprintf (res, "*(#0x%lx)", (long int)displacement);
 					break;
 				}
 
 				break;
+			default:
+				free (res);
+				return NULL;
 			}
 		}
 	}
@@ -1016,6 +1025,9 @@ char *get_opers(ut8 oper_byte) {
 		ut8 oper_type = oper_byte >> 5;
 		if (oper_type != 6) {
 			char *reg_name = get_reg_name_4 (oper_byte & 0x1F);
+			if (!reg_name) {
+				return NULL;
+			}
 			switch (oper_type) {
 			case 1u:
 				return strcat_dup (reg_name, " != #0", 1);
@@ -1035,6 +1047,9 @@ char *get_opers(ut8 oper_byte) {
 			}
 		}
 		char *reg_name = get_reg_name_1 ((oper_byte & 0xF) + 128);
+		if (!reg_name) {
+			return NULL;
+		}
 		oper_type = (oper_byte >> 4) - 12;
 		if (oper_type) {
 			if (oper_type != 1) {
@@ -1078,6 +1093,9 @@ char *get_sim_reg (char *reg_arg, ut32 ins_bits) {
 			}
 		}
 		aux = get_reg_name_1 (ins_bits >> 2);
+		if (!aux) {
+			return NULL;
+		}
 		res = strcat_dup ("@", aux, 2);
 		break;
 	case 2:
@@ -1085,12 +1103,8 @@ char *get_sim_reg (char *reg_arg, ut32 ins_bits) {
 		if (!aux) {
 			return NULL;
 		}
-		sprintf (aux, "@#0x%x", code);
+		sprintf (aux, "@#0x%x", ins_bits >> 2);
 		res = aux;
-		break;
-	case 1:
-	case 3:
-		res = strdup ("<reserved>");
 		break;
 	}
 	return res;

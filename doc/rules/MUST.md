@@ -1,0 +1,148 @@
+# radare2 review guide
+
+These rules draw on [PR reviews](prompt.txt) and maintainer follow-ups.
+Use [AGENTS.md](../../AGENTS.md) for the editing and build workflow,
+[DEVELOPERS.md](../../DEVELOPERS.md) and the [style example](../indent-example.c)
+for conventions, and [DONT.md](DONT.md) for review pitfalls.
+
+## Scope and design
+
+- Trace the reported behavior through its normal entry point and callers.
+  Fix it at the layer that owns it. Reuse an existing helper or API, extract
+  a private helper for shared logic or a long command `case`, and keep
+  unrelated edits out of the patch. Prefer a smaller implementation when it
+  preserves behavior and readability.
+- Keep helpers `static` in a file or `R_IPI` within a library. Use
+  accessors, plugin wrappers, and bindings to preserve library boundaries.
+  Before changing `R_API` or public layouts, check external consumers as
+  well as in-tree callers and follow the [ABI policy](../abi.md).
+- Keep session state in its owning instance. Preserve thread-local storage
+  and balance lock pairs. Restore temporary config, console mode, or seek
+  changes on success, error, and cancellation.
+
+## Style and naming
+
+- Match the [house style](../../AGENTS.md#style). In particular, keep
+  declarations and definitions on one line (`static void foo(int x)`) and
+  space calls and control syntax (`foo (x)`, `if (x) {`). Use `(void)`
+  for empty parameter lists.
+- Use guard clauses, omit `else` after an unconditional exit, and keep
+  side effects in separate statements. Parenthesize macro parameters where
+  they are expanded.
+- Name public functions `r_<module>_<object>_<action>`, with `new` and
+  `free` for ownership. Omit the `r_` prefix on private helpers. Use
+  names such as `RAnalFunction` for types and `r_anal_function_t` for
+  struct tags.
+
+## Ownership and errors
+
+- Use `R_OWNED`, `R_UNOWNED`, and `R_TRANSIENT` according to
+  [the ownership guide](../borrow.md). Document how to release owned results,
+  what ends a borrow, and who owns a conditional transfer on failure.
+- Validate signed sizes before conversion and keep the original pointer
+  until `realloc` succeeds. Release owned resources on every exit. Call
+  NULL-safe destructors directly, use `R_FREE` when the cleared pointer
+  will be read later, and drain builders when transferring their output.
+- Let the registry own attachment and removal, including its reference.
+  Complete updates before callbacks when their contract permits. If a
+  callback can end a borrow, hold a reference when you need the object
+  afterward. Recheck membership when the next operation requires it.
+- Use [RFreeze](../../libr/include/r_util/r_freeze.h) for same-thread
+  traversal across mutation. Release each view and detach before mutating
+  or freeing a backing vector. Handle failed snapshots, including a view
+  becoming empty on detach. Raw views need a separate lifetime guarantee.
+- Use `R_RETURN_*` for public preconditions. Use ordinary checks for
+  malformed input, short reads, and allocation failures. Propagate failure
+  using the API's error value, `r_core_return_code` where applicable, or a
+  nonzero CLI exit status.
+- Check file-derived counts and lengths before allocating, reading, or
+  looping. Use overflow helpers for sizes and
+  `off > len || size > len - off` for unsigned range checks. Require the
+  expected byte count on fixed-size reads, bound recursion, and ensure the
+  loop advances. Preserve validated partial results when the format allows it.
+- Prefer direct APIs for untrusted input. When generating r2 commands, use
+  the escaping or name-filtering contract for that command. Keep user
+  strings out of shell command construction.
+
+## Performance
+
+- Keep repeat scans, lookups, allocations, and copies out of hot loops.
+  Reuse buffers where ownership permits, read in blocks, and keep cached
+  values within their validity scope. Skip optional work when there is
+  nothing to process.
+- Report before-and-after timings for performance changes using the same
+  build settings, commands, and representative inputs.
+- Poll for cancellation in long-running work. Use
+  [RBreakBind](../../libr/include/r_bind.h) in libraries and
+  `r_cons_break_bind` in console callers. Balance successful begins with
+  ends and console break pushes with pops on every exit.
+
+## Commands and output
+
+- Add `?` help for new commands and modifiers using `RCoreHelpMessage`
+  and `r_core_cmd_help_match`. Put `[?]` first, bracket optional
+  arguments, and keep help under 80 columns.
+- Keep `j` output valid JSON using PJ and `*` output valid r2 commands.
+  Libraries return data or build output. Print via `r_cons_*` or RTable,
+  align with spaces, and honor `scr.utf8` and `scr.color`.
+- Use `R_LOG_*` for concise diagnostics, with `R_LOG_ORIGIN` before
+  includes in plugins and formats. Use ERROR for a failed operation, WARN
+  for recoverable problems worth showing, and DEBUG for details. Omit the
+  level prefix and trailing newline or period.
+- Use `r_num_math` for command expressions. When parse failures matter,
+  use `r_num_math_err` and check its error output. Use the config API,
+  including its boolean accessors, and keep path settings under `dir.*`.
+- Respect `scr.interactive`. Test prompt changes with a terminal and with
+  piped input or redirected output. For prompts that can install or remove
+  something at startup, require Enter before acting on a typed choice.
+
+## Plugins
+
+- Keep arch decoders on the supplied `op->bytes` and CPU settings in
+  `RArchConfig`. Check available bytes before decoding and report size
+  and analysis metadata even without `R_ARCH_OP_MASK_DISASM`. Share
+  opcode tables when encoder and decoder can use the same description.
+- Verify control flow against the ISA or a reference emulator. Check
+  operand roles, displacement sign and scaling, PC base, address width,
+  and delay slots. Leave unresolved jump targets unset. Verify how
+  analysis consumes `op->fail` for that op type before changing it, and
+  use the actual fall-through address when reporting that edge.
+- Keep bin plugins focused on parsing. Leave patching to I/O and heavy scans
+  to analysis. Use suffixes such as `bpf.cs` for alternative plugins.
+  Check Make and Meson registration, plugin-list tests, and author and
+  license metadata. Keep GPL plugins out of no-GPL builds.
+
+## Tests
+
+- Use `test/db/asm/` for encoding and decoding, the relevant r2r suite for
+  plugin or command behavior, and `test/unit/` for direct library API
+  contracts. Follow the [test formats](../../test/README.md#test-types).
+- Prefer `ad` when assembly and disassembly round-trip exactly. Use `a`
+  or `d` for one-direction cases and `!a` or `!d` for rejected input.
+  Cover operand forms and boundaries.
+- Reproduce the reported failure on the baseline and verify the rebuild
+  when practical. For CI-only failures, match the relevant OS, endianness,
+  or backend before updating expectations. Exercise alternate providers
+  and missing or empty results when changing a dispatch or fallback path.
+- For control-flow fixes, use explicit instructions on each tested path.
+  Check blocks and termination with `af` and `afb`, call xrefs for target
+  changes, and resulting PC, registers, or memory for ESIL fixes.
+- Reuse fixtures and group compatible cases, with `?e` to separate
+  output. Keep `ARGS` limited to non-default settings. For leak coverage,
+  extend a compatible `test/db/leak/` case first. Each `RUN` starts a
+  fresh r2 under Valgrind. Use `e log.level=0` and finish with `?e ok`.
+- Verify which executable, libraries, and plugins were tested. See
+  [Regression testing](../../DEVELOPERS.md#regression-testing) for
+  `symstall` and uninstalled builds. If a known failure must stay in
+  the suite, use `BROKEN=1` for command tests or `B` for assembly tests.
+
+## Build and review
+
+- Follow [the build rules](../../AGENTS.md#build) for Make, Meson, and
+  generated files. Use POSIX shell and move complex shell logic to scripts.
+  Use `$(VAR)` for Make variables and `$(SHELL)` to run scripts.
+- Check review findings against current behavior before changing code.
+  Keep a PR focused. When committing, split independent fixes, preserve
+  authors and co-authors when squashing, and use the
+  [commit tags](../../DEVELOPERS.md#commit-messages). Send vendored fixes
+  upstream first.

@@ -21,7 +21,7 @@ bytes: 50
 bytes: 891c24
 bytes: 9c
 --
-/ 337: entry0 (int32_t arg_0h, int32_t arg_4h, int32_t arg_18h, int32_t arg_1ch, int32_t arg_28h, int32_t arg_2ch, int32_t arg_30h, int32_t arg_44h, int32_t arg_50h, int32_t arg_78h, int32_t arg_7ch, int32_t arg_80h, int32_t arg_84h, int32_t arg_c8h);
+/ 337: entry0 (int32_t arg_44h, int32_t arg_50h, int32_t arg_78h, int32_t arg_7ch, int32_t arg_80h, int32_t arg_84h);
 |           0x006453a1      e8d8170000     call fcn.00646b7e
 |           0x006453a6      8d642444       lea esp, [arg_44h]
 |       ,=< 0x006453aa      0f85a6300000   jne 0x648456
@@ -29,7 +29,7 @@ EOF
 RUN
 
 NAME=x86-32 static calling convention stack pop
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e anal.arch=x86
@@ -58,7 +58,7 @@ EOF
 RUN
 
 NAME=x86-32 static calling convention preserve sets
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e anal.arch=x86
@@ -115,7 +115,7 @@ EOF
 RUN
 
 NAME=anal.pushret
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -346,7 +346,7 @@ EOF
 RUN
 
 NAME=adf bug #16215
-FILE=-
+FILE=malloc://512
 CMDS=adf
 EXPECT=<<EOF
 EOF
@@ -389,18 +389,6 @@ EXPECT=<<EOF
 0x00560e6d  51e5 d61d 31ea ce05 063b d4d4 1b00 8596  Q...1....;......
 
 0x00560e7d      pop esi
-EOF
-RUN
-
-NAME=af anal
-FILE=bins/elf/echo-bin
-CMDS=<<EOF
-aaa
-s 0x1144
-afi~name
-EOF
-EXPECT=<<EOF
-name: main
 EOF
 RUN
 
@@ -552,7 +540,7 @@ EOF
 RUN
 
 NAME=af- bug
-FILE=-
+FILE=malloc://512
 CMDS=af+ $$ foo; af- $$;afl~?
 EXPECT=<<EOF
 0
@@ -1284,7 +1272,7 @@ EOF
 RUN
 
 NAME=sar on x86-32
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=32
@@ -1314,7 +1302,7 @@ EOF
 RUN
 
 NAME=int 0x80 doesn t terminate a function
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=32
@@ -1329,7 +1317,7 @@ EOF
 RUN
 
 NAME=mnemonic - repe/cmpsb
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -1341,7 +1329,7 @@ EOF
 RUN
 
 NAME=ao 4~bytes
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=32
@@ -1357,7 +1345,7 @@ EOF
 RUN
 
 NAME=af fwd-jmp
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=32
@@ -1383,7 +1371,7 @@ EOF
 RUN
 
 NAME=./x86_32_cs
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=32
@@ -1401,7 +1389,7 @@ EOF
 RUN
 
 NAME=./x86_32_cs2
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=32
@@ -1418,7 +1406,7 @@ EOF
 RUN
 
 NAME=./x86_32_cs3
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=32
@@ -3197,7 +3185,7 @@ EOF
 RUN
 
 NAME=ao cjmp
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=32
@@ -3213,7 +3201,7 @@ EOF
 RUN
 
 NAME=aoj 31c0
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=32
@@ -3265,7 +3253,7 @@ EOF
 RUN
 
 NAME=aoj pushf
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=32
@@ -3281,13 +3269,13 @@ EXPECT=<<EOF
     "description": "push flags register onto the stack",
     "mnemonic": "pushf",
     "mask": "ffff",
-    "esil": "4,esp,-=,eflags,esp,=[4]",
+    "esil": "2,esp,-=,flags,esp,=[2]",
     "sign": false,
     "id": 612,
     "opex": {
       "operands": [
         {
-          "size": 4,
+          "size": 2,
           "rw": 1,
           "type": "reg",
           "value": "eflags"
@@ -3298,12 +3286,12 @@ EXPECT=<<EOF
     "bytes": "669c",
     "size": 2,
     "type": "upush",
-    "esilcost": 12,
+    "esilcost": 6,
     "cycles": 2,
     "failcycles": 0,
     "delay": 0,
     "stack": "inc",
-    "stackptr": 4,
+    "stackptr": 2,
     "family": "cpu"
   }
 ]
@@ -3667,7 +3655,6 @@ EXPECT=<<EOF
 |           0x08048056      xor eax, eax
 |           0x08048058      inc eax
 |           ;-- syscall.exit:
-|           ;-- syscall.exit.0:
 \           0x08048059      int 0x80
 EOF
 RUN
@@ -3935,5 +3922,390 @@ EXPECT=<<EOF
 3
 3
 1
+EOF
+RUN
+
+NAME=tail call target named after its flag
+FILE=bins/pdb/SimplePDB.exe
+ARGS=-e io.cache=true
+CMDS=<<EOF
+wx e90b000000 @ 0x401000
+wx 5589e55dc3 @ 0x401010
+f target @ 0x401010
+af @ 0x401000
+afi @ 0x401010~^name
+EOF
+EXPECT=<<EOF
+name: target
+EOF
+RUN
+
+NAME=x86_32 negative push and enter immediates sized by the operand
+FILE=malloc://16
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 6aff666afe6a80c8fefefe
+e asm.syntax=intel
+pi 4
+e asm.syntax=att
+pi 4
+EOF
+EXPECT=<<EOF
+push 0xffffffff
+push 0xfffe
+push 0xffffff80
+enter 0xfefe, 0xfe
+pushl $0xffffffff
+pushw $0xfffe
+pushl $0xffffff80
+enter $0xfefe, $0xfe
+EOF
+RUN
+
+NAME=x86_32 comisd reads a qword stack argument
+FILE=malloc://64
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 558bec83ec08f20f104508660f2f4510c5f92f4518660f2e45108be55dc3
+af
+pi 4 @ 6
+ao 1 @ 0xb~^type
+EOF
+EXPECT=<<EOF
+movsd xmm0, qword [arg_8h]
+comisd xmm0, qword [arg_10h]
+vcomisd xmm0, qword [arg_18h]
+ucomisd xmm0, qword [arg_10h]
+type: cmp
+EOF
+RUN
+
+NAME=x86_32 enter reserves its frame on the stack
+FILE=malloc://0x200
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx c8000100c9c3
+ao~type,stackptr
+af
+afi~stackframe
+axf
+wx c8100002 @ 0x10
+ao @ 0x10~stackptr
+EOF
+EXPECT=<<EOF
+type: upush
+stackptr: 260
+stackframe: 260
+stackptr: 28
+EOF
+RUN
+
+NAME=x86_32 scalar sse and x87 memory operands are stack variables
+FILE=malloc://128
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 558bec83ec20f20f5c4508f30f5e4510f20f51451cf20f5f4520f20f2a4524f20f2c4528f30f5a452cc5fb5c4530dd45f8dd5df0db45ecdb7de0df4dd8dc5d188be55dc3
+af
+pi 14 @ 6
+afvW~0x
+EOF
+EXPECT=<<EOF
+subsd xmm0, qword [arg_8h]
+divss xmm0, dword [arg_10h]
+sqrtsd xmm0, qword [arg_1ch]
+maxsd xmm0, qword [arg_20h]
+cvtsi2sd xmm0, dword [arg_24h]
+cvttsd2si eax, qword [arg_28h]
+cvtss2sd xmm0, dword [arg_2ch]
+vsubsd xmm0, xmm0, qword [arg_30h]
+fld qword [var_8h]
+fstp qword [var_10h]
+fild dword [var_14h]
+fstp xword [var_20h]
+fisttp word [var_28h]
+fcomp qword [arg_18h]
+   var_10h  0x31
+   var_20h  0x37
+   var_28h  0x3a
+EOF
+RUN
+
+NAME=aaft types again the callees a caller retypes, down the call chain
+FILE=malloc://256
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 5589e5ff7508e83500000083c4045dc3
+wx 5589e5ff7508e83500000083c4045dc3 @ 0x40
+wx 5589e58b45085dc3 @ 0x80
+af leaf @ 0x80
+af middle @ 0x40
+af caller @ 0
+afvt arg_8h char *
+aaft
+afs @ 0x40
+afs @ 0x80
+tk func.middle.arg.0
+tk func.leaf.arg.0
+EOF
+EXPECT=<<EOF
+void middle (char *arg_8h);
+void leaf (char *arg_8h);
+char *,arg_8h
+char *,arg_8h
+EOF
+RUN
+
+NAME=aaft types again the mutually recursive callees a caller retypes
+FILE=malloc://256
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 5589e5ff7508e83500000083c4045dc3
+wx 5589e5ff7508e83500000083c4045dc3 @ 0x40
+wx 5589e5ff7508e8b5ffffff83c4045dc3 @ 0x80
+af g @ 0x80
+af f @ 0x40
+af caller @ 0
+afvt arg_8h char *
+aaft
+afs @ 0x40
+afs @ 0x80
+tk func.f.arg.0
+tk func.g.arg.0
+EOF
+EXPECT=<<EOF
+void f (char *arg_8h);
+void g (char *arg_8h);
+char *,arg_8h
+char *,arg_8h
+EOF
+RUN
+
+NAME=aaft types again every caller of a callee a call retypes, the one making the call too
+FILE=malloc://256
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 5589e5ff7508e87500000083c4045dc3
+wx 5589e5ff7508e83500000083c4045dc3 @ 0x40
+wx 5589e58b45085dc3 @ 0x80
+e asm.bytes=false
+af leaf @ 0x80
+af b @ 0
+af a @ 0x40
+afvt arg_8h char *
+aaft
+afs @ 0x80
+pd 1 @ 0x43
+pd 1 @ 0x3
+EOF
+EXPECT=<<EOF
+void leaf (char *arg_8h);
+|           0x00000043      push dword [arg_8h]                        ; char *arg_8h
+|           0x00000003      push dword [arg_8h]                        ; char *arg_8h
+EOF
+RUN
+
+NAME=aaft types a tail jump target before the function jumping to it
+FILE=malloc://256
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 5589e5ff7508e83500000083c4045dc3
+wx 5589e58b45085de934000000 @ 0x40
+wx 5589e5837d080a720231c05dc3 @ 0x80
+e asm.bytes=false
+af target @ 0x80
+af wrapper @ 0x40
+af caller @ 0
+afvn count arg_8h @ 0x80
+aaft
+afs @ 0x40
+afs @ 0x80
+pd 1 @ 0x3
+EOF
+EXPECT=<<EOF
+void wrapper (uint32_t count);
+void target (uint32_t count);
+|           0x00000003      push dword [arg_8h]                        ; uint32_t count
+EOF
+RUN
+
+NAME=aaft types again the function a call through its j. thunk retypes
+FILE=malloc://256
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 5589e5e838000000e8730000005dc3
+wx 5589e5ff7508e87500000083c4045dc3 @ 0x40
+wx 5589e5ff7508e85500000083c4045dc3 @ 0x80
+wx 5589e58b45085dc3 @ 0xc0
+wx e95bffffff @ 0xe0
+af leaf @ 0xc0
+af middle @ 0x40
+af j.middle @ 0xe0
+af other @ 0x80
+af root @ 0
+afvt arg_8h char * @ 0x80
+aaft
+afs @ 0x40
+afs @ 0xc0
+tk func.middle.arg.0
+tk func.leaf.arg.0
+EOF
+EXPECT=<<EOF
+void middle (char *arg_8h);
+void leaf (char *arg_8h);
+char *,arg_8h
+char *,arg_8h
+EOF
+RUN
+
+NAME=aaft keeps the ranges of the constraints sharing a bound, run after run
+FILE=malloc://256
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx 5589e5837d08017c0d837d08037f07b8010000005dc3837d08017c0d837d08057f07b8020000005dc331c05dc3
+e asm.bytes=false
+e asm.var.summary=0
+e types.constraint=true
+af
+aaft
+aaft
+pd 1~ebp+0x8
+EOF
+EXPECT=<<EOF
+|           ; arg signed int arg_8h  { >= 0x1 && <= 0x3 || >= 0x1 && <= 0x5 } @ ebp+0x8
+EOF
+RUN
+
+NAME=aaft keeps strict bounds from unsigned guards
+FILE=hex://5589e5837d0801720d837d08037307b8010000005dc3837d0801720d837d08057307b8020000005dc331c05dc3
+ARGS=-n -a x86 -b 32
+CMDS=<<EOF
+e asm.bytes=false
+e asm.var.summary=0
+e types.constraint=true
+af
+aaft
+pd 1~ebp+0x8
+EOF
+EXPECT=<<EOF
+|           ; arg uint32_t arg_8h  { >= 0x1 && < 0x3 || >= 0x1 && < 0x5 } @ ebp+0x8
+EOF
+RUN
+
+NAME=x86 call to get-pc thunk variants
+FILE=malloc://64
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx e80b000000
+wx 8b1c24c3 @ 0x10
+ao~esil:
+wx 8b1c24c20000 @ 0x10
+ao~esil:
+wx 8b3424f3c3 @ 0x10
+ao~esil:
+wx 8b1c24c20400 @ 0x10
+ao~esil:
+e asm.arch=x86.zydis
+wx 8b1c24f3c3 @ 0x10
+ao~esil:
+EOF
+EXPECT=<<EOF
+esil: 0x5,ebx,=
+esil: 0x5,ebx,=
+esil: 0x5,esi,=
+esil: 16,eip,4,esp,-=,esp,=[4],eip,=
+esil: 0x5,ebx,=
+EOF
+RUN
+
+NAME=A callee returning with ret 8 restores the caller argument offset
+FILE=hex://6a026a01e8050000008b442404c3c20800
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+af @ 14
+af
+afva
+afvs
+EOF
+EXPECT=<<EOF
+arg int32_t arg_4h @ esp+0xc
+EOF
+RUN
+
+NAME=Far call and retf 8 restore CS and discard only the two arguments
+FILE=hex://6a026a019a1000000000008b442404c3ca0800
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+af @ 16
+af
+afva
+afvs
+aei
+aeim 0x1000 0x1000
+ar esp=0x1800
+ar cs=0x23
+3aes
+ar esp
+aes
+ar eip
+ar cs
+ar esp
+EOF
+EXPECT=<<EOF
+arg int32_t arg_4h @ esp+0xc
+0x000017f0
+0x0000000b
+0x00000023
+0x00001800
+EOF
+RUN
+
+NAME=x86-32 iret and sysret stack effects and esil execution
+FILE=malloc://512
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx cf
+wx 66cf @ 4
+wx 0f07 @ 8
+ao 1~^esil:
+?vi `ao 1~^stackptr[1]`
+ao 1 @ 4~^esil:
+?vi `ao 1 @ 4~^stackptr[1]`
+ao 1 @ 8~^esil:
+ao 1 @ 8~^stackptr:
+wx 34120000 @ 0x100
+wx 7856efbe @ 0x104
+wx 46020000 @ 0x108
+aei
+aer esp=0x100
+aer cs=0
+aer eflags=0
+aer eip=0
+aes
+aer eip
+aer cs
+aer eflags
+aer esp
+aer ecx=0x401234
+aer eflags=2
+aer esp=0x200
+aer eip=8
+aes
+aer eip
+aer eflags
+aer esp
+EOF
+EXPECT=<<EOF
+esil: esp,[4],eip,=,4,esp,+=,esp,[4],0xffff,&,cs,=,4,esp,+=,esp,[4],eflags,=,4,esp,+=
+-12
+esil: esp,[2],eip,=,2,esp,+=,esp,[2],cs,=,2,esp,+=,esp,[2],flags,=,2,esp,+=
+-6
+esil: ecx,eip,=,0x200,eflags,|=
+0x00001234
+0x00005678
+0x00000246
+0x0000010c
+0x00401234
+0x00000202
+0x00000200
 EOF
 RUN

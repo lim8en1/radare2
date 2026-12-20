@@ -2,6 +2,7 @@ d "invalid" 01
 ad "nop" 00
 ad "jcn 0x4 0xab" 14ab
 ad "fim r4r5, 0xab" 24ab
+ad "fim r12r13, 0xab" 2cab
 ad "src r7" 2f
 ad "fin r6r7" 36
 ad "jin r6r7" 37
@@ -10,6 +11,13 @@ ad "jms 0x1f5" 51f5
 ad "inc r0" 60
 ad "inc r1" 61
 ad "isz r9, 0xd3" 79d3
+a "JCN 4, 0xab" 14ab
+ad "jcn 0xf 0x0" 1f00
+ad "fim r14r15, 0x0" 2e00
+ad "jin r14r15" 3f
+ad "jun 0xfff" 4fff
+ad "jms 0x0" 5000
+ad "isz r15, 0xff" 7fff
 ad "add r2" 82
 ad "sub r3" 93
 ad "ld r15" af

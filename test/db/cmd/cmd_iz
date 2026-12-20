@@ -1,5 +1,37 @@
+NAME=izzz ASCII runs preserve escapes, UTF-8 and the scan limit
+FILE=malloc://37
+CMDS=<<EOF
+wx 414243445c454647480941424344c3a94546474800494a4b4c4d4e4f505152535455565758
+izzz
+e bin.str.max=8
+izzz
+EOF
+EXPECT=<<EOF
+000 0x00000000 0x00000000  19  21 ()  utf8 ABCD\\EFGH\tABCDéEFGH
+001 0x00000015 0x00000015  16  16 () ascii IJKLMNOPQRSTUVWX
+000 0x00000000 0x00000000   7   7 () ascii ABCD\\EF
+001 0x00000007 0x00000007   7   7 () ascii GH\tABCD
+002 0x0000000e 0x0000000e   5   7 ()  utf8 éEFGH
+003 0x00000015 0x00000015   8   8 () ascii IJKLMNOP
+004 0x0000001d 0x0000001d   8   8 () ascii QRSTUVWX
+EOF
+RUN
+
+NAME=izzz advances when two escapes fill the scan limit
+FILE=malloc://10
+ARGS=-e bin.str.max=4
+CMDS=<<EOF
+wx 095c4142434445464748
+izzz
+EOF
+EXPECT=<<EOF
+000 0x00000002 0x00000002   4   4 () ascii ABCD
+001 0x00000006 0x00000006   4   4 () ascii EFGH
+EOF
+RUN
+
 NAME=iz le32
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx+6b00 0000 f500 0000 5500 0000 6401 0000
 wx+4a01 0000 9a01 0000 bc00 0000 8500 0000
@@ -214,7 +246,7 @@ EOF
 RUN
 
 NAME=izzzj
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 w abcd\00012345\0efghi\0
 izzzj
@@ -225,7 +257,7 @@ EOF
 RUN
 
 NAME=izzzqj quiet JSON
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 w abcd\00012345\0efghi\0
 izzqj
@@ -284,46 +316,47 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=iz utf16le
-BROKEN=1
+NAME=iz preserves a terminated UTF-16LE string with a surrogate pair
 FILE=bins/elf/strenc
 CMDS=<<EOF
-e str.escbslash=true
+e scr.str.escape=true
 iz~green
 iz~wall
+izj~{[5].blocks}
 EOF
 EXPECT=<<EOF
-005 0x00002248 0x00402248  57 118 (.rodata) utf16le \nutf16le> \\u00a2\\u20ac\\U00010348 in green:\e[32m ¢€𐍈 \e[0m\n blocks=Basic Latin,Latin-1 Supplement,Currency Symbols,Gothic
-007 0x000022c8 0x004022c8  33  68 (.rodata) utf16le is a wall with no embedded zeros\n
+5   0x00002248 0x00402248 57  118  .rodata utf16le \nutf16le> \\u00a2\\u20ac\\U00010348 in green:\e[32m ¢€𐍈 \e[0m\n
+7   0x000022c8 0x004022c8 33  68   .rodata utf16le is a wall with no embedded zeros\n
+["Basic Latin","Latin-1 Supplement","Currency Symbols","Gothic"]
 EOF
 RUN
 
 NAME=iz/izz utf32le
 FILE=bins/elf/strenc
 CMDS=<<EOF
-e str.escbslash=true
+e scr.str.escape=true
 iz~cyan
 iz~Mountain
 izz~Linux_wide
 EOF
 EXPECT=<<EOF
-17  0x0000258c 0x0040258c 55  224  .rodata utf32le utf32le> \\u00a2\\u20ac\\U00010348 in cyan:\e[36m ¢€𐍈 \e[0m\n
-18  0x0000266c 0x0040266c 48  196  .rodata utf32le Mountain range with embedded quad zeros: 𐌀A𐌀A𐌀A\n
-136 0x00002528 0x00402528 24  100  .rodata            utf32le \tLinux_wide\\esc: \e[0m¡\r\n
+16  0x0000258c 0x0040258c 55  224  .rodata utf32le utf32le> \\u00a2\\u20ac\\U00010348 in cyan:\e[36m ¢€𐍈 \e[0m\n
+17  0x0000266c 0x0040266c 48  196  .rodata utf32le Mountain range with embedded quad zeros: 𐌀A𐌀A𐌀A\n
+135 0x00002528 0x00402528 24  100  .rodata            utf32le \tLinux_wide\\esc: \e[0m¡\r\n
 EOF
 RUN
 
-NAME=str.escbslash and iz
+NAME=scr.str.escape and iz
 FILE=bins/elf/strenc
 CMDS=<<EOF
-e str.escbslash=true
+e scr.str.escape=true
 iz~Linux_wide
-e str.escbslash=false
+e scr.str.escape=false
 iz~Linux_wide
 EOF
 EXPECT=<<EOF
-16  0x00002528 0x00402528 24  100  .rodata utf32le \tLinux_wide\\esc: \e[0m¡\r\n
-16  0x00002528 0x00402528 24  100  .rodata utf32le \tLinux_wide\esc: \e[0m¡\r\n
+15  0x00002528 0x00402528 24  100  .rodata utf32le \tLinux_wide\\esc: \e[0m¡\r\n
+15  0x00002528 0x00402528 24  100  .rodata utf32le \tLinux_wide\esc: \e[0m¡\r\n
 EOF
 RUN
 
@@ -348,15 +381,15 @@ EOF
 RUN
 
 NAME=izz escaping backslash
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wz QUVWXWYZ[\\]^_R
 px 16
 ?e
-e str.escbslash=false  # default
+e scr.str.escape=false  # default
 izz
 ?e
-e str.escbslash=true
+e scr.str.escape=true
 izz
 EOF
 EXPECT=<<EOF
@@ -374,7 +407,7 @@ EOF
 RUN
 
 NAME=izz and bin.str.enc
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wz k\0i\0abcdefgh
 (izzenc enc; e bin.str.enc=$0; izz~:2..)
@@ -402,6 +435,18 @@ EXPECT=<<EOF
 
 0   0x00000000 0x00000000 8   9            ascii &%&%&%&%
 0   0x00000000 0x00000000 4   10           utf16le ┦┦┦┦
+EOF
+RUN
+
+NAME=izz utf16le surrogate pairs
+FILE=malloc://512
+CMDS=<<EOF
+wx 4100420043003dd800de3dd801de3dd802de3dd803de0000
+e bin.str.enc=utf16le
+izz~:2..
+EOF
+EXPECT=<<EOF
+0   0x00000000 0x00000000 7   24           utf16le ABC😀😁😂😃
 EOF
 RUN
 
@@ -436,7 +481,7 @@ e bin.str.purge=all,!4202996,!4203007,!4203208
 izj
 EOF
 EXPECT=<<EOF
-[{"vaddr":4202996,"paddr":8692,"ordinal":2,"size":11,"length":10,"section":".rodata","type":"ascii","string":"en_US.utf8"},{"vaddr":4203007,"paddr":8703,"ordinal":3,"size":61,"length":54,"section":".rodata","type":"utf8","string":"utf8> \\\\u00a2\\\\u20ac\\\\U00010348 in yellow:\\e[33m ¢€𐍈 \\e[0m\\n","blocks":["Basic Latin","Latin-1 Supplement","Currency Symbols","Gothic"]},{"vaddr":4203208,"paddr":8904,"ordinal":8,"size":68,"length":33,"section":".rodata","type":"utf16le","string":"is a wall with no embedded zeros\\n"}]
+[{"vaddr":4202996,"paddr":8692,"ordinal":2,"size":11,"length":10,"section":".rodata","type":"ascii","string":"en_US.utf8"},{"vaddr":4203007,"paddr":8703,"ordinal":3,"size":61,"length":54,"section":".rodata","type":"utf8","string":"utf8> \\\\u00a2\\\\u20ac\\\\U00010348 in yellow:\\e[33m ¢€𐍈 \\e[0m\\n","blocks":["Basic Latin","Latin-1 Supplement","Currency Symbols","Gothic"]},{"vaddr":4203208,"paddr":8904,"ordinal":7,"size":68,"length":33,"section":".rodata","type":"utf16le","string":"is a wall with no embedded zeros\\n"}]
 EOF
 RUN
 
@@ -642,7 +687,7 @@ EOF
 RUN
 
 NAME=izz libcap (#298)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 7500 6900 3d25 7325 7325 7300 2573 2c00 2b25 7325 7325 7300 2d25 7325 7325 7300 6361 705f 6368 6f77 6e00 6361 705f 6461
 izz~^0
@@ -808,5 +853,103 @@ EOF
 EXPECT=<<EOF
 0   0x00000040 0x00001000 4   3    .data   ascii ABC
 1   0x00000045 0x00001005 13  14   .data   ascii second string
+EOF
+RUN
+
+NAME=iz skips PE64 image pointers and retains short aligned strings
+FILE=bins/pe/dhcpssvc.dll
+CMDS=<<EOF
+?e Image pointer and resulting string count
+pv8 @ 0x7ff5d4a12a0
+iz~0x7ff5d4a12a0
+iz~?
+
+?e Short strings in data and resources
+iz~QISKNU,CRIM
+iz~0x000aa850
+EOF
+EXPECT=<<EOF
+Image pointer and resulting string count
+0x000007ff5d424e40
+469
+Short strings in data and resources
+10  0x000a30b0 0x7ff5d4a42b0 7   8    .data   ascii   QISKNU?
+55  0x000aa6a8 0x7ff5d5044a8 4   5    .rsrc   ascii   CRIM
+63  0x000aa850 0x7ff5d504650 5   6    .rsrc   ascii   TEMPD
+EOF
+RUN
+
+NAME=iz skips 64bit pointers into the rebased image
+FILE=bins/pe/dhcpssvc.dll
+ARGS=-B 0x10000000
+CMDS=<<EOF
+iz~?
+EOF
+EXPECT=<<EOF
+469
+EOF
+RUN
+
+NAME=iz keeps short aligned strings in 0x140000000 images
+FILE=bins/pe/testx64.exe
+CMDS=<<EOF
+iz~r2rulez
+EOF
+EXPECT=<<EOF
+1   0x00001630 0x140002230 7   8    .rdata  ascii r2rulez
+EOF
+RUN
+
+NAME=iz keeps short aligned strings in rebased 64bit images
+FILE=bins/pe/testx64.exe
+ARGS=-B 0x7ff5d4000000
+CMDS=<<EOF
+iz~r2rulez
+EOF
+EXPECT=<<EOF
+1   0x00001630 0x7ff5d4002230 7   8    .rdata  ascii r2rulez
+EOF
+RUN
+
+NAME=iz pointer filter is per binary with multiple files mapped
+FILE=bins/pe/dhcpssvc.dll
+CMDS=<<EOF
+o bins/pe/testx64.exe 0x7ff5d4a00000
+iz~?
+iz~r2rulez
+ob 0
+iz~?
+EOF
+EXPECT=<<EOF
+93
+1   0x00001630 0x7ff5d4a02230 7   8    .rdata  ascii r2rulez
+469
+EOF
+RUN
+
+NAME=iz section size bigger than the file
+FILE=malloc://344
+CMDS=<<EOF
+wx 7f454c46020101
+wx 02003e0001 @ 0x10
+wv8 0x98 @ 0x28
+wx 400000000000400003000200 @ 0x34
+wz http://c2.example/gate.php @ 0x40
+wz .data @ 0x81
+wz .shstrtab @ 0x87
+wx 010000000100000003 @ 0xd8
+wv8 0x1000 @ 0xe8
+wv8 0x40 @ 0xf0
+wv8 0x1000000 @ 0xf8
+wx 0700000003 @ 0x118
+wv8 0x80 @ 0x130
+wv8 0x11 @ 0x138
+oba 0
+iS~.data
+iz~gate
+EOF
+EXPECT=<<EOF
+1   0x00000040  0x1000000 0x00001000  0x1000000 -rw- 0x3   PROGBITS .data
+0   0x00000040 0x00001000 26  27   .data   ascii http://c2.example/gate.php
 EOF
 RUN

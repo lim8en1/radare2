@@ -978,21 +978,59 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=sll/srl/sra zero, v0, 1 and sllv/srlv/srav zero, v0, v1
+NAME=mips zero destination keeps its esil, read and trap
 FILE=malloc://0x200
+ARGS=-a mips -b 32
 CMDS=<<EOF
-e asm.arch=mips
-e asm.bits=32
-wx 400002004200020043000200040062000600620007006200
-pie 6
+wx 400002000000808c2000850042000200430002000400620006006200070062000000808003008088250040000a008500
+wx 0b00850001008000010081002300850001008020010080242500850026008500270085001200000010000000 @ 0x30
+pie 24
+aea 1 @ 4
+e cmd.esil.trap=?e trap
+aei
+aeim
+ar v0=0x1234
+ar a0=0x100
+2aes
+ar a0=0x7fffffff
+ar a1=1
+aes~trap 1
+ar zero
 EOF
 EXPECT=<<EOF
-0x00000000 ,
-0x00000004 ,
-0x00000008 ,
-0x0000000c ,
-0x00000010 ,
-0x00000014 ,
+0x00000000 0x1f,1,&,v0,<<,zero,=,
+0x00000004 0x0,a0,+,[4],zero,=
+0x00000008 0x80000000,a0,a0,a1,+,^,a1,a0,a1,+,^,&,&,?{,0x8,1,TRAP,}{,a0,a1,+,zero,=,}
+0x0000000c 0x1f,1,&,0xffffffff,v0,&,>>,zero,=,
+0x00000010 0xffffffff,1,v0,>>,&,31,v0,>>,?{,1,32,-,0xffffffff,<<,0xffffffff,&,}{,0,},|,zero,=,
+0x00000014 0x1f,v1,&,v0,<<,zero,=,
+0x00000018 0x1f,v1,&,0xffffffff,v0,&,>>,zero,=,
+0x0000001c 0xffffffff,v1,0x1f,&,v0,>>,&,31,v0,>>,?{,v1,0x1f,&,32,-,0xffffffff,<<,0xffffffff,&,}{,0,},|,zero,=,
+0x00000020 8,0x0,a0,+,[1],~,zero,=
+0x00000024 3,0x3,a0,+,3,&,3,-,<<,0x3,a0,+,0xfffffffffffffffc,&,[4],<<,0xffffffff,&,1,3,0x3,a0,+,3,&,3,-,<<,1,<<,-,zero,&,|,zero,=
+0x00000028 v0,zero,=
+0x0000002c 0,a1,==,$z,?{,a0,zero,=,}
+0x00000030 0,a1,==,$z,!,?{,a0,zero,=,}
+0x00000034 0,fcc0,==,$z,?{,a0,zero,=,}
+0x00000038 1,fcc0,==,$z,?{,a0,zero,=,}
+0x0000003c a1,a0,-,zero,=,
+0x00000040 0x80000000,a0,a0,1,+,^,1,a0,1,+,^,&,&,?{,0x40,1,TRAP,}{,a0,1,+,zero,=,}
+0x00000044 1,a0,+,zero,=,
+0x00000048 a1,a0,|,zero,=
+0x0000004c a1,a0,^,zero,=
+0x00000050 a1,a0,|,0xffffffffffffffff,^,zero,=
+0x00000054 lo,zero,=
+0x00000058 hi,zero,=
+0x0000005c ,
+ I: a0
+ A: a0 zero
+ R: a0
+ W: zero
+ V: 0
+ N: a0
+@R: 0x00000000
+trap 1 8
+0x00000000
 EOF
 RUN
 
@@ -1029,7 +1067,7 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=mult v0, v1
+NAME=MIPS32 MULT in both register orders
 FILE=malloc://0x200
 CMDS=<<EOF
 e asm.arch=mips
@@ -1037,31 +1075,25 @@ e asm.bits=32
 ar > /dev/null
 ar v0=0x00112233
 ar v1=0x44556677
+?e mult v0, v1
 wx 18004300
+aes
+ar hi
+ar lo
+?e mult v1, v0
+s 0; aeip
+ar hi=0
+ar lo=0
+wx 18006200
 aes
 ar hi
 ar lo
 EOF
 EXPECT=<<EOF
+mult v0, v1
 0x000492cc
 0xc28637b5
-EOF
-RUN
-
-NAME=mult v1, v0
-FILE=malloc://0x200
-CMDS=<<EOF
-e asm.arch=mips
-e asm.bits=32
-ar > /dev/null
-ar v0=0x00112233
-ar v1=0x44556677
-wx 18004300
-aes
-ar hi
-ar lo
-EOF
-EXPECT=<<EOF
+mult v1, v0
 0x000492cc
 0xc28637b5
 EOF
@@ -2241,6 +2273,41 @@ EXPECT=<<EOF
 EOF
 RUN
 
+# MIPS32 DSP ASE: lwx/lhx/lbux rd, index(base) load from GPR[base] + GPR[index]
+NAME=dsp indexed loads lwx lhx lbux add base and index
+FILE=malloc://0x200
+ARGS=-a mips -b 32
+CMDS=<<EOF
+wx 8493a2b1 @ 0x100
+wx 0a10857c0a11857c8a11857c0a00857c
+ao 1~^esil:
+pd 1 @ 12~lwx
+ao 1 @ 12~^esil:
+aei
+aeim
+ar a0=0xf0
+ar a1=0x10
+ar pc=0
+aes
+ar v0
+aes
+ar v0
+aes
+ar v0
+aes
+ar zero
+EOF
+EXPECT=<<EOF
+esil: a1,a0,+,[4],v0,=
+            0x0000000c      0a00857c       lwx zero, a1(a0)
+esil: a1,a0,+,[4],zero,=
+0xb1a29384
+0xffff9384
+0x00000084
+0x00000000
+EOF
+RUN
+
 NAME=mips.gnu lh reads a halfword and not a byte
 FILE=malloc://0x200
 ARGS=-a mips.gnu -b 32
@@ -2410,35 +2477,355 @@ type: store
 EOF
 RUN
 
-NAME=mips.gnu rotr and rotrv rotate instead of shifting
-FILE=malloc://32
+# MD00086 LL: GPR[rt] <- word at GPR[base]+offset; ll t0, 0(a0) is c0880000
+NAME=mips.gnu ll loads a word like the capstone plugin
+FILE=malloc://16
+ARGS=-a mips.gnu -b 32
+CMDS=<<EOF
+wx 000088c0
+ao~mnemonic,type,esil:
+EOF
+EXPECT=<<EOF
+mnemonic: ll
+type: load
+esil: 0,a0,+,[4],t0,=
+EOF
+RUN
+
+# MD00086 GPR[0] is hardwired to zero; ll zero, 0(a0) is c0800000 and reads the word c0800000
+NAME=mips.gnu loads into zero keep zero at zero
+FILE=malloc://16
+ARGS=-a mips.gnu -b 32
+CMDS=<<EOF
+wx 000080c0
+aei
+aer a0=0
+aes
+aer zero
+EOF
+EXPECT=<<EOF
+0x00000000
+EOF
+RUN
+
+# MD00086 opcodes: lwc1 0x31, ldc1 0x35, swc1 0x39, sdc1 0x3d, beql 0x14, bnel 0x15, blezl 0x16, bgtzl 0x17, REGIMM bltzl rt=2, bgezl rt=3
+NAME=mips.gnu cop1 loads and stores and likely branches have esil
+FILE=malloc://64
+ARGS=-a mips.gnu -b 32
+CMDS=<<EOF
+wx f0ffa2c41000a4d4f8ffa2e41000a4f40300225003002254020040580200405c0200420402004304
+ao 10~mnemonic,type,esil:
+EOF
+EXPECT=<<EOF
+mnemonic: lwc1
+type: load
+esil: -16,a1,+,[4],f2,=
+mnemonic: ldc1
+type: load
+esil: 16,a1,+,[4],f4,=,4,16,a1,+,+,[4],f5,=
+mnemonic: swc1
+type: store
+esil: f2,-8,a1,+,=[4]
+mnemonic: sdc1
+type: store
+esil: f4,16,a1,+,=[4],f5,4,16,a1,+,+,=[4]
+mnemonic: beql
+type: cjmp
+esil: $ds,!,!,?{,0x10,1,TRAP,BREAK,},at,v0,^,!,?{,0x20,SETJT,1,SETD,}{,pc,4,+,pc,:=,}
+mnemonic: bnel
+type: cjmp
+esil: $ds,!,!,?{,0x14,1,TRAP,BREAK,},at,v0,^,?{,0x24,SETJT,1,SETD,}{,pc,4,+,pc,:=,}
+mnemonic: blezl
+type: cjmp
+esil: $ds,!,!,?{,0x18,1,TRAP,BREAK,},0,v0,<=,?{,0x24,SETJT,1,SETD,}{,pc,4,+,pc,:=,}
+mnemonic: bgtzl
+type: cjmp
+esil: $ds,!,!,?{,0x1c,1,TRAP,BREAK,},0,v0,>,?{,0x28,SETJT,1,SETD,}{,pc,4,+,pc,:=,}
+mnemonic: bltzl
+type: cjmp
+esil: $ds,!,!,?{,0x20,1,TRAP,BREAK,},1,v0,ROL,1,&,?{,0x2c,SETJT,1,SETD,}{,pc,4,+,pc,:=,}
+mnemonic: bgezl
+type: cjmp
+esil: $ds,!,!,?{,0x24,1,TRAP,BREAK,},1,v0,ROL,1,&,!,?{,0x30,SETJT,1,SETD,}{,pc,4,+,pc,:=,}
+EOF
+RUN
+
+# MD00086 LWC1/LDC1 load FPR[ft] from memory, SWC1/SDC1 store it back
+NAME=mips.gnu cop1 loads and stores move fpr data
+FILE=malloc://128
 ARGS=-a mips.gnu -b 32
 CMDS=<<EOF
 aei
-wx 02412900
-ar t1=0x12345678
+wx f0ffa2c4f0ffa4d4f8ffa2e40000a4f4
+wx 1122334455667788 @ 0x40
+ar a1=0x50
 ar pc=0
-s 0
 aes
-ar t0
-wx 46404901
-ar t1=0x12345678
-ar t2=4
-ar pc=0
-s 0
 aes
-ar t0
-wx 02410900
-ar t1=0x12345678
-ar pc=0
-s 0
 aes
-ar t0
+aes
+ar f2
+ar f4
+ar f5
+p8 4 @ 0x48
+p8 8 @ 0x50
 EOF
 EXPECT=<<EOF
+0x44332211
+0x44332211
+0x88776655
+11223344
+1122334455667788
+EOF
+RUN
+
+# FR=0: ldc1 f4, 0(a1); swc1 f5, 4(a2); sdc1 f4, 8(a1). The even FPR holds the low word in both endians
+NAME=mips.gnu ldc1 and sdc1 use the even/odd fpr pair
+FILE=malloc://128
+ARGS=-a mips.gnu -b 32
+CMDS=<<EOF
+aei
+wx 1122334455667788 @ 0x40
+ar a1=0x40
+ar a2=0x60
+wx 0000a4d40400c5e40800a4f4
+ar pc=0
+3aes
+ar f4
+ar f5
+p8 4 @ 0x64
+p8 8 @ 0x48
+e cfg.bigendian=true
+wx d4a40000e4c50004f4a40008
+wx 0000000000000000 @ 0x48
+ar a1=0x40
+ar a2=0x60
+ar pc=0
+3aes
+ar f4
+ar f5
+p8 4 @ 0x64
+p8 8 @ 0x48
+ao 1 @ 0~esil:
+EOF
+EXPECT=<<EOF
+0x44332211
+0x88776655
+55667788
+1122334455667788
+0x55667788
+0x11223344
+11223344
+1122334455667788
+esil: 0,a1,+,[4],f5,=,4,0,a1,+,+,[4],f4,=
+EOF
+RUN
+
+NAME=mips.gnu ldc1 and sdc1 use a single fpr in 64 bits
+FILE=malloc://128
+ARGS=-a mips.gnu -b 64
+CMDS=<<EOF
+aei
+wx 0000a4d40800a4f4
+wx 1122334455667788 @ 0x40
+ar a1=0x40
+ar pc=0
+2aes
+ar f4
+p8 8 @ 0x48
+EOF
+EXPECT=<<EOF
+0x8877665544332211
+1122334455667788
+EOF
+RUN
+
+# microMIPS li, j, jal share their first bytes with classic beql, ldc1, sdc1
+NAME=mips.gnu classic analysis stays away from microMIPS
+FILE=malloc://64
+ARGS=-a mips.gnu -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+e asm.cpu=micro
+wx 50200003d4000000f4000000
+ao 3~mnemonic,type,esil:
+EOF
+EXPECT=<<EOF
+mnemonic: li
+type: unk
+mnemonic: j
+type: unk
+mnemonic: jal
+type: unk
+EOF
+RUN
+
+# MD00582 JRADDIUSP: sp += zero_extend(imm << 2), field 5 gives 20; field 0 gives no change; outside micro the word is bz.b
+NAME=mips microMIPS jraddiusp records its stack op
+FILE=malloc://16
+ARGS=-a mips -b 32
+CMDS=<<EOF
+e asm.cpu=micro
+wv2 0x4705
+wv2 0x4fe5 @ 2
+wv2 0x4700 @ 4
+pi 3
+ao 3~mnemonic,stackop,stackptr
+e cfg.bigendian=true
+wv2 0x4705
+ao~stackop,stackptr
+e asm.cpu=
+wv4 0x47050000
+pi 1
+ao~mnemonic,stackop,stackptr
+EOF
+EXPECT=<<EOF
+jraddiusp 0x14
+addiusp -0x38
+jraddiusp 0
+mnemonic: jraddiusp
+stackop: inc
+stackptr: -20
+mnemonic: addiusp
+stackop: inc
+stackptr: 56
+mnemonic: jraddiusp
+stackop: inc
+stackop: inc
+stackptr: -20
+bz.b w5, 4
+mnemonic: bz.b
+EOF
+RUN
+
+# beql and ldc1 are MIPS II, lwc1 and beq are MIPS I; blezl and bgtzl need rt to be zero
+NAME=mips.gnu likely branches and ldc1 respect the isa and reserved fields
+FILE=malloc://64
+ARGS=-a mips.gnu -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 580100035c01000358000003
+ao 3~mnemonic,type,esil:
+e asm.cpu=mips1
+wx 50220003d4a40010c4a2fff010220003
+ao 4~mnemonic,type,esil:
+EOF
+EXPECT=<<EOF
+mnemonic: 0x58010003
+type: unk
+mnemonic: 0x5c010003
+type: unk
+mnemonic: blezl
+type: cjmp
+esil: $ds,!,!,?{,0x8,1,TRAP,BREAK,},0,zero,<=,?{,0x18,SETJT,1,SETD,}{,pc,4,+,pc,:=,}
+mnemonic: 0x50220003
+type: unk
+mnemonic: 0xd4a40010
+type: unk
+mnemonic: lwc1
+type: load
+esil: -16,a1,+,[4],f2,=
+mnemonic: beq
+type: cjmp
+esil: $ds,!,!,?{,0xc,1,TRAP,BREAK,},at,v0,^,!,?{,0x1c,SETJT,1,SETD,}
+EOF
+RUN
+
+# MD00086 a likely branch not taken nullifies its delay slot; beql at, v0, 0x10 then bnel at, v0, 0x10
+NAME=mips.gnu likely branches skip the delay slot when not taken
+FILE=malloc://64
+ARGS=-a mips.gnu -b 32
+CMDS=<<EOF
+aei
+wx 03002250
+ar at=1
+ar v0=1
+ar pc=0
+aes
+ar pc
+ar v0=2
+ar pc=0
+aes
+ar pc
+wx 03002254
+ar pc=0
+aes
+ar pc
+ar v0=1
+ar pc=0
+aes
+ar pc
+EOF
+EXPECT=<<EOF
+0x00000010
+0x00000008
+0x00000010
+0x00000008
+EOF
+RUN
+
+NAME=mips.gnu little-endian word rotates and shifts mask the variable count
+FILE=hex://0241290002590900466049010668490102702900c27f0900
+ARGS=-a mips.gnu -b 32 -m 0x1000
+CMDS=<<EOF
+aei
+aer t1=0x81234567
+aer t2=36
+6aes
+aer t0
+aer t3
+aer t4
+aer t5
+aer t6
+aer t7
+aer t2=32
+aer pc=0x1008
+2aes
+aer t4
+aer t5
+EOF
+EXPECT=<<EOF
+0x78123456
+0x08123456
+0x78123456
+0x08123456
+0x81234567
+0x00000001
 0x81234567
 0x81234567
-0x01234567
+EOF
+RUN
+
+NAME=mips.gnu big-endian word rotates and shifts select both paths through delay slots
+FILE=hex://0029410200095902150b00030149104603e000080149180603e0000800091fc20000000d
+ARGS=-a mips.gnu -b 32 -e cfg.bigendian=true -m 0x1000
+CMDS=<<EOF
+af @ 0x1000
+afb @ 0x1000
+aei
+aer t1=0x81234567
+aer t2=36
+aer ra=0x1020
+aesu 0x1020
+aer pc
+aer v0
+aer v1
+aer t1=0x81234560
+aer t2=33
+aer pc=0x1000
+aesu 0x1020
+aer pc
+aer v0
+aer v1
+EOF
+EXPECT=<<EOF
+0x00001000 0x00001010 00:0000 16 j 0x00001018 f 0x00001010
+0x00001010 0x00001018 00:0000 8
+0x00001018 0x00001020 00:0000 8
+0x00001020
+0x78123456
+0x00000001
+0x00001020
+0x4091a2b0
+0x4091a2b0
 EOF
 RUN
 
@@ -2942,6 +3329,34 @@ ar v0
 EOF
 EXPECT=<<EOF
 0x00000000
+0x00000000
+EOF
+RUN
+
+NAME=slti with a negative immediate equal to the register
+FILE=malloc://16
+ARGS=-a mips -b 32 -e cfg.bigendian=true
+CMDS=<<EOF
+wx 2882ffff
+aei
+ar v0=0x77
+ar a0=0xffffffff
+aes
+ar v0
+ar v0=0x77
+ar a0=0xfffffffe
+ar pc=0
+aes
+ar v0
+ar v0=0x77
+ar a0=0
+ar pc=0
+aes
+ar v0
+EOF
+EXPECT=<<EOF
+0x00000000
+0x00000001
 0x00000000
 EOF
 RUN

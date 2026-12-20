@@ -2,12 +2,14 @@
 
 #define R_LOG_ORIGIN "ragg2"
 
+#include <errno.h>
 #include <r_egg.h>
 #include <r_bin.h>
 #include <r_cons.h>
 #include <r_main.h>
 #include <r_util/r_print.h>
 #include <r_util.h>
+#include "../util/sys_exec.h"
 
 typedef struct {
 	RLib *l;
@@ -77,10 +79,12 @@ static int usage(RCons *cons, int v) {
 	"             [-S string] [-f fmt] [-nN dword] [-dDw off:hex] [-e expr] file|f.asm|-\n");
 	if (v) {
 		r_cons_printf (cons,
-			" -a [arch]       select architecture (x86, mips, arm, ppc)\n"
+			" -a [arch]       select architecture or backend (x86, arm, ppc, esil, trace, llvm)\n"
+			"                 llvm outputs RCC as LLVM IR for clang\n"
 			" -b [bits]       register size (32, 64, ..)\n"
 			" -B [hexpairs]   append some hexpair bytes\n"
 			" -c [k=v]        set configuration options\n"
+			"                 llvm.asm.arch selects the LLVM inline assembler (defaults to host)\n"
 			" -C [file]       append contents of file\n"
 			" -d [off:dword]  patch dword (4 bytes) at given offset\n"
 			" -D [off:qword]  patch qword (8 bytes) at given offset\n"
@@ -108,7 +112,7 @@ static int usage(RCons *cons, int v) {
 			" -S [string]     append a string\n"
 			" -v              show version\n"
 			" -w [off:hex]    patch hexpairs at given offset\n"
-			" -x              execute\n"
+			" -x              execute, using the native loader for library imports\n"
 			" -X [hexpairs]   execute rop chain, using the stack provided\n"
 			" -z              output in C string syntax\n");
 		ragg_show_env (cons, true);
@@ -135,34 +139,149 @@ static void list(RCons *cons, REgg *egg) {
 	r_strbuf_free (sb);
 }
 
-static bool create(RCons *cons, const char *format, const char *arch, int bits, const ut8 *code, int codelen) {
-	RBin *bin = r_bin_new ();
-	bool ret = false;
-	r_libstore_load (bin->libstore);
-	RBinArchOptions opts;
+static RBuffer *create_image(const char *format, const char *arch, int bits, const ut8 *code, ut64 codelen, const RAsmLink *link) {
+	if (codelen > INT32_MAX) {
+		R_LOG_ERROR ("Code is too large to create an executable");
+		return NULL;
+	}
 	RBuffer *b;
-	r_bin_arch_options_init (&opts, arch, bits);
-	b = r_bin_create (bin, format, code, codelen, NULL, 0, &opts);
-	if (b) {
-		ut64 blen;
-		const ut8 *tmp = r_buf_data (b, &blen);
-		ret = !blen || r_cons_write (cons, tmp, blen);
-		if (!ret) {
-			R_LOG_ERROR ("Failed to write buffer");
+	if (!r_list_empty (link->imports) || !r_list_empty (link->libraries)) {
+		const ut64 boundary = link->data_offset? link->data_offset: codelen;
+		if (!codelen || boundary > codelen || (link->data_offset && boundary % link->data_align)) {
+			R_LOG_ERROR ("Invalid linked image layout");
+			return NULL;
 		}
-		r_unref (b);
+		RBinCreateOptions options = {
+			.pluginname = format,
+			.code = (ut8 *)code,
+			.codelen = boundary,
+			.data = (ut8 *)code + boundary,
+			.datalen = codelen - boundary,
+			.arch = arch,
+			.bits = bits,
+		};
+		b = r_bin_create_linked (&options, link->libraries, link->imports);
 	} else {
+		RBin *bin = r_bin_new ();
+		r_libstore_load (bin->libstore);
+		RBinArchOptions opts;
+		r_bin_arch_options_init (&opts, arch, bits);
+		b = r_bin_create (bin, format, code, codelen, NULL, 0, &opts);
+		r_bin_free (bin);
+	}
+	if (!b) {
 		R_LOG_ERROR ("Cannot create binary for this format '%s'", format);
 	}
-	r_bin_free (bin);
+	return b;
+}
+
+static bool create(RCons *cons, const char *format, const char *arch, int bits, const ut8 *code, ut64 codelen, const RAsmLink *link) {
+	RBuffer *b = create_image (format, arch, bits, code, codelen, link);
+	if (!b) {
+		return false;
+	}
+	ut64 size;
+	const ut8 *bytes = r_buf_data (b, &size);
+	const bool ret = !size || r_cons_write (cons, bytes, size);
+	if (!ret) {
+		R_LOG_ERROR ("Failed to write buffer");
+	}
+	r_unref (b);
 	return ret;
+}
+
+static int run_linked_image(RBuffer *image R_UNUSED) {
+#if R2__WINDOWS__ || LIBC_HAVE_FORK
+	char *path = NULL;
+	int fd = r_file_mkstemp ("ragg2", &path);
+	if (fd < 0) {
+		R_LOG_ERROR ("Cannot create temporary executable");
+		return 1;
+	}
+	ut64 size;
+	const ut8 *bytes = r_buf_data (image, &size);
+	bool ok = true;
+	while (size > 0) {
+		st64 count = write (fd, bytes, R_MIN (size, INT32_MAX));
+		if (count < 0 && errno == EINTR) {
+			continue;
+		}
+		if (count <= 0) {
+			ok = false;
+			break;
+		}
+		bytes += count;
+		size -= count;
+	}
+#if !R2__WINDOWS__
+	ok = ok && !fchmod (fd, 0700);
+#endif
+	ok = !close (fd) && ok;
+	int ret = 1;
+	if (ok) {
+		const char *args[] = { "ragg2", NULL };
+		ret = r_sys_exec_program (path, R_ARRAY_SIZE (args) - 1, args, false);
+	} else {
+		R_LOG_ERROR ("Cannot write temporary executable");
+	}
+	r_file_rm (path);
+	free (path);
+	return ret;
+#else
+	R_LOG_ERROR ("Linked image execution is unsupported on this platform");
+	return 1;
+#endif
+}
+
+static const char *native_format(void) {
+#if __APPLE__
+	return "mach0";
+#elif R2__WINDOWS__
+	return "pe";
+#else
+	return "elf";
+#endif
+}
+
+static const char *format_for_bits(const char *format, int bits) {
+	if (bits == 64) {
+		if (!strcmp (format, "mach0")) {
+			return "mach064";
+		}
+		if (!strcmp (format, "elf")) {
+			return "elf64";
+		}
+		if (!strcmp (format, "pe")) {
+			return "pe64";
+		}
+	}
+	return format;
+}
+
+static bool declares_libraries(REgg *egg) {
+	char *assembly = r_egg_get_assembly (egg);
+	RStrs source = r_strs_from (assembly);
+	RStrs line, directive;
+	bool found = false;
+	while (r_strs_next_token (&source, "\r\n", &line)) {
+		if (!r_strs_next_token (&line, " \t", &directive)) {
+			continue;
+		}
+		const char *separator = r_strs_equals_str (directive, ".extern")? r_strs_find_any (line, ",#;/"): NULL;
+		if (r_strs_equals_str (directive, ".library") || (separator && *separator == ',')) {
+			found = true;
+			break;
+		}
+	}
+	free (assembly);
+	return found;
 }
 
 // ragg2 also runs inside r2, so the output goes through the sandbox
 static int openfile(const char *f, int x) {
-	int fd = r_sandbox_open (f, O_RDWR | O_CREAT, 0644);
+	int fd = r_sandbox_open (f, O_RDWR | O_CREAT | O_BINARY, 0644);
 	if (fd == -1) {
-		fd = r_sandbox_open (f, O_RDWR, 0);
+		fd = r_sandbox_open (f, O_RDWR | O_BINARY, 0);
 		if (fd == -1) {
 			return -1;
 		}
@@ -234,6 +353,7 @@ R_API int r_main_ragg2(int argc, const char **argv) {
 	const char *arch = R_SYS_ARCH;
 	const char *os = R_EGG_OS_NAME;
 	const char *format = "raw";
+	RAsmLink link = {0};
 	bool show_execute = false;
 	bool show_execute_rop = false;
 	bool show_hex = true;
@@ -376,13 +496,7 @@ R_API int r_main_ragg2(int argc, const char **argv) {
 			}
 			break;
 		case 'F':
-#if __APPLE__
-			format = "mach0";
-#elif R2__WINDOWS__
-			format = "pe";
-#else
-			format = "elf";
-#endif
+			format = native_format ();
 			show_asm = false;
 			break;
 		case 'f':
@@ -440,16 +554,18 @@ R_API int r_main_ragg2(int argc, const char **argv) {
 	if (opt.ind != argc) {
 		file = argv[opt.ind];
 	}
-
-	if (bits == 64) {
-		if (!strcmp (format, "mach0")) {
-			format = "mach064";
-		} else if (!strcmp (format, "elf")) {
-			format = "elf64";
-		} else if (!strcmp (format, "pe")) {
-			format = "pe64";
+	const bool llvm = !strcmp (arch, "llvm");
+	if (llvm) {
+		if (show_execute || show_raw || show_str || bytes || str || contents || shellcode || encoder || padding || pattern
+				|| append || !r_list_empty (es->e->patches) || strcmp (format, "raw")) {
+			R_LOG_ERROR ("LLVM IR output requires RCC source and supports text output only");
+			goto fail;
 		}
+		show_asm = true;
+		show_hex = false;
 	}
+
+	format = format_for_bits (format, bits);
 
 	// catch this first
 	if (get_offset) {
@@ -466,7 +582,7 @@ R_API int r_main_ragg2(int argc, const char **argv) {
 
 	// PPC32 and PPC64 ELFv1 are big-endian by convention. ppc64le will need
 	// explicit endian selection once RArchConfig integration lands (egg.c TODO).
-	const int egg_endian = (arch && !strcmp (arch, "ppc"))? 1: 0;
+	const int egg_endian = llvm? R_SYS_ENDIAN: !strcmp (arch, "ppc");
 	r_egg_setup (es->e, arch, bits, egg_endian, os);
 	if (file) {
 		if (R_STR_ISEMPTY (file)) {
@@ -479,18 +595,16 @@ R_API int r_main_ragg2(int argc, const char **argv) {
 				if (!fgets (buf, sizeof (buf), stdin)) {
 					break;
 				}
-				if (feof (stdin)) {
-					break;
-				}
 				r_egg_load (es->e, buf, 0);
 			}
-		} else if (strstr (file, ".c")) {
+		} else if (!llvm && !r_str_endswith (file, ".asm") && strstr (file, ".c")) {
 			char *fileSanitized = strdup (file);
 			r_str_sanitize (fileSanitized);
 			char *textFile = r_egg_cfile_parser (fileSanitized, arch, os, bits);
 
 			if (!textFile) {
 				R_LOG_ERROR ("Failure while parsing '%s'", fileSanitized);
+				free (fileSanitized);
 				goto fail;
 			}
 
@@ -507,9 +621,9 @@ R_API int r_main_ragg2(int argc, const char **argv) {
 			free (textFile);
 			free (buf);
 		} else {
-			if (strstr (file, ".s") || strstr (file, ".asm")) {
+			if (!llvm && (strstr (file, ".s") || strstr (file, ".asm"))) {
 				fmt = 'a';
-			} else if (strstr (file, ".bin") || strstr (file, ".raw")) {
+			} else if (!llvm && (strstr (file, ".bin") || strstr (file, ".raw"))) {
 				fmt = 'r';
 			} else {
 				fmt = 0;
@@ -589,13 +703,13 @@ R_API int r_main_ragg2(int argc, const char **argv) {
 					o = q;
 				}
 				*o = 0;
-				fd = openfile (p, ISEXEC);
+				fd = openfile (p, !llvm && ISEXEC);
 			} else {
-				fd = openfile ("a.out", ISEXEC);
+				fd = openfile ("a.out", !llvm && ISEXEC);
 			}
 			free (p);
 		} else {
-			fd = openfile ("a.out", ISEXEC);
+			fd = openfile ("a.out", !llvm && ISEXEC);
 		}
 		if (fd == -1) {
 			R_LOG_ERROR ("cannot open file '%s'", opt.arg);
@@ -606,7 +720,7 @@ R_API int r_main_ragg2(int argc, const char **argv) {
 		if (fd != -1) {
 			close (fd);
 		}
-		fd = openfile (ofile, ISEXEC);
+		fd = openfile (ofile, !llvm && ISEXEC);
 		if (fd == -1) {
 			R_LOG_ERROR ("cannot open file '%s'", ofile);
 			goto fail;
@@ -619,10 +733,25 @@ R_API int r_main_ragg2(int argc, const char **argv) {
 
 	// assemble to binary
 	if (!show_asm) {
-		if (!r_egg_assemble (es->e)) {
+		const bool link_execute = show_execute && !show_execute_rop && declares_libraries (es->e);
+		if (link_execute && !strcmp (format, "raw")) {
+			format = format_for_bits (native_format (), bits);
+		}
+		bool mach64 = !strcmp (format, "mach064");
+		bool pe64 = !strcmp (format, "pe64");
+		bool executable = r_str_startswith (format, "elf") || r_str_startswith (format, "mach0") || pe64 || !strcmp (format, "pe");
+		bool link_native = link_execute || (show_hex && !show_raw && !show_execute && executable);
+		link.data_align = mach64? 16384: 4096;
+		link.import_slot_size = pe64? 16: 8;
+		if (!r_egg_assemble_link (es->e, link_native? &link: NULL)) {
 			R_LOG_ERROR ("r_egg_assemble: invalid assembly");
 			goto fail;
 		}
+	}
+	const bool linked = !r_list_empty (link.imports) || !r_list_empty (link.libraries);
+	if (linked && (encoder || padding || pattern)) {
+		R_LOG_ERROR ("Imports require a fixed layout without encoders, padding or patterns");
+		goto fail;
 	}
 	if (encoder) {
 		if (!r_egg_encode (es->e, encoder)) {
@@ -659,7 +788,19 @@ R_API int r_main_ragg2(int argc, const char **argv) {
 
 	if (show_raw || show_hex || show_execute) {
 		if (show_execute) {
-			if (show_execute_rop) {
+			if (linked) {
+				if (!r_sandbox_check (R_SANDBOX_GRAIN_EXEC)) {
+					goto fail;
+				}
+				ut64 size;
+				const ut8 *code = r_buf_data (b, &size);
+				RBuffer *image = create_image (format, arch, bits, code, size, &link);
+				if (!image) {
+					goto fail;
+				}
+				ret = run_linked_image (image);
+				r_unref (image);
+			} else if (show_execute_rop) {
 				ret = r_egg_run_rop (es->e);
 			} else {
 				ret = r_egg_run (es->e);
@@ -709,12 +850,12 @@ R_API int r_main_ragg2(int argc, const char **argv) {
 				if (strlen (format) > 2 && format[1] == 'y') { // Python
 					r_print_code (p, 0, tmp, tmpsz, 'p');
 				} else { // PE
-					ret = !create (cons, format, arch, bits, tmp, tmpsz);
+					ret = !create (cons, format, arch, bits, tmp, tmpsz, &link);
 				}
 				break;
 			case 'e': // ELF
 			case 'm': // MACH0
-				ret = !create (cons, format, arch, bits, tmp, tmpsz);
+				ret = !create (cons, format, arch, bits, tmp, tmpsz, &link);
 				break;
 			default:
 				R_LOG_ERROR ("unknown executable format (%s)", format);
@@ -743,6 +884,7 @@ beach:
 	}
 	free (bytes);
 	free (sequence);
+	r_asm_link_fini (&link);
 	__es_free (es);
 	r_sys_setenv (R_EGG_INCDIR_ENV, include_path);
 	free (include_path);

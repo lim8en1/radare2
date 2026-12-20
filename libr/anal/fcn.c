@@ -26,12 +26,13 @@
 
 // Tail called functions walked nested on the stack, about 4KB each
 #define MAX_TAILCALL_DEPTH 32
+#define MAX_CHAIN_HOPS 8
 
 // Max NOP count to stop analysis
 #define MAX_NOP_PREFIX_CNT 1024
 
 #define DB a->sdb_fcns
-#define EXISTS(x, ...) snprintf (key, sizeof (key) - 1, x, ## __VA_ARGS__), sdb_exists (DB, key)
+#define EXISTS(x, ...) (snprintf (key, sizeof (key) - 1, (x), ## __VA_ARGS__), sdb_exists (DB, key))
 #define SETKEY(x, ...) snprintf (key, sizeof (key) - 1, x, ## __VA_ARGS__);
 
 R_API const char *r_anal_functiontype_tostring(int type) {
@@ -410,6 +411,8 @@ static bool is_delta_pointer_table(ReadAhead *ra, RAnal *anal, RAnalFunction *fc
 			if (ri0 && ri1 && ri0->offset == ri1->offset) {
 				*casetbl_addr += omov_aop.disp;
 			}
+			r_unref (ri0);
+			r_unref (ri1);
 		}
 #else
 		if (o_reg_dst && reg_src && !strcmp (o_reg_dst, reg_src) && omov_aop.disp != UT64_MAX) {
@@ -488,10 +491,13 @@ static int skip_hp(RAnal *anal, RAnalFunction *fcn, RAnalOp *op, RAnalBlock *bb,
 	}
 	// use addr instead of op->addr to mark repeat
 	if (!anal->flb.exist_at (anal->flb.f, "skip", 4, addr)) {
+		// rekey ht_addr_fun, tail call targets are registered before the walk
+		if (!r_anal_function_relocate (fcn, fcn->addr + oplen)) {
+			return 0;
+		}
 		char *name = r_str_newf ("skip.%"PFMT64x, addr);
 		anal->flb.set (anal->flb.f, name, addr, oplen);
 		free (name);
-		fcn->addr += oplen;
 		r_anal_block_relocate (bb, bb->addr + oplen, bb->size - oplen);
 		*idx = un_idx;
 		return 1;
@@ -506,18 +512,28 @@ static bool purity_checked(HtUP *ht, RAnalFunction *fcn) {
 }
 
 /*
- * Checks whether a given function is pure and sets its 'is_pure' field.
+ * Checks whether a given function is pure and sets its pure attribute.
  * This function marks fcn 'not pure' if fcn, or any function called by fcn, accesses data
  * from outside, even if it only READS it.
  * Probably worth changing it in the future, so that it marks fcn 'impure' only when it
  * (or any function called by fcn) MODIFIES external data.
  */
 static void check_purity(HtUP *ht, RAnalFunction *fcn) {
-	fcn->is_pure = true;
+	fcn->attrs |= R_ANAL_FCN_ATTR_PURE;
 	ht_up_insert (ht, fcn->addr, NULL);
 
+	// A virtual thunk can dispatch through a register with no outgoing xref.
+	ut64 tail = UT64_MAX;
+	if ((fcn->attrs & R_ANAL_FCN_ATTR_THUNK) && RVecAnalBlockPtr_length (&fcn->bbs) == 1) {
+		RAnalBlock *bb = *RVecAnalBlockPtr_at (&fcn->bbs, 0);
+		if (bb->ninstr > 0) {
+			tail = r_anal_bb_opaddr_i (bb, bb->ninstr - 1);
+		}
+	}
+	bool resolved = tail == UT64_MAX;
 	RVecAnalRef *refs = r_anal_function_get_refs (fcn);
 	if (!refs) {
+		fcn->attrs &= ~R_ANAL_FCN_ATTR_PURE;
 		return;
 	}
 
@@ -531,25 +547,36 @@ static void check_purity(HtUP *ht, RAnalFunction *fcn) {
 			{
 				RAnalFunction *called_fcn = r_anal_get_fcn_in (fcn->anal, ref->addr, 0);
 				if (!called_fcn) {
+					if (rt == R_ANAL_REF_TYPE_CALL || ref->at == tail) {
+						fcn->attrs &= ~R_ANAL_FCN_ATTR_PURE;
+						RVecAnalRef_free (refs);
+						return;
+					}
 					continue;
+				}
+				if (ref->at == tail && called_fcn != fcn) {
+					resolved = true;
 				}
 				if (!purity_checked (ht, called_fcn)) {
 					check_purity (ht, called_fcn);
 				}
-				if (!called_fcn->is_pure) {
-					fcn->is_pure = false;
+				if (!(called_fcn->attrs & R_ANAL_FCN_ATTR_PURE)) {
+					fcn->attrs &= ~R_ANAL_FCN_ATTR_PURE;
 					RVecAnalRef_free (refs);
 					return;
 				}
 			}
 			break;
 		case R_ANAL_REF_TYPE_DATA:
-			fcn->is_pure = false;
+			fcn->attrs &= ~R_ANAL_FCN_ATTR_PURE;
 			RVecAnalRef_free (refs);
 			return;
 		}
 	}
 
+	if (!resolved) {
+		fcn->attrs &= ~R_ANAL_FCN_ATTR_PURE;
+	}
 	RVecAnalRef_free (refs);
 }
 
@@ -648,34 +675,21 @@ static bool add_switch_case_block(RAnal *anal, RAnalFunction *fcn, ut64 case_add
 	return true;
 }
 
-static bool reset_switch_case_stub(RAnal *anal, RAnalBlock *block) {
-	RList *fcns = r_list_new ();
-	if (!fcns) {
+// rescan instruction-less blocks unless another function starts there; never free functions mid-walk
+static bool is_switch_case_stub(RAnal *anal, RAnalFunction *fcn, RAnalBlock *block) {
+	if (block->ninstr > 0) {
 		return false;
 	}
-	RListIter *iter;
-	RAnalFunction *fcn;
-	r_list_foreach (block->fcns, iter, fcn) {
-		r_list_append (fcns, fcn);
-	}
-	r_anal_delete_block (block);
-	r_list_foreach (fcns, iter, fcn) {
-		if (fcn->type == R_ANAL_FCN_TYPE_LOC && RVecAnalBlockPtr_empty (&fcn->bbs)) {
-			r_anal_function_delete (anal, fcn);
-		}
-	}
-	r_list_free (fcns);
-	return true;
+	RAnalFunction *entry_of = r_anal_get_function_at (anal, block->addr);
+	return !entry_of || entry_of == fcn;
 }
 
 R_IPI bool r_anal_function_materialize_switch_case(RAnal *anal, RAnalFunction *fcn, ut64 case_addr, int stack) {
 	R_RETURN_VAL_IF_FAIL (anal && fcn && case_addr != UT64_MAX && case_addr, false);
 	RAnalBlock *block = r_anal_get_block_at (anal, case_addr);
 	if (block) {
-		if (block->ninstr < 1) {
-			if (!reset_switch_case_stub (anal, block)) {
-				return false;
-			}
+		if (is_switch_case_stub (anal, fcn, block)) {
+			r_anal_delete_block (block);
 		} else {
 			if (!block_belongs_to_function (block, fcn)) {
 				r_anal_function_add_block (fcn, block);
@@ -691,7 +705,11 @@ R_IPI bool r_anal_function_materialize_switch_case(RAnal *anal, RAnalFunction *f
 
 R_IPI void r_anal_function_scan_switch_case(RAnal *anal, RAnalFunction *fcn, ut64 case_addr) {
 	R_RETURN_IF_FAIL (anal && fcn);
+	const bool registered = r_anal_function_is_registered (fcn);
 	(void)r_anal_function_bb (anal, fcn, case_addr);
+	if (registered && !r_anal_function_is_registered (fcn)) {
+		return;
+	}
 	RAnalBlock *block = r_anal_get_block_at (anal, case_addr);
 	if (!block || block->ninstr > 0) {
 		(void)add_switch_case_block (anal, fcn, case_addr, INT_MAX);
@@ -1008,7 +1026,7 @@ R_VEC_TYPE (RVecWalkFrame, WalkFrame);
 // State of one walk over a function's blocks. The recursion this replaces kept a copy per block.
 typedef struct {
 	RAnal *anal;
-	RAnalFunction *fcn;
+	R_OWNED RAnalFunction *fcn;
 	RCons *cons;
 	RVecWalkFrame frames;
 	ut64 len;
@@ -1016,6 +1034,7 @@ typedef struct {
 	bool failed; // the walk could not grow; nothing more is scheduled and the result is an error
 	int addrbytes;
 	int codealign;
+	int maxopsize;
 	ut32 opflags;
 	bool op_dst_writeonly;
 	bool flagends;
@@ -1033,8 +1052,189 @@ typedef struct {
 	ut64 section_to;
 	bool section_exec;
 	bool walk_depth; // a fresh function's walk, so fcn->stack is trustworthy
+	bool registered;
+	bool follow; // false when only rebuilding a known block (afb+): jump targets are not analyzed
 	ReadAhead ra; // one cache for the walk, so a block inside the last read reads no io
 } FcnWalk;
+
+static bool walk_block_removed(FcnWalk *w, RAnalBlock *bb) {
+	if (r_anal_get_block_at (w->anal, bb->addr) == bb
+		&& (!w->registered || r_anal_function_is_registered (w->fcn))) {
+		return false;
+	}
+	w->failed = true;
+	return true;
+}
+
+// name a tail call target like the core names new functions: after the flag at its address
+static const char *tailcall_name(RAnal *anal, ut64 addr) {
+	RFlagItem *fi = anal->flag_get? anal->flag_get (anal->flb.f, false, addr): NULL;
+	if (fi && fi->name && !r_str_startswith (fi->name, "sect")) {
+		return fi->name;
+	}
+	return NULL;
+}
+
+typedef struct {
+	ut64 addr;
+	int size;
+	int bits;
+} ChainHop;
+
+// Some functions jump over the update at the top of their entry loop.
+static bool chain_enters_entry_loop(RAnal *anal, const ChainHop *hop, RAnalOp *op, const ut8 *buf, int size, int len) {
+	const ut64 dst = op->addr;
+	const ut64 gap = dst - hop->addr;
+	if (dst <= hop->addr || gap <= hop->size || gap > size || dst > UT64_MAX - size) {
+		return false;
+	}
+	int offset = 0;
+	while (len > 0 && len < size - offset && !r_anal_op_nonlinear (op->type)) {
+		offset += len;
+		r_anal_op_fini (op);
+		len = r_anal_op (anal, op, dst + offset, buf + offset, size - offset, R_ARCH_OP_MASK_BASIC | R_ARCH_OP_MASK_HINT);
+	}
+	return len > 0 && len <= size - offset && op->type == R_ANAL_OP_TYPE_CJMP
+		&& op->jump >= hop->addr + hop->size && op->jump < dst;
+}
+
+// follow unconditional direct jumps from dst, UT64_MAX when there is no chain or it loops
+static ut64 chain_target(RAnal *anal, ut64 dst, int code_perm, ChainHop *hops, int *count) {
+	ut64 at = dst;
+	int i, n;
+	for (n = 0; n < MAX_CHAIN_HOPS; n++) {
+		ut8 buf[32];
+		if (!anal->iob.is_valid_offset (anal->iob.io, at, code_perm)) {
+			break;
+		}
+		const int bytes_read = anal->iob.read_at (anal->iob.io, at, buf, sizeof (buf));
+		if (bytes_read < 1) {
+			break;
+		}
+		RAnalOp op;
+		const int len = r_anal_op (anal, &op, at, buf, bytes_read, R_ARCH_OP_MASK_BASIC | R_ARCH_OP_MASK_HINT);
+		const bool is_jmp = len > 0 && len <= bytes_read && op.type == R_ANAL_OP_TYPE_JMP && !op.delay && op.jump != UT64_MAX;
+		const ut64 next = op.jump;
+		if (!is_jmp && n > 0 && chain_enters_entry_loop (anal, &hops[n - 1], &op, buf, bytes_read, len)) {
+			n--;
+			at = hops[n].addr;
+		}
+		r_anal_op_fini (&op);
+		if (!is_jmp) {
+			break;
+		}
+		hops[n] = (ChainHop){ at, len, anal->config->bits };
+		for (i = 0; i <= n; i++) {
+			if (hops[i].addr == next) {
+				return UT64_MAX;
+			}
+		}
+		at = next;
+	}
+	*count = n;
+	return (n > 0 && n < MAX_CHAIN_HOPS)? at: UT64_MAX;
+}
+
+static bool chain_register_thunk(FcnWalk *w, const ChainHop *hop, ut64 next, ut64 target) {
+	RAnal *anal = w->anal;
+	if (hop->addr > UT64_MAX - hop->size || next - hop->addr < (ut64)hop->size) {
+		return false;
+	}
+	RAnalFunction *fcn = r_anal_get_function_at (anal, hop->addr);
+	if (fcn) {
+		if (RVecAnalBlockPtr_length (&fcn->bbs) == 1) {
+			RAnalBlock *bb = *RVecAnalBlockPtr_at (&fcn->bbs, 0);
+			if (bb->addr == hop->addr && bb->size == hop->size && bb->ninstr == 1) {
+				fcn->attrs |= R_ANAL_FCN_ATTR_THUNK;
+			}
+		}
+		return true;
+	}
+	if (hop->addr == w->fcn->addr) {
+		return false;
+	}
+	RList *blocks = r_anal_get_blocks_intersect (anal, hop->addr, hop->size);
+	const bool overlaps = !r_list_empty (blocks);
+	r_list_free (blocks);
+	if (overlaps) {
+		return false;
+	}
+	RAnalBlock *bb = r_anal_create_block (anal, hop->addr, hop->size);
+	if (!bb) {
+		return false;
+	}
+	bb->ninstr = 1;
+	bb->jump = next;
+	fcn = r_anal_function_new (anal);
+	fcn->addr = hop->addr;
+	fcn->bits = hop->bits;
+	fcn->type = R_ANAL_FCN_TYPE_FCN;
+	fcn->ninstr = 1;
+	fcn->attrs = R_ANAL_FCN_ATTR_THUNK;
+	const char *name = tailcall_name (anal, hop->addr);
+	if (name) {
+		r_anal_function_rename_unique (fcn, name);
+	} else {
+		RAnalFunction *dst = r_anal_get_function_at (anal, target);
+		name = dst? dst->name: tailcall_name (anal, target);
+		char *thunk_name = name? r_str_newf ("j.%s", name)
+			: r_str_newf ("j.%s.%08"PFMT64x, r_anal_fcn_prefix_at (anal, target), target);
+		r_anal_function_rename_unique (fcn, thunk_name);
+		free (thunk_name);
+	}
+	if (!fcn->name) {
+		fcn->name = r_str_newf ("%s.%08"PFMT64x, r_anal_fcn_prefix_at (anal, hop->addr), hop->addr);
+	}
+	r_anal_function_add_block (fcn, bb);
+	r_unref (bb);
+	if (RVecAnalBlockPtr_empty (&fcn->bbs) || !r_anal_add_function (anal, fcn)) {
+		r_anal_function_free (fcn);
+		return false;
+	}
+	if (anal->opt.jmpref) {
+		r_anal_xrefs_set (anal, hop->addr, next, R_ANAL_REF_TYPE_CODE | R_ANAL_REF_TYPE_EXEC);
+	}
+	// cmd.fcn.new may have written io
+	w->ra.cache_addr = UT64_MAX;
+	return true;
+}
+
+// hint the call or jump at op with the end of the jump chain at its destination
+static bool chain_resolve(FcnWalk *w, RAnalOp *op, int code_perm, bool need_entry) {
+	RAnal *anal = w->anal;
+	ChainHop hops[MAX_CHAIN_HOPS];
+	int count;
+	const ut64 dst = chain_target (anal, op->jump, code_perm, hops, &count);
+	if (dst == UT64_MAX) {
+		return false;
+	}
+	if (need_entry && !r_anal_get_function_at (anal, dst) && !tailcall_name (anal, dst)) {
+		ut8 buf[32];
+		const int bytes_read = anal->iob.read_at (anal->iob.io, dst, buf, sizeof (buf));
+		if (bytes_read < 1 || !r_anal_is_prelude (anal, dst, buf, bytes_read)) {
+			return false;
+		}
+	}
+	RAnalHint *hint = r_anal_hint_get (anal, op->addr);
+	const bool user_jump = hint && hint->jump != UT64_MAX;
+	r_anal_hint_free (hint);
+	if (user_jump) {
+		return false;
+	}
+	if (w->follow) {
+		int i;
+		for (i = 0; i < count; i++) {
+			const ut64 next = (i + 1 < count)? hops[i + 1].addr: dst;
+			if (chain_register_thunk (w, &hops[i], next, dst) && !i && (!need_entry || anal->opt.jmpref)) {
+				const RAnalRefType type = need_entry? R_ANAL_REF_TYPE_CODE: R_ANAL_REF_TYPE_CALL;
+				r_anal_xrefs_set (anal, op->addr, hops[i].addr, type | R_ANAL_REF_TYPE_EXEC);
+			}
+		}
+	}
+	r_anal_hint_set_jump (anal, op->addr, dst);
+	op->jump = dst;
+	return true;
+}
 
 static bool walk_code_section(FcnWalk *w, ut64 addr) {
 	RAnal *anal = w->anal;
@@ -1158,6 +1358,78 @@ static void walk_exit(FcnWalk *w, const WalkFrame *f) {
 	}
 }
 
+typedef struct {
+	ut64 then_addr;
+	ut64 else_addr;
+	RAnalCondType cond;
+	int remaining;
+} ThumbIT;
+
+static bool thumb_it_linear(const RAnalOp *op) {
+	if (op->cond == R_ANAL_CONDTYPE_AL || op->eob || op->stackptr || !op->access || r_anal_op_nonlinear (op->type)) {
+		return false;
+	}
+	RListIter *iter;
+	RAnalValue *v;
+	r_list_foreach (op->access, iter, v) {
+		if ((v->access & R_PERM_W) && v->reg && (!strcmp (v->reg, "cpsr") || !strcmp (v->reg, "pc") || !strcmp (v->reg, "sp"))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Split backwards at decoded instruction boundaries; Thumb slots can be two or four bytes.
+static RAnalBlock *thumb_it_split(RAnalBlock *bb, const ThumbIT *it, ut64 at) {
+	RAnalBlock *join = r_anal_block_split (bb, at);
+	if (!join) {
+		return bb;
+	}
+	join->stackptr = bb->stackptr;
+	RAnalBlock *else_bb = r_anal_block_split (bb, it->else_addr);
+	if (else_bb) {
+		else_bb->stackptr = bb->stackptr;
+		r_anal_block_update_hash (else_bb);
+		RAnalBlock *then_bb = r_anal_block_split (bb, it->then_addr);
+		if (then_bb) {
+			then_bb->stackptr = bb->stackptr;
+			then_bb->jump = join->addr;
+			bb->fail = else_bb->addr;
+			if (bb->cond) {
+				bb->cond->type = it->cond;
+			}
+			r_anal_block_update_hash (then_bb);
+			r_unref (then_bb);
+		}
+		r_unref (else_bb);
+	}
+	r_unref (bb);
+	return join;
+}
+
+// Only a complete run of T slots followed by E slots forms a diamond.
+static RAnalBlock *thumb_it_block(RAnalBlock *bb, ThumbIT *it, RAnalOp *op) {
+	if (it->remaining > 0) {
+		it->remaining--;
+		if (!thumb_it_linear (op) || (it->else_addr && op->cond == it->cond)) {
+			*it = (ThumbIT){0};
+		} else if (op->cond != it->cond && !it->else_addr) {
+			it->else_addr = op->addr;
+		}
+		return bb;
+	}
+	if (it->else_addr && it->then_addr < it->else_addr) {
+		bb = thumb_it_split (bb, it, op->addr);
+	}
+	*it = (ThumbIT){0};
+	if (op->type == R_ANAL_OP_TYPE_NULL && op->cond != R_ANAL_CONDTYPE_AL && op->val >= 2 && op->val <= 4) {
+		it->then_addr = op->addr + op->size;
+		it->cond = op->cond;
+		it->remaining = op->val;
+	}
+	return bb;
+}
+
 // Scan one block. Its successors are deferred onto the walk beneath the block's own
 // Exit frame, so they run in the order the recursion this replaces walked them.
 static void fcn_scan(FcnWalk *w, ut64 addr) {
@@ -1203,6 +1475,7 @@ static void fcn_scan(FcnWalk *w, ut64 addr) {
 	const bool flagends = w->flagends;
 	const bool flagbounds = w->flagbounds;
 	const bool is_arm = w->is_arm;
+	ThumbIT it = {0};
 	const bool is_mips = w->is_mips;
 	const bool is_v850 = w->is_v850;
 	const bool is_x86 = w->is_x86;
@@ -1340,7 +1613,8 @@ static void fcn_scan(FcnWalk *w, ut64 addr) {
 		}
 		maxlen = 0;
 	}
-	if (is_amd64) {
+	// Only the entry block starts with a known incoming SysV vector argument count.
+	if (is_amd64 && addr == fcn->addr) {
 		variadic_reg = "rax";
 	}
 	bool has_variadic_reg = !!variadic_reg;
@@ -1349,6 +1623,9 @@ static void fcn_scan(FcnWalk *w, ut64 addr) {
 	r_anal_op_init (&op_storage);
 	op = &op_storage;
 	const ut32 opflags = w->opflags;
+	ut8 buf[sizeof (op->bytes_buf)];
+	// Keep the usual lookahead for short instructions and allow longer ones such as EVM PUSH32.
+	const size_t read_size = R_CLAMP (w->maxopsize, 32, (int)sizeof (buf));
 	while (addrbytes * idx < maxlen) {
 		if (!last_is_reg_mov_lea) {
 			last_reg_mov_lea_name = NULL;
@@ -1360,7 +1637,6 @@ repeat:
 		if (r_cons_is_breaked (cons)) {
 			break;
 		}
-		ut8 buf[32]; // 32 bytes is enough to hold any instruction.
 		ut32 at_delta = addrbytes * idx;
 		ut64 at = addr + at_delta;
 		if (flagbounds && bb->size > 0 && anal->flb.get_at && anal->flb.get_at (anal->flb.f, at, false)) {
@@ -1369,7 +1645,7 @@ repeat:
 		if (!walk_code_section (w, at) || !anal->iob.is_valid_offset (anal->iob.io, at, code_perm)) {
 			gotoBeach (R_ANAL_RET_END);
 		}
-		ut64 bytes_read = R_MIN (len - at_delta, sizeof (buf));
+		ut64 bytes_read = R_MIN (len - at_delta, read_size);
 		ret = read_ahead (ra, anal, at, buf, bytes_read);
 		inherit = false;
 		if (ret < 0) {
@@ -1383,7 +1659,7 @@ repeat:
 		// only the first `ret` bytes were filled, the rest of buf is uninitialized
 		bytes_read = ret;
 		// eprintf("%02x %02x\n", buf[0], buf[1]);
-		const bool check_invalid_fill = bb->size < sizeof (buf) || anal->opt.nonull > 0;
+		const bool check_invalid_fill = bb->size < read_size || anal->opt.nonull > 0;
 		const bool bits_unknown = !bits || bits > 64 || !fcn->bits || fcn->bits > 64;
 		const bool check_zeros = anal->opt.nonull > 0 || is_x86 || bits_unknown;
 		if (!is_import_stub && check_invalid_fill && r_anal_is_invalid_code (anal, buf, bytes_read, check_zeros)) {
@@ -1418,6 +1694,9 @@ repeat:
 				if ((addr + delay.un_idx - oplen) == fcn->addr) {
 					if (r_anal_block_relocate (bb, bb->addr + oplen, bb->size - oplen)) {
 						fcn_rename_readdr (fcn, fcn->addr + oplen);
+						if (walk_block_removed (w, bb)) {
+							gotoBeach (R_ANAL_RET_ERROR);
+						}
 						idx = delay.un_idx;
 						r_anal_op_fini (op);
 						goto repeat;
@@ -1433,9 +1712,12 @@ repeat:
 					gotoBeach (R_ANAL_RET_ERROR);
 				}
 				if (r_anal_block_relocate (bb, at + op->size, bb->size)) {
-					r_anal_op_fini (op);
 					addr = at + op->size;
 					fcn_rename_readdr (fcn, addr);
+					if (walk_block_removed (w, bb)) {
+						gotoBeach (R_ANAL_RET_ERROR);
+					}
+					r_anal_op_fini (op);
 					// force function rename if needed
 					goto repeat;
 				}
@@ -1476,6 +1758,9 @@ noskip:
 				gotoBeach (R_ANAL_RET_ERROR);
 			}
 			fcn->ninstr++;
+			if (is_arm && bits == 16 && (it.then_addr || op->type == R_ANAL_OP_TYPE_NULL)) {
+				bb = thumb_it_block (bb, &it, op);
+			}
 			if (anal->opt.vars && anal->opt.vars_maxbbsize > 0 && bb->size > (ut64)anal->opt.vars_maxbbsize) {
 				R_LOG_DEBUG ("Stopping analysis on oversized block at 0x%08"PFMT64x" for variable analysis (%"PFMT64u" bytes)", bb->addr, bb->size);
 				gotoBeach (R_ANAL_RET_END);
@@ -1543,7 +1828,7 @@ noskip:
 		const st64 synced_from = fcn->stack;
 		r_anal_function_syncstack (fcn, op);
 		bb->stackptr += fcn->stack - synced_from;
-		if (op->ptr && op->ptr != UT64_MAX && op->ptr != UT32_MAX) {
+		if ((op->ptr || (op->refptr > 0 && op->direction)) && op->ptr != UT64_MAX && op->ptr != UT32_MAX) {
 			// swapped parameters wtf
 			// its read or wr
 			RAnalRefType dir = 0;
@@ -1593,6 +1878,7 @@ noskip:
 			// a load or store through sp names sp as a base; only a register move makes bp the frame pointer
 			if (op_is_set_bp (anal, op_dst, op_src) && !dst->memref && !src0->memref) {
 				fcn->bp_off = fcn->stack;
+				fcn->bp_from_sp = true;
 			}
 			// Is this a mov of immediate value into a register?
 			if (dst && dst->reg && op->val > 0 && op->val != UT64_MAX) {
@@ -1627,10 +1913,6 @@ noskip:
 				anal->iob.read_at (anal->iob.io, op->ptr, buf, sizeof (buf));
 				if ((buf[2] == 0xff || buf[2] == 0xfe) && buf[3] == 0xff) {
 					RLeaddrPair *pair = R_NEW0 (RLeaddrPair);
-					if (!pair) {
-						R_LOG_ERROR ("Cannot create RLeaddrPair");
-						gotoBeach (R_ANAL_RET_ERROR);
-					}
 					pair->op_addr = op->addr;
 					pair->leaddr = op->ptr; // XXX movdisp is dupped but seems to be trashed sometimes(?), better track leaddr separately
 					r_list_append (anal->leaddrs, pair);
@@ -1661,6 +1943,7 @@ noskip:
 			}
 			if (op_is_set_bp (anal, op_dst, op_src)) {
 				fcn->bp_off = fcn->stack - src0->delta;
+				fcn->bp_from_sp = true;
 			}
 			if (dst && dst->reg && op->ptr > 0 && op->ptr != UT64_MAX) {
 				last_reg_mov_lea_name = dst->reg;
@@ -1732,7 +2015,7 @@ noskip:
 			// R2R db/anal/arm db/esil/apple
 			//v1 = UT64_MAX; // reset v1 jmptable pointer value for mips only
 			// on stm8 this must be disabled.. but maybe we need a global option to disable icod refs
-			const bool want_icods = anal->opt.icods && !is_stm8;
+			const bool want_icods = anal->opt.icods && !is_stm8 && op->refptr != 1;
 #if JTDBG
 			if (anal->opt.jmptbl) {
 				eprintf ("0x%08llx - LDRB %d\n", op->addr, op->ptrsize);
@@ -1826,12 +2109,36 @@ noskip:
 			gotoBeach (R_ANAL_RET_END);
 		case R_ANAL_OP_TYPE_TRAP:
 			gotoBeach (R_ANAL_RET_END);
+		case R_ANAL_OP_TYPE_SWI:
+			if (op->eob) {
+				if (op->jump != UT64_MAX) {
+					if (!overlapped) {
+						bb->jump = op->jump;
+					}
+					if (anal->opt.jmpref) {
+						r_anal_xrefs_setf (anal, fcn, op->addr, op->jump, R_ANAL_REF_TYPE_CODE | R_ANAL_REF_TYPE_EXEC);
+					}
+				}
+				gotoBeach (R_ANAL_RET_END);
+			}
+			break;
 		case R_ANAL_OP_TYPE_NOP:
 			// do nothing, because the nopskip goes before this switch
 			break;
 		case R_ANAL_OP_TYPE_JMP:
 			if (op->jump == UT64_MAX) {
 				gotoBeach (R_ANAL_RET_END);
+			}
+			// a function starting with a jump is a link of the chain, not its first site
+			if (anal->opt.chain && anal->iob.io && op->addr != fcn->addr) {
+				// the flag checks below may end the block before jmpref records the resolved target
+				const bool resolved = chain_resolve (w, op, code_perm, true);
+				if (resolved && walk_block_removed (w, bb)) {
+					gotoBeach (R_ANAL_RET_ERROR);
+				}
+				if (resolved && anal->opt.jmpref) {
+					(void) r_anal_xrefs_setf (anal, fcn, op->addr, op->jump, R_ANAL_REF_TYPE_CODE | R_ANAL_REF_TYPE_EXEC);
+				}
 			}
 			{
 				RFlagItem *fi = anal->flb.get_at (anal->flb.f, op->jump, false);
@@ -1876,14 +2183,17 @@ noskip:
 				bb->jump = op->jump;
 				bb->fail = UT64_MAX;
 			}
-			if (!anal->opt.tailcall) {
+			if (!anal->opt.tailcall || !w->follow) {
 				goto beach;
 			}
 			// TAILCALL CHECKS BELOW
-			{ // check if destination is a prelude, so we assume that's a tailcall
+			{ // An existing function, function flag or prelude marks a tail call.
 				ut8 buf[32];
 				const int nread = anal->iob.read_at (anal->iob.io, op->jump, (ut8 *)buf, sizeof (buf));
-				if (nread > 0 && r_anal_is_prelude (anal, op->jump, buf, nread)) {
+				RAnalFunction *nfcn = r_anal_get_function_at (anal, op->jump);
+				RFlagItem *flag = anal->flag_get? anal->flag_get (anal->flb.f, false, op->jump): NULL;
+				bool function_flag = flag && flag->space && !strcmp (flag->space->name, R_FLAGS_FS_FUNCTIONS);
+				if (nfcn || function_flag || (nread > 0 && r_anal_is_prelude (anal, op->jump, buf, nread))) {
 					R_LOG_DEBUG ("tail call jump found at 0x%08"PFMT64x, op->addr);
 					// XXX using type-jump wont analyze the destination as a function
 					// walking it from here wont make it analyze it either
@@ -1891,14 +2201,23 @@ noskip:
 					(void) r_anal_xrefs_setf (anal, fcn, op->addr, op->jump, R_ANAL_REF_TYPE_CALL | R_ANAL_REF_TYPE_EXEC);
 #else
 					(void) r_anal_xrefs_setf (anal, fcn, op->addr, op->jump, R_ANAL_REF_TYPE_JUMP | R_ANAL_REF_TYPE_EXEC);
-					// using type-jump wont analyze the destination as a function
-					/// XXX RAnalFunction *fcn = r_anal_function_new (anal, op->jump);
-					RAnalFunction *nfcn = r_anal_create_function (anal, NULL, op->jump, 0, NULL);
-					if (anal->fcn_depth < MAX_TAILCALL_DEPTH) {
-						r_anal_function (anal, nfcn? nfcn: fcn, op->jump, R_ANAL_REF_TYPE_CALL);
-					} else if (nfcn) {
-						// deeper chains are walked by the outermost call instead of nesting on the stack
-						RVecAnalAddr_push_back (&anal->tailcalls, &op->jump);
+					if (!nfcn) {
+						nfcn = r_anal_create_function (anal, tailcall_name (anal, op->jump), op->jump, 0, NULL);
+						if (!nfcn) {
+							nfcn = r_anal_create_function (anal, NULL, op->jump, 0, NULL);
+						}
+						if (walk_block_removed (w, bb)) {
+							gotoBeach (R_ANAL_RET_ERROR);
+						}
+						if (anal->fcn_depth < MAX_TAILCALL_DEPTH) {
+							r_anal_function (anal, nfcn? nfcn: fcn, op->jump, R_ANAL_REF_TYPE_CALL);
+							if (walk_block_removed (w, bb)) {
+								gotoBeach (R_ANAL_RET_ERROR);
+							}
+						} else if (nfcn) {
+							// deeper chains are walked by the outermost call instead of nesting on the stack
+							RVecAnalAddr_push_back (&anal->tailcalls, &op->jump);
+						}
 					}
 					// cmd.fcn.new may have written io, so the next block reads it again
 					w->ra.cache_addr = UT64_MAX;
@@ -2068,24 +2387,31 @@ noskip:
 			if (propagate_noreturn && r_anal_noreturn_at (anal, op->ptr)) {
 				RAnalFunction *f = r_anal_get_function_at (anal, op->ptr);
 				if (f) {
-					f->is_noreturn = true;
+					f->attrs |= R_ANAL_FCN_ATTR_NORETURN;
 				}
 				gotoBeach (R_ANAL_RET_END);
 			}
+			has_variadic_reg = false;
 			fcn_apply_call_stack_pop (fcn, bb, op);
 			break;
 		case R_ANAL_OP_TYPE_CCALL:
 		case R_ANAL_OP_TYPE_CALL:
 			/* call dst */
+			if (anal->opt.chain && anal->iob.io && op->jump != UT64_MAX) {
+				if (chain_resolve (w, op, code_perm, false) && walk_block_removed (w, bb)) {
+					gotoBeach (R_ANAL_RET_ERROR);
+				}
+			}
 			(void) r_anal_xrefs_setf (anal, fcn, op->addr, op->jump, R_ANAL_REF_TYPE_CALL | R_ANAL_REF_TYPE_EXEC);
 
 			if (propagate_noreturn && r_anal_noreturn_at (anal, op->jump)) {
 				RAnalFunction *f = r_anal_get_function_at (anal, op->jump);
 				if (f) {
-					f->is_noreturn = true;
+					f->attrs |= R_ANAL_FCN_ATTR_NORETURN;
 				}
 				gotoBeach (R_ANAL_RET_END);
 			}
+			has_variadic_reg = false;
 			fcn_apply_call_stack_pop (fcn, bb, op);
 			break;
 		case R_ANAL_OP_TYPE_UJMP:
@@ -2395,7 +2721,8 @@ analopfinish:
 			inherit = true;
 			goto beach;
 		case R_ANAL_OP_TYPE_RET:
-			fcn_set_stack_pop (fcn, fcn_ret_stack_pop (fcn, op));
+			// On x86 only the immediate discards arguments, regardless of the return frame width.
+			fcn_set_stack_pop (fcn, is_x86 && op->val <= UT16_MAX? (int)op->val: fcn_ret_stack_pop (fcn, op));
 			if (op->family == R_ANAL_OP_FAMILY_PRIV) {
 				fcn->type = R_ANAL_FCN_TYPE_INT;
 			}
@@ -2421,6 +2748,7 @@ analopfinish:
 		if (op_dst_writeonly && src1 && (optype == R_ANAL_OP_TYPE_ADD || optype == R_ANAL_OP_TYPE_SUB)
 				&& op_is_set_bp (anal, op_dst, op_src) && !dst->memref && !src0->memref) {
 			fcn->bp_off = (optype == R_ANAL_OP_TYPE_ADD)? fcn->stack - src1->imm: fcn->stack + src1->imm;
+			fcn->bp_from_sp = true;
 		}
 #if 0
 		if (anal->opt.vars && !varset) {
@@ -2438,7 +2766,7 @@ analopfinish:
 		if (is_arm && op->type != R_ANAL_OP_TYPE_MOV) {
 			last_is_mov_lr_pc = false;
 		}
-		if (has_variadic_reg && !fcn->is_variadic) {
+		if (has_variadic_reg && !(fcn->attrs & R_ANAL_FCN_ATTR_VARIADIC)) {
 			variadic_reg = "rax";
 #if 1
 			// XXX arm_cs plugin
@@ -2464,6 +2792,8 @@ analopfinish:
 					}
 					dst_is_variadic = ri0->size == lowest;
 				}
+				r_unref (ri0);
+				r_unref (ri1);
 			}
 #else
 			bool dst_overlaps_variadic = dst && dst->reg && variadic_reg && !strcmp (dst->reg, variadic_reg);
@@ -2474,7 +2804,7 @@ analopfinish:
 				has_variadic_reg = false;
 			} else if (op_is_cmp) {
 				if (dst_is_variadic && src0 && src0->reg && (dst->reg == src0->reg)) {
-					fcn->is_variadic = true;
+					fcn->attrs |= R_ANAL_FCN_ATTR_VARIADIC;
 				}
 			}
 		}
@@ -2523,19 +2853,23 @@ static int fcn_walk(RAnal *anal, RAnalFunction *fcn, ut64 addr, ut64 len, bool f
 	const char *arch = anal->config? anal->config->arch: R_SYS_ARCH;
 	FcnWalk w = {
 		.anal = anal,
-		.fcn = fcn,
+		.fcn = r_ref (fcn),
 		.cons = core->cons,
 		.len = len,
 		.last_ret = R_ANAL_RET_END,
 		.addrbytes = anal->iob.io ? anal->iob.io->addrbytes : 1,
 		.codealign = R_MAX (1, r_arch_info (anal->arch, R_ARCH_INFO_CODE_ALIGN)),
+		.maxopsize = r_arch_info (anal->arch, R_ARCH_INFO_MAXOP_SIZE),
 		.opflags = R_ARCH_OP_MASK_BASIC | R_ARCH_OP_MASK_VAL | R_ARCH_OP_MASK_HINT
 			| (anal->opt.stateful? R_ARCH_OP_MASK_STATEFUL: 0),
 		.op_dst_writeonly = r_arch_info (anal->arch, R_ARCH_INFO_WODST) == 1,
 		.flagends = anal->opt.flagends,
 		.flagbounds = anal->opt.flagbounds,
 		.propagate_noreturn = anal->opt.propagate_noreturn,
-		.nopskip = anal->opt.nopskip && r_arch_info (anal->arch, R_ARCH_INFO_ISVM) != R_ARCH_INFO_ISVM,
+		// blocks added by hand (afb+, projects) keep the entry point they are given
+		.nopskip = follow && anal->opt.nopskip && r_arch_info (anal->arch, R_ARCH_INFO_ISVM) != R_ARCH_INFO_ISVM,
+		.follow = follow,
+		.registered = r_anal_function_is_registered (fcn),
 	};
 	w.is_arm = r_str_startswith (arch, "arm");
 	w.is_mips = !w.is_arm && r_str_startswith (arch, "mips");
@@ -2547,6 +2881,9 @@ static int fcn_walk(RAnal *anal, RAnalFunction *fcn, ut64 addr, ut64 len, bool f
 	w.walk_depth = RVecAnalBlockPtr_empty (&fcn->bbs);
 	w.ra.cache_addr = UT64_MAX;
 	RVecWalkFrame_init (&w.frames);
+	// A comparison can bound a jump table only within the same walk.
+	const ut64 saved_cmpval = anal->cmpval;
+	anal->cmpval = UT64_MAX;
 	fcn_scan (&w, addr);
 	while (!RVecWalkFrame_empty (&w.frames)) {
 		const WalkFrame f = *RVecWalkFrame_last (&w.frames);
@@ -2586,6 +2923,8 @@ static int fcn_walk(RAnal *anal, RAnalFunction *fcn, ut64 addr, ut64 len, bool f
 		fcn_scan (&w, f.enter.addr);
 	}
 	RVecWalkFrame_fini (&w.frames);
+	anal->cmpval = saved_cmpval;
+	r_unref (fcn);
 	return w.failed? R_ANAL_RET_ERROR: w.last_ret;
 }
 
@@ -2727,15 +3066,22 @@ R_API int r_anal_function(RAnal *anal, RAnalFunction *fcn, ut64 addr, int reftyp
 		fcn->stack = fcn->maxstack = fcn->reg_save_area = frame;
 	}
 	anal->fcn_depth++;
+	const bool registered = r_anal_function_is_registered (fcn);
+	(void)r_ref (fcn);
 	int ret = r_anal_function_bb (anal, fcn, addr);
 	anal->fcn_depth--;
 	if (ret < 0) {
 		R_LOG_DEBUG ("Failed to analyze basic block at 0x%"PFMT64x, addr);
 	}
 	// Notify plugins after all basic blocks are analyzed
-	if (ret >= 0 || ret == R_ANAL_RET_END) {
+	if ((ret >= 0 || ret == R_ANAL_RET_END) && (!registered || r_anal_function_is_registered (fcn))) {
+		const bool naked = !RVecAnalBlockPtr_empty (&fcn->bbs)
+			&& (ut64)fcn->maxstack == fcn->reg_save_area && !fcn->bp_from_sp && !fcn->bp_off;
+		R_MASK_SET (fcn->attrs, R_ANAL_FCN_ATTR_NAKED, naked);
 		r_anal_plugin_action (anal, R_ANAL_PLUGIN_ACTION_ANALYZE_FCN, fcn);
-		r_anal_function_sort_blocks (fcn);
+		if (!registered || r_anal_function_is_registered (fcn)) {
+			r_anal_function_sort_blocks (fcn);
+		}
 	}
 	if (!anal->fcn_depth) {
 		anal->fcn_depth++;
@@ -2749,17 +3095,13 @@ R_API int r_anal_function(RAnal *anal, RAnalFunction *fcn, ut64 addr, int reftyp
 		}
 		anal->fcn_depth--;
 	}
+	r_unref (fcn);
 	return ret;
 }
 
 R_API int r_anal_function_del(RAnal *a, ut64 addr) {
 	RAnalFunction *fcn = r_anal_get_function_at (a, addr);
-	if (fcn) {
-		r_anal_function_delete (a, fcn);
-		// r_anal_function_free (fcn);
-		return true;
-	}
-	return false;
+	return fcn && r_anal_function_delete (a, fcn);
 }
 
 R_API RAnalFunction *r_anal_get_fcn_in(RAnal *anal, ut64 addr, int type) {
@@ -2973,7 +3315,6 @@ R_API bool r_anal_function_del_signature(RAnal *a, const char *name) {
 	free (sdb_noreturn);
 	free (sdb_args);
 	free (sdb_func);
-	r_anal_types_bump_dirty_epoch (a);
 	return true;
 }
 
@@ -3099,13 +3440,18 @@ static const char *function_signature_callconv(RAnal *anal, RAnalFunction *fcn, 
 	return callconv;
 }
 
-static bool function_signature_is_noreturn(Sdb *types, const char *type_name, bool fallback) {
-	R_RETURN_VAL_IF_FAIL (types, fallback);
-	if (R_STR_ISEMPTY (type_name)) {
-		return fallback;
+static bool function_signature_is_noreturn(RAnalFunction *fcn, const char *type_name) {
+	RAnal *anal = fcn->anal;
+	if (r_anal_noreturn_at_addr (anal, fcn->addr)) {
+		return true;
 	}
-	const char *value = sdb_const_getf (types, NULL, "func.%s.noreturn", type_name);
-	return value? r_str_is_true (value): fallback;
+	if (R_STR_ISNOTEMPTY (type_name)) {
+		const char *value = sdb_const_getf (anal->sdb_types, NULL, "func.%s.noreturn", type_name);
+		if (value) {
+			return r_str_is_true (value);
+		}
+	}
+	return (fcn->attrs & R_ANAL_FCN_ATTR_NORETURN) != 0;
 }
 
 static void function_param_free(RAnalFunctionParam *param) {
@@ -3265,7 +3611,7 @@ static void function_signature_sync(RAnalFunction *fcn, const RAnalFunctionSigna
 	R_RETURN_IF_FAIL (fcn && fcn->anal && signature);
 	callconv = signature->callconv? signature->callconv: r_anal_cc_default (fcn->anal);
 	r_anal_function_store_callconv (fcn->anal, fcn, callconv);
-	fcn->is_noreturn = signature->noreturn;
+	r_anal_function_set_attr (fcn, R_ANAL_FCN_ATTR_NORETURN, signature->noreturn);
 }
 
 static bool function_signature_set_attrs(RAnal *anal, const char *type_name, const char *callconv, bool noreturn) {
@@ -3285,11 +3631,7 @@ static bool function_signature_set_attrs(RAnal *anal, const char *type_name, con
 	} else {
 		sdb_unset (anal->sdb_types, cc_key, 0);
 	}
-	if (noreturn) {
-		sdb_set (anal->sdb_types, noreturn_key, "true", 0);
-	} else {
-		sdb_unset (anal->sdb_types, noreturn_key, 0);
-	}
+	sdb_set (anal->sdb_types, noreturn_key, noreturn? "true": "false", 0);
 	free (cc_key);
 	free (noreturn_key);
 	return true;
@@ -3361,7 +3703,7 @@ R_API RAnalFunctionSignature *r_anal_function_get_signature(RAnalFunction *funct
 			goto beach;
 		}
 	}
-	signature->noreturn = function_signature_is_noreturn (anal->sdb_types, type_name, function->is_noreturn);
+	signature->noreturn = function_signature_is_noreturn (function, type_name);
 	free (type_name);
 	return signature;
 
@@ -3410,43 +3752,34 @@ R_API bool r_anal_function_set_signature(RAnal *anal, RAnalFunction *fcn, const 
 			ok = function_signature_set_attrs (anal, type_name, resolved_callconv, signature->noreturn);
 		}
 	}
+	if (ok) {
+		r_anal_function_store_callconv (anal, fcn, function_signature_callconv (anal, fcn, type_name));
+		r_anal_function_set_attr (fcn, R_ANAL_FCN_ATTR_NORETURN, signature->noreturn);
+	}
 	free (decl);
 	free (resolved_callconv);
 	free (type_name);
-	if (ok) {
-		RAnalFunctionSignature *signature = r_anal_function_get_signature (fcn);
-		if (signature) {
-			function_signature_sync (fcn, signature);
-			r_anal_function_signature_free (signature);
-		}
-		r_anal_types_bump_dirty_epoch (anal);
-		r_anal_function_bump_dirty_epoch (fcn);
-	}
 	return ok;
 }
 
 /* set function signature from string */
 R_API int r_anal_str_to_fcn(RAnal *a, RAnalFunction *f, const char *sig) {
 	R_RETURN_VAL_IF_FAIL (a && f && sig, false);
-	int ret = false;
 	char *error_msg = NULL;
-	char *out = r_anal_cparse (a, sig, &error_msg);
-	if (out) {
-		r_anal_save_parsed_type (a, out);
+	const bool success = r_anal_types_save (a, r_anal_cparse (a, sig, &error_msg));
+	if (success) {
 		RAnalFunctionSignature *signature = r_anal_function_get_signature (f);
 		if (signature) {
 			function_signature_sync (f, signature);
 			r_anal_function_signature_free (signature);
 		}
-		free (out);
-		ret = true;
 	}
 	if (error_msg) {
 		R_LOG_ERROR ("%s", error_msg);
 		free (error_msg);
 	}
 
-	return ret;
+	return success;
 }
 
 R_API RAnalFunction *r_anal_function_next(RAnal *anal, ut64 addr) {
@@ -3608,25 +3941,112 @@ R_API bool r_anal_function_purity(RAnalFunction *fcn) {
 			ht_up_free (ht);
 		}
 	}
-	return fcn->is_pure;
+	return fcn->attrs & R_ANAL_FCN_ATTR_PURE;
 }
 
-// User-set attribute, unlike purity it is never recomputed by the analysis.
-R_API bool r_anal_function_is_inline(RAnalFunction *fcn) {
+R_API bool r_anal_function_set_attr(RAnalFunction *fcn, RAnalFcnAttr attr, bool enable) {
 	R_RETURN_VAL_IF_FAIL (fcn, false);
-	return fcn->is_inline;
-}
-
-R_API bool r_anal_function_set_inline(RAnalFunction *fcn, bool is_inline) {
-	R_RETURN_VAL_IF_FAIL (fcn, false);
-	if (fcn->is_inline != is_inline) {
-		fcn->is_inline = is_inline;
-		r_anal_function_bump_dirty_epoch (fcn);
-		if (fcn->anal) {
-			R_DIRTY_SET (fcn->anal);
-		}
+	const ut32 attrs = fcn->attrs;
+	R_MASK_SET (fcn->attrs, attr, enable);
+	if (fcn->attrs != attrs && fcn->anal) {
+		R_DIRTY_SET (fcn->anal);
 	}
 	return true;
+}
+
+static const RAnalFcnAttrInfo fcn_attrs[] = {
+	{ R_ANAL_FCN_ATTR_NORETURN, 'N', "noreturn", "the function never returns to its caller" },
+	{ R_ANAL_FCN_ATTR_INLINE, 'I', "inline", "the function is inlined at its call sites" },
+	{ R_ANAL_FCN_ATTR_PURE, 'P', "pure", "the function does not read or write outside state (computed)" },
+	{ R_ANAL_FCN_ATTR_VARIADIC, 'V', "variadic", "the function takes a variable number of arguments (see afs)" },
+	{ R_ANAL_FCN_ATTR_THUNK, 'T', "thunk", "the function only jumps to another one" },
+	{ R_ANAL_FCN_ATTR_LIBRARY, 'L', "library", "the function is an import stub or library code" },
+	{ R_ANAL_FCN_ATTR_STATIC, 'S', "static", "the function has internal linkage and is not exported" },
+	{ R_ANAL_FCN_ATTR_CONSTRUCTOR, 'C', "constructor", "the function runs before main" },
+	{ R_ANAL_FCN_ATTR_DESTRUCTOR, 'D', "destructor", "the function runs at exit" },
+	{ R_ANAL_FCN_ATTR_NAKED, 'K', "naked", "the function has no compiler prologue or epilogue" },
+	{ R_ANAL_FCN_ATTR_INTERRUPT, 'Q', "interrupt", "the function is an interrupt handler" },
+	{ R_ANAL_FCN_ATTR_LINEAL, 'E', "lineal", "the function blocks are contiguous (computed)" },
+	{ R_ANAL_FCN_ATTR_RECURSIVE, 'R', "recursive", "the function calls itself directly (computed)" },
+	{ R_ANAL_FCN_ATTR_METHOD, 'M', "method", "the calling convention defines a receiver/self role (computed)" },
+};
+
+R_API const RAnalFcnAttrInfo *r_anal_function_attr_info(size_t idx) {
+	return idx < R_ARRAY_SIZE (fcn_attrs)? &fcn_attrs[idx]: NULL;
+}
+
+R_API char *r_anal_function_attrs_tostring(ut32 attrs, bool verbose) {
+	size_t i;
+	if (!verbose) {
+		char letters[R_ARRAY_SIZE (fcn_attrs) + 1];
+		size_t length = 0;
+		for (i = 0; i < R_ARRAY_SIZE (fcn_attrs); i++) {
+			if (attrs & fcn_attrs[i].bit) {
+				letters[length++] = fcn_attrs[i].letter;
+			}
+		}
+		letters[length] = 0;
+		return strdup (letters);
+	}
+	RStrBuf *sb = r_strbuf_new ("");
+	for (i = 0; i < R_ARRAY_SIZE (fcn_attrs); i++) {
+		const RAnalFcnAttrInfo *ai = &fcn_attrs[i];
+		if (!(attrs & ai->bit)) {
+			continue;
+		}
+		r_strbuf_appendf (sb, "%s%s", r_strbuf_is_empty (sb)? "": ",", ai->name);
+	}
+	return r_strbuf_drain (sb);
+}
+
+static const RAnalFcnAttrInfo *fcn_attr_find(const char *name, char letter) {
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (fcn_attrs); i++) {
+		if (name? !strcmp (fcn_attrs[i].name, name): fcn_attrs[i].letter == letter) {
+			return &fcn_attrs[i];
+		}
+	}
+	return NULL;
+}
+
+R_API bool r_anal_function_attrs_fromstring(const char *str, ut32 *attrs) {
+	R_RETURN_VAL_IF_FAIL (str && attrs, false);
+	char *words = strdup (str);
+	r_str_replace_char (words, ',', ' ');
+	RList *list = r_str_split_list (words, " ", 0);
+	RListIter *iter;
+	const char *word;
+	ut32 mask = 0;
+	bool ok = true;
+	r_list_foreach (list, iter, word) {
+		if (!*word) {
+			continue;
+		}
+		if (!isupper ((ut8)*word)) {
+			const RAnalFcnAttrInfo *ai = fcn_attr_find (word, 0);
+			if (!ai) {
+				R_LOG_ERROR ("Unknown function attribute '%s'", word);
+				ok = false;
+				continue;
+			}
+			mask |= ai->bit;
+			continue;
+		}
+		const char *c;
+		for (c = word; *c; c++) {
+			const RAnalFcnAttrInfo *ai = fcn_attr_find (NULL, *c);
+			if (!ai) {
+				R_LOG_ERROR ("Unknown function attribute letter '%c'", *c);
+				ok = false;
+				continue;
+			}
+			mask |= ai->bit;
+		}
+	}
+	r_list_free (list);
+	free (words);
+	*attrs = mask;
+	return ok;
 }
 
 static bool can_affect_bp(RAnal *anal, RAnalOp *op) {
@@ -3724,38 +4144,68 @@ R_API void r_anal_function_check_bp_use(RAnalFunction *fcn) {
 }
 
 typedef struct {
-	RAnalFunction *fcn;
-	RBitset *visited;
-} BlockRecurseCtx;
+	R_OWNED RAnalFunction *fcn;
+	RBitset *reachable;
+	bool registered;
+} FcnUpdate;
+
+static void fcn_update_fini(FcnUpdate *update) {
+	r_unref (update->fcn);
+	r_bitset_free (update->reachable);
+}
+
+R_VEC_TYPE_WITH_FINI (RVecFcnUpdate, FcnUpdate, fcn_update_fini);
 
 static bool mark_as_visited(RAnalBlock *bb, void *user) {
-	BlockRecurseCtx *ctx = user;
-	r_bitset_set (ctx->visited, bb->addr);
+	r_bitset_set (user, bb->addr);
 	return true;
 }
 
-static bool analize_addr_cb(ut64 addr, void *user) {
-	BlockRecurseCtx *ctx = user;
-	RAnal *anal = ctx->fcn->anal;
-	RAnalBlock *existing_bb = r_anal_get_block_at (anal, addr);
-	if (!existing_bb || !r_list_contains (existing_bb->fcns, ctx->fcn)) {
-		int old_len = (int)RVecAnalBlockPtr_length (&ctx->fcn->bbs);
-		r_anal_function_bb (ctx->fcn->anal, ctx->fcn, addr);
-		if (old_len != (int)RVecAnalBlockPtr_length (&ctx->fcn->bbs)) {
-			r_anal_block_recurse (r_anal_get_block_at (anal, addr), mark_as_visited, user);
-		}
+static bool collect_successor(ut64 addr, void *user) {
+	ut64 *slot = RVecAnalAddr_emplace_back (user);
+	if (!slot) {
+		return false;
 	}
-	r_bitset_set (ctx->visited, addr);
+	*slot = addr;
 	return true;
 }
 
-static bool analize_descendents(RAnalBlock *bb, void *user) {
-	r_anal_block_successor_addrs_foreach (bb, analize_addr_cb, user);
-	return true;
+static bool update_function_removed(const FcnUpdate *update) {
+	return update->registered && !r_anal_function_is_registered (update->fcn);
 }
 
-static void free_bitset_value(HtUPKv *kv) {
-	r_bitset_free ((RBitset *)kv->value);
+typedef struct {
+	FcnUpdate *update;
+	RBitset *visited;
+	RVecAnalAddr successors;
+} FcnUpdateWalk;
+
+static bool update_successors(RAnalBlock *block, void *user) {
+	FcnUpdateWalk *walk = user;
+	RAnalFunction *fcn = walk->update->fcn;
+	RAnal *anal = fcn->anal;
+	RVecAnalAddr_clear (&walk->successors);
+	// A case scan can change the dispatch block or remove the function.
+	if (!r_anal_block_successor_addrs_foreach (block, collect_successor, &walk->successors)) {
+		return false;
+	}
+	const ut64 *addr;
+	R_VEC_FOREACH (&walk->successors, addr) {
+		RAnalBlock *bb = r_anal_get_block_at (anal, *addr);
+		if (!bb || !r_list_contains (bb->fcns, fcn)) {
+			const size_t old_count = RVecAnalBlockPtr_length (&fcn->bbs);
+			r_anal_function_bb (anal, fcn, *addr);
+			if (update_function_removed (walk->update)) {
+				return false;
+			}
+			bb = r_anal_get_block_at (anal, *addr);
+			if (bb && old_count != RVecAnalBlockPtr_length (&fcn->bbs)) {
+				r_anal_block_recurse (bb, mark_as_visited, walk->visited);
+			}
+		}
+		r_bitset_set (walk->visited, *addr);
+	}
+	return true;
 }
 
 static void update_var_analysis(RAnalFunction *fcn, int align, ut64 from, ut64 to) {
@@ -3824,27 +4274,33 @@ static void clear_bb_vars(RAnalFunction *fcn, RAnalBlock *bb, ut64 from, ut64 to
 	}
 }
 
-static void update_analysis(RAnal *anal, RList *fcns, HtUP *reachable) {
-	// huge slowdown
-	RListIter *it;
-	RAnalFunction *fcn;
+static void update_analysis(RAnal *anal, RVecFcnUpdate *updates) {
 	bool old_jmpmid = anal->opt.jmpmid;
 	anal->opt.jmpmid = true;
-	r_list_foreach (fcns, it, fcn) {
-		// Recurse through blocks of function, mark reachable,
-		// analyze edges that don't have a block
+	FcnUpdate *update;
+	R_VEC_FOREACH (updates, update) {
+		if (update_function_removed (update)) {
+			continue;
+		}
+		RAnalFunction *fcn = update->fcn;
 		RAnalBlock *bb = r_anal_get_block_at (anal, fcn->addr);
 		if (!bb) {
 			r_anal_function_bb (anal, fcn, fcn->addr);
 			bb = r_anal_get_block_at (anal, fcn->addr);
-			if (!bb) {
+			if (!bb || update_function_removed (update)) {
 				continue;
 			}
 		}
 		RBitset *bs = r_bitset_new ();
 		r_bitset_set (bs, bb->addr);
-		BlockRecurseCtx ctx = { fcn, bs };
-		r_anal_block_recurse (bb, analize_descendents, &ctx);
+		FcnUpdateWalk walk = { .update = update, .visited = bs };
+		RVecAnalAddr_init (&walk.successors);
+		const bool completed = r_anal_block_recurse (bb, update_successors, &walk);
+		RVecAnalAddr_fini (&walk.successors);
+		if (!completed) {
+			r_bitset_free (bs);
+			continue;
+		}
 
 		// Remove non-reachable blocks
 		size_t bb_idx;
@@ -3853,14 +4309,14 @@ static void update_analysis(RAnal *anal, RList *fcns, HtUP *reachable) {
 			if (r_bitset_test (bs, bb->addr)) {
 				continue;
 			}
-			RBitset *o_visited = ht_up_find (reachable, fcn->addr, NULL);
-			if (!o_visited || !r_bitset_test (o_visited, bb->addr)) {
+			if (!r_bitset_test (update->reachable, bb->addr)) {
 				// Avoid removing blocks that were already not reachable
 				continue;
 			}
 			fcn->ninstr -= bb->ninstr;
 			r_anal_function_remove_block (fcn, bb);
 		}
+		r_bitset_free (bs);
 
 		RList *bbs = r_list_new ();
 		RAnalBlock **bbit;
@@ -3874,17 +4330,28 @@ static void update_analysis(RAnal *anal, RList *fcns, HtUP *reachable) {
 	anal->opt.jmpmid = old_jmpmid;
 }
 
-static void calc_reachable_and_remove_block(RList *fcns, RAnalFunction *fcn, RAnalBlock *bb, HtUP *reachable) {
+static void calc_reachable_and_remove_block(RVecFcnUpdate *updates, RAnalFunction *fcn, RAnalBlock *bb) {
 	clear_bb_vars (fcn, bb, bb->addr, bb->addr + bb->size);
-	if (!r_list_contains (fcns, fcn)) {
-		r_list_append (fcns, fcn);
-
-		// Calculate reachable blocks from the start of function
-		RBitset *bs = r_bitset_new ();
-		BlockRecurseCtx ctx = { fcn, bs };
-		r_anal_block_recurse (r_anal_get_block_at (fcn->anal, fcn->addr), mark_as_visited, &ctx);
-		ht_up_insert (reachable, fcn->addr, bs);
+	FcnUpdate *update;
+	R_VEC_FOREACH (updates, update) {
+		if (update->fcn == fcn) {
+			goto remove_block;
+		}
 	}
+	update = RVecFcnUpdate_emplace_back (updates);
+	if (!update) {
+		return;
+	}
+	*update = (FcnUpdate) {
+		.fcn = r_ref (fcn),
+		.reachable = r_bitset_new (),
+		.registered = r_anal_function_is_registered (fcn),
+	};
+	RAnalBlock *entry = r_anal_get_block_at (fcn->anal, fcn->addr);
+	if (entry) {
+		r_anal_block_recurse (entry, mark_as_visited, update->reachable);
+	}
+remove_block:
 	fcn->ninstr -= bb->ninstr;
 	r_anal_function_remove_block (fcn, bb);
 }
@@ -3899,8 +4366,8 @@ R_API void r_anal_update_analysis_range(RAnal *anal, ut64 addr, int size) {
 		r_list_free (blocks);
 		return;
 	}
-	RList *fcns = r_list_new ();
-	HtUP *reachable = ht_up_new (NULL, free_bitset_value, NULL);
+	RVecFcnUpdate updates;
+	RVecFcnUpdate_init (&updates);
 	const int align = R_MAX (1, r_arch_info (anal->arch, R_ARCH_INFO_CODE_ALIGN));
 	const ut64 end_write = addr + size;
 
@@ -3920,13 +4387,12 @@ R_API void r_anal_update_analysis_range(RAnal *anal, ut64 addr, int size) {
 					continue;
 				}
 			}
-			calc_reachable_and_remove_block (fcns, fcn, bb, reachable);
+			calc_reachable_and_remove_block (&updates, fcn, bb);
 		}
 	}
-	r_list_free (blocks); // This will call r_anal_block_unref to actually remove blocks from RAnal
-	update_analysis (anal, fcns, reachable);
-	ht_up_free (reachable);
-	r_list_free (fcns);
+	r_list_free (blocks); // This will call r_unref to actually remove blocks from RAnal
+	update_analysis (anal, &updates);
+	RVecFcnUpdate_fini (&updates);
 }
 
 R_API void r_anal_function_update_analysis(RAnalFunction *fcn) {
@@ -3934,18 +4400,17 @@ R_API void r_anal_function_update_analysis(RAnalFunction *fcn) {
 	RListIter *it2, *tmp2;
 	RAnalBlock *bb;
 	RAnalFunction *f;
-	RList *fcns = r_list_new ();
-	HtUP *reachable = ht_up_new (NULL, free_bitset_value, NULL);
+	RVecFcnUpdate updates;
+	RVecFcnUpdate_init (&updates);
 	size_t bb_idx;
 	for (bb_idx = RVecAnalBlockPtr_length (&fcn->bbs); bb_idx > 0; bb_idx--) {
 		bb = *RVecAnalBlockPtr_at (&fcn->bbs, bb_idx - 1);
 		if (r_anal_block_was_modified (bb)) {
 			r_list_foreach_safe (bb->fcns, it2, tmp2, f) {
-				calc_reachable_and_remove_block (fcns, f, bb, reachable);
+				calc_reachable_and_remove_block (&updates, f, bb);
 			}
 		}
 	}
-	update_analysis (fcn->anal, fcns, reachable);
-	ht_up_free (reachable);
-	r_list_free (fcns);
+	update_analysis (fcn->anal, &updates);
+	RVecFcnUpdate_fini (&updates);
 }

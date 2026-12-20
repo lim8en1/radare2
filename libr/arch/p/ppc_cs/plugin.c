@@ -264,9 +264,6 @@ static ut64 getarg(struct Getarg *gop, int n) {
 static void opex(RStrBuf *buf, csh handle, cs_insn *insn) {
 	int i;
 	PJ *pj = pj_new ();
-	if (!pj) {
-		return;
-	}
 	pj_o (pj);
 	pj_ka (pj, "operands");
 	cs_ppc *x = &insn->detail->ppc;
@@ -796,7 +793,6 @@ static char *shrink(char *op) {
 
 typedef struct plugin_data_t {
 	CapstonePluginData cpd;
-	int bits;
 	char cspr[16];
 	char words[8][64];
 	// PPC64 ELFv1 TOC base per GPR: addis rX,r2,HA stores gp+(HA<<16); a later ld/addi/st rY,LO(rX) resolves op->ptr/val (0 = no pending value)
@@ -1545,8 +1541,8 @@ static int decompile_ps(RArchSession *as, RAnalOp *op, ut64 addr, const ut8 *buf
 
 static csh cs_handle_for_session(RArchSession *as) {
 	R_RETURN_VAL_IF_FAIL (as && as->data, 0);
-	CapstonePluginData *pd = as->data;
-	return pd->cs_handle;
+	PluginData *pd = as->data;
+	return r2cs_handle (as, &pd->cpd);
 }
 
 static void swap4(ut8 *buf) {
@@ -1564,17 +1560,6 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	const int len = op->size;
 	char cmaskbuf[cmaskbuf_SIZEOF] = {0};
 	PluginData *pd = as->data;
-	if (pd->bits != as->config->bits) {
-#if CS_API_MAJOR >= 6
-		// capstone v6 ORs CS_OPT_MODE into the current mode; reopen
-		cs_close (&pd->cpd.cs_handle);
-		r_arch_cs_init (as, &pd->cpd.cs_handle);
-		pd->bits = pd->cpd.cs_handle? as->config->bits: 0;
-#else
-		cs_option (pd->cpd.cs_handle, CS_OPT_MODE, CSINC_MODE);
-		pd->bits = as->config->bits;
-#endif
-	}
 	csh handle = cs_handle_for_session (as);
 	if (handle == 0 || len < 4) {
 		return false;
@@ -1596,7 +1581,7 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	}
 	// capstone-next
 	RArchCSInsn csi;
-	bool ok = r_arch_cs_disasm_iter (handle, csbuf, len, addr, &csi);
+	bool ok = r2cs_disasm_iter (handle, csbuf, len, addr, &csi);
 	cs_insn *insn = &csi.insn;
 	if (mask & R_ARCH_OP_MASK_DISASM) {
 		ret = -1;
@@ -2543,9 +2528,10 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 			op->type = R_ANAL_OP_TYPE_MOV;
 			// type only: the CR model tracks only cr0, not the full cr0-cr7 word
 			break;
-		case PPC_INS_BCTR: // switch table here
 		case PPC_INS_BCCTR:
-#if CS_API_MAJOR >= 6
+#if CS_API_MAJOR < 6
+		case PPC_INS_BCTR:
+#else
 			if (ppc6_branch (op, handle, insn, "ctr", false)) {
 				op->type = R_ANAL_OP_TYPE_UCJMP;
 				op->fail = addr + op->size;
@@ -2555,9 +2541,10 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 			op->type = R_ANAL_OP_TYPE_UJMP;
 			esilprintf (op, "ctr,pc,=");
 			break;
-		case PPC_INS_BCTRL: // switch table here
 		case PPC_INS_BCCTRL:
-#if CS_API_MAJOR >= 6
+#if CS_API_MAJOR < 6
+		case PPC_INS_BCTRL:
+#else
 			if (ppc6_branch (op, handle, insn, "ctr", true)) {
 				op->type = R_ANAL_OP_TYPE_UCCALL;
 				op->fail = addr + op->size;
@@ -2776,11 +2763,13 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 				: "1,ctr,-=,$z,%s?{,lr,pc,=,},", zero? "": "!,");
 			break;
 		}
+#if CS_API_MAJOR < 6
 		case PPC_INS_BLR:
 		case PPC_INS_BLRL:
+#endif
 		case PPC_INS_BCLR:
 		case PPC_INS_BCLRL: {
-			const bool link = insn->id == PPC_INS_BLRL || insn->id == PPC_INS_BCLRL;
+			const bool link = csbuf[0] & 1; // LK bit in the little-endian instruction
 			op->type = link? R_ANAL_OP_TYPE_UCCALL: R_ANAL_OP_TYPE_CRET;
 			op->fail = addr + op->size;
 #if CS_API_MAJOR >= 6
@@ -2857,12 +2846,19 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 			op->type = R_ANAL_OP_TYPE_DIV;
 			break;
 		case PPC_INS_MODSW:
+			op->sign = true;
+			op->type = R_ANAL_OP_TYPE_MOD;
+			esilprintf (op, "32,%s,~,32,%s,~,~%%,%s,=", ARG (2), ARG (1), ARG (0));
+			break;
 		case PPC_INS_MODSD:
 			op->sign = true;
 			op->type = R_ANAL_OP_TYPE_MOD;
 			esilprintf (op, "%s,%s,~%%,%s,=", ARG (2), ARG (1), ARG (0));
 			break;
 		case PPC_INS_MODUW:
+			op->type = R_ANAL_OP_TYPE_MOD;
+			esilprintf (op, "0xffffffff,%s,&,0xffffffff,%s,&,%%,%s,=", ARG (2), ARG (1), ARG (0));
+			break;
 		case PPC_INS_MODUD:
 			op->type = R_ANAL_OP_TYPE_MOD;
 			esilprintf (op, "%s,%s,%%,%s,=", ARG (2), ARG (1), ARG (0));
@@ -3117,7 +3113,7 @@ static RList *preludes(RArchSession *as) {
 
 static char *mnemonics(RArchSession *as, int id, bool json) {
 	CapstonePluginData *cpd = as->data;
-	return r_arch_cs_mnemonics (as, cpd->cs_handle, id, json);
+	return r2cs_mnemonics (as, r2cs_handle (as, cpd), id, json);
 }
 
 static bool init(RArchSession *as) {
@@ -3128,8 +3124,7 @@ static bool init(RArchSession *as) {
 	}
 	as->data = R_NEW0 (PluginData);
 	PluginData *pd = as->data;
-	if (!r_arch_cs_init (as, &pd->cpd.cs_handle)) {
-		R_LOG_ERROR ("Cannot initialize capstone");
+	if (!r2cs_handle (as, &pd->cpd)) {
 		R_FREE (as->data);
 		return false;
 	}
@@ -3138,8 +3133,8 @@ static bool init(RArchSession *as) {
 
 static bool fini(RArchSession *as) {
 	R_RETURN_VAL_IF_FAIL (as, false);
-	CapstonePluginData *cpd = as->data;
-	cs_close (&cpd->cs_handle);
+	PluginData *pd = as->data;
+	r2cs_fini (pd? &pd->cpd: NULL);
 	R_FREE (as->data);
 	return true;
 }

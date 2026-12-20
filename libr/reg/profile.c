@@ -4,8 +4,22 @@
 #include <r_util.h>
 #include <r_lib.h>
 
+// names are printed into commands evaluated by .ar* and .dr*; rsp uses '$', bpf and vbanks '[]'
+static bool is_valid_regname(const char *name) {
+	const char *p;
+	for (p = name; *p; p++) {
+		if (!r_name_validate_char (*p) && !strchr ("$[]", *p)) {
+			return false;
+		}
+	}
+	return p > name;
+}
+
 static const char *parse_alias(RReg *reg, char **tok, const int n) {
 	if (n == 2) {
+		if (!is_valid_regname (tok[1])) {
+			return "Invalid register name";
+		}
 		const int type = r_reg_alias_fromstring (tok[0] + 1);
 		const bool works = r_reg_alias_setname (reg, type, tok[1]);
 		return works? NULL : "Invalid alias";
@@ -153,6 +167,9 @@ static const char *parse_def(RReg *reg, char **tok, const int n) {
 	if (type < 0 || type2 < 0) {
 		return "Invalid register type";
 	}
+	if (!is_valid_regname (tok[1])) {
+		return "Invalid register name";
+	}
 
 	int vcount = 0;
 	const char *vberr = parse_vbank_suffix (tok[1], &vcount);
@@ -212,9 +229,6 @@ static const char *parse_def(RReg *reg, char **tok, const int n) {
 	}
 
 	RRegItem *item = R_NEW0 (RRegItem);
-	if (!item) {
-		return "Unable to allocate memory";
-	}
 	item->type = type;
 	item->name = strdup (tok[1]);
 	// All the numeric arguments are strictly checked
@@ -260,11 +274,11 @@ static const char *parse_def(RReg *reg, char **tok, const int n) {
 	}
 
 	item->arena = type2;
-	if (!reg->regset[type2].regs || reg->regset[type2].regs->length == 0) {
-		r_list_free(reg->regset[type2].regs);
-		reg->regset[type2].regs = r_list_newf ((RListFree)r_reg_item_free);
+	if (!reg->regset[type2].regs) {
+		reg->regset[type2].regs = r_list_newf ((RListFree)r_reg_item_unref);
 	}
-	r_list_append (reg->regset[type2].regs, r_ref (item));
+	r_ref_init (item, r_reg_item_free);
+	r_list_append (reg->regset[type2].regs, item);
 	if (!reg->regset[type2].ht_regs) {
 		reg->regset[type2].ht_regs = ht_pp_new0 ();
 	}

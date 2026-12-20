@@ -14,6 +14,8 @@ extern REggEmit emit_ppc;
 extern REggEmit emit_ppc64;
 extern REggEmit emit_esil;
 extern REggEmit emit_trace;
+extern REggEmit emit_llvm;
+R_IPI bool r_egg_lang_parse_source(REgg *egg, const char *source);
 
 #if !defined(R_EGG_STATIC_PLUGINS)
 #define R_EGG_STATIC_PLUGINS 0
@@ -145,7 +147,12 @@ R_API bool r_egg_setup(REgg *egg, const char *arch, int bits, int endian, const 
 	egg->os = os? r_str_hash (os): R_EGG_OS_DEFAULT;
 	// eprintf ("%s -> %x (linux=%x) (darwin=%x)\n", os, egg->os, R_EGG_OS_LINUX, R_EGG_OS_DARWIN);
 	//  TODO: setup egg->arch for all archs
-	if (!strcmp (arch, "x86")) {
+	if (!strcmp (arch, "llvm")) {
+		egg->arch = 0;
+		egg->bits = bits;
+		egg->endian = endian;
+		egg->remit = &emit_llvm;
+	} else if (!strcmp (arch, "x86")) {
 		egg->arch = R_SYS_ARCH_X86;
 		switch (bits) {
 		case 32:
@@ -229,6 +236,10 @@ R_API bool r_egg_include(REgg *egg, const char *file, int format) {
 		r_buf_append_bytes (egg->buf, foo, (ut64)sz);
 		break;
 	default:
+		if (!r_buf_size (egg->src)) {
+			free (egg->lang.file);
+			egg->lang.file = r_file_abspath (file);
+		}
 		r_buf_append_bytes (egg->src, foo, (ut64)sz);
 		break;
 	}
@@ -335,16 +346,15 @@ R_API void r_egg_if(REgg *egg, const char *reg, char cmp, int v) {
 R_API void r_egg_printf(REgg *egg, const char *fmt, ...) {
 	R_RETURN_IF_FAIL (egg && fmt);
 	va_list ap;
-	int len;
-	char buf[1024];
 	va_start (ap, fmt);
-	len = vsnprintf (buf, sizeof (buf), fmt, ap);
-	R_LOG_DEBUG ("egg.printf %s", buf);
-	r_buf_append_bytes (egg->buf, (const ut8 *)buf, len);
+	char *text = r_str_newvf (fmt, ap);
 	va_end (ap);
+	R_LOG_DEBUG ("egg.printf %s", text);
+	r_buf_append_string (egg->buf, text);
+	free (text);
 }
 
-R_API bool r_egg_assemble_asm(REgg *egg, char **asm_list) {
+static bool egg_assemble_asm(REgg *egg, char **asm_list, RAsmLink *link) {
 	char *code = r_buf_tostring (egg->buf);
 	if (R_STR_ISEMPTY (code)) {
 		free (code);
@@ -379,10 +389,9 @@ R_API bool r_egg_assemble_asm(REgg *egg, char **asm_list) {
 		r_asm_set_big_endian (egg->rasm, egg->endian);
 		// r_asm_set_syntax (egg->rasm, R_ARCH_SYNTAX_INTEL);
 		r_arch_config_set_syntax (egg->rasm->config, R_ARCH_SYNTAX_INTEL);
-		RAsmCode *asmcode = r_asm_assemble (egg->rasm, code);
+		RAsmCode *asmcode = r_asm_assemble_link (egg->rasm, code, link);
 		if (asmcode && asmcode->len > 0) {
-			ret = true;
-			r_buf_append_bytes (egg->bin, asmcode->bytes, asmcode->len);
+			ret = r_buf_append_bytes (egg->bin, asmcode->bytes, asmcode->len);
 		} else {
 			R_LOG_ERROR ("r_asm_assemble has failed %s", code);
 		}
@@ -394,37 +403,52 @@ R_API bool r_egg_assemble_asm(REgg *egg, char **asm_list) {
 	return ret;
 }
 
+R_API bool r_egg_assemble_asm(REgg *egg, char **asm_list) {
+	return egg_assemble_asm (egg, asm_list, NULL);
+}
+
+R_API bool r_egg_assemble_link(REgg *egg, RAsmLink *link) {
+	return egg_assemble_asm (egg, NULL, link);
+}
+
 R_API bool r_egg_assemble(REgg *egg) {
 	return r_egg_assemble_asm (egg, NULL);
 }
 
 R_API bool r_egg_compile(REgg *egg) {
 	R_RETURN_VAL_IF_FAIL (egg, false);
-	r_buf_seek (egg->src, 0, R_BUF_SET);
-	char b;
-	int r = r_buf_read (egg->src, (ut8 *)&b, sizeof (b));
-	if (r != sizeof (b) || !egg->remit) {
+	REggEmit *e = egg->remit;
+	if (!e || !r_buf_size (egg->src)) {
 		return true;
 	}
+	char *source = r_buf_tostring (egg->src);
+	if (!source) {
+		return false;
+	}
 	// only emit begin if code is found
+	char *source_file = egg->lang.file;
+	egg->lang.file = NULL;
+	r_egg_lang_fini (egg);
+	memset (&egg->lang, 0, sizeof (egg->lang));
+	egg->lang.file = source_file;
+	egg->context = 0;
 	r_egg_lang_init (egg);
-	for (; b;) {
-		if (r_egg_lang_parsechar (egg, b) < 0) {
-			return false;
+	if (e->priv_new) {
+		if (e->priv_free) {
+			e->priv_free (egg->priv);
 		}
-		size_t r = r_buf_read (egg->src, (ut8 *)&b, sizeof (b));
-		if (r != sizeof (b)) {
-			break;
-		}
+		egg->priv = e->priv_new (egg);
+	}
+	bool parsed = r_egg_lang_parse_source (egg, source);
+	free (source);
+	if (!parsed) {
+		return false;
 	}
 	if (egg->context > 0) {
 		R_LOG_ERROR ("expected '}' at the end of the file. %d left", egg->context);
 		return false;
 	}
-	if (egg->remit && egg->remit->finalize) {
-		egg->remit->finalize (egg);
-	}
-	return true;
+	return !egg->lang.failed && (!e->finalize || e->finalize (egg));
 }
 
 R_API RBuffer *r_egg_get_bin(REgg *egg) {
@@ -577,9 +601,6 @@ R_API bool r_egg_encode(REgg *egg, const char *name) {
 
 R_API bool r_egg_patch(REgg *egg, int off, const ut8 *buf, int len) {
 	struct egg_patch_t *ep = R_NEW (struct egg_patch_t);
-	if (!ep) {
-		return false;
-	}
 	ep->b = r_buf_new_with_bytes (buf, len);
 	if (!ep->b) {
 		egg_patch_free (ep);

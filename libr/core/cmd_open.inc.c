@@ -18,7 +18,7 @@ static RCoreHelpMessage help_msg_o = {
 	"o++", " [file]", "create and open file in read-write mode (see ot/omr)",
 	"o-", "[?][#!*$.]", "close opened files",
 	"o.", "", "show current filename (or o.q/oq to get the fd)",
-	"o:", " [len]", "open a malloc://[len] copying the bytes from current offset", // XXX R2_590 - should be an alias for ':' no need for a malloc:// wrapper imho
+	"o:", "[cmd]", "run an I/O command (alias for ':')",
 	"o=", "(#fd)", "select fd or list opened files in ascii-art",
 	"oL", "", "list all IO plugins registered",
 	"oa", "[-] [A] [B] [file]", "specify arch and bits for given 'file'",
@@ -93,9 +93,9 @@ static RCoreHelpMessage help_msg_omb = {
 };
 
 static RCoreHelpMessage help_msg_oba = {
-	"Usage: oba", "[addr] ([filename])", "Load bininfo and update flags",
-	"oba", " [addr]", "open bin info from the given address",
-	"oba", " [addr] [baddr]", "open file and load bin info at given address (bin.inmem reads it as a memory image)",
+	"Usage: oba", "[offset] ([baddr|filename])", "Load bin info and update flags",
+	"oba", " [offset]", "read bin info at a file offset (use oob [baddr] to rebase)",
+	"oba", " [offset] [baddr]", "load bin info from offset with the given base (bin.inmem reads a memory image)",
 	"oba", " [addr] [/abs/filename|base64:filename]", "open file and load bin info at given address",
 	NULL
 };
@@ -111,9 +111,9 @@ static RCoreHelpMessage help_msg_ob = {
 	"ob--", "", "delete the last binfile",
 	"ob.", " ([addr])", "show bfid at current address",
 	"ob=", "", "show ascii art table having the list of open files",
-	"oba", " [addr] [baddr]", "open file and load bin info at given address (bin.inmem reads it as a memory image)",
+	"oba", " [offset] [baddr]", "load bin info from offset with the given base (bin.inmem reads a memory image)",
 	"oba", " [addr] [filename]", "open file and load bin info at given address",
-	"oba", " [addr]", "open bin info from the given address",
+	"oba", " [offset]", "read bin info at a file offset (use oob [baddr] to rebase)",
 	"obf", " ([file|base64:file])", "load bininfo for current file (useful for r2 -n)",
 	"obi", "?[..]", "alias for 'i'",
 	"obio", "", "Load bin info from the io plugin forcing the use of bin.io",
@@ -186,7 +186,7 @@ static RCoreHelpMessage help_msg_oo = {
 	"Usage: oo", "[arg]", "Map opened files",
 	"oo", "", "reopen current file",
 	"oo+", "", "reopen in read-write",
-	"oob", " [baddr]", "reopen loading rbin info (change base address?)",
+	"oob", " [baddr]", "reopen the current file at the given base address",
 	"ooi", "", "reopen bin info without reloading the file",
 	"ooc", "", "reopen core with current file",
 	"ood", "[?]", "reopen in debug mode",
@@ -255,11 +255,37 @@ static ut64 oba_memsize(RDebug *dbg, ut64 addr) {
 	return R_MIN (hi - lo, (ut64)32 * 1024 * 1024);
 }
 
+static ut64 oba_size(RCore *core, RIODesc *desc, ut64 addr, bool inmem) {
+	const ut64 mapped_size = oba_memsize (core->dbg, addr);
+	if (mapped_size) {
+		return mapped_size;
+	}
+	const ut64 size = r_io_desc_size (desc);
+	RIODescInfo info = r_io_desc_info (desc);
+	const bool sized_file = size && size <= ST64_MAX && !info.isdbg && !info.blkdev && !info.chrdev;
+	if (sized_file && !inmem && addr >= size) {
+		R_LOG_ERROR ("Offset 0x%" PFMT64x " is outside the file. Use 'oob [baddr]' to rebase", addr);
+		return 0;
+	}
+	return ((sized_file || inmem) && addr < size)? size - addr: 1024 * 1024;
+}
+
 // fat Mach-O and other xtr containers defer their slice load, finish it here
-static void oba_finish_load(RCore *core) {
+static void oba_finish_load(RCore *core, bool use_slice_base) {
 	RBinFile *bf = r_bin_cur (core->bin);
-	if (bf && !bf->bo && bf->xtr_data && !r_list_empty (bf->xtr_data)) {
-		r_core_bin_update_arch_bits (core);
+	if (bf && !r_list_empty (bf->xtr_data)) {
+		if (use_slice_base) {
+			RBinXtrData *slice;
+			RListIter *iter;
+			r_list_foreach (bf->xtr_data, iter, slice) {
+				if (slice) {
+					slice->baddr = UT64_MAX;
+				}
+			}
+		}
+		if (!bf->bo) {
+			r_core_bin_update_arch_bits (core);
+		}
 	}
 }
 
@@ -286,13 +312,15 @@ static void cmd_oba(RCore *core, const char *input) {
 			int saved_fd = r_io_fd_get_current (core->io);
 			RIODesc *desc = r_io_open (core->io, filename, R_PERM_RX, 0);
 			if (desc) {
+				// cmd.load and the commands below can close the desc, keep the fd only
+				const int fd = desc->fd;
 				ut64 addr = r_num_math (core->num, arg);
 				RBinFileOptions opt;
-				r_bin_file_options_init (&opt, desc->fd, addr, 0, rawstr);
+				r_bin_file_options_init (&opt, fd, addr, 0, rawstr);
 				r_bin_open_io (core->bin, &opt);
 				r_core_bin_load (core, NULL, UT64_MAX);
 				r_core_cmd0 (core, ".is*");
-				r_io_desc_close (desc);
+				r_io_fd_close (core->io, fd);
 				r_io_use_fd (core->io, saved_fd);
 			} else {
 				R_LOG_ERROR ("Cannot oba open '%s'", r_str_trim_head_ro (filename));
@@ -303,21 +331,19 @@ static void cmd_oba(RCore *core, const char *input) {
 			R_LOG_ERROR ("Cannot oba open decoded filename");
 		} else {
 			ut64 addr = r_num_math (core->num, input + 2); // mapaddr
-			ut64 baddr = R_STR_ISNOTEMPTY (filename)? r_num_math (core->num, filename): addr;
+			const bool has_baddr = R_STR_ISNOTEMPTY (filename);
+			ut64 baddr = has_baddr? r_num_math (core->num, filename): addr;
 			int fd = r_io_fd_get_current (core->io);
 			RIODesc *desc = r_io_desc_get (core->io, fd);
 			if (desc) {
 				RBinFileOptions opt;
 				r_bin_file_options_init (&opt, desc->fd, baddr, addr, rawstr);
 				opt.inmem = r_config_get_b (core->config, "bin.inmem");
-				opt.sz = oba_memsize (core->dbg, addr);
-				if (!opt.sz) {
-					const ut64 desc_size = r_io_desc_size (desc);
-					opt.sz = (opt.inmem && addr < desc_size)? desc_size - addr: 1024 * 1024;
+				opt.sz = oba_size (core, desc, addr, opt.inmem);
+				if (opt.sz && r_bin_open_io (core->bin, &opt)) {
+					oba_finish_load (core, !has_baddr && !addr);
+					r_core_cmd0 (core, ".is*");
 				}
-				r_bin_open_io (core->bin, &opt);
-				oba_finish_load (core);
-				r_core_cmd0 (core, ".is*");
 			} else {
 				R_LOG_ERROR ("No file to load bin from?");
 			}
@@ -447,7 +473,7 @@ static void cmd_open_bin(RCore *core, const char *input) {
 		if (input[2] == '?') {
 			r_cons_cmd_help_match (core->cons, help_msg_ob, "obr", 0, true);
 		} else {
-			r_core_bin_rebase (core, r_num_math (core->num, input + 3));
+			r_core_bin_rebase (core, r_num_math (core->num, r_str_trim_head_ro (input + 2)));
 			r_core_cmd0 (core, ".is*");
 		}
 		break;
@@ -631,9 +657,6 @@ static void map_list(RCore *core, int mode, RPrint *p, int fd) {
 	PJ *pj = NULL;
 	if (mode == 'j') {
 		pj = r_core_pj_new (core);
-		if (!pj) {
-			return;
-		}
 		pj_a (pj);
 	}
 	char *om_cmds = NULL;
@@ -1154,7 +1177,9 @@ static void cmd_open_banks(RCore *core, int argc, char *argv[]) {
 		} else {
 			RIOBank *bank = r_io_bank_new (arg);
 			if (bank) {
-				r_io_bank_add (core->io, bank);
+				if (!r_io_bank_add (core->io, bank)) {
+					r_io_bank_free (bank);
+				}
 			} else {
 				R_LOG_ERROR ("Cannot create map from %s", arg);
 			}
@@ -1276,9 +1301,6 @@ static void cmd_open_map(RCore *core, const char *input) {
 		if (map) {
 			if (input[2] == 'j') { // "om.j"
 				pj = r_core_pj_new (core);
-				if (!pj) {
-					return;
-				}
 				pj_o (pj);
 				pj_ki (pj, "map", map->id);
 				pj_ki (pj, "fd", map->fd);
@@ -1705,14 +1727,17 @@ static bool reopen_in_malloc_cb(void *user, void *data, ut32 id) {
 	}
 
 	ut64 size = r_io_desc_size (desc);
+	if (size > ST32_MAX) {
+		return true;
+	}
 
 	char *uri = r_str_newf ("malloc://%"PFMT64u, size);
 	if (!uri) {
 		return false;
 	}
 
-	ut8 *buf = malloc (size);
-// if malloc fails, we can just abort the loop by returning false
+	// zeroed so short reads never leak heap contents into the new descriptor
+	ut8 *buf = calloc (1, size);
 	if (!buf) {
 		free (uri);
 		return false;
@@ -1725,7 +1750,7 @@ static bool reopen_in_malloc_cb(void *user, void *data, ut32 id) {
 		return false;
 	}
 
-	r_io_desc_read_at (desc, 0LL, buf, (int)size);	//that cast o_O
+	r_io_desc_read_at (desc, 0LL, buf, (int)size);
 	r_io_desc_write_at (ndesc, 0LL, buf, (int)size);
 	free (buf);
 	r_io_desc_exchange (io, desc->fd, ndesc->fd);
@@ -2291,6 +2316,29 @@ static int cmd_on(RCore *core, int argc, char *argv[]) {
 	return fd;
 }
 
+static ut64 open_aslr_base(RIO *io) {
+	const RIOBank *bank = r_io_bank_get (io, io->bank);
+	if (!bank || r_list_empty (bank->maprefs)) {
+		return 0;
+	}
+	const ut64 align = 0x10000;
+	ut64 last = 0;
+	RListIter *iter;
+	RIOMapRef *ref;
+	r_list_foreach (bank->maprefs, iter, ref) {
+		const RIOMap *map = r_io_map_get_by_ref (io, ref);
+		if (map) {
+			last = R_MAX (last, r_io_map_to (map));
+		}
+	}
+	if (last > UT64_MAX - align) {
+		return UT64_MAX;
+	}
+	const ut64 base = (last + align) & ~(align - 1);
+	const ut64 gap = (ut64)r_num_rand (32) * align;
+	return gap <= UT64_MAX - base? base + gap: base;
+}
+
 static int cmd_open(void *data, const char *input) {
 	RCore *core = (RCore*)data;
 	int perms = R_PERM_R;
@@ -2513,7 +2561,8 @@ static int cmd_open(void *data, const char *input) {
 			input++;
 		}
 		/* fallthrough */
-	case ' ': // "o" "o "
+	case ' ': { // "o" "o "
+		bool has_addr = false;
 		ptr = input + 1;
 		argv = r_str_argv (ptr, &argc);
 		if (argc == 0) {
@@ -2538,6 +2587,7 @@ static int cmd_open(void *data, const char *input) {
 			}
 			if (argc == 2) {
 				if (r_num_is_valid_input (core->num, argv[1])) {
+					has_addr = true;
 					addr = r_num_math (core->num, argv[1]);
 				} else {
 					perms = r_str_rwx (argv[1]);
@@ -2547,6 +2597,7 @@ static int cmd_open(void *data, const char *input) {
 					}
 				}
 			} else if (argc == 3) {
+				has_addr = true;
 				addr = r_num_math (core->num, argv[1]);
 				perms = r_str_rwx (argv[2]);
 				if (perms < 0) {
@@ -2556,14 +2607,25 @@ static int cmd_open(void *data, const char *input) {
 			}
 		}
 		{
-			const char *argv0 = argv ? argv[0] : ptr;
+			const char *argv0 = argv? argv[0]: ptr;
+			baddr = has_addr? addr: UT64_MAX;
+			if (!has_addr && core->bin->options.aslr && core->io->va
+					&& !r_config_get_b (core->config, "cfg.debug")) {
+				const ut64 next_base = open_aslr_base (core->io);
+				if (next_base == UT64_MAX) {
+					R_LOG_ERROR ("cannot place binary above existing maps");
+					r_core_return_value (core, -1);
+					r_str_argv_free (argv);
+					return 0;
+				}
+				if (next_base) {
+					baddr = next_base;
+				}
+			}
 			if ((file = r_core_file_open (core, argv0, perms, addr))) {
 				fd = file->fd;
 				r_core_return_value (core, fd);
-				if (addr == 0) { // if no baddr defined, use the one provided by the file
-					addr = UT64_MAX;
-				}
-				r_core_bin_load (core, argv0, addr);
+				r_core_bin_load (core, argv0, baddr);
 				if (*input == '+') { // "o+"
 					RIODesc *desc = r_io_desc_get (core->io, fd);
 					if (desc && (desc->perm & R_PERM_W)) {
@@ -2591,6 +2653,7 @@ static int cmd_open(void *data, const char *input) {
 		r_core_block_read (core);
 		r_str_argv_free (argv);
 		return 0;
+	}
 	}
 
 	switch (*input) {
@@ -2661,7 +2724,7 @@ static int cmd_open(void *data, const char *input) {
 		break;
 	case 'u': { // "ou"
 		core->switch_file_view = 0;
-		int num = atoi (input + 2);
+		int num = input[1]? atoi (input + 2): 0;
 
 		r_io_use_fd (core->io, num);
 		RBinFile *bf = r_bin_file_find_by_fd (core->bin, num);
@@ -2757,30 +2820,7 @@ static int cmd_open(void *data, const char *input) {
 		}
 		break;
 	case ':': // "o:"
-		{
-			int len = r_num_math (core->num, input + 1);
-			if (len < 1) {
-				len = core->blocksize;
-			}
-			char *uri = r_str_newf ("malloc://%d", len);
-			ut8 *data = calloc (len, 1);
-			r_io_read_at (core->io, core->addr, data, len);
-			if ((file = r_core_file_open (core, uri, R_PERM_RWX, 0))) {
-				fd = file->fd;
-				r_core_return_value (core, fd);
-				r_core_bin_load (core, uri, 0);
-				RIODesc *desc = r_io_desc_get (core->io, fd);
-				if (desc) {
-					// TODO: why r_io_desc_write() fails?
-					r_io_desc_write_at (desc, 0, data, len);
-				}
-			} else {
-				R_LOG_ERROR ("Cannot %s", uri);
-			}
-			free (uri);
-			free (data);
-		}
-		break;
+		return cmd_iosys (core, input + 1);
 	case 'm': // "om"
 		cmd_open_map (core, input);
 		break;

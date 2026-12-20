@@ -4,6 +4,7 @@
 #include "r_socket.h"
 #include "gdb/include/libgdbr.h"
 #include "gdb/include/gdbserver/core.h"
+#include "gdb/include/utils.h"
 #include <r_vec.h>
 
 #if HAVE_LIBUV
@@ -34,7 +35,7 @@ typedef struct {
 typedef struct {
 	bool enabled;
 	bool configured;
-	int grain;
+	ut32 grain;
 	char *expression;
 	char *projectdir; // Canonical dir.projects snapshot for this HTTP session.
 } HttpSandboxPolicy;
@@ -212,22 +213,39 @@ R_API int r_core_rtr_http_stop(RCore *core) {
 	return 0;
 }
 
-static char *rtr_dir_files(const char *path) {
-	char *ptr = strdup ("<html><body>\n");
+static char *rtr_dir_files(const char *path, const char *url) {
+	RStrBuf sb = {0}, href = {0};
 	const char *file;
 	RListIter *iter;
-	// list files
 	RList *files = r_sys_dir (path);
+	const bool needs_slash = !r_str_endswith (url, "/");
+	char *body = NULL;
 	R_LOG_INFO ("Listing directory %s", path);
+	// Start at the current origin even when the path begins with two slashes.
+	if (!r_strbuf_append (&href, "<a href=\"/.") || !r_strbuf_append_html (&href, url)
+			|| (needs_slash && !r_strbuf_append (&href, "/")) || !r_strbuf_append (&sb, "<html><body>\n")) {
+		goto done;
+	}
+	const char *prefix = r_strbuf_get (&href);
+	const size_t prefix_len = r_strbuf_length (&href);
 	r_list_foreach (files, iter, file) {
 		if (file[0] == '.') {
 			continue;
 		}
-		ptr = r_str_appendf (ptr, "<a href=\"%s%s\">%s</a><br />\n",
-			path, file, file);
+		if (!r_strbuf_append_n (&sb, prefix, prefix_len) || !r_strbuf_append_html (&sb, file)
+				|| !r_strbuf_append (&sb, "\">") || !r_strbuf_append_html (&sb, file)
+				|| !r_strbuf_append (&sb, "</a><br />\n")) {
+			goto done;
+		}
 	}
+	if (r_strbuf_append (&sb, "</body></html>\n")) {
+		body = r_strbuf_drain_nofree (&sb);
+	}
+done:
 	r_list_free (files);
-	return r_str_append (ptr, "</body></html>\n");
+	r_strbuf_fini (&href);
+	r_strbuf_fini (&sb);
+	return body;
 }
 
 #if R2__UNIX__ && !__wasi__
@@ -265,22 +283,99 @@ static const char *rtr_proto_tostring(int proto) {
 
 #include "rtr_gdb.inc.c"
 
-// Handle the gdb 'm' (read memory) command: "m<addr>,<len>".
-// The client-requested length is clamped to the output buffer size to avoid
-// a heap buffer overflow (see issue #26255). Returns the number of bytes read
-// into out_buf, or -1 on error.
-static int gdb_cmd_read_memory(RCore *core, const char *cmd, char *out_buf, size_t max_len) {
-	ut64 addr = 0, len = 0;
-	if (sscanf (cmd + 1, "%"PFMT64x",%"PFMT64x, &addr, &len) != 2) {
+static int gdb_cmd_memory(RCore *core, const char *cmd, char *out_buf, size_t max_len) {
+	ut64 addr, len;
+	const char *end = gdbr_parse_hex_value (cmd + 1, &addr);
+	if (!end || *end != ',') {
 		return -1;
 	}
-	if (len > max_len) {
-		len = max_len;
-	}
-	if (len == 0 || !r_io_read_at (core->io, addr, (ut8 *)out_buf, (int)len)) {
+	end = gdbr_parse_hex_value (end + 1, &len);
+	if (!end || !len || len > INT_MAX || UT64_MAX - addr < len - 1) {
 		return -1;
 	}
-	return (int)len;
+	if (*cmd == 'm') {
+		return !*end && out_buf && len <= max_len && r_io_read_at (core->io, addr, (ut8 *)out_buf, len)? (int)len: -1;
+	}
+	if (*end != ':' || strlen (end + 1) != len * 2) {
+		return -1;
+	}
+	const char *hex = end + 1;
+	ut8 *bytes = malloc (len);
+	if (!bytes) {
+		return -1;
+	}
+	size_t i;
+	for (i = 0; i < len; i++) {
+		int high = hex2int (hex[2 * i]);
+		int low = hex2int (hex[2 * i + 1]);
+		if (high < 0 || low < 0) {
+			break;
+		}
+		bytes[i] = (high << 4) | low;
+	}
+	bool ok = i == len && r_io_write_at (core->io, addr, bytes, len);
+	free (bytes);
+	return ok? 0: -1;
+}
+
+static int gdb_cmd_breakpoint(RDebug *dbg, const char *cmd) {
+	const int type = cmd[1] - '0';
+	const bool hardware = type != 0;
+	const bool watch = type >= 2;
+	const int permissions[] = { R_BP_PROT_EXEC, R_BP_PROT_EXEC, R_BP_PROT_WRITE, R_BP_PROT_READ, R_BP_PROT_ACCESS };
+	if (type < 0 || type >= R_ARRAY_SIZE (permissions)) {
+		return GDBR_SERVER_UNSUPPORTED;
+	}
+	if (watch) {
+#if __i386__ || __x86_64__
+		if (type == 3) {
+			return GDBR_SERVER_UNSUPPORTED;
+		}
+#else
+		return GDBR_SERVER_UNSUPPORTED;
+#endif
+	}
+	RBreakpoint *bp = dbg->bp;
+	if (hardware && !bp->breakpoint) {
+		return GDBR_SERVER_UNSUPPORTED;
+	}
+#if !__i386__ && !__x86_64__ && !__HAIKU__
+#if !((__ARM_ARCH && __linux__) || ((__arm64__ || __aarch64__) && (__APPLE__ || __linux__)))
+	if (hardware) {
+		return GDBR_SERVER_UNSUPPORTED;
+	}
+#endif
+#endif
+	ut64 addr, kind;
+	const char *end = gdbr_parse_hex_value (cmd + 3, &addr);
+	if (!end || *end != ',') {
+		return -1;
+	}
+	end = gdbr_parse_hex_value (end + 1, &kind);
+	if (!end || *end || kind > INT_MAX || (watch && (kind != 1 && kind != 2 && kind != 4 && kind != 8))) {
+		return -1;
+	}
+	int size = kind? (int)kind: r_bp_size (bp);
+	if (size < 1 || UT64_MAX - addr < (ut64)size - 1 || (!watch && size > 16)) {
+		return -1;
+	}
+	RBreakpointItem *existing = r_bp_get_at (bp, addr);
+	if (existing && (existing->size != size || existing->perm != permissions[type] || !!existing->hw != hardware)) {
+		return -1;
+	}
+	if (*cmd == 'z') {
+		if (existing) {
+			r_bp_restore (bp, false);
+			r_bp_del (bp, addr);
+		}
+		return 0;
+	}
+	if (existing) {
+		return 0;
+	}
+	RBreakpointItem *item = hardware? r_bp_add_hw (bp, addr, size, permissions[type]):
+		r_bp_add_sw (bp, addr, size, permissions[type]);
+	return item? 0: -1;
 }
 
 static int r_core_rtr_gdb_cb(libgdbr_t *g, void *core_ptr, const char *cmd,
@@ -293,28 +388,30 @@ static int r_core_rtr_gdb_cb(libgdbr_t *g, void *core_ptr, const char *cmd,
 		return -1;
 	}
 	RCore *core = (RCore*) core_ptr;
+	RDebug *dbg = core->dbg;
 	switch (cmd[0]) {
 	case '?': // Stop reason
-		if (!out_buf) {
+		if (!out_buf || !max_len) {
 			return -1;
 		}
-		// dbg->reason.signum and dbg->reason.tid are not correct for native
-		// debugger. This is a hack
-		switch (core->dbg->reason.type) {
-		case R_DEBUG_REASON_BREAKPOINT:
-		case R_DEBUG_REASON_STEP:
-		case R_DEBUG_REASON_TRAP:
-		default: // remove when possible
-			return snprintf (out_buf, max_len - 1, "T05thread:%x;",
-					 core->dbg->tid);
+		if (dbg->reason.type == R_DEBUG_REASON_DEAD || dbg->reason.type == R_DEBUG_REASON_EXIT_PID) {
+			if (!dbg->reason.exited_normally && dbg->reason.signum > 0 && dbg->reason.signum <= UT8_MAX) {
+				return snprintf (out_buf, max_len, "X%02x", (unsigned int)dbg->reason.signum);
+			}
+			return snprintf (out_buf, max_len, "W%02"PFMT32x, dbg->reason.exit_code);
 		}
-		// Fallback for when it's fixed
-		/*
-		return snprintf (out_buf, max_len - 1, "T%02xthread:%x;",
-				 core->dbg->reason.type, core->dbg->reason.tid);
-		*/
+		unsigned int signal = dbg->reason.type == R_DEBUG_REASON_SIGNAL && dbg->reason.signum > 0?
+			dbg->reason.signum: 5;
+		return snprintf (out_buf, max_len, "T%02xthread:%x;", signal, (unsigned int)dbg->tid);
 	case 'd':
 		switch (cmd[1]) {
+		case 's':
+		case 'c':
+			ret = cmd[1] == 's'? r_debug_step (dbg, 1): r_debug_continue (dbg);
+			return ret > 0 || dbg->reason.type == R_DEBUG_REASON_DEAD
+				|| dbg->reason.type == R_DEBUG_REASON_EXIT_PID? 0: -1;
+		case 'k':
+			return r_debug_kill (dbg, dbg->pid, dbg->tid, 9)? 0: -1;
 		case 'm': // dm
 			if (snprintf (out_buf, max_len - 1, "%"PFMT64x, r_debug_get_baddr (core->dbg, NULL)) < 0) {
 				return -1;
@@ -328,32 +425,33 @@ static int r_core_rtr_gdb_cb(libgdbr_t *g, void *core_ptr, const char *cmd,
 				return 0;
 			case 't':
 				switch (cmd[3]) {
+				case '=':
+					return r_debug_select (dbg, dbg->pid, atoi (cmd + 4))? 0: -1;
 				case '\0': // dpt
 					{
-						RDebugPlugin *plugin = R_UNWRAP3 (core->dbg, current, plugin);
-						if (!plugin || !plugin->threads) {
+						if (!out_buf || max_len < 2) {
 							return -1;
 						}
-						if (!(list = plugin->threads (core->dbg, core->dbg->pid))) {
-							return -1;
-						}
-						memset (out_buf, 0, max_len);
+						RDebugPlugin *plugin = R_UNWRAP3 (dbg, current, plugin);
+						list = plugin && plugin->threads? plugin->threads (dbg, dbg->pid): NULL;
+						size_t length = 1;
 						out_buf[0] = 'm';
-						ret = 1;
 						r_list_foreach (list, iter, dbgpid) {
-							// Max length of a hex pid = 8?
-							if (ret >= max_len - 9) {
-								break;
+							int n = snprintf (out_buf + length, max_len - length, "%s%x",
+								length > 1? ",": "", (unsigned int)dbgpid->pid);
+							if (n < 0 || n >= max_len - length) {
+								r_list_free (list);
+								return -1;
 							}
-							snprintf (out_buf + ret, max_len - ret - 1, "%x,", dbgpid->pid);
-							ret = strlen (out_buf);
+							length += n;
 						}
-						if (ret > 1) {
-							ret--;
-							out_buf[ret] = '\0';
+						r_list_free (list);
+						if (length == 1) {
+							out_buf[0] = 'l';
 						}
+						out_buf[length] = '\0';
+						return length;
 					}
-					return 0;
 				case 'r': // dptr -> return current tid as int
 					return core->dbg->tid;
 				default:
@@ -393,7 +491,13 @@ static int r_core_rtr_gdb_cb(libgdbr_t *g, void *core_ptr, const char *cmd,
 		}
 		break;
 	case 'm':
-		return gdb_cmd_read_memory (core, cmd, out_buf, max_len);
+	case 'M':
+		return gdb_cmd_memory (core, cmd, out_buf, max_len);
+	case 'D':
+		return r_debug_detach (dbg, g->pid)? 0: -1;
+	case 'z':
+	case 'Z':
+		return gdb_cmd_breakpoint (dbg, cmd);
 	default:
 		return r_core_cmd (core, cmd, 0);
 	}
@@ -439,7 +543,16 @@ static int r_core_rtr_gdb_run(RCore *core, int launch, const char *path) {
 		return -1;
 	}
 	libgdbr_t *g = R_NEW0 (libgdbr_t);
-	gdbr_init (g, true);
+	if (gdbr_init (g, true) < 0) {
+		gdbr_cleanup (g);
+		free (g);
+		free (file);
+		r_socket_free (sock);
+		return -1;
+	}
+	r_socket_free (g->sock);
+	g->sock = NULL;
+	g->pid = core->dbg->pid;
 	int arch = r_sys_arch_id (r_config_get (core->config, "asm.arch"));
 	int bits = r_config_get_i (core->config, "asm.bits");
 	gdbr_set_architecture (g, arch, bits);
@@ -451,9 +564,13 @@ static int r_core_rtr_gdb_run(RCore *core, int launch, const char *path) {
 		if (!(g->sock = r_socket_accept (sock))) {
 			break;
 		}
+		g->no_ack = false;
+		g->ack_retries = -1;
+		g->read_len = 0;
 		g->connected = 1;
 		int ret = gdbr_server_serve (g, r_core_rtr_gdb_cb, (void*) core);
-		r_socket_close (g->sock);
+		r_socket_free (g->sock);
+		g->sock = NULL;
 		g->connected = 0;
 		if (ret < 0) {
 			break;
@@ -1096,9 +1213,6 @@ static void rtr_cmds_new_connection(uv_stream_t *server, int status) {
 	rtr_cmds_context *context = server->loop->data;
 
 	uv_tcp_t *client = R_NEW (uv_tcp_t);
-	if (!client) {
-		return;
-	}
 
 	uv_tcp_init (server->loop, client);
 	if (uv_accept (server, (uv_stream_t *)client) == 0) {

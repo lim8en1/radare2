@@ -1,5 +1,5 @@
 NAME=a8
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -11,7 +11,7 @@ EOF
 RUN
 
 NAME=aos reject huge count
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 aos 268435456
 EOF
@@ -22,7 +22,7 @@ EOF
 RUN
 
 NAME=anal.mask
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 64
 CMDS=<<EOF
 wx 7f2303d5
@@ -115,7 +115,7 @@ EOF
 RUN
 
 NAME=aob
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 -a arm
 -b 64
@@ -130,7 +130,7 @@ EOF
 RUN
 
 NAME=aob json
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 -a arm
 -b 64
@@ -145,7 +145,7 @@ EOF
 RUN
 
 NAME=aobV more than 4 bytes
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 -a wasm
 wx 418080808000
@@ -157,7 +157,7 @@ EOF
 RUN
 
 NAME=aob instruction longer than 8 bytes
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 -a x86
 -b 64
@@ -174,7 +174,7 @@ EOF
 RUN
 
 NAME=aom-6502.cs
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=6502.cs
 e asm.bits=8
@@ -188,7 +188,7 @@ EOF
 RUN
 
 NAME=aom-arm
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=arm
 e asm.bits=64
@@ -207,39 +207,27 @@ invalid
 EOF
 RUN
 
-NAME=aom-evm for capstone
-REQUIRE=cs5
-FILE=-
+NAME=aom-evm includes current opcode names
+REQUIRE=cs5+
+FILE=hex://00
+ARGS=-a evm -b 32
 CMDS=<<EOF
-e asm.arch=evm
-e asm.bits=32
 aom
+aom 0x49
+aom 0x5f
 aoml~?
 EOF
 EXPECT=<<EOF
 stop
-134
-EOF
-RUN
-
-NAME=aom-evm for capstone (cs6)
-REQUIRE=cs6
-FILE=-
-CMDS=<<EOF
-e asm.arch=evm
-e asm.bits=32
-aom
-aoml~?
-EOF
-EXPECT=<<EOF
-stop
-146
+blobhash
+push0
+149
 EOF
 RUN
 
 NAME=aom-m680x
 REQUIRE=cs5
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=m680x
 aom
@@ -253,7 +241,7 @@ RUN
 
 NAME=aom-m680x (cs6)
 REQUIRE=cs6
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=m680x
 aom
@@ -266,7 +254,7 @@ EOF
 RUN
 
 NAME=aom-m68k
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=m68k
 aom
@@ -280,7 +268,7 @@ RUN
 
 NAME=aom-mips
 REQUIRE=cs5
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=mips
 e asm.bits=64
@@ -301,7 +289,7 @@ RUN
 
 NAME=aom-mips (cs6)
 REQUIRE=cs6
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=mips
 e asm.bits=64
@@ -322,7 +310,7 @@ RUN
 
 NAME=aom-ppc
 REQUIRE=cs5
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=ppc
 aom
@@ -336,7 +324,7 @@ RUN
 
 NAME=aom-ppc (cs6)
 REQUIRE=cs6
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=ppc
 aom
@@ -350,7 +338,7 @@ RUN
 
 NAME=aom-riscv
 REQUIRE=cs5
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=riscv.cs
 e asm.bits=64
@@ -372,7 +360,7 @@ RUN
 
 NAME=aom-riscv (cs6)
 REQUIRE=cs6
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=riscv.cs
 e asm.bits=64
@@ -394,7 +382,7 @@ RUN
 
 NAME=aom-sparc
 REQUIRE=cs5
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=sparc
 e cfg.bigendian=true
@@ -409,7 +397,7 @@ RUN
 
 NAME=aom-sparc (cs6)
 REQUIRE=cs6
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=sparc
 e cfg.bigendian=true
@@ -424,7 +412,7 @@ RUN
 
 NAME=aom-s390
 REQUIRE=cs5
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=s390
 e cfg.bigendian=true
@@ -440,7 +428,7 @@ RUN
 
 NAME=aom-s390 (cs6)
 REQUIRE=cs6
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=s390
 e cfg.bigendian=true
@@ -455,7 +443,7 @@ EOF
 RUN
 
 NAME=aom-x86
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -475,7 +463,7 @@ EOF
 RUN
 
 NAME=aom-xcore
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=xcore
 aom
@@ -488,7 +476,7 @@ EOF
 RUN
 
 NAME=aof
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -502,8 +490,33 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=aof keeps RISC-V division by zero non-trapping
+FILE=hex://33d7c502b3f7c50233c50502
+ARGS=-a riscv -b 64
+CMDS=<<EOF
+aei
+ar a1=7
+ar a2=0
+ae $(aof a4)
+ae $(aof a5 @ 4)
+ar a4
+ar a5
+ar a2=2
+ae $(aof a4)
+ae $(aof a0 @ 8)
+ar a4
+ar a0
+EOF
+EXPECT=<<EOF
+0xffffffffffffffff
+0x00000007
+0x00000003
+0xffffffffffffffff
+EOF
+RUN
+
 NAME=ao_aoj
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -586,7 +599,7 @@ EOF
 RUN
 
 NAME=aojvals-z80
-FILE=-
+FILE=malloc://512
 ARGS=-a z80 -b 8
 CMDS=<<EOF
 wx ceed
@@ -620,7 +633,7 @@ EOF
 RUN
 
 NAME=aojvals-gb
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 8
 CMDS=<<EOF
 # hack because there's no parse plugin for gb
@@ -687,5 +700,123 @@ EXPECT=<<EOF
 pc = 0x100003a90
 type: jmp
 pc = 0x100003a90
+EOF
+RUN
+
+NAME=ao decodes Thumb IT blocks once in text and ESIL output
+FILE=malloc://64
+ARGS=-a arm -b 16
+CMDS=<<EOF
+wx 8cbf08461046
+ao 3~opcode
+aoe 3
+EOF
+EXPECT=<<EOF
+opcode: ite hi
+opcode: movhi r0, r1
+opcode: movls r0, r2
+0x00000000 cf,zf,!,&,?{,0x2,pc,:=,}
+0x00000002 cf,zf,!,&,?{,r1,r0,=,}
+0x00000004 cf,!,zf,|,?{,r2,r0,=,}
+EOF
+RUN
+
+NAME=ao respects opcode and ESIL hints
+FILE=malloc://64
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 90909090
+ahd replacement
+ahe 1,rax,=
+ao~opcode,ophint
+aoj~{0.opcode}
+aoj~{0.ophint}
+aoeq
+wx ffffffffffffffff
+ahs 4
+aoj~{0.opcode}
+aoj~{0.size}
+EOF
+EXPECT=<<EOF
+opcode: replacement
+ophint: replacement
+replacement
+replacement
+1,rax,=
+replacement
+4
+EOF
+RUN
+
+NAME=ao preserves pseudo disassembly from the analyzed opcode
+FILE=malloc://64
+ARGS=-a arm -b 32
+CMDS=<<EOF
+wx 0100a0e1
+ao~opcode
+e asm.pseudo=true
+ao~opcode
+aoj~{0.opcode}
+EOF
+EXPECT=<<EOF
+opcode: mov r0, r1
+opcode: r0 = r1
+r0 = r1
+EOF
+RUN
+
+NAME=ao and pi share invalid and unaligned opcode formatting
+FILE=malloc://64
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx ffffffffffffffff
+e asm.invhex=true
+ao~opcode
+aoj~{0.opcode}
+pi 1
+e asm.bits=32
+ao~opcode
+aoj~{0.opcode}
+pi 1
+e asm.bits=16
+ao~opcode
+aoj~{0.opcode}
+pi 1
+b 1
+ao~opcode
+aoj~{0.opcode}
+e arch.codealign=4
+s 1
+ao~opcode
+aoj~{0.opcode}
+EOF
+EXPECT=<<EOF
+opcode: .qword 0xffffffffffffffff
+.qword 0xffffffffffffffff
+.qword 0xffffffffffffffff
+opcode: .dword 0xffffffff
+.dword 0xffffffff
+.dword 0xffffffff
+opcode: .word 0xffff
+.word 0xffff
+.word 0xffff
+opcode: invalid
+invalid
+opcode: unaligned
+unaligned
+EOF
+RUN
+
+NAME=ao and aoj preserve negative stack deltas
+FILE=hex://c3
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+ao 1~stackptr
+aoj 1~{[0].stackptr}
+EOF
+EXPECT=<<EOF
+stackptr: -8
+-8
 EOF
 RUN

@@ -948,6 +948,88 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=ELF: phdr symbols name and patch relocs when only .symtab keeps its type
+FILE=bins/elf/x86_64-abs-sym-dynsym-progbits.so
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+pv8 @ 0x4033f0
+pv8 @ 0x4033f8
+ir~ADD_64
+EOF
+EXPECT=<<EOF
+0x0000000000001234
+0x0000000000400100
+0x004033f0 0x000003f0 ADD_64 1     absval
+0x004033f8 0x000003f8 ADD_64 1     abshit
+0x00403400 0x00000400 ADD_64 1     abszero
+0x00403408 0x00000408 ADD_64 1     here
+EOF
+RUN
+
+# .dynsym sh_size (0x5b8) 0x78 -> 0x30, .symtab sh_type (0x81c) SYMTAB -> PROGBITS
+NAME=ELF: phdr symbols are not cut to a shortened .dynsym
+FILE=malloc://2264
+CMDS=<<EOF
+wff bins/elf/x86_64-abs-sym.so
+wx 3000000000000000 @ 0x5b8
+wx 01000000 @ 0x81c
+oba 0
+is~abs,here
+EOF
+EXPECT=<<EOF
+1   0x000003f0 0x000033f0 GLOBAL NOTYPE 0        here
+2   ---------- 0x00001234 GLOBAL NOTYPE 0        absval
+3   ---------- 0x00400100 GLOBAL NOTYPE 0        abshit
+4   ---------- 0x00000000 GLOBAL NOTYPE 0        abszero
+EOF
+RUN
+
+# Hide DT_RELA so the section pass reads .rela.dyn with .symtab indices shifted by one
+NAME=ELF: section relocs use .symtab ordinals when .dynsym loses its type
+FILE=malloc://2264
+CMDS=<<EOF
+wff bins/elf/x86_64-abs-sym-dynsym-progbits.so
+wx 0000007000000000 @ 0x350
+wx 0b000000 @ 0x6c0
+wx 0100000002000000 @ 0x2f8
+wx 0100000003000000 @ 0x310
+wx 0100000004000000 @ 0x328
+wx 0100000005000000 @ 0x340
+oba 0
+ir~ADD_64
+EOF
+EXPECT=<<EOF
+0x000033f0 0x000003f0 ADD_64 1     absval
+0x000033f8 0x000003f8 ADD_64 1     abshit
+0x00003400 0x00000400 ADD_64 1     abszero
+0x00003408 0x00000408 ADD_64 1     here
+EOF
+RUN
+
+# readelf -rW: .rela.text (sh_addr 0, unmapped) holds 0x401002 R_X86_64_PC32 and 0x401007 R_X86_64_PLT32
+NAME=ELF: emit-relocs .rela.text without a virtual mapping
+FILE=bins/elf/x86_64-emit-relocs
+CMDS=ir~ADD_32
+EXPECT=<<EOF
+0x00401002 0x00001002 ADD_32 2      - 0x00401006
+0x00401007 0x00001007 ADD_32 4      - 0x0040100b
+EOF
+RUN
+
+# x86_64-emit-relocs with .rela.text sh_flags (0x1228) 0x40 -> 0x42 (SHF_ALLOC at unmapped sh_addr 0)
+NAME=ELF: an allocated reloc section without a virtual mapping stays unread
+FILE=malloc://4960
+CMDS=<<EOF
+wff bins/elf/x86_64-emit-relocs
+wx 42 @ 0x1228
+oba 0
+ir~?ADD_32
+EOF
+EXPECT=<<EOF
+0
+EOF
+RUN
+
 NAME=ELF: ET_REL absolute symbols are not placed at the base
 FILE=bins/elf/x86_64-abs-sym.o
 ARGS=-e bin.relocs.apply=true
@@ -999,11 +1081,11 @@ irj~{}~sym_va
 is~cbuf
 EOF
 EXPECT=<<EOF
-0x00000000080000f4
-0x00000000080000f4
-- 6 fd: 4 +0x00000000 0x080000f4 - 0x080000fb rw- rw- .got.r2
-    "sym_va": 134217972,
-    "sym_va": 134217972,
+0x00000000080000f8
+0x00000000080000f8
+- 6 fd: 4 +0x00000000 0x080000f4 - 0x080000ff rw- rw- .got.r2
+    "sym_va": 134217976,
+    "sym_va": 134217976,
 1   ---------- ---------- GLOBAL OBJ    8        cbuf
 EOF
 RUN
@@ -1030,10 +1112,10 @@ pd 2 @ 0x10000040~RELOC[5-7]
 irj~{}~sym_va
 EOF
 EXPECT=<<EOF
-cbuf @ 0x100000f4
-cbuf @ 0x100000f4
-    "sym_va": 268435700,
-    "sym_va": 268435700,
+cbuf @ 0x100000f8
+cbuf @ 0x100000f8
+    "sym_va": 268435704,
+    "sym_va": 268435704,
 EOF
 RUN
 
@@ -1091,6 +1173,24 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=ELF: unapplied relocs omit the common symbol address at a custom base
+FILE=bins/elf/x86_64-common-refs.o
+ARGS=-B 0x1000 -e bin.relocs.apply=false
+CMDS=<<EOF
+is~GLOBAL OBJ
+pd 9 @ sym.bump~RELOC
+EOF
+EXPECT=<<EOF
+3   ---------- ---------- GLOBAL OBJ  4        counter
+4   ---------- ---------- GLOBAL OBJ  32       table
+5   ---------- ---------- GLOBAL OBJ  64       big
+            0x00001044      8b0500000000   mov eax, dword [0x0000104a] ; [0x104a:4]=0x8901508d; RELOC 32 counter - 0x800004a
+            0x0000104d      891500000000   mov dword [0x00001053], edx ; [0x1053:4]=0x48c26348; RELOC 32 counter - 0x8000053
+            0x00001056      4889050000..   mov qword [0x0000105d], rax ; [0x105d:8]=0x10000000005be0f; RELOC 32 table - 0x8000055
+            0x0000105d      0fbe050000..   movsx eax, byte [0x00001064] ; [0x1064:1]=1; RELOC 32 big - 0x8000061
+EOF
+RUN
+
 NAME=ELF: applied relocs to one common symbol share its slot
 FILE=bins/elf/x86_64-common-refs.o
 ARGS=-e bin.relocs.apply=true
@@ -1107,25 +1207,259 @@ EXPECT=<<EOF
 0x0800004f 0x0000004f ADD_32 2     counter - 0x08000053
 0x0800006d 0x0000006d ADD_32 2     counter - 0x08000071
 0x08000078 0x00000078 ADD_32 2     counter - 0x0800007c
-0x080002b5 0x00000046 ADD_32 2     counter - 0x0800004a
+0x080002b8 0x00000046 ADD_32 2     counter - 0x0800004a
     "name": "counter",
-    "sym_va": 134218421,
+    "sym_va": 134218424,
     "name": "counter",
-    "sym_va": 134218421,
+    "sym_va": 134218424,
     "name": "table",
-    "sym_va": 134218429,
+    "sym_va": 134218432,
     "name": "big",
-    "sym_va": 134218437,
+    "sym_va": 134218464,
     "name": "counter",
-    "sym_va": 134218421,
+    "sym_va": 134218424,
     "name": "counter",
-    "sym_va": 134218421,
+    "sym_va": 134218424,
     "name": "counter",
-    "sym_va": 134218421,
+    "sym_va": 134218424,
     "name": "table",
-    "sym_va": 134218429,
+    "sym_va": 134218432,
     "name": "big",
-    "sym_va": 134218437,
+    "sym_va": 134218464,
+EOF
+RUN
+
+NAME=ELF: common symbol slots take st_size bytes at st_value alignment
+FILE=bins/elf/x86_64-common-refs.o
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+om~.got.r2
+pd 2 @ 0x08000056
+EOF
+EXPECT=<<EOF
+- 9 fd: 4 +0x00000000 0x080002b5 - 0x0800031f rw- rw- .got.r2
+            0x08000056      4889056b02..   mov qword [0x080002c8], rax ; [0x80002c8:8]=0; RELOC 32 table @ 0x080002c0 - 0x8000055
+            0x0800005d      0fbe057f02..   movsx eax, byte [0x080002e3] ; [0x80002e3:1]=0; RELOC 32 big @ 0x080002e0 - 0x8000061
+EOF
+RUN
+
+NAME=ELF: an access into a common array stays inside its slot
+FILE=bins/elf/x86_64-common-array.o
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+om~.got.r2
+pd 2 @ 0x08000040
+EOF
+EXPECT=<<EOF
+- 6 fd: 4 +0x00000000 0x08000108 - 0x0800012f rw- rw- .got.r2
+            ;-- section..text:
+            ;-- f:
+            0x08000040      488b05c900..   mov rax, qword [0x08000110] ; [0x8000110:8]=0; RELOC 32 arr @ 0x08000108 - 0x800003f ; [02] -r-x section size 15 named .text
+            0x08000047      488b05da00..   mov rax, qword [reloc.other] ; [0x8000128:8]=0; RELOC 32 other @ 0x08000128 - 0x800004e
+EOF
+RUN
+
+# the mov at 0x08000040 rewritten to nop; nop; call over the same patched arr+4 field
+NAME=ELF: a patched call site with an addend is not named after its symbol
+FILE=bins/elf/x86_64-common-array.o
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+e io.cache=true
+wx 9090e8 @ 0x08000040
+pd 1 @ 0x08000042
+EOF
+EXPECT=<<EOF
+            0x08000042      e8c9000000     call 0x8000110              ; RELOC 32 arr @ 0x08000108 - 0x800003f
+EOF
+RUN
+
+NAME=ELF: unsupported common sizes and alignments stay unpatched
+FILE=bins/elf/x86_64-common-oversize.o
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+om~.got.r2
+irj~{}~"name",sym_va
+EOF
+EXPECT=<<EOF
+- 7 fd: 4 +0x00000000 0x080001a1 - 0x080801a7 rw- rw- .got.r2
+    "name": "fits",
+    "sym_va": 134218152,
+    "name": "big2m",
+    "name": "align2m",
+    "name": "wrap32",
+    "name": "fits",
+    "sym_va": 134218152,
+EOF
+EXPECT_ERR=<<EOF
+WARN: No .got.r2 room for big2m (2097152 bytes), relocs left unpatched
+WARN: No .got.r2 room for align2m (align 0x200000), relocs left unpatched
+WARN: No .got.r2 room for wrap32 (4294967312 bytes), relocs left unpatched
+EOF
+RUN
+
+NAME=ELF: common slots over the growth budget stay unpatched
+FILE=bins/elf/x86_64-common-many.o
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+om~.got.r2
+irj~{}~"name",sym_va
+EOF
+EXPECT=<<EOF
+- 7 fd: 4 +0x00000000 0x080002e9 - 0x0810003f rw- rw- .got.r2
+    "name": "c0",
+    "sym_va": 134221824,
+    "name": "c1",
+    "sym_va": 134352896,
+    "name": "c2",
+    "sym_va": 134483968,
+    "name": "c3",
+    "sym_va": 134615040,
+    "name": "c4",
+    "sym_va": 134746112,
+    "name": "c5",
+    "sym_va": 134877184,
+    "name": "c6",
+    "sym_va": 135008256,
+    "name": "c7",
+    "name": "c8",
+    "name": "huge",
+    "sym_va": 135266304,
+    "name": "c0",
+    "sym_va": 134221824,
+    "name": "c1",
+    "sym_va": 134352896,
+    "name": "c2",
+    "sym_va": 134483968,
+    "name": "c3",
+    "sym_va": 134615040,
+    "name": "c4",
+    "sym_va": 134746112,
+    "name": "c5",
+    "sym_va": 134877184,
+    "name": "c6",
+    "sym_va": 135008256,
+    "name": "huge",
+    "sym_va": 135266304,
+EOF
+EXPECT_ERR=<<EOF
+WARN: No .got.r2 room for c7 (131072 bytes), relocs left unpatched
+WARN: No .got.r2 room for c8 (131072 bytes), relocs left unpatched
+EOF
+RUN
+
+NAME=ELF: oversized common slots stay unpatched without overlapping .bss
+FILE=bins/elf/x86_64-common-bss.o
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+om~.got.r2[5,7]
+om~mmap..bss[5,7]
+pv8 3 @ section..data
+EOF
+EXPECT=<<EOF
+0x08000119 0x08000127
+0x080002e0 0x080002ff
+0x0000000000000000
+0x0000000000000000
+0x0000000008000120
+EOF
+EXPECT_ERR=<<EOF
+WARN: No .got.r2 room for arr (4096 bytes), relocs left unpatched
+EOF
+RUN
+
+NAME=ELF: in-range common addends need no extra room before .bss
+FILE=bins/elf/x86_64-common-bss-fit.o
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+om~.got.r2[5,7]
+om~mmap..bss[5,7]
+pv8 2 @ section..data
+EOF
+EXPECT=<<EOF
+0x080000db 0x08000297
+0x080002a0 0x080002bf
+0x00000000080000e0
+0x00000000080000e8
+EOF
+RUN
+
+NAME=ELF: common storage permits large in-range addends and bounded leading padding
+FILE=bins/elf/x86_64-common-addend.o
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+om~.got.r2[5,7]
+pv8 4 @ section..data
+EOF
+EXPECT=<<EOF
+0x08000116 0x0800411f
+0x0000000008000120
+0x0000000008002120
+0x0000000008000118
+0x0000000000000000
+EOF
+EXPECT_ERR=<<EOF
+WARN: No .got.r2 room for arr+20480 at 0x8000058, reloc left unpatched
+EOF
+RUN
+
+NAME=ELF: common storage and synthetic addend padding share one growth budget
+FILE=bins/elf/x86_64-common-growth.o
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+om~.got.r2[5,7]
+pv8 3 @ section..data
+EOF
+EXPECT=<<EOF
+0x0800012b 0x0810013a
+0x000000000800012b
+0x000000000810012a
+0x0000000000000000
+EOF
+EXPECT_ERR=<<EOF
+WARN: No .got.r2 room for ext2+4095 at 0x8000050, reloc left unpatched
+EOF
+RUN
+
+NAME=ELF: common alignment charges actual padding instead of the worst case
+FILE=bins/elf/x86_64-common-aligned.o
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+om~.got.r2[5,7]
+pv8 @ section..data
+EOF
+EXPECT=<<EOF
+0x080000ba 0x0810003f
+0x0000000008100000
+EOF
+RUN
+
+NAME=ELF: tiny ARM64 commons preserve GOT load and import branch slot alignment
+FILE=bins/elf/aarch64-common-tiny.o
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+om~.got.r2[5,7]
+p8 20 @ section..text
+pv8 @ 0x080001a0
+EOF
+EXPECT=<<EOF
+0x08000190 0x080001af
+00000090004006910100009021d040f956000094
+0x0000000008000198
+EOF
+RUN
+
+NAME=ELF: overflowing common alignment stays unpatched
+FILE=bins/elf/x86_64-common-aligned.o
+ARGS=-B 0xfffffffffffe0000 -e bin.relocs.apply=true
+CMDS=<<EOF
+om~.got.r2
+pv8 @ section..data
+EOF
+EXPECT=<<EOF
+0x0000000000000000
+EOF
+EXPECT_ERR=<<EOF
+WARN: No .got.r2 room for aligned (align 0x100000), relocs left unpatched
 EOF
 RUN
 
@@ -1139,32 +1473,34 @@ pv8 @ 0x08000059
 o-*
 EOF
 EXPECT=<<EOF
+mov rax, qword [rip + 0x181]
+call 0x80001c8
 mov rax, qword [rip + 0x17d]
-call 0x80001c4
-mov rax, qword [rip + 0x179]
-call 0x80001cc
+call 0x80001d0
 0x08000043 0x00000043 ADD_32 2     cbuf - 0x08000047
 0x08000048 0x00000048 ADD_32 4     cbuf - 0x0800004c
 0x0800004f 0x0000004f ADD_32 2     ext - 0x08000053
 0x08000054 0x00000054 ADD_32 4     ext - 0x08000058
-0x080001c4 0x00000043 ADD_32 2     cbuf - 0x08000047
-0x080001cc 0x0000004f ADD_32 2     ext - 0x08000053
-0x00000000080001d4
+0x080001c8 0x00000043 ADD_32 2     cbuf - 0x08000047
+0x080001d0 0x0000004f ADD_32 2     ext - 0x08000053
+0x00000000080001d8
 EOF
 RUN
 
-NAME=ELF: aarch64 GOT relocs against a common symbol load its slot
+NAME=ELF: aarch64 GOT relocs against a common symbol load its address from a GOT entry
 FILE=bins/elf/aarch64-common-got.o
 ARGS=-e bin.relocs.apply=true -e asm.sub.names=false
 CMDS=<<EOF
 pi 4 @ 0x08000040
+pv8 @ 0x08000160
 irj~{}~sym_va
 EOF
 EXPECT=<<EOF
 adrp x0, 0x8000000
-ldr x0, [x0, 0x158]
+ldr x0, [x0, 0x160]
 adrp x1, 0x8000000
-ldr x1, [x1, 0x160]
+ldr x1, [x1, 0x168]
+0x0000000008000158
     "sym_va": 134218072,
     "sym_va": 134218072,
     "sym_va": 134218072,
@@ -1537,8 +1873,8 @@ EXPECT=<<EOF
 0x40
 __libc_dlerror_result
 64
-1330 0x00000040 0x00000040 GLOBAL TLS    8         __libc_dlerror_result
-7046 0x00000040 0x00000040 GLOBAL TLS    8         __libc_dlerror_result
+1330 ---------- 0x00000040 GLOBAL TLS    8         __libc_dlerror_result
+7046 ---------- 0x00000040 GLOBAL TLS    8         __libc_dlerror_result
 EOF
 RUN
 
@@ -1600,7 +1936,7 @@ EOF
 EXPECT=<<EOF
 6   0x00012af8     0x0 0x08012af8   0x400 -rw- 0x3   NOBITS   .bss
 7   0x000057f8   0x168 0x080057f8   0x168 -r-- 0x2   PROGBITS .rodata
-9   0x00012af8 0x08012af8 LOCAL  OBJ    1024     crc32_tab
+9   ---------- 0x08012af8 LOCAL  OBJ    1024     crc32_tab
 EOF
 RUN
 
@@ -1629,7 +1965,7 @@ EOF
 EXPECT=<<EOF
 0x080384db 0x08038962
 4   0x00040e40      0x0 0x08040e40  0x618a0 -rw- 0x3   NOBITS   .bss
-8   0x00040e40 0x08040e40 LOCAL  OBJ    8          rabin_cmd
+8   ---------- 0x08040e40 LOCAL  OBJ    8          rabin_cmd
 EOF
 RUN
 
@@ -1777,6 +2113,33 @@ EXPECT=<<EOF
 0x0000000000000000
 EOF
 EXPECT_ERR=<<EOF
+WARN: No .got.r2 room for ext_6+64 at 0x8000069, reloc left unpatched
+WARN: No .got.r2 room for ext_7+64 at 0x8000071, reloc left unpatched
+WARN: No .got.r2 room for ext_8+64 at 0x8000079, reloc left unpatched
+WARN: No .got.r2 room for ext_9+64 at 0x8000081, reloc left unpatched
+WARN: No .got.r2 room for ext_10+64 at 0x8000089, reloc left unpatched
+WARN: No .got.r2 room for ext_11+64 at 0x8000091, reloc left unpatched
+WARN: No .got.r2 room for ext_12+64 at 0x8000099, reloc left unpatched
+WARN: No .got.r2 room for ext_13+64 at 0x80000a1, reloc left unpatched
+WARN: No .got.r2 room for ext_14+64 at 0x80000a9, reloc left unpatched
+WARN: No .got.r2 room for ext_15+64 at 0x80000b1, reloc left unpatched
+WARN: No .got.r2 room for ext_16+64 at 0x80000b9, reloc left unpatched
+EOF
+RUN
+
+NAME=ELF: ET_REL addend padding leaves a slot for a later plain import
+FILE=bins/elf/x86_64-etrel-late-slot.o
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+om~.got.r2[5,7]
+pv8 @ section..data+0x80
+EOF
+EXPECT=<<EOF
+0x080004df 0x08000666
+0x000000000800065f
+EOF
+EXPECT_ERR=<<EOF
+WARN: No .got.r2 room for ext_5+64 at 0x8000061, reloc left unpatched
 WARN: No .got.r2 room for ext_6+64 at 0x8000069, reloc left unpatched
 WARN: No .got.r2 room for ext_7+64 at 0x8000071, reloc left unpatched
 WARN: No .got.r2 room for ext_8+64 at 0x8000079, reloc left unpatched
@@ -2403,7 +2766,7 @@ EXPECT=<<EOF
 0x00127028 __cxa_finalize
 0
 8
-346
+344
 EOF
 RUN
 
@@ -3369,5 +3732,55 @@ nth paddr      vaddr      bind   type   size lib name    demangled
 3   ---------- 0x00400100 GLOBAL NOTYPE 0        abshit
 4   ---------- 0x00000000 GLOBAL NOTYPE 0        abszero
 5   ---------- 0xdeadbeef GLOBAL NOTYPE 0        here
+EOF
+RUN
+
+# Truncated section table, absent table, then a table with an empty string section.
+NAME=ELF32: reconstructed relocs tolerate unavailable section headers
+FILE=malloc://256
+CMDS=<<EOF
+wx 7f454c460101010000000000000000000300030001000000000000003400000000010000000000003400200002002800010000000100000000000000001000000010000000010000000100000600000000100000020000007400000074100000741000003000000030000000060000000400000007000000b0100000080000000c00000017000000b0100000020000001800000014000000070000000000000000000000000000000000000000000000e01000000800000000000000e41000000800000000000000
+oba 0
+ir~0x0000
+wx 0000 @ 48
+oba 0
+ir~0x0000
+wx 0100 @ 48
+wx c8000000 @ 32
+oba 0
+ir~0x0000
+EOF
+EXPECT=<<EOF
+0x000000e0 0x000000e0 ADD_32 8
+0x000000e4 0x000000e4 ADD_32 8
+0x000000e0 0x000000e0 ADD_32 8
+0x000000e4 0x000000e4 ADD_32 8
+0x000000e0 0x000000e0 ADD_32 8
+0x000000e4 0x000000e4 ADD_32 8
+EOF
+RUN
+
+# Truncated section table, absent table, then a table with an empty string section.
+NAME=ELF64: reconstructed relocs tolerate unavailable section headers
+FILE=malloc://384
+CMDS=<<EOF
+wx 7f454c4602010100000000000000000003003e00010000000000000000000000400000000000000080010000000000000000000040003800020040000100000001000000060000000000000000000000001000000000000000100000000000008001000000000000800100000000000000100000000000000200000006000000b000000000000000b010000000000000b010000000000000600000000000000060000000000000000800000000000000070000000000000010110000000000000800000000000000180000000000000017000000000000001011000000000000020000000000000030000000000000001400000000000000070000000000000000000000000000000000000000000000701100000000000008000000000000000000000000000000781100000000000008000000000000000000000000000000
+oba 0
+ir~0x0000
+wx 0000 @ 60
+oba 0
+ir~0x0000
+wx 0100 @ 60
+wx 4001000000000000 @ 40
+oba 0
+ir~0x0000
+EOF
+EXPECT=<<EOF
+0x00000170 0x00000170 ADD_64 8
+0x00000178 0x00000178 ADD_64 8
+0x00000170 0x00000170 ADD_64 8
+0x00000178 0x00000178 ADD_64 8
+0x00000170 0x00000170 ADD_64 8
+0x00000178 0x00000178 ADD_64 8
 EOF
 RUN

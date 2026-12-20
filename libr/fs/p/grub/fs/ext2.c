@@ -407,7 +407,7 @@ grub_ext2_read_block(grub_fshelp_node_t node, grub_disk_addr_t fileblock) {
 
 		if (--i >= 0) {
 			fileblock -= grub_le_to_cpu32 (ext[i].block);
-			if (fileblock >= grub_le_to_cpu16 (ext[i].len)) {
+			if (grub_le_to_cpu16 (ext[i].len) > 32768 || fileblock >= grub_le_to_cpu16 (ext[i].len)) {
 				grub_free (buf);
 				return 0;
 			} else {
@@ -420,9 +420,8 @@ grub_ext2_read_block(grub_fshelp_node_t node, grub_disk_addr_t fileblock) {
 				return fileblock + start;
 			}
 		} else {
-			grub_error (GRUB_ERR_BAD_FS, "something wrong with extent");
 			grub_free (buf);
-			return -1;
+			return 0;
 		}
 	}
 	/* Direct blocks.  */
@@ -493,6 +492,14 @@ grub_ext2_read_block(grub_fshelp_node_t node, grub_disk_addr_t fileblock) {
 	return blknr;
 }
 
+static grub_uint64_t grub_ext2_inode_size(const struct grub_ext2_inode *inode) {
+	grub_uint64_t size = grub_le_to_cpu32 (inode->size);
+	if ((grub_le_to_cpu16 (inode->mode) & FILETYPE_INO_MASK) == FILETYPE_INO_REG) {
+		size |= (grub_uint64_t)grub_le_to_cpu32 (inode->dir_acl) << 32;
+	}
+	return size;
+}
+
 /* Read LEN bytes from the file described by DATA starting with byte
 POS.  Return the amount of read bytes in READ.  */
 static grub_ssize_t
@@ -506,7 +513,7 @@ grub_ext2_read_file(grub_fshelp_node_t node,
 	grub_off_t pos,
 	grub_size_t len,
 	char *buf) {
-	return grub_fshelp_read_file (node->data->disk, node, read_hook, closure, flags, pos, len, buf, grub_ext2_read_block, grub_le_to_cpu32 (node->inode.size), LOG2_EXT2_BLOCK_SIZE (node->data));
+	return grub_fshelp_read_file (node->data->disk, node, read_hook, closure, flags, pos, len, buf, grub_ext2_read_block, grub_ext2_inode_size (&node->inode), LOG2_EXT2_BLOCK_SIZE (node->data));
 }
 
 /* Read the inode INO for the file described by DATA into INODE.  */
@@ -561,7 +568,7 @@ grub_ext2_read_inode(struct grub_ext2_data *data,
 }
 
 static struct grub_ext2_data *
-grub_ext2_mount(grub_disk_t disk) {
+grub_ext2_mount_data(grub_disk_t disk, int read_root) {
 	struct grub_ext2_data *data;
 
 	data = grub_malloc (sizeof (struct grub_ext2_data));
@@ -610,9 +617,11 @@ grub_ext2_mount(grub_disk_t disk) {
 
 	data->inode = &data->diropen.inode;
 
-	grub_ext2_read_inode (data, 2, data->inode);
-	if (grub_errno) {
-		goto fail;
+	if (read_root) {
+		grub_ext2_read_inode (data, 2, data->inode);
+		if (grub_errno) {
+			goto fail;
+		}
 	}
 
 	return data;
@@ -624,6 +633,10 @@ fail:
 
 	grub_free (data);
 	return 0;
+}
+
+static struct grub_ext2_data *grub_ext2_mount(grub_disk_t disk) {
+	return grub_ext2_mount_data (disk, 1);
 }
 
 static char *
@@ -771,6 +784,33 @@ grub_ext2_iterate_dir(grub_fshelp_node_t dir,
 	return 0;
 }
 
+grub_err_t grub_ext2_open_inode(struct grub_file *file, grub_uint32_t ino, const void *inode) {
+	grub_errno = GRUB_ERR_NONE;
+	struct grub_ext2_data *data = grub_ext2_mount_data (file->device->disk, 0);
+	if (!data) {
+		return grub_errno;
+	}
+	if (!ino || ino > 0x7fffffff || ino > grub_le_to_cpu32 (data->sblock.total_inodes)) {
+		grub_free (data);
+		return grub_error (GRUB_ERR_BAD_FS, "invalid inode number");
+	}
+	if (inode) {
+		grub_memcpy (data->inode, inode, sizeof (*data->inode));
+	} else {
+		grub_ext2_read_inode (data, ino, data->inode);
+	}
+	if (grub_errno) {
+		grub_free (data);
+		return grub_errno;
+	}
+	data->diropen.ino = ino;
+	data->diropen.inode_read = 1;
+	file->size = grub_ext2_inode_size (data->inode);
+	file->data = data;
+	file->offset = 0;
+	return GRUB_ERR_NONE;
+}
+
 /* Open a file named NAME and initialize FILE.  */
 static grub_err_t
 grub_ext2_open(struct grub_file *file, const char *name) {
@@ -797,7 +837,7 @@ grub_ext2_open(struct grub_file *file, const char *name) {
 	grub_memcpy (data->inode, &fdiro->inode, sizeof (struct grub_ext2_inode));
 	grub_free (fdiro);
 
-	file->size = grub_le_to_cpu32 (data->inode->size);
+	file->size = grub_ext2_inode_size (data->inode);
 	file->data = data;
 	file->offset = 0;
 

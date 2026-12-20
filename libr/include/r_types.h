@@ -185,7 +185,7 @@
 #if EMSCRIPTEN || __wasi__ || defined(__serenity__) || defined(__miknix__)
 #define HAVE_PTY 0
 #else
-#define HAVE_PTY R2__UNIX__ && LIBC_HAVE_FORK && !__sun
+#define HAVE_PTY (R2__UNIX__ && LIBC_HAVE_FORK && !__sun)
 #endif
 
 #if defined(EMSCRIPTEN) || defined(__wasi__) || defined(__linux__) || defined(__APPLE__) || defined(__GNU__) || defined(__ANDROID__) || defined(__QNX__) || defined(__sun) || defined(__HAIKU__) || defined(__serenity__) || defined(__vinix__) || defined(__miknix__) || defined(_AIX)
@@ -412,6 +412,7 @@ static inline void *r_new_copy(int size, void *data) {
 
 #define R_BIT_SET(x,y) (((ut8*)x)[(y)>>4] |= (1<<((y)&0xf)))
 #define R_BIT_UNSET(x,y) (((ut8*)x)[(y)>>4] &= ~(1<<((y)&0xf)))
+#define R_MASK_SET(x, mask, enable) ((x) = (enable)? ((x) | (mask)): ((x) & ~(mask)))
 #define R_BIT_TOGGLE(x, y) ( R_BIT_CHK (x, y) ? \
 		R_BIT_UNSET (x, y): R_BIT_SET (x, y))
 

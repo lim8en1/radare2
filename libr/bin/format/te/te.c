@@ -5,10 +5,15 @@
 #include "te.h"
 
 static ut64 r_bin_te_get_stripped_delta(struct r_bin_te_obj_t *bin) {
-	if (bin && bin->header) {
+	if (bin && bin->header && bin->header->StrippedSize >= sizeof (TE_image_file_header)) {
 		return bin->header->StrippedSize - sizeof (TE_image_file_header);
 	}
 	return 0LL;
+}
+
+static ut64 te_rebase(struct r_bin_te_obj_t *bin, ut64 addr) {
+	const ut64 delta = r_bin_te_get_stripped_delta (bin);
+	return (addr >= delta)? addr - delta: addr;
 }
 
 static int r_bin_te_init_hdr(struct r_bin_te_obj_t *bin) {
@@ -18,7 +23,7 @@ static int r_bin_te_init_hdr(struct r_bin_te_obj_t *bin) {
 	if (!(bin->header = malloc (sizeof (TE_image_file_header)))) {
 		return false;
 	}
-	if (r_buf_read_at (bin->b, 0, (ut8*)bin->header, sizeof (TE_image_file_header)) == -1) {
+	if (r_buf_read_at (bin->b, 0, (ut8*)bin->header, sizeof (TE_image_file_header)) != sizeof (TE_image_file_header)) {
 		return false;
 	}
 	if (!bin->kv) {
@@ -106,7 +111,7 @@ static bool r_bin_te_init_sections(struct r_bin_te_obj_t* bin) {
 		return false;
 	}
 	if (r_buf_read_at (bin->b, sizeof (TE_image_file_header),
-				(ut8*)bin->section_header, sections_size) == -1) {
+				(ut8*)bin->section_header, sections_size) != sections_size) {
 		R_LOG_ERROR ("read (sections headers)");
 		return false;
 	}
@@ -119,10 +124,12 @@ static int r_bin_te_init(struct r_bin_te_obj_t* bin) {
 	bin->endian = 0;
 	if (!r_bin_te_init_hdr (bin)) {
 		R_LOG_WARN ("File is not TE");
+		sdb_free (bin->kv);
 		return false;
 	}
 	if (!r_bin_te_init_sections (bin)) {
 		R_LOG_WARN ("Cannot initialize sections");
+		sdb_free (bin->kv);
 		return false;
 	}
 	return true;
@@ -167,7 +174,7 @@ RBinAddr* r_bin_te_get_entrypoint(struct r_bin_te_obj_t* bin) {
 		r_sys_perror("malloc (entrypoint)");
 		return NULL;
 	}
-	entry->vaddr = bin->header->AddressOfEntryPoint - r_bin_te_get_stripped_delta (bin);
+	entry->vaddr = te_rebase (bin, bin->header->AddressOfEntryPoint);
 	if (entry->vaddr == 0) { // in TE if EP = 0 then EP = baddr
 		entry->vaddr = bin->header->ImageBase;
 	}
@@ -327,13 +334,12 @@ struct r_bin_te_section_t* r_bin_te_get_sections(struct r_bin_te_obj_t* bin) {
 		return NULL;
 	}
 	for (i = 0; i < sections_count; i++) {
+		// name is not null terminated when it uses all the bytes
 		memcpy (sections[i].name, shdr[i].Name, TE_IMAGE_SIZEOF_NAME);
-		// not a null terminated string if len==buflen
-		//sections[i].name[TE_IMAGE_SIZEOF_NAME] = '\0';
-		sections[i].vaddr = shdr[i].VirtualAddress - r_bin_te_get_stripped_delta (bin);
+		sections[i].vaddr = te_rebase (bin, shdr[i].VirtualAddress);
 		sections[i].size = shdr[i].SizeOfRawData;
 		sections[i].vsize = shdr[i].VirtualSize;
-		sections[i].paddr = shdr[i].PointerToRawData - r_bin_te_get_stripped_delta (bin);
+		sections[i].paddr = te_rebase (bin, shdr[i].PointerToRawData);
 		sections[i].flags = shdr[i].Characteristics;
 		sections[i].last = 0;
 	}
@@ -397,9 +403,6 @@ void* r_bin_te_free(struct r_bin_te_obj_t* bin) {
 
 struct r_bin_te_obj_t* r_bin_te_new(const char* file) {
 	struct r_bin_te_obj_t *bin = R_NEW0 (struct r_bin_te_obj_t);
-	if (!bin) {
-		return NULL;
-	}
 	bin->file = file;
 	size_t binsz;
 	ut8 *buf = (ut8*)r_file_slurp (file, &binsz);
@@ -421,9 +424,6 @@ struct r_bin_te_obj_t* r_bin_te_new(const char* file) {
 
 struct r_bin_te_obj_t* r_bin_te_new_buf(RBuffer *buf) {
 	struct r_bin_te_obj_t *bin = R_NEW0 (struct r_bin_te_obj_t);
-	if (!bin) {
-		return NULL;
-	}
 	bin->kv = sdb_new0 ();
 	bin->size = r_buf_size (buf);
 	bin->b = r_buf_new_with_buf (buf);

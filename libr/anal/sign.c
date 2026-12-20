@@ -170,7 +170,7 @@ static inline RList *sign_vars(RAnalFunction *fcn) {
 }
 
 // TODO: use primitives from r_types
-#define ALPH(x) (x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z')
+#define ALPH(x) (((x) >= 'a' && (x) <= 'z') || ((x) >= 'A' && (x) <= 'Z'))
 #define VALID_TOKEN_CHR(x) (ALPH (x) || isdigit (x) || x == '_' || x == '*' || x == ' ' || x == '.')
 static bool types_sig_valid(const char *types) {
 	// quick state machine parser to validate types being sent to tcc_compile
@@ -308,9 +308,7 @@ R_API bool r_sign_deserialize(RAnal *a, RSignItem *it, const char *k, const char
 			DBL_VAL_FAIL (it->graph, R_SIGN_GRAPH);
 			if (strlen (token) == 2 * sizeof (RSignGraph)) {
 				it->graph = R_NEW0 (RSignGraph);
-				if (it->graph) {
-					r_hex_str2bin (token, (ut8 *)it->graph);
-				}
+				r_hex_str2bin (token, (ut8 *)it->graph);
 			}
 			break;
 		case R_SIGN_OFFSET:
@@ -349,9 +347,7 @@ R_API bool r_sign_deserialize(RAnal *a, RSignItem *it, const char *k, const char
 			DBL_VAL_FAIL (it->hash, R_SIGN_BBHASH);
 			if (token[0] != 0) {
 				it->hash = R_NEW0 (RSignHash);
-				if (it->hash) {
-					it->hash->bbhash = strdup (token);
-				}
+				it->hash->bbhash = strdup (token);
 			}
 			break;
 		case R_SIGN_BYTES:
@@ -743,10 +739,6 @@ static bool addHash(RAnal *a, const char *name, int type, const char *val) {
 		return false;
 	}
 	it->hash = R_NEW0 (RSignHash);
-	if (!it->hash) {
-		r_sign_item_free (it);
-		return false;
-	}
 	it->space = r_spaces_current (&a->zign_spaces);
 
 	bool retval = false;
@@ -814,12 +806,10 @@ R_API bool r_sign_add_anal(RAnal *a, const char *name, const char *val) {
 
 static RSignGraph *r_sign_fcn_graph(RAnalFunction *fcn) {
 	RSignGraph *graph = R_NEW0 (RSignGraph);
-	if (graph) {
-		graph->cc = r_anal_function_complexity (fcn),
-		graph->nbbs = (int)RVecAnalBlockPtr_length (&fcn->bbs);
-		graph->edges = r_anal_function_count_edges (fcn, &graph->ebbs);
-		graph->bbsum = r_anal_function_realsize (fcn);
-	}
+	graph->cc = r_anal_function_complexity (fcn),
+	graph->nbbs = (int)RVecAnalBlockPtr_length (&fcn->bbs);
+	graph->edges = r_anal_function_count_edges (fcn, &graph->ebbs);
+	graph->bbsum = r_anal_function_realsize (fcn);
 	return graph;
 }
 
@@ -837,13 +827,11 @@ static RSignBytes *r_sign_func_empty_mask(RAnal *a, RAnalFunction *fcn) {
 
 	// alloc space for signature
 	RSignBytes *sig = R_NEW0 (RSignBytes);
-	if (sig) {
-		sig->bytes = malloc (size);
-		sig->mask = R_NEWS0 (ut8, size);
-		sig->size = size;
-		if (sig->bytes && sig->mask && a->iob.read_at (a->iob.io, ea, sig->bytes, size) == size) {
-			return sig;
-		}
+	sig->bytes = malloc (size);
+	sig->mask = R_NEWS0 (ut8, size);
+	sig->size = size;
+	if (sig->bytes && sig->mask && a->iob.read_at (a->iob.io, ea, sig->bytes, size) == size) {
+		return sig;
 	}
 	r_sign_bytes_free (sig);
 	return NULL;
@@ -891,9 +879,6 @@ static RSignBytes *r_sign_fcn_bytes(RAnal *a, RAnalFunction *fcn) {
 static RSignHash *r_sign_fcn_bbhash(RAnal *a, RAnalFunction *fcn) {
 	R_RETURN_VAL_IF_FAIL (a && fcn, NULL);
 	RSignHash *hash = R_NEW0 (RSignHash);
-	if (!hash) {
-		return NULL;
-	}
 
 	char *digest_hex = r_sign_calc_bbhash (a, fcn);
 	if (!digest_hex) {
@@ -1011,21 +996,16 @@ static char *real_function_name(RAnal *a, RAnalFunction *fcn) {
 R_API int r_sign_all_functions(RAnal *a, bool merge) {
 	R_RETURN_VAL_IF_FAIL (a, 0);
 	RCore *core = a->coreb.core;
-	RCons *cons = core->cons;
 	RAnalFunction *fcn = NULL;
 	RListIter *iter = NULL;
 	int count = 0;
 	r_list_sort (a->fcns, fcn_sort);
 	const RSpace *sp = r_spaces_current (&a->zign_spaces);
 	char *prev_name = NULL;
-	r_cons_break_push (cons, NULL, NULL);
 	RCoreBind cb = a->coreb;
 	bool do_mangled = cb.cfgGetI (core, "zign.mangled");
 	bool zign_dups = a->opt.zigndups;
 	r_list_foreach_prev (a->fcns, iter, fcn) {
-		if (r_cons_is_breaked (core->cons)) {
-			break;
-		}
 		char *realname = do_mangled? strdup (fcn->name): real_function_name (a, fcn);
 		RSignItem *it = NULL;
 		if (merge || !name_exists (a->sdb_zigns, realname, sp)) {
@@ -1051,7 +1031,6 @@ R_API int r_sign_all_functions(RAnal *a, bool merge) {
 			prev_name = NULL;
 		}
 	}
-	r_cons_break_pop (cons);
 	free (prev_name);
 	return count;
 }
@@ -1433,10 +1412,6 @@ static bool closest_match_update(RSignItem *it, ClosestMatchData *data) {
 
 	// add new element
 	RSignCloseMatch *row = R_NEW (RSignCloseMatch);
-	if (!row) {
-		r_sign_item_free (it);
-		return false;
-	}
 	row->score = score;
 	row->gscore = gscore;
 	row->bscore = bscore;
@@ -2171,7 +2146,22 @@ static bool foreachCB(void *user, const char *k, const char *v) {
 static inline bool local_foreach_item(RAnal *a, RSignForeachCallback cb, const RSpace *sp, bool freeit, void *user) {
 	R_RETURN_VAL_IF_FAIL (a && cb, false);
 	struct ctxForeachCB ctx = { a, cb, sp, freeit, user };
-	return sdb_foreach (a->sdb_zigns, foreachCB, &ctx);
+	// walk a copy, callbacks can run commands (cmd.log) that change or free the database
+	SdbList *zigns = sdb_foreach_list (a->sdb_zigns, false);
+	if (!zigns) {
+		return false;
+	}
+	bool keep_going = true;
+	SdbListIter *iter;
+	SdbKv *kv;
+	ls_foreach (zigns, iter, kv) {
+		keep_going = foreachCB (&ctx, sdbkv_key (kv), sdbkv_value (kv));
+		if (!keep_going) {
+			break;
+		}
+	}
+	ls_free (zigns);
+	return keep_going;
 }
 
 static bool r_sign_foreach_nofree(RAnal *a, RSignForeachCallback cb, void *user) {
@@ -2209,10 +2199,8 @@ R_API RList *r_sign_get_list(RAnal *a) {
 
 R_API RSignSearch *r_sign_search_new(void) {
 	RSignSearch *ret = R_NEW0 (RSignSearch);
-	if (ret) {
-		ret->search = r_search_new (R_SEARCH_KEYWORD);
-		ret->items = r_list_newf ((RListFree) r_sign_item_free);
-	}
+	ret->search = r_search_new (R_SEARCH_KEYWORD);
+	ret->items = r_list_newf ((RListFree) r_sign_item_free);
 	return ret;
 }
 
@@ -2563,7 +2551,7 @@ struct metric_ctx {
 	int matched;
 	RSignItem *it;
 	RSignSearchMetrics *sm;
-	RAnalFunction *fcn;
+	RAnalFunction *fcn; // referenced, cmd.log can delete it while walking
 	char *suggest; // holds suggestion for next function match, must be freed
 };
 
@@ -2618,6 +2606,12 @@ static bool match_metrics(RSignItem *it, struct metric_ctx *ctx) {
 			col = (it->collisions && !cols)? NULL: check_collisions (cols, types);
 		}
 
+		if (!r_anal_function_is_registered (ctx->fcn)) {
+			r_list_free (col);
+			r_list_free (cols);
+			free (coldup);
+			return false;
+		}
 		ctx->matched += count;
 		types[count] = R_SIGN_END;
 		sm->cb (it, ctx->fcn, types, sm->user, col);
@@ -2887,15 +2881,17 @@ static inline bool suggest_check(RAnal *a, struct metric_ctx *ctx) {
 
 R_API int r_sign_metric_search(RAnal *a, RSignSearchMetrics *sm) {
 	R_RETURN_VAL_IF_FAIL (a && sm, -1);
-	RListIter *iter;
-	RCore *core = a->coreb.core;
-	RCons *cons = core->cons;
 	r_list_sort (a->fcns, fcn_sort);
-	r_cons_break_push (cons, NULL, NULL);
+	// cmd.log can delete functions during the search
+	RFreeze *fcns = r_anal_freeze_functions (a);
+	if (!fcns) {
+		return -1;
+	}
 	struct metric_ctx ctx = { 0, NULL, sm, NULL, NULL };
-	r_list_foreach (a->fcns, iter, ctx.fcn) {
-		if (r_cons_is_breaked (cons)) {
-			break;
+	size_t i;
+	r_freeze_foreach (fcns, i, ctx.fcn) {
+		if (!r_anal_function_is_registered (ctx.fcn)) {
+			continue;
 		}
 		ctx.it = metric_build_item (sm, ctx.fcn);
 		if (ctx.it && suggest_check (sm->anal, &ctx)) {
@@ -2903,27 +2899,26 @@ R_API int r_sign_metric_search(RAnal *a, RSignSearchMetrics *sm) {
 		}
 		r_sign_item_free (ctx.it);
 	}
-	r_cons_break_pop (core->cons);
+	r_freeze_release (fcns);
 	free (ctx.suggest);
 	return ctx.matched;
 }
 
 R_API int r_sign_fcn_match_metrics(RSignSearchMetrics *sm, RAnalFunction *fcn) {
 	R_RETURN_VAL_IF_FAIL (sm && sm->mincc >= 0 && sm->anal && fcn, -1);
-	struct metric_ctx ctx = { 0, metric_build_item (sm, fcn), sm, fcn, NULL };
+	struct metric_ctx ctx = { 0, metric_build_item (sm, fcn), sm, r_ref (fcn), NULL };
 	if (ctx.it) {
 		r_sign_foreach (sm->anal, (RSignForeachCallback)match_metrics, (void *)&ctx);
 		r_sign_item_free (ctx.it);
 		free (ctx.suggest);
 	}
+	r_unref (fcn);
 	return ctx.matched;
 }
 
 R_API RSignItem *r_sign_item_new(void) {
 	RSignItem *ret = R_NEW0 (RSignItem);
-	if (ret) {
-		ret->addr = UT64_MAX;
-	}
+	ret->addr = UT64_MAX;
 	return ret;
 }
 
@@ -3362,9 +3357,6 @@ R_API bool r_sign_save(RAnal *a, const char *file) {
 R_API RSignOptions *r_sign_options_new(const char *bytes_thresh, const char *graph_thresh) {
 	R_RETURN_VAL_IF_FAIL (bytes_thresh && graph_thresh, NULL);
 	RSignOptions *options = R_NEW0 (RSignOptions);
-	if (!options) {
-		return NULL;
-	}
 
 	options->bytes_diff_threshold = r_num_get_double (NULL, bytes_thresh);
 	options->graph_diff_threshold = r_num_get_double (NULL, graph_thresh);

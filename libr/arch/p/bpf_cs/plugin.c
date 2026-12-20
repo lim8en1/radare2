@@ -27,14 +27,10 @@ static int get_capstone_mode(RArchSession *as) {
 
 typedef struct plugin_data_t {
 	CapstonePluginData cpd;
-	int bits;
-	int endian;
-	char *cpu;
 } PluginData;
 
 static bool init(RArchSession *s);
 static bool fini(RArchSession *s);
-static bool plugin_changed(RArchSession *s);
 
 #define OP(n) insn->detail->bpf.operands[n]
 // the "& 0xffffffff" is for some weird CS bug in JMP
@@ -48,8 +44,8 @@ static bool plugin_changed(RArchSession *s);
 
 static void analop_esil(RArchSession *a, RAnalOp *op, cs_insn *insn, ut64 addr);
 
-static ut64 ebpf_jump(RAnalOp *op, cs_insn *insn) {
-	const st16 off = (st16)r_read_le16 (op->bytes + 2);
+static ut64 ebpf_jump(RArchSession *a, RAnalOp *op, cs_insn *insn) {
+	const st16 off = (st16)r_read_ble16 (op->bytes + 2, R_ARCH_CONFIG_IS_BIG_ENDIAN (a->config));
 	const ut64 base = op->addr + insn->size;
 	if (off < 0) {
 		return base - (ut64)(-(st32)off) * insn->size;
@@ -59,82 +55,12 @@ static ut64 ebpf_jump(RAnalOp *op, cs_insn *insn) {
 
 static char *mnemonics(RArchSession *s, int id, bool json) {
 	PluginData *pd = (PluginData *)s->data;
-	return r_arch_cs_mnemonics (s, pd->cpd.cs_handle, id, json);
+	return r2cs_mnemonics (s, r2cs_handle (s, &pd->cpd), id, json);
 }
 
 /* Assembler integration (classic + extended via shared parser) */
 
-#define TOKEN_MAX_LEN 15
-typedef char bpf_token[TOKEN_MAX_LEN + 1];
-
-#define TOKEN_EQ(x, s) (strcmp ((x), (s)) == 0)
-
-#define PARSE_NEED_TOKEN(x) \
-	if (x == NULL) { \
-		return false; \
-	}
-#define PARSE_NEED(x) \
-	if (!(x)) { \
-		return false; \
-	}
-#define PARSE_STR(x, s) PARSE_NEED (TOKEN_EQ (x, s))
-
-typedef struct bpf_asm_parser {
-	const char *str;
-	RStrBuf *token;
-} BPFAsmParser;
-
-static void token_fini(BPFAsmParser *t) {
-	if (t->token) {
-		r_strbuf_free (t->token);
-		t->token = NULL;
-	}
-}
-
-static const char *trim_input(const char *p) {
-	while (*p) {
-		switch (*p) {
-			case ' ': case '\t': p++; continue;
-			case ';': return NULL;
-			default: return p;
-		}
-	}
-	return NULL;
-}
-
-static inline bool is_single_char_token(char c) {
-	return c == '(' || c == ')' || c == '[' || c == ']' || c == ',';
-}
-
-static inline bool is_arithmetic(char c) {
-	return c == '+' || c == '-';
-}
-
-static const char *token_next(BPFAsmParser *t) {
-	token_fini (t);
-	t->str = trim_input (t->str);
-	if (!t->str) {
-		return NULL;
-	}
-	RStrBuf *token = r_strbuf_new (NULL);
-	if (!r_strbuf_reserve (token, TOKEN_MAX_LEN + 1)) {
-		r_strbuf_free (token);
-		return NULL;
-	}
-	t->token = token;
-	if (is_single_char_token (t->str[0])) {
-		r_strbuf_append_n (token, t->str++, 1);
-		return r_strbuf_get (token);
-	}
-	int i;
-	for (i = 0; i < TOKEN_MAX_LEN; i++) {
-		if (!isgraph (t->str[0]) || is_single_char_token (t->str[0]) || (is_arithmetic (t->str[0]) && i != 0)) {
-			break;
-		}
-		r_strbuf_append_n (token, t->str++, 1);
-	}
-	return r_strbuf_get (token);
-}
+#include "../bpf/bpftoken.inc.c"
 
 static bool is_k_tok(const char *tok) {
 	return is_arithmetic (tok[0]) || R_BETWEEN ('0', tok[0], '9');
@@ -320,67 +246,35 @@ typedef enum {
 
 #include "../bpf/bpfasm.inc.c"
 
-static RBpfDialect get_bpf_dialect2(RArchSession *s) {
-	const char *cpu = s && s->config ? s->config->cpu : NULL;
-	if (cpu) {
-		if (R_STR_CMP_ANY (cpu, "classic", "cbpf", "cBPF")) {
-			return R_BPF_DIALECT_CLASSIC;
-		}
-		if (R_STR_CMP_ANY (cpu, "extended", "ebpf", "eBPF", "64")) {
-			return R_BPF_DIALECT_EXTENDED;
-		}
-	}
-	return R_BPF_DIALECT_EXTENDED;
-}
-
 static bool encode(RArchSession *s, RAnalOp *op, ut32 mask) {
-	RBpfDialect dialect = get_bpf_dialect2 (s);
-	RBpfSockFilter f = {0};
-	BPFAsmParser p = { .str = op->mnemonic };
-	ut8 ebuf[16] = {0};
-	int elen = 0;
-	bool ret = parse_instruction (&f, &p, op->addr, dialect, ebuf, &elen);
-	token_fini (&p);
-	if (!ret) {
-		return false;
-	}
-	if (dialect == R_BPF_DIALECT_EXTENDED) {
-		if (elen == 8 || elen == 16) {
-			r_anal_op_set_bytes (op, op->addr, ebuf, elen);
-			op->size = elen;
-			return true;
-		}
-		return false;
-	} else {
-		ut8 encoded[8];
-		r_write_le16 (encoded, f.code);
-		encoded[2] = f.jt;
-		encoded[3] = f.jf;
-		r_write_le32 (encoded + 4, f.k);
-		r_anal_op_set_bytes (op, op->addr, encoded, 8);
-		op->size = 8;
-		return true;
-	}
+	const RBpfDialect dialect = get_capstone_mode (s) & CS_MODE_BPF_EXTENDED
+		? R_BPF_DIALECT_EXTENDED: R_BPF_DIALECT_CLASSIC;
+	return encode_bpf (s, op, dialect, true);
 }
 
 static bool decode(RArchSession *a, RAnalOp *op, RArchDecodeMask mask) {
-	if (plugin_changed (a)) {
-		if (a->data) {
-			fini (a);
-		}
-		if (!init (a)) {
-			return false;
-		}
-	}
 	PluginData *pd = (PluginData *)a->data;
 	if (!pd) {
 		return false;
 	}
+	csh handle = r2cs_handle (a, &pd->cpd);
+	if (!handle) {
+		return false;
+	}
 	const ut8 *buf = op->bytes;
-	const int len = op->size;
+	int len = op->size;
 	op->size = 8;
 	RArchCSInsn csi;
-	bool ok = r_arch_cs_disasm_iter (pd->cpd.cs_handle, buf, len, op->addr, &csi);
+	ut8 swapped[16];
+	const bool extended = pd->cpd.cs_mode & CS_MODE_BPF_EXTENDED;
+	if (extended && R_ARCH_CONFIG_IS_BIG_ENDIAN (a->config) && len >= 8) {
+		// Capstone expects the register nibbles in little-endian order.
+		len = R_MIN (len, (int)sizeof (swapped));
+		memcpy (swapped, buf, len);
+		swapped[1] = (swapped[1] << 4) | (swapped[1] >> 4);
+		buf = swapped;
+	}
+	bool ok = r2cs_disasm_iter (handle, buf, len, op->addr, &csi);
 	cs_insn *insn = &csi.insn;
 	if (!ok) {
 		op->type = R_ANAL_OP_TYPE_ILL;
@@ -406,7 +300,7 @@ static bool decode(RArchSession *a, RAnalOp *op, RArchDecodeMask mask) {
 			case BPF_INS_JMP:
 #endif
 				op->type = R_ANAL_OP_TYPE_JMP;
-				op->jump = a->config->bits == 64 ? ebpf_jump (op, insn) : JUMP (0);
+				op->jump = extended? ebpf_jump (a, op, insn): JUMP (0);
 				break;
 			case BPF_INS_JEQ:
 			case BPF_INS_JGT:
@@ -420,11 +314,11 @@ static bool decode(RArchSession *a, RAnalOp *op, RArchDecodeMask mask) {
 			case BPF_INS_JSLT:	///< eBPF only
 			case BPF_INS_JSLE:	///< eBPF only
 				op->type = R_ANAL_OP_TYPE_CJMP;
-				if (a->config->bits == 32) {
+				if (!extended) {
 					op->jump = JUMP (1);
 					op->fail = (insn->detail->bpf.op_count == 3) ? JUMP (2) : op->addr + insn->size;
 				} else {
-					op->jump = ebpf_jump (op, insn);
+					op->jump = ebpf_jump (a, op, insn);
 					op->fail = op->addr + insn->size;
 				}
 				break;
@@ -583,33 +477,37 @@ static char* regname(uint8_t reg) {
 }
 
 #define REG(n) (regname(OP(n).reg))
+
 void bpf_alu(RArchSession *a, RAnalOp *op, cs_insn *insn, const char* operation, int bits) {
 	if (OPCOUNT == 2 && a->config->bits == 64) { // eBPF
-		if (bits == 64) {
-			if (OP (1).type == BPF_OP_IMM) {
-				op->val = (ut64)(st64)(st32)IMM (1);
-				esilprintf (op, "%" PFMT64u ",%s,%s=", op->val, REG (0), operation);
-			} else {
-				esilprintf (op, "%s,%s,%s=", REG (1), REG (0), operation);
-			}
-		} else if (!strcmp (operation, "ASR")) {
-			if (OP (1).type == BPF_OP_IMM) {
-				op->val = IMM (1);
-				esilprintf (op, "%" PFMT64d ",0x1f,&,32,%s,~,ASR,0xffffffff,&,%s,=",
-					IMM (1), REG (0), REG (0));
-			} else {
-				esilprintf (op, "%s,0x1f,&,32,%s,~,ASR,0xffffffff,&,%s,=",
-					REG (1), REG (0), REG (0));
-			}
+		const bool imm = OP (1).type == BPF_OP_IMM;
+		const bool narrow = bits == 32;
+		const bool arithmetic_shift = !strcmp (operation, "ASR");
+		const bool shift = *operation == '<' || *operation == '>' || arithmetic_shift;
+		char immediate[24];
+		const char *src;
+		if (imm) {
+			op->val = narrow? (ut64)IMM (1): (ut64)(st64)(st32)IMM (1);
+			const ut64 value = shift? op->val & (bits - 1): op->val;
+			snprintf (immediate, sizeof (immediate), "%" PFMT64u, value);
+			src = immediate;
 		} else {
-			if (OP (1).type == BPF_OP_IMM) {
-				op->val = IMM (1);
-				esilprintf (op, "%" PFMT64d ",%s,0xffffffff,&,%s,0xffffffff,&,%s,=",
-					IMM (1), REG (0), operation, REG (0));
-			} else {
-				esilprintf (op, "%s,%s,0xffffffff,&,%s,0xffffffff,&,%s,=",
-					REG (1), REG (0), operation, REG (0));
-			}
+			src = REG (1);
+		}
+		const char *dst = REG (0);
+		const char *mask = narrow? ",0xffffffff,&": "";
+		const char *count_mask = shift && !imm? (narrow? ",31,&": ",63,&"): "";
+		if (*operation == '/' || *operation == '%') {
+			// Duplicate the divisor for the zero test, then consume it on either path.
+			const char *zero_result = *operation == '/'? "0": dst;
+			esilprintf (op, "%s%s,DUP,?{,%s%s,%s,}{,POP,%s,}%s,%s,=",
+				src, mask, dst, mask, operation, zero_result, mask, dst);
+		} else if (narrow || arithmetic_shift) {
+			const bool sign_extend = narrow && arithmetic_shift;
+			esilprintf (op, "%s%s,%s%s%s,%s%s,%s,=", src, count_mask,
+				sign_extend? "32,": "", dst, sign_extend? ",~": mask, operation, mask, dst);
+		} else {
+			esilprintf (op, "%s%s,%s,%s=", src, count_mask, dst, operation);
 		}
 	} else { // cBPF
 		if (OPCOUNT > 0) {
@@ -1015,27 +913,6 @@ static int archinfo(RArchSession *as, ut32 q) {
 	return 0;
 }
 
-static bool plugin_changed(RArchSession *s) {
-	R_RETURN_VAL_IF_FAIL (s, true);
-	PluginData *pd = (PluginData *)s->data;
-	if (!pd) {
-		return true;
-	}
-	if (s->config->bits != pd->bits) {
-		return true;
-	}
-	if (s->config->endian != pd->endian) {
-		return true;
-	}
-	const char *cpu = s->config->cpu;
-	if (pd->cpu || cpu) {
-		if (!pd->cpu || !cpu || strcmp (pd->cpu, cpu)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 static bool init(RArchSession *s) {
 	R_RETURN_VAL_IF_FAIL (s, false);
 	if (s->data) {
@@ -1043,15 +920,7 @@ static bool init(RArchSession *s) {
 		return false;
 	}
 	PluginData *pd = R_NEW0 (PluginData);
-	if (!pd) {
-		return false;
-	}
-	pd->bits = s->config->bits;
-	pd->endian = s->config->endian;
-	pd->cpu = s->config->cpu? strdup (s->config->cpu): NULL;
-	if (!r_arch_cs_init (s, &pd->cpd.cs_handle)) {
-		R_LOG_ERROR ("Cannot initialize capstone");
-		R_FREE (pd->cpu);
+	if (!r2cs_handle (s, &pd->cpd)) {
 		R_FREE (pd);
 		return false;
 	}
@@ -1065,10 +934,7 @@ static bool fini(RArchSession *s) {
 	if (!pd) {
 		return true;
 	}
-	R_FREE (pd->cpu);
-	if (pd->cpd.cs_handle) {
-		cs_close (&pd->cpd.cs_handle);
-	}
+	r2cs_fini (&pd->cpd);
 	R_FREE (s->data);
 	return true;
 }

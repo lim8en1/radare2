@@ -51,7 +51,7 @@ EOF
 RUN
 
 NAME=IHEX: the EOF record does not rewrite the last data record
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 ?e :020000040800F2 > .tmp_ihex_eof.hex
 ?e :0400000001020304F2 >> .tmp_ihex_eof.hex
@@ -93,8 +93,8 @@ p8 9 @ 0x30000
 EOF
 EXPECT=<<EOF
 32768
-0x0003fff8-0x0003fff9
-0x0003fff0-0x0003fff1
+0x0003fff8..0x0003fff8
+0x0003fff0..0x0003fff0
 41ffffffffffffff41
 EOF
 RUN
@@ -122,14 +122,14 @@ p8 8
 EOF
 EXPECT=<<EOF
 41ff42ff434443ff
-0x00000004-0x00000007
-0x00000002-0x00000003
-0x00000000-0x00000001
+0x00000004..0x00000006
+0x00000002..0x00000002
+0x00000000..0x00000000
 EOF
 RUN
 
 NAME=IHEX: unknown record types are rejected
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 o ihex://bins/ihex/unknown-record-type.hex
 EOF
@@ -142,7 +142,7 @@ EOF
 RUN
 
 NAME=IHEX: the checksum of the last record is checked
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 o ihex://bins/ihex/bad-checksum-last-record.hex
 EOF

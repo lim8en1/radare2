@@ -1,0 +1,1189 @@
+NAME=Native FAT12 directory and VFAT Unicode names
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+m
+mn /root~Filesystem Type
+mc /root/live.txt
+mc /root/subdir/nested.txt
+mc "/root/A long 🐼 name.txt"
+mc /root/empty.txt
+EOF
+EXPECT=<<EOF
+fat	0x0	/root
+Filesystem Type: FAT12
+FAT12 live
+
+nested
+
+unicode
+
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT16 detection, Unicode names and fragmented reads with 1024-byte sectors
+FILE=gzip://bins/fs/fat/fat16.img.gz
+CMDS=<<EOF
+?e Detection without a filesystem type string and directory reads
+m
+mn /root~Filesystem Type
+mn /root~Bytes per Sector
+mc /root/live.txt
+mc "/root/A long 🐼 name.txt"
+
+?e Read across fragmented sectors
+mo /root/frag.txt
+p8 16 @ 1016
+EOF
+EXPECT=<<EOF
+Detection without a filesystem type string and directory reads
+fat	0x0	/root
+Filesystem Type: FAT16
+Bytes per Sector: 1024
+FAT16 live
+
+unicode
+
+Read across fragmented sectors
+41414141454e440a4242424242424242
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Native FAT12 reads fragmented file data
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+mo /root/frag.txt
+p8 16 @ 504
+EOF
+EXPECT=<<EOF
+41414141454e440a4242424242424242
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Native FAT32 uses its active FAT and masks reserved entry bits
+FILE=gzip://bins/fs/fat/fat32.img.gz
+CMDS=<<EOF
+mn /root~Filesystem Type
+mc /root/live.txt
+mo /root/frag.txt
+p8 16 @ 504
+EOF
+EXPECT=<<EOF
+Filesystem Type: FAT32
+FAT32 live
+
+41414141454e440a4242424242424242
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Native FAT12 decodes a FAT entry spanning two sectors
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+mo /root/cross.txt
+p8 15 @ 504
+EOF
+EXPECT=<<EOF
+585858585858585863726f7373210a
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Native FAT file locations include the mount offset
+FILE=gzip://bins/fs/fat/fat12-offset.img.gz
+ARGS=-n
+CMDS=<<EOF
+m /mnt fat 0x1000
+mi /mnt/live.txt
+mis /mnt/live.txt
+p8 11
+EOF
+EXPECT=<<EOF
+'f file 11 0x00004800
+'f file 11 0x00004800
+4641543132206c6976650a
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Native FAT rejects invalid sector and cluster sizes
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e log.level=0
+e io.cache=true
+wx 00 @ 13
+m /bad fat 0 || echo invalid-cluster
+wx 01 @ 13
+wx 0003 @ 11
+m /bad fat 0 || echo invalid-sector
+EOF
+EXPECT=<<EOF
+invalid-cluster
+invalid-sector
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Native FAT32 rejects an active FAT index equal to the number of FATs
+FILE=gzip://bins/fs/fat/fat32.img.gz
+CMDS=<<EOF
+e log.level=0
+e io.cache=true
+wx 8200 @ 40
+m /bad fat 0 || echo invalid-fat
+EOF
+EXPECT=<<EOF
+invalid-fat
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT12 deleted entries and directories can be addressed by ID
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+?e Deleted file and directory IDs
+mdxj /root
+
+?e Entry metadata, including an empty file
+mij /root 0x1b00
+mij /root/empty.txt
+
+?e Children of the deleted directory
+mdxj /root 0x1b40
+EOF
+EXPECT=<<EOF
+Deleted file and directory IDs
+[{"type":"file","size":522,"name":"_one.txt","id":6912,"deleted":true,"flags":1},{"type":"file","size":526,"name":"_hain.txt","id":6944,"deleted":true,"flags":1},{"type":"directory","size":0,"name":"_lddir","id":6976,"deleted":true,"flags":1},{"type":"file","size":9,"name":"Lost long name.txt","id":7072,"deleted":true,"flags":3}]
+Entry metadata, including an empty file
+{"name":"_one.txt","type":"file","size":522,"id":6912,"offset":14848,"flags":1,"time":0}
+{"name":"empty.txt","type":"file","size":0,"id":6720,"flags":0,"time":0}
+Children of the deleted directory
+[{"type":"file","size":6,"name":"_hild.txt","id":17472,"deleted":true,"flags":1}]
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT listing visibility is explicit and does not leak between commands
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+mdxq /root~?
+e fs.view
+mdq /root~?
+e fs.view=deleted
+mdq /root~?
+e fs.view=all
+mdq /root~?
+e fs.view=normal
+mdq /root~?
+EOF
+EXPECT=<<EOF
+4
+normal
+6
+4
+10
+6
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT live 0x05 name escape is not a deletion marker
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx 05 @ 0x1b00
+mdxq /root~?
+mdq /root~?
+EOF
+EXPECT=<<EOF
+3
+7
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT entry IDs reject misalignment FAT metadata and out of bounds offsets
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e log.level=0
+mi /root 0x1b01 || echo unaligned
+mi /root 0x200 || echo not-a-directory-entry
+mi /root 0x100000 || echo past-volume
+EOF
+EXPECT=<<EOF
+unaligned
+not-a-directory-entry
+past-volume
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT IDs stay volume relative when a mount has a disk offset
+FILE=gzip://bins/fs/fat/fat12-offset.img.gz
+ARGS=-n
+CMDS=<<EOF
+m /mnt fat 0x1000
+mij /mnt 0x1b00
+EOF
+EXPECT=<<EOF
+{"name":"_one.txt","type":"file","size":522,"id":6912,"offset":18944,"flags":1,"time":0}
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Filesystem views reject invalid values without changing visibility
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e log.level=0
+e fs.view=bad
+e fs.view
+mdq /root~?
+EOF
+EXPECT=<<EOF
+normal
+6
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT12 file extents and disk ownership exclude slack
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+?e Complete extents, including coalesced clusters and an empty file
+miej /root/frag.txt
+miej /root/cross.txt
+miej /root/empty.txt
+
+?e Ownership in later fragments and at slack boundaries
+mfo /root 0x3401
+mfo /root 0x3410
+mfo /root 0x3411
+mfo /root 0x2e01
+mfo /root 0x2d206
+mfo /root 0x2d207
+EOF
+EXPECT=<<EOF
+Complete extents, including coalesced clusters and an empty file
+{"ranges":[{"logical":0,"physical":11264,"size":512,"flags":2},{"logical":512,"physical":13312,"size":17,"flags":2}],"status":"complete","flags":0}
+{"ranges":[{"logical":0,"physical":184320,"size":519,"flags":2}],"status":"complete","flags":0}
+{"ranges":[],"status":"complete","flags":0}
+Ownership in later fragments and at slack boundaries
+/root/frag.txt
+/root/frag.txt
+/root/cross.txt
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT12 free clusters and allocated orphans
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+?e Free extents excluding metadata
+mfuj /root
+
+?e Allocated extents without a live owner
+mfuj /root orphan
+EOF
+EXPECT=<<EOF
+Free extents excluding metadata
+{"ranges":[{"logical":10752,"physical":10752,"size":512,"flags":1},{"logical":12288,"physical":12288,"size":512,"flags":1},{"logical":14848,"physical":14848,"size":1024,"flags":1},{"logical":16384,"physical":16384,"size":512,"flags":1},{"logical":17408,"physical":17408,"size":7680,"flags":1},{"logical":26112,"physical":26112,"size":158208,"flags":1},{"logical":185344,"physical":185344,"size":863232,"flags":1}],"status":"complete"}
+Allocated extents without a live owner
+{"ranges":[{"logical":15872,"physical":15872,"size":512,"flags":6},{"logical":16896,"physical":16896,"size":512,"flags":6},{"logical":25088,"physical":25088,"size":1024,"flags":6}],"status":"complete"}
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT16 extents and orphan map use the physical sector size
+FILE=gzip://bins/fs/fat/fat16.img.gz
+CMDS=<<EOF
+miej /root/frag.txt
+mfuj /root orphan
+EOF
+EXPECT=<<EOF
+{"ranges":[{"logical":0,"physical":38912,"size":1024,"flags":2},{"logical":1024,"physical":43008,"size":17,"flags":2}],"status":"complete","flags":0}
+{"ranges":[{"logical":48128,"physical":48128,"size":1024,"flags":6},{"logical":50176,"physical":50176,"size":1024,"flags":6},{"logical":66560,"physical":66560,"size":2048,"flags":6}],"status":"complete"}
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT32 active FAT governs extents, allocation and deleted recovery
+FILE=gzip://bins/fs/fat/fat32.img.gz
+CMDS=<<EOF
+?e Fragmented extents and orphan allocation map
+miej /root/frag.txt
+mfuj /root orphan
+
+?e Recovered retained and contiguous data
+b 7
+mgx /root 565536 -
+mgx /root 565504 - contiguous
+EOF
+EXPECT=<<EOF
+Fragmented extents and orphan allocation map
+{"ranges":[{"logical":0,"physical":565760,"size":512,"flags":2},{"logical":512,"physical":567808,"size":17,"flags":2}],"status":"complete","flags":0}
+{"ranges":[{"logical":570368,"physical":570368,"size":512,"flags":6},{"logical":571392,"physical":571392,"size":512,"flags":6},{"logical":579584,"physical":579584,"size":1024,"flags":6}],"status":"complete"}
+Recovered retained and contiguous data
+CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCretained-tail
+GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGgone-tail
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT extents and orphan map include the mount disk offset
+FILE=gzip://bins/fs/fat/fat12-offset.img.gz
+ARGS=-n
+CMDS=<<EOF
+m /mnt fat 0x1000
+miej /mnt/frag.txt
+mfo /mnt 0x4401
+mfuj /mnt orphan
+EOF
+EXPECT=<<EOF
+{"ranges":[{"logical":0,"physical":15360,"size":512,"flags":2},{"logical":512,"physical":17408,"size":17,"flags":2}],"status":"complete","flags":0}
+/mnt/frag.txt
+{"ranges":[{"logical":15872,"physical":19968,"size":512,"flags":6},{"logical":16896,"physical":20992,"size":512,"flags":6},{"logical":25088,"physical":29184,"size":1024,"flags":6}],"status":"complete"}
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT allocation distinguishes bad clusters and reserved values
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx f7ffff @ 0x20f
+mfuj /root bad
+wx f1ffff @ 0x20f
+mfuj /root unknown
+EOF
+EXPECT=<<EOF
+{"ranges":[{"logical":14848,"physical":14848,"size":512,"flags":8}],"status":"complete"}
+{"ranges":[{"logical":14848,"physical":14848,"size":512,"flags":16}],"status":"complete"}
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT orphan enumeration fails if live ownership cannot be established
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx 0000 @ 0x20d
+e log.level=0
+mfuj /root orphan || echo incomplete
+EOF
+EXPECT=<<EOF
+{"ranges":[],"status":"error"}
+incomplete
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Unsupported allocation maps are not reported as free space
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+m /tmp tmp
+e log.level=0
+mfuj /tmp || echo unsupported
+mfuj /root/subdir || echo exact-mount-required
+EOF
+EXPECT=<<EOF
+{"ranges":[],"status":"unsupported"}
+unsupported
+{"ranges":[],"status":"error"}
+exact-mount-required
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT cyclic file extents return only unique clusters and an error
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx 00060000 @ 0x1a3c
+wx 3f00 @ 0x20a
+e log.level=0
+miej /root/frag.txt
+EOF
+EXPECT=<<EOF
+{"ranges":[{"logical":0,"physical":11264,"size":512,"flags":2},{"logical":512,"physical":13312,"size":512,"flags":2}],"status":"error","flags":4}
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Deleted VFAT name reconstruction is explicit and stable by entry ID
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+mij /root 0x1ba0
+e log.level=0
+mc "/root/Lost long name.txt" || echo deleted-entry-requires-id
+EOF
+EXPECT=<<EOF
+{"name":"Lost long name.txt","type":"file","size":9,"id":7072,"offset":18432,"flags":3,"time":0}
+deleted-entry-requires-id
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Deleted VFAT checksum disagreement falls back to the short name
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx 00 @ 0x1b8d
+mij /root 0x1ba0
+EOF
+EXPECT=<<EOF
+{"name":"_ostlo~1.txt","type":"file","size":9,"id":7072,"offset":18432,"flags":1,"time":0}
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=VFAT rejects unpaired UTF16 surrogates while retaining entry metadata
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx 00d8 @ 0x1aa1
+wx 00d8 @ 0x1b61
+mij /root 0x1ac0
+mij /root 0x1ba0
+EOF
+EXPECT=<<EOF
+{"name":"panda~1.txt","type":"file","size":8,"id":6848,"offset":13824,"flags":0,"time":0}
+{"name":"_ostlo~1.txt","type":"file","size":9,"id":7072,"offset":18432,"flags":1,"time":0}
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT metadata can be inspected when the first cluster is missing
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx 0000 @ 0x1b1a
+mij /root 0x1b00
+EOF
+EXPECT=<<EOF
+{"name":"_one.txt","type":"file","size":522,"id":6912,"flags":5,"time":0}
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Recursive deleted listings descend into deleted directories by ID
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+mdxrj /root
+mdxr /root 1~?
+EOF
+EXPECT=<<EOF
+[{"path":"/root/_one.txt","id":6912,"type":"file","size":522,"flags":1},{"path":"/root/_hain.txt","id":6944,"type":"file","size":526,"flags":1},{"path":"/root/_lddir","id":6976,"type":"directory","size":0,"flags":1},{"path":"/root/_lddir/_hild.txt","id":17472,"type":"file","size":6,"flags":1},{"path":"/root/Lost long name.txt","id":7072,"type":"file","size":9,"flags":3}]
+4
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT recovery preview distinguishes surviving chain and contiguous guess
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e log.level=0
+miej /root 0x1b00
+miej /root 0x1b00 contiguous
+miej /root 0x1b20
+EOF
+EXPECT=<<EOF
+{"ranges":[{"logical":0,"physical":14848,"size":512,"flags":1}],"status":"error","flags":5}
+{"ranges":[{"logical":0,"physical":14848,"size":522,"flags":33}],"status":"complete","flags":3}
+{"ranges":[{"logical":0,"physical":15872,"size":512,"flags":2},{"logical":512,"physical":16896,"size":14,"flags":2}],"status":"complete","flags":1}
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT recovery streams fragmented chains and contiguous data across read chunks
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+b 7
+mgx /root 0x1b20 -
+mgx /root 0x1b00 - contiguous
+mgx /root 0x1ba0 -
+mgx /root 0x4440 -
+EOF
+EXPECT=<<EOF
+CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCretained-tail
+GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGgone-tail
+lost-lfn
+child
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT chain recovery reports and emits a prefix without zero filling
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e log.level=0
+b 1000
+mgx /root 0x1b00 - || ?e partial
+EOF
+EXPECT=<<EOF
+GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGpartial
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT recovery refuses a deleted entry whose starting cluster has a live owner
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx 0900 @ 0x1b1a
+e log.level=0
+miej /root 0x1b00
+mgx /root 0x1b00 - || echo reused-cluster
+EOF
+EXPECT=<<EOF
+{"ranges":[],"status":"error","flags":13}
+reused-cluster
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT contiguous recovery stops before a newly allocated next cluster
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx 0b00 @ 0x1a5a
+wx 01000000 @ 0x1a5c
+wx f0ff @ 0x210
+e log.level=0
+miej /root 0x1b00 contiguous
+mgx /root 0x1b00 - contiguous || ?e partial
+EOF
+EXPECT=<<EOF
+{"ranges":[{"logical":0,"physical":14848,"size":512,"flags":33}],"status":"error","flags":15}
+GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGpartial
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT recovery refuses guesses when the ownership walk is incomplete
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx 0000 @ 0x20d
+e log.level=0
+miej /root 0x1b00 contiguous
+mgx /root 0x1b00 - contiguous || echo unknown-ownership
+EOF
+EXPECT=<<EOF
+{"ranges":[],"status":"error","flags":7}
+unknown-ownership
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT recovery validates modes directories and metadata IDs
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e log.level=0
+mgx /root 0x1b00 - guess || echo bad-mode
+mgx /root 0x1b40 - || echo directory
+mgx /root 0x1b01 - || echo bad-id
+miej /root 0x1a00 contiguous || echo live-file
+EOF
+EXPECT=<<EOF
+bad-mode
+directory
+bad-id
+live-file
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT recovery distinguishes bad clusters from reusable free data
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx f7ffff @ 0x20f
+e log.level=0
+miej /root 0x1b00 contiguous
+mgx /root 0x1b00 - contiguous || echo bad-cluster
+EOF
+EXPECT=<<EOF
+{"ranges":[],"status":"error","flags":7}
+bad-cluster
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT16 recovery supports surviving and cleared chains
+FILE=gzip://bins/fs/fat/fat16.img.gz
+CMDS=<<EOF
+b 13
+mgx /root 34080 -
+mgx /root 34048 - contiguous
+EOF
+EXPECT=<<EOF
+CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCretained-tail
+GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGgone-tail
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Filesystem carving finds live and orphaned data in allocated clusters
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e search.verbose=false
+e fs.cwd=/root
+e search.in=fs.free
+/xj 89504e470d0a1a0a
+/xj 6f727068616e0a
+/xj 4641543132206c697665
+e search.in=fs.lost
+/xj 6f727068616e0a
+/xj 89504e470d0a1a0a
+/xj 4641543132206c697665
+e search.in=fs.allocated
+/xj 6f727068616e0a
+/xj 89504e470d0a1a0a
+/xj 4641543132206c697665
+EOF
+EXPECT=<<EOF
+[{"addr":30208,"type":"hexpair","data":"89504e470d0a1a0a"}]
+[]
+[]
+[{"addr":25088,"type":"hexpair","data":"6f727068616e0a"}]
+[]
+[]
+[{"addr":25088,"type":"hexpair","data":"6f727068616e0a"}]
+[]
+[{"addr":14336,"type":"hexpair","data":"4641543132206c697665"}]
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Filesystem carving honors allocation boundaries even with physical addressing
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e search.verbose=false
+e fs.cwd=/root
+e search.in=fs.free
+e io.va=false
+e search.from=0x7600
+e search.to=0x7608
+/xj 89504e470d0a1a0a
+e search.to=0x7607
+/xj 89504e470d0a1a0a
+EOF
+EXPECT=<<EOF
+[{"addr":30208,"type":"hexpair","data":"89504e470d0a1a0a"}]
+[]
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Filesystem carving never concatenates free ranges across allocated gaps
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e search.verbose=false
+e io.cache=true
+e fs.cwd=/root
+e search.from=0x2b00
+e search.to=0x3100
+wx 4142 @ 0x2bfe
+wx 4344 @ 0x2c00
+wx 4344 @ 0x3000
+e search.in=raw
+/xj 41424344
+e search.in=fs.free
+/xj 41424344
+e search.from=0x3b00
+e search.to=0x3d00
+wx 41424344 @ 0x3bfe
+/xj 41424344
+EOF
+EXPECT=<<EOF
+[{"addr":11262,"type":"hexpair","data":"41424344"}]
+[]
+[{"addr":15358,"type":"hexpair","data":"41424344"}]
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Filesystem carving observes allocation changes and finds bad clusters
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e search.verbose=false
+e io.cache=true
+e fs.cwd=/root
+e search.in=fs.bad
+/xj 89504e470d0a1a0a
+wx f70f @ 0x23c
+/xj 89504e470d0a1a0a
+e search.in=fs.free
+/xj 89504e470d0a1a0a
+EOF
+EXPECT=<<EOF
+[]
+[{"addr":30208,"type":"hexpair","data":"89504e470d0a1a0a"}]
+[]
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Filesystem carving finds clusters with invalid FAT entries
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e search.verbose=false
+e io.cache=true
+e fs.cwd=/root
+wx f00f @ 0x23c
+e search.in=fs.unknown
+/xj 89504e470d0a1a0a
+e search.in=fs.allocated
+/xj 89504e470d0a1a0a
+e search.in=fs.free
+/xj 89504e470d0a1a0a
+EOF
+EXPECT=<<EOF
+[{"addr":30208,"type":"hexpair","data":"89504e470d0a1a0a"}]
+[]
+[]
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Filesystem carving offsets include the mounted volume prefix
+FILE=gzip://bins/fs/fat/fat12-offset.img.gz
+ARGS=-n
+CMDS=<<EOF
+e search.verbose=false
+m /mnt fat 0x1000
+e fs.cwd=/mnt
+e search.in=fs.free
+/xj 89504e470d0a1a0a
+EOF
+EXPECT=<<EOF
+[{"addr":34304,"type":"hexpair","data":"89504e470d0a1a0a"}]
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Filesystem carving refuses unsupported maps and incomplete orphan ownership
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e search.verbose=false
+m /tmp tmp
+e fs.cwd=/tmp
+e search.in=fs.free
+e log.level=0
+/xj 4142 || echo unsupported
+e fs.cwd=/root/subdir
+/xj 4142 || echo exact-mount-required
+e fs.cwd=/root
+e search.in=fs.lost
+e io.cache=true
+wx 0000 @ 0x20d
+/xj 4142 || echo incomplete
+EOF
+EXPECT=<<EOF
+unsupported
+exact-mount-required
+incomplete
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Filesystem carving rejects an unrecognized search mode
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e search.verbose=false
+e fs.cwd=/root
+e search.in=fs.allocated.extra
+/xj 4641543132206c697665 || echo invalid-mode
+EOF
+EXPECT=<<EOF
+invalid-mode
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Unknown filesystem search mode: fs.allocated.extra
+EOF
+RUN
+
+NAME=Filesystem free ranges can be searched for strings
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e search.verbose=false
+e io.cache=true
+wz FORENSICS @ 0x7700
+e fs.cwd=/root
+e search.in=fs.free
+e search.from=0x7700
+e search.to=0x7720
+/zj 7 20
+EOF
+EXPECT=<<EOF
+[{"addr":30464,"type":"string","data":"FORENSICS"}]
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Filesystem magic carving stays inside the selected free byte range
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e search.verbose=false
+e fs.cwd=/root
+e search.in=fs.free
+e search.from=0x7600
+e search.to=0x7608
+/mj
+EOF
+EXPECT=<<EOF
+[{"offset":30208,"depth":0,"info":"PNG image data,"}]
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Filesystem magic carving cannot match a signature crossing into an allocated cluster
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e search.verbose=false
+e io.cache=true
+wx 7f454c46 @ 0x2bfe
+e fs.cwd=/root
+e search.in=fs.free
+e search.from=0x2bfe
+e search.to=0x2c02
+/mj
+EOF
+EXPECT=<<EOF
+[]
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT ordinary reads reject a chain that would repeat clusters
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx 00060000 @ 0x1a3c
+wx 3f00 @ 0x20a
+e log.level=0
+mo /root/frag.txt || echo cyclic-chain
+EOF
+EXPECT=<<EOF
+cyclic-chain
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Invalid VFAT dot aliases cannot hide live ownership
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx 412e000000ffffffffffff0f0027ffffffffffffffffffffffff0000ffffffff @ 0x1aa0
+mdq /root~panda
+mfuj /root orphan
+EOF
+EXPECT=<<EOF
+panda~1.txt
+{"ranges":[{"logical":15872,"physical":15872,"size":512,"flags":6},{"logical":16896,"physical":16896,"size":512,"flags":6},{"logical":25088,"physical":25088,"size":1024,"flags":6}],"status":"complete"}
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Unreadable FAT directories report failure without preventing other listings
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx ffff @ 0x1a7a
+mdj /root/subdir || echo unreadable
+mdxrj /root~?
+?v $?
+mc /root/live.txt
+EOF
+EXPECT=<<EOF
+[]
+unreadable
+1
+0x1
+FAT12 live
+
+EOF
+EXPECT_ERR=<<EOF
+WARN: Incomplete FAT directory listing: /subdir
+ERROR: Invalid path
+WARN: Incomplete FAT directory listing: /
+ERROR: Deleted directory walk is incomplete
+EOF
+RUN
+
+NAME=Damaged FAT directory chains preserve entries read before the break
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx e5 @@s:0x2e60 0x3000 32
+wx f70f @ 0x206
+mdq /root/subdir~nested.txt
+?v $?
+EOF
+EXPECT=<<EOF
+nested.txt
+0x0
+EOF
+EXPECT_ERR=<<EOF
+WARN: Incomplete FAT directory listing: /subdir
+EOF
+RUN
+
+NAME=Deleted offset lookup preserves a reused claim while recovery refuses it
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx 0900 @ 0x1b1a
+e log.level=0
+mix /root 0x3801
+miej /root 0x1b00
+mgx /root 0x1b00 - || echo reused-cluster
+EOF
+EXPECT=<<EOF
+/root/_one.txt
+{"ranges":[],"status":"error","flags":13}
+reused-cluster
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=Deleted offset lookup remains useful when live ownership is corrupt
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+wx 0000 @ 0x20d
+e log.level=0
+mix /root 0x3a01
+miej /root 0x1b00
+EOF
+EXPECT=<<EOF
+/root/_one.txt
+{"ranges":[],"status":"error","flags":5}
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT reports fs.unwritten as unsupported
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF2
+e fs.cwd=/root
+e search.in=fs.unwritten
+/x 00
+EOF2
+EXPECT=
+EXPECT_ERR=<<EOF2
+ERROR: Cannot enumerate fs.unwritten in /root (unsupported)
+EOF2
+RUN
+
+NAME=FAT search.in=fs.deleted searches recoverable data of deleted entries
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF2
+e search.verbose=false
+e fs.cwd=/root
+e search.in=fs.deleted
+/j retained-tail
+/j child
+/j lost-lfn
+/xj 4641543132206c697665
+e search.in=fs.free
+/j retained-tail
+EOF2
+EXPECT=<<EOF2
+[{"addr":16896,"type":"string","data":"retained-tail"}]
+[{"addr":17920,"type":"string","data":"child"}]
+[{"addr":18432,"type":"string","data":"lost-lfn"}]
+[]
+[]
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=mgxj reports the checked prefix and separates an explicit contiguous guess
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+b 8
+mgxj /root 6912 chain 508
+mgxj /root 6912 contiguous 508
+mgxj /root 6944 chain 520
+mgxj /root 6976
+mgxj /root 6912 chain 513
+EOF
+EXPECT=<<EOF
+{"status":"error","flags":5,"available":512,"complete":false,"size":522,"offset":508,"hex":"47474747"}
+{"status":"complete","flags":3,"available":522,"complete":true,"size":522,"offset":508,"hex":"47474747676f6e65","next_offset":516}
+{"status":"complete","flags":1,"available":526,"complete":true,"size":526,"offset":520,"hex":"2d7461696c0a"}
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Cannot open a recoverable file entry
+ERROR: Member offset exceeds recoverable prefix
+EOF
+RUN
+
+NAME=mfoj separates a deleted claim from the live owner of the same cluster
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF
+e io.cache=true
+mfoj /root 0x3801
+wx 0900 @ 0x1b1a
+mfoj /root 0x3801
+EOF
+EXPECT=<<EOF
+{"offset":14337,"live":["/root/live.txt"],"deleted":[]}
+{"offset":14337,"live":["/root/live.txt"],"deleted":["/root/_one.txt"]}
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=FAT search.in=fs.slack finds bytes in file slack and excludes live data
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF2
+e io.cache=true
+wx 534c41434b5f4d41524b4552 @ 0x3820
+e search.verbose=false
+e fs.cwd=/root
+mfu /root slack
+e search.in=fs.slack
+/xj 534c41434b5f4d41524b4552
+/xj 4641543132206c697665
+e search.in=fs.allocated
+/xj 534c41434b5f4d41524b4552
+EOF2
+EXPECT=<<EOF2
+0x0000380b 0x0000380b 501 0x102
+0x00003411 0x00003411 495 0x102
+0x00003207 0x00003207 505 0x102
+0x00003608 0x00003608 504 0x102
+0x0002d207 0x0002d207 505 0x102
+[{"addr":14368,"type":"hexpair","data":"534c41434b5f4d41524b4552"}]
+[]
+[{"addr":14368,"type":"hexpair","data":"534c41434b5f4d41524b4552"}]
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=FAT slack excludes cluster-aligned files and empty entries
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF2
+e io.cache=true
+# Extend live.txt to the end of its cluster.
+wv4 512 @ 0x1a1c
+mfu /root slack
+EOF2
+EXPECT=<<EOF2
+0x00003411 0x00003411 495 0x102
+0x00003207 0x00003207 505 0x102
+0x00003608 0x00003608 504 0x102
+0x0002d207 0x0002d207 505 0x102
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=FAT slack rejects free, bad and cyclic cluster chains
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF2
+e io.cache=true
+# Set cluster 9 to free, then bad, preserving cluster 8.
+wx 0f00 @ 0x20d
+mfu /root slack
+wx 7fff @ 0x20d
+mfu /root slack
+# Make live.txt require a second cluster and link cluster 9 to itself.
+wv4 523 @ 0x1a1c
+wx 9f00 @ 0x20d
+mfu /root slack
+EOF2
+EXPECT=
+EXPECT_ERR=<<EOF2
+ERROR: Filesystem range enumeration: error
+ERROR: Filesystem range enumeration: error
+ERROR: Filesystem range enumeration: error
+EOF2
+RUN
+
+NAME=FAT slack requires the last cluster to contain the declared EOF
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF2
+e io.cache=true
+e log.level=0
+# live.txt has only one cluster.
+wv4 523 @ 0x1a1c
+mfuj /root slack
+# Restore live.txt and shorten frag.txt without changing its two-cluster chain.
+wv4 11 @ 0x1a1c
+wv4 17 @ 0x1a3c
+mfuj /root slack
+EOF2
+EXPECT=<<EOF2
+{"ranges":[],"status":"error"}
+{"ranges":[{"logical":14347,"physical":14347,"size":501,"flags":258}],"status":"error"}
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=FAT slack search respects maxhits and reports broken chains
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF2
+e io.cache=true
+e search.verbose=false
+e fs.cwd=/root
+wx 534c41434b5f4d41524b4552 @ 0x3820
+wx 534c41434b5f4d41524b4552 @ 0x3840
+e search.maxhits=1
+e search.in=fs.slack
+/xj 534c41434b5f4d41524b4552
+# Break the chain of frag.txt at cluster 3.
+wx 0000 @ 0x204
+mfu /root slack
+EOF2
+EXPECT=<<EOF2
+[{"addr":14368,"type":"hexpair","data":"534c41434b5f4d41524b4552"}]
+0x0000380b 0x0000380b 501 0x102
+EOF2
+EXPECT_ERR=<<EOF2
+ERROR: Filesystem range enumeration: error
+EOF2
+RUN
+
+NAME=FAT forensic view tracks surviving chains, deleted directories and cluster reuse
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF2
+mdxv /root~_one.txt
+mdxv /root 0~_hild.txt
+mdxvj /root~{[3].source}
+e io.cache=true
+wx 0900 @ 0x1b1a
+mdxvj /root~{[0].available}
+mdxvj /root~{[0].conflict}
+EOF2
+EXPECT=<<EOF2
+deleted fat-dirent _one.txt id=0x1b00 size=522 physical=14848 record=6912 metadata=6912 available=512 first=10 partial name_lost
+deleted fat-dirent _hild.txt id=0x4440 size=6 physical=17920 record=17472 parent=6976 metadata=17472 available=6 first=16 name_lost
+fat-lfn
+0
+true
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=FAT mdxv withholds recovery IDs without verified ownership
+FILE=gzip://bins/fs/fat/fat12.img.gz
+CMDS=<<EOF2
+e io.cache=true
+wx 0900 @ 0x1b5a
+mdxvj /root 0~{[2].conflict}
+mdxv /root 0~?_hild.txt
+wx 0000 @ 0x20d
+mdxvj /root~{[0].state}
+mdxv /root~?id=0x
+EOF2
+EXPECT=<<EOF2
+true
+0
+unknown
+0
+EOF2
+EXPECT_ERR=
+RUN

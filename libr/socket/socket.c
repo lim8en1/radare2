@@ -6,10 +6,12 @@
 #include <r_util.h>
 #include <r_lib.h>
 #include <errno.h>
+#include "socket_io.h"
 
 #if HAVE_LIB_SSL
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/x509v3.h>
 #endif
 
 #if __linux__ && !R2_UEFI
@@ -25,6 +27,18 @@
 R_LIB_VERSION(r_socket);
 
 #if NETWORK_DISABLED
+R_IPI bool socket_connect_tcp_controlled(RSocket *s, const char *host, const char *port, const SocketIOControl *control) {
+	return false;
+}
+
+R_IPI int socket_read_controlled(RSocket *s, ut8 *buf, int len, const SocketIOControl *control) {
+	return -1;
+}
+
+R_IPI int socket_write_controlled(RSocket *s, const void *buf, int len, const SocketIOControl *control) {
+	return -1;
+}
+
 /* no network */
 R_API RSocket *r_socket_new(bool is_ssl) {
 	return NULL;
@@ -96,6 +110,16 @@ R_API ut8 *r_socket_slurp(RSocket *s, int *len) {
 }
 #else
 
+static bool socket_connect_finished(RSocket *s) {
+	int error = 0;
+	socklen_t len = sizeof (error);
+	if (getsockopt (s->fd, SOL_SOCKET, SO_ERROR, (char *)&error, &len) != 0) {
+		r_sys_perror ("getsockopt");
+		return false;
+	}
+	return !error;
+}
+
 R_API bool r_socket_is_connected(RSocket *s) {
 	if (!r_sandbox_check (R_SANDBOX_GRAIN_SOCKET)) {
 		return false;
@@ -111,14 +135,7 @@ R_API bool r_socket_is_connected(RSocket *s) {
 	r_socket_block_time (s, true, 0, 0);
 	return ret == 1;
 #else
-	int error = 0;
-	socklen_t len = sizeof (error);
-	int ret = getsockopt (s->fd, SOL_SOCKET, SO_ERROR, &error, &len);
-	if (ret != 0) {
-		r_sys_perror ("getsockopt");
-		return false;
-	}
-	return (error == 0);
+	return socket_connect_finished (s);
 #endif
 }
 
@@ -147,9 +164,111 @@ static int socket_wait(RSocket *s, bool wr, ut32 secs, ut32 usecs) {
 	FD_ZERO (&fds);
 	FD_SET (s->fd, &fds);
 	struct timeval tv = { secs, usecs };
+#if R2__WINDOWS__
+	fd_set failed = fds;
+	return select (0, wr? NULL: &fds, wr? &fds: NULL, wr? &failed: NULL, &tv);
+#else
 	return select (s->fd + 1, wr? NULL: &fds, wr? &fds: NULL, NULL, &tv);
 #endif
+#endif
 }
+
+static inline bool socket_would_block(void) {
+#if R2__WINDOWS__
+	return WSAGetLastError () == WSAEWOULDBLOCK;
+#else
+	return errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+}
+
+static inline bool socket_interrupted(void) {
+#if R2__WINDOWS__
+	return WSAGetLastError () == WSAEINTR;
+#else
+	return errno == EINTR;
+#endif
+}
+
+static bool socket_wait_controlled(RSocket *s, bool write, const SocketIOControl *control) {
+	while (socket_io_active (control)) {
+		ut64 wait = 100000;
+		if (control->deadline) {
+			const ut64 now = r_time_now_mono ();
+			if (now >= control->deadline) {
+				return false;
+			}
+			wait = R_MIN (wait, control->deadline - now);
+		}
+		const int ready = socket_wait (s, write, 0, wait);
+		if (ready > 0) {
+			return socket_io_active (control);
+		}
+		if (ready < 0 && !socket_interrupted ()) {
+			return false;
+		}
+	}
+	return false;
+}
+
+static bool socket_set_blocking(RSocket *s, bool block) {
+#if R2__WINDOWS__
+	u_long nonblock = !block;
+	return ioctlsocket (s->fd, FIONBIO, &nonblock) == 0;
+#elif R2__UNIX__
+	int flags = fcntl (s->fd, F_GETFL, 0);
+	return flags >= 0 && fcntl (s->fd, F_SETFL, block? flags & ~O_NONBLOCK: flags | O_NONBLOCK) == 0;
+#else
+	return true;
+#endif
+}
+
+#if HAVE_LIB_SSL
+static bool socket_ssl_wait(RSocket *s, int error, const SocketIOControl *control) {
+	if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) {
+		return false;
+	}
+	const bool write = error == SSL_ERROR_WANT_WRITE;
+	return control? socket_wait_controlled (s, write, control): socket_wait (s, write, 1, 0) > 0;
+}
+
+static bool socket_ssl_verify_peer(RSocket *s, const char *host) {
+#if OPENSSL_VERSION_NUMBER >= 0x10002000L
+	if (!SSL_CTX_set_default_verify_paths (s->ctx)) {
+		return false;
+	}
+	SSL_set_verify (s->sfd, SSL_VERIFY_PEER, NULL);
+	X509_VERIFY_PARAM *verify = SSL_get0_param (s->sfd);
+	X509_VERIFY_PARAM_set_hostflags (verify, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+	return X509_VERIFY_PARAM_set1_ip_asc (verify, host)
+		|| (X509_VERIFY_PARAM_set1_host (verify, host, 0) && SSL_set_tlsext_host_name (s->sfd, host));
+#else
+	return false;
+#endif
+}
+
+static bool socket_ssl_connect(RSocket *s, const char *host, const SocketIOControl *control) {
+	s->ctx = SSL_CTX_new (SSLv23_client_method ());
+	if (!s->ctx) {
+		return false;
+	}
+	s->sfd = SSL_new (s->ctx);
+	if (!s->sfd || !SSL_set_fd (s->sfd, s->fd) || (control && !socket_ssl_verify_peer (s, host))) {
+		return false;
+	}
+	int retries = 10;
+	while (!control || socket_io_active (control)) {
+		ERR_clear_error ();
+		const int ret = SSL_connect (s->sfd);
+		if (ret == 1) {
+			return true;
+		}
+		if (!ret || (!control && !retries--) || !socket_ssl_wait (s, SSL_get_error (s->sfd, ret), control)) {
+			break;
+		}
+	}
+	return false;
+}
+#endif
 
 #if R2__UNIX__
 static bool __connect_unix(RSocket *s, const char *file) {
@@ -286,8 +405,10 @@ R_API bool r_socket_spawn(RSocket *s, const char *cmd, unsigned int timeout) {
 	return true;
 }
 
-R_API bool r_socket_connect(RSocket *s, const char *host, const char *port, int proto, unsigned int timeout) {
-	R_RETURN_VAL_IF_FAIL (s, false);
+static bool socket_connect(RSocket *s, const char *host, const char *port, int proto, unsigned int timeout, const SocketIOControl *control) {
+	if (control && !socket_io_active (control)) {
+		return false;
+	}
 	if (!r_sandbox_check_connect (host)) {
 		R_LOG_ERROR ("sandbox: network access denied for '%s'", host);
 		return false;
@@ -391,11 +512,11 @@ R_API bool r_socket_connect(RSocket *s, const char *host, const char *port, int 
 				gai_strerror (gai), host, port);
 			return false;
 		}
-		for (rp = res; rp; rp = rp->ai_next) {
+		for (rp = res; rp && (!control || socket_io_active (control)); rp = rp->ai_next) {
 			int flag = 1;
 
 			s->fd = socket (rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-			if (s->fd == -1) {
+			if (s->fd == R_INVALID_SOCKET) {
 				r_sys_perror ("socket");
 				continue;
 			}
@@ -403,13 +524,14 @@ R_API bool r_socket_connect(RSocket *s, const char *host, const char *port, int 
 			switch (proto) {
 			case R_SOCKET_PROTO_TCP:
 				ret = setsockopt (s->fd, IPPROTO_TCP, TCP_NODELAY, (char *)&flag, sizeof (flag));
-				if (ret < 0) {
-					r_sys_perror ("setsockopt");
-					close (s->fd);
-					s->fd = -1;
+				if (ret < 0 || (control && !socket_set_blocking (s, false))) {
+					r_sys_perror ("configure TCP socket");
+					r_socket_close_fd (s);
 					continue;
 				}
-				r_socket_block_time (s, true, 1, 0);
+				if (!control) {
+					r_socket_block_time (s, true, 1, 0);
+				}
 				ret = connect (s->fd, rp->ai_addr, rp->ai_addrlen);
 				break;
 			case R_SOCKET_PROTO_UDP:
@@ -438,69 +560,71 @@ R_API bool r_socket_connect(RSocket *s, const char *host, const char *port, int 
 				break;
 			}
 
-			if (ret == 0) {
-				freeaddrinfo (res);
-				goto success;
-			}
-			if (errno == EINPROGRESS) {
+			if (ret && control) {
+#if R2__WINDOWS__
+				const bool pending = socket_would_block ();
+#else
+				const bool pending = errno == EINPROGRESS || socket_interrupted ();
+#endif
+				if (pending && socket_wait_controlled (s, true, control) && socket_connect_finished (s)) {
+					ret = 0;
+				}
+			} else if (ret && errno == EINPROGRESS) {
 				if (socket_wait (s, true, timeout, 0) != -1) {
 					if (r_socket_is_connected (s)) {
-						freeaddrinfo (res);
-						goto success;
+						ret = 0;
 					}
 				} else {
 					r_sys_perror ("connect");
 				}
 			}
-			r_socket_close (s);
+			if (!ret) {
+				freeaddrinfo (res);
+				goto success;
+			}
+			if (control) {
+				r_socket_close_fd (s);
+			} else {
+				r_socket_close (s);
+			}
 		}
 		freeaddrinfo (res);
-		if (!rp) {
-			// R_LOG_ERROR ("Could not resolve address '%s' or failed to connect", host);
-			return false;
-		}
+		return false;
 	}
 success:
 #if HAVE_LIB_SSL
-	if (s->is_ssl) {
-		s->ctx = SSL_CTX_new (SSLv23_client_method ());
-		if (!s->ctx) {
-			r_socket_close (s);
-			return false;
+	if (s->is_ssl && !socket_ssl_connect (s, host, control)) {
+		if (control) {
+			r_socket_close_fd (s);
 		}
-		s->sfd = SSL_new (s->ctx);
-		SSL_set_fd (s->sfd, s->fd);
-		int ret = SSL_connect (s->sfd);
-		if (ret != 1) {
-			int error = SSL_get_error (s->sfd, ret);
-			int tries = 10;
-			while (tries && ret && (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE)) {
-				if (socket_wait (s, error == SSL_ERROR_WANT_WRITE, 1, 0) < 1) {
-					r_socket_close (s);
-					return false;
-				}
-				ret = SSL_connect (s->sfd);
-				if (ret == 1) {
-					return true;
-				}
-				error = SSL_get_error (s->sfd, ret);
-				tries--;
-			}
-			r_socket_close (s);
-			return false;
-		}
+		r_socket_close (s);
+		return false;
 	}
 #endif
 	return true;
 }
 
+R_API bool r_socket_connect(RSocket *s, const char *host, const char *port, int proto, unsigned int timeout) {
+	R_RETURN_VAL_IF_FAIL (s, false);
+	return socket_connect (s, host, port, proto, timeout, NULL);
+}
+
+R_IPI bool socket_connect_tcp_controlled(RSocket *s, const char *host, const char *port, const SocketIOControl *control) {
+	return socket_connect (s, host, port, R_SOCKET_PROTO_TCP, 0, control);
+}
+
 /* close the file descriptor associated with the RSocket s */
 R_API bool r_socket_close_fd(RSocket *s) {
-#ifdef _MSC_VER
-	return s->fd != INVALID_SOCKET? closesocket (s->fd): false;
+	if (!s || s->fd == R_INVALID_SOCKET) {
+		return false;
+	}
+#if R2__WINDOWS__
+	int ret = closesocket (s->fd);
 #else
-	return s->fd != -1? close (s->fd): false;
+	int ret = close (s->fd);
 #endif
+	s->fd = R_INVALID_SOCKET;
+	return ret != 0;
 }
 
 /* shutdown the socket and close the file descriptor */
@@ -524,11 +648,8 @@ R_API bool r_socket_close(RSocket *s) {
 			nonblock = 0;
 			ioctlsocket (s->fd, FIONBIO, &nonblock);
 		}
-		ret = closesocket (s->fd);
-#else
-		ret = close (s->fd);
 #endif
-		s->fd = R_INVALID_SOCKET;
+		ret = r_socket_close_fd (s);
 	}
 #if HAVE_LIB_SSL
 	if (s->is_ssl && s->sfd) {
@@ -558,11 +679,53 @@ R_API int r_socket_port_by_name(const char *name) {
 	return (p && p->s_port)? ntohs (p->s_port): r_num_get (NULL, name);
 }
 
-R_API bool r_socket_listen(RSocket *s, const char *port, const char *certfile) {
-	int optval = 1;
-	int ret;
-	struct linger linger = { 0 };
+static bool socket_listen_open(RSocket *s, bool range) {
+	switch (s->proto) {
+	case R_SOCKET_PROTO_TCP:
+		s->fd = socket (AF_INET, SOCK_STREAM, R_SOCKET_PROTO_TCP);
+		break;
+	case R_SOCKET_PROTO_UDP:
+		s->fd = socket (AF_INET, SOCK_DGRAM, R_SOCKET_PROTO_UDP);
+		break;
+	default:
+		R_LOG_ERROR ("Invalid protocol for socket");
+		return false;
+	}
+	if (s->fd == R_INVALID_SOCKET) {
+		return false;
+	}
 
+	struct linger linger = { .l_onoff = 1, .l_linger = 1 };
+#if R2__WINDOWS__
+	// Windows accepted sockets inherit SO_SNDBUF, so keep room for HTTP responses.
+	int sendbuf = 65536;
+	int optval = 1;
+	const int reuseopt = range? SO_EXCLUSIVEADDRUSE: SO_REUSEADDR;
+#else
+	int sendbuf = 1500; // Force MTU to fix close after write.
+	int optval = !range || s->proto == R_SOCKET_PROTO_TCP;
+	const int reuseopt = SO_REUSEADDR;
+#endif
+	if (setsockopt (s->fd, SOL_SOCKET, SO_LINGER, (void *)&linger, sizeof (linger)) < 0
+			|| setsockopt (s->fd, SOL_SOCKET, SO_SNDBUF, (void *)&sendbuf, sizeof (sendbuf)) < 0
+			|| setsockopt (s->fd, SOL_SOCKET, reuseopt, (void *)&optval, sizeof (optval)) < 0) {
+		r_socket_close_fd (s);
+		return false;
+	}
+	return true;
+}
+
+static bool socket_port_unavailable(void) {
+#if R2__WINDOWS__
+	const int error = WSAGetLastError ();
+	return error == WSAEADDRINUSE || error == WSAEACCES;
+#else
+	return errno == EADDRINUSE || errno == EACCES;
+#endif
+}
+
+R_API bool r_socket_listen(RSocket *s, const char *port, const char *certfile) {
+	R_RETURN_VAL_IF_FAIL (s && port, false);
 	if (s->proto == R_SOCKET_PROTO_UNIX) {
 #if R2__UNIX__
 		return __listen_unix (s, port);
@@ -580,85 +743,72 @@ R_API bool r_socket_listen(RSocket *s, const char *port, const char *certfile) {
 		return false;
 	}
 #endif
+	int first, last;
+	const char *range = strstr (port, "..");
+	if (range) {
+		char *end;
+		const unsigned long low = strtoul (port, &end, 10);
+		if (!isdigit ((ut8)*port) || end != range || !low || low > UT16_MAX) {
+			return false;
+		}
+		const unsigned long high = strtoul (range + 2, &end, 10);
+		if (!isdigit ((ut8)range[2]) || *end || high < low || high > UT16_MAX) {
+			return false;
+		}
+		first = (int)low;
+		last = (int)high;
+	} else if (!strcmp (port, "0")) {
+		first = last = 0;
+	} else {
+		first = r_socket_port_by_name (port);
+		if (first < 1 || first > UT16_MAX) {
+			return false;
+		}
+		last = first;
+	}
 	if (s->proto == R_SOCKET_PROTO_NONE) {
 		s->proto = R_SOCKET_PROTO_DEFAULT;
-	}
-	switch (s->proto) {
-	case R_SOCKET_PROTO_TCP:
-		if ((s->fd = socket (AF_INET, SOCK_STREAM, R_SOCKET_PROTO_TCP)) == R_INVALID_SOCKET) {
-			return false;
-		}
-		break;
-	case R_SOCKET_PROTO_UDP:
-		if ((s->fd = socket (AF_INET, SOCK_DGRAM, R_SOCKET_PROTO_UDP)) == R_INVALID_SOCKET) {
-			return false;
-		}
-		break;
-	default:
-		R_LOG_ERROR ("Invalid protocol for socket");
-		return false;
-	}
-
-	linger.l_onoff = 1;
-	linger.l_linger = 1;
-	ret = setsockopt (s->fd, SOL_SOCKET, SO_LINGER, (void *)&linger, sizeof (linger));
-	if (ret < 0) {
-		return false;
-	}
-#if R2__WINDOWS__
-	{ // On Windows, accepted sockets inherit the listening socket's SO_SNDBUF.
-	  // 1500 truncates HTTP responses; use 64K so r2mcp/=H responses fit.
-		int x = 65536;
-		ret = setsockopt (s->fd, SOL_SOCKET, SO_SNDBUF, (void *)&x, sizeof (int));
-		if (ret < 0) {
-			return false;
-		}
-	}
-#else
-	{ // fix close after write bug //
-		int x = 1500; // FORCE MTU
-		ret = setsockopt (s->fd, SOL_SOCKET, SO_SNDBUF, (void *)&x, sizeof (int));
-		if (ret < 0) {
-			return false;
-		}
-	}
-#endif
-	ret = setsockopt (s->fd, SOL_SOCKET, SO_REUSEADDR, (void *)&optval, sizeof optval);
-	if (ret < 0) {
-		return false;
 	}
 
 	memset (&s->sa, 0, sizeof (s->sa));
 	s->sa.sin_family = AF_INET;
 	s->sa.sin_addr.s_addr = htonl (s->local? INADDR_LOOPBACK: INADDR_ANY);
-	s->port = r_socket_port_by_name (port);
-	if (s->port < 1) {
-		return false;
-	}
-	s->sa.sin_port = htons (s->port); // TODO honor etc/services
-	if (bind (s->fd, (struct sockaddr *)&s->sa, sizeof (s->sa)) < 0) {
-		r_sys_perror ("bind");
-#ifdef _MSC_VER
-		closesocket (s->fd);
-#else
-		close (s->fd);
-#endif
-		return false;
-	}
 #if R2__UNIX__
 	r_sys_signal (SIGPIPE, SIG_IGN);
 #endif
-	if (s->proto == R_SOCKET_PROTO_TCP) {
-		if (listen (s->fd, 32) < 0) {
-			r_sys_perror ("listen");
-#ifdef _MSC_VER
-			closesocket (s->fd);
-#else
-			close (s->fd);
-#endif
+	int candidate;
+	for (candidate = first; candidate <= last; candidate++) {
+		if (!socket_listen_open (s, !!range)) {
+			return false;
+		}
+		s->sa.sin_port = htons (candidate);
+		const char *failed = NULL;
+		if (bind (s->fd, (struct sockaddr *)&s->sa, sizeof (s->sa)) < 0) {
+			failed = "bind";
+		} else if (s->proto == R_SOCKET_PROTO_TCP && listen (s->fd, 32) < 0) {
+			failed = "listen";
+		}
+		if (!failed) {
+			break;
+		}
+		const bool retry = candidate < last && socket_port_unavailable ();
+		if (!retry) {
+			r_sys_perror (failed);
+		}
+		r_socket_close_fd (s);
+		if (!retry) {
 			return false;
 		}
 	}
+	if (!candidate) {
+		socklen_t len = sizeof (s->sa);
+		if (getsockname (s->fd, (struct sockaddr *)&s->sa, &len) < 0) {
+			r_sys_perror ("getsockname");
+			r_socket_close_fd (s);
+			return false;
+		}
+	}
+	s->port = ntohs (s->sa.sin_port);
 #if HAVE_LIB_SSL
 	if (s->is_ssl) {
 		s->ctx = SSL_CTX_new (SSLv23_method ());
@@ -687,11 +837,8 @@ R_API RSocket *r_socket_accept(RSocket *s) {
 		return NULL;
 	}
 	sock = R_NEW0 (RSocket);
-	if (!sock) {
-		return NULL;
-	}
 	// signal (SIGPIPE, SIG_DFL);
-	sock->fd = accept (s->fd, (struct sockaddr *)&s->sa, &salen);
+	sock->fd = accept (s->fd, (struct sockaddr *)&sock->sa, &salen);
 	if (sock->fd == R_INVALID_SOCKET) {
 		// EINTR Is received when the terminal is resized
 		if (errno != EWOULDBLOCK && errno != EINTR) {
@@ -700,6 +847,11 @@ R_API RSocket *r_socket_accept(RSocket *s) {
 		}
 		free (sock);
 		return NULL;
+	}
+	sock->proto = s->proto;
+	if (sock->proto == R_SOCKET_PROTO_TCP) {
+		int enabled = 1;
+		setsockopt (sock->fd, IPPROTO_TCP, TCP_NODELAY, (char *)&enabled, sizeof (enabled));
 	}
 #if HAVE_LIB_SSL
 	sock->is_ssl = s->is_ssl;
@@ -728,6 +880,11 @@ R_API RSocket *r_socket_accept(RSocket *s) {
 R_API RSocket *r_socket_accept_timeout(RSocket *s, unsigned int timeout) {
 	int r = socket_wait (s, false, timeout, 0);
 	if (r < 0) {
+#if !R2__WINDOWS__
+		if (errno == EINTR) {
+			return NULL;
+		}
+#endif
 		r_sys_perror ("select");
 	} else if (r > 0) {
 		return r_socket_accept (s);
@@ -738,27 +895,9 @@ R_API RSocket *r_socket_accept_timeout(RSocket *s, unsigned int timeout) {
 
 // Only applies to read in UNIX
 R_API bool r_socket_block_time(RSocket *s, bool block, int sec, int usec) {
-#if R2__UNIX__
-	int ret, flags;
-#endif
-	if (!s) {
+	if (!s || !socket_set_blocking (s, block)) {
 		return false;
 	}
-#if R2__UNIX__
-	flags = fcntl (s->fd, F_GETFL, 0);
-	if (flags < 0) {
-		return false;
-	}
-	ret = fcntl (s->fd, F_SETFL, block? (flags & ~O_NONBLOCK): (flags | O_NONBLOCK));
-	if (ret < 0) {
-		return false;
-	}
-#elif R2__WINDOWS__
-	{
-		u_long nonblock = block ? 0 : 1;
-		ioctlsocket (s->fd, FIONBIO, &nonblock);
-	}
-#endif
 	if (sec < 0) {
 		sec = 0;
 	}
@@ -819,6 +958,45 @@ R_API char *r_socket_tostring(RSocket *s) {
 }
 
 /* Read/Write functions */
+static int socket_transfer_controlled(RSocket *s, void *input, const void *output, int len, const SocketIOControl *control) {
+	const bool write = output != NULL;
+	while (socket_io_active (control)) {
+#if HAVE_LIB_SSL
+		if (s->is_ssl) {
+			ERR_clear_error ();
+			const int n = write? SSL_write (s->sfd, output, len): SSL_read (s->sfd, input, len);
+			if (n > 0) {
+				return n;
+			}
+			const int error = SSL_get_error (s->sfd, n);
+			if (error == SSL_ERROR_ZERO_RETURN) {
+				return 0;
+			}
+			if (!socket_ssl_wait (s, error, control)) {
+				break;
+			}
+			continue;
+		}
+#endif
+		const int n = write? send (s->fd, output, len, 0): recv (s->fd, input, len, 0);
+		if (n >= 0) {
+			return n;
+		}
+		if (!socket_interrupted () && (!socket_would_block () || !socket_wait_controlled (s, write, control))) {
+			break;
+		}
+	}
+	return -1;
+}
+
+R_IPI int socket_read_controlled(RSocket *s, ut8 *buf, int len, const SocketIOControl *control) {
+	return socket_transfer_controlled (s, buf, NULL, len, control);
+}
+
+R_IPI int socket_write_controlled(RSocket *s, const void *buf, int len, const SocketIOControl *control) {
+	return socket_transfer_controlled (s, NULL, buf, len, control);
+}
+
 R_API int r_socket_write(RSocket *s, const void *buf, int len) {
 	int ret, delta = 0;
 #if R2__UNIX__
@@ -965,10 +1143,8 @@ R_API int r_socket_gets(RSocket *s, char *buf, int size) {
 
 R_API RSocket *r_socket_new_from_fd(int fd) {
 	RSocket *s = R_NEW0 (RSocket);
-	if (s) {
-		s->fd = fd;
-		s->proto = R_SOCKET_PROTO_DEFAULT;
-	}
+	s->fd = fd;
+	s->proto = R_SOCKET_PROTO_DEFAULT;
 	return s;
 }
 

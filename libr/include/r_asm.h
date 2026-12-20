@@ -38,6 +38,16 @@ typedef struct r_asm_code_t {
 	RCFloatProfile cfloat_profile;
 } RAsmCode;
 
+typedef RBinLinkImport RAsmImport;
+
+typedef struct r_asm_link_t {
+	RList *libraries; // char *
+	RList *imports; // RAsmImport *
+	ut32 data_align; // Optional in link mode.
+	ut8 import_slot_size; // Defaults to eight bytes.
+	ut64 data_offset; // Offset from the start of the assembled bytes.
+} RAsmLink;
+
 typedef RList* (*RAnalVarList)(RAnalFunction *fcn, int kind);
 
 typedef struct r_parse_t {
@@ -143,6 +153,9 @@ R_API int r_asm_disassemble(RAsm *a, RAnalOp *op, const ut8 *buf, int len);
 R_API RAsmCode* r_asm_mdisassemble(RAsm *a, const ut8 *buf, int len);
 R_API RAsmCode* r_asm_mdisassemble_hexstr(RAsm *a, RParse *p, const char *hexstr);
 R_API RAsmCode* r_asm_assemble(RAsm *a, const char *buf);
+// Initialize link to zero before use and release it with r_asm_link_fini().
+R_API R_OWNED RAsmCode *r_asm_assemble_link(RAsm *a, const char *buf, RAsmLink * R_NULLABLE link);
+R_API void r_asm_link_fini(RAsmLink *link);
 
 R_API char *r_asm_tostring(RAsm *a, ut64 addr, const ut8 *b, int l);
 /* to ease the use of the native bindings (not used in r2) */
@@ -185,6 +198,7 @@ extern RAsmPlugin r_asm_plugin_gb;
 extern RAsmPlugin r_asm_plugin_h8300;
 extern RAsmPlugin r_asm_plugin_hppa;
 extern RAsmPlugin r_asm_plugin_java;
+extern RAsmPlugin r_asm_plugin_lua;
 extern RAsmPlugin r_asm_plugin_m68k;
 extern RAsmPlugin r_asm_plugin_mips;
 extern RAsmPlugin r_asm_plugin_msp430;
@@ -193,6 +207,7 @@ extern RAsmPlugin r_asm_plugin_null;
 extern RAsmPlugin r_asm_plugin_pickle;
 extern RAsmPlugin r_asm_plugin_pyc;
 extern RAsmPlugin r_asm_plugin_ppc;
+extern RAsmPlugin r_asm_plugin_kvx;
 extern RAsmPlugin r_asm_plugin_ptx;
 extern RAsmPlugin r_asm_plugin_riscv;
 extern RAsmPlugin r_asm_plugin_sbpf;
@@ -200,6 +215,7 @@ extern RAsmPlugin r_asm_plugin_s1c88;
 extern RAsmPlugin r_asm_plugin_s390;
 extern RAsmPlugin r_asm_plugin_xtensa;
 extern RAsmPlugin r_asm_plugin_sh;
+extern RAsmPlugin r_asm_plugin_sm5xx;
 extern RAsmPlugin r_asm_plugin_sparc;
 extern RAsmPlugin r_asm_plugin_stm8;
 extern RAsmPlugin r_asm_plugin_tms320;

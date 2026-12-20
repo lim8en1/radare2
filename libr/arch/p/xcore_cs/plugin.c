@@ -19,9 +19,6 @@
 static void opex(RStrBuf *buf, csh handle, cs_insn *insn) {
 	int i;
 	PJ *pj = pj_new ();
-	if (!pj) {
-		return;
-	}
 	pj_o (pj);
 	pj_ka (pj, "operands");
 	cs_xcore *x = &insn->detail->xcore;
@@ -60,8 +57,8 @@ static void opex(RStrBuf *buf, csh handle, cs_insn *insn) {
 
 static csh cs_handle_for_session(RArchSession *as) {
 	R_RETURN_VAL_IF_FAIL (as && as->data, 0);
-	CapstonePluginData *pd = as->data;
-	return pd->cs_handle;
+	CapstonePluginData *cpd = as->data;
+	return r2cs_handle (as, cpd);
 }
 
 static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
@@ -76,7 +73,7 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 
 	op->size = 2;
 	RArchCSInsn csi;
-	bool ok = r_arch_cs_disasm_iter (handle, buf, len, addr, &csi);
+	bool ok = r2cs_disasm_iter (handle, buf, len, addr, &csi);
 	cs_insn *insn = &csi.insn;
 	if (!ok) {
 		op->type = R_ANAL_OP_TYPE_ILL;
@@ -102,18 +99,35 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		case XCORE_INS_ECALLF:
 		case XCORE_INS_ECALLT:
 			op->type = R_ANAL_OP_TYPE_CALL;
-			op->jump = INSOP(0).imm;
 			break;
-		/* ??? */
 		case XCORE_INS_BL:
-		case XCORE_INS_BLA:
+			op->type = R_ANAL_OP_TYPE_CALL;
+			if (insn->detail->xcore.op_count > 0 && INSOP(0).type == XCORE_OP_IMM) {
+				op->jump = (ut32)(addr + insn->size + 2 * (st64)INSOP(0).imm);
+			}
+			break;
+		case XCORE_INS_BLA: // call through a register
+			op->type = R_ANAL_OP_TYPE_RCALL;
+			break;
 		case XCORE_INS_BLAT:
+			op->type = R_ANAL_OP_TYPE_UCALL;
+			break;
 		case XCORE_INS_BT:
 		case XCORE_INS_BF:
+			op->type = R_ANAL_OP_TYPE_CJMP;
+			if (insn->detail->xcore.op_count > 1 && INSOP(1).type == XCORE_OP_IMM) {
+				op->jump = (ut32)(addr + insn->size + 2 * (st64)INSOP(1).imm);
+				op->fail = (ut32)(addr + insn->size);
+			}
+			break;
 		case XCORE_INS_BU:
+			op->type = R_ANAL_OP_TYPE_JMP;
+			if (insn->detail->xcore.op_count > 0 && INSOP(0).type == XCORE_OP_IMM) {
+				op->jump = (ut32)(addr + insn->size + 2 * (st64)INSOP(0).imm);
+			}
+			break;
 		case XCORE_INS_BRU:
-			op->type = R_ANAL_OP_TYPE_CALL;
-			op->jump = INSOP(0).imm;
+			op->type = R_ANAL_OP_TYPE_UJMP;
 			break;
 		case XCORE_INS_SUB:
 		case XCORE_INS_LSUB:
@@ -134,7 +148,7 @@ static int archinfo(RArchSession *as, ut32 q) {
 
 static char *mnemonics(RArchSession *as, int id, bool json) {
 	CapstonePluginData *cpd = as->data;
-	return r_arch_cs_mnemonics (as, cpd->cs_handle, id, json);
+	return r2cs_mnemonics (as, r2cs_handle (as, cpd), id, json);
 }
 
 static bool init(RArchSession *as) {
@@ -145,8 +159,7 @@ static bool init(RArchSession *as) {
 	}
 	as->data = R_NEW0 (CapstonePluginData);
 	CapstonePluginData *cpd = (CapstonePluginData*)as->data;
-	if (!r_arch_cs_init (as, &cpd->cs_handle)) {
-		R_LOG_ERROR ("Cannot initialize capstone");
+	if (!r2cs_handle (as, cpd)) {
 		R_FREE (as->data);
 		return false;
 	}
@@ -156,7 +169,7 @@ static bool init(RArchSession *as) {
 static bool fini(RArchSession *as) {
 	R_RETURN_VAL_IF_FAIL (as, false);
 	CapstonePluginData *cpd = as->data;
-	cs_close (&cpd->cs_handle);
+	r2cs_fini (cpd);
 	R_FREE (as->data);
 	return true;
 }

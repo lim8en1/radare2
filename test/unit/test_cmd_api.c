@@ -344,6 +344,7 @@ typedef struct {
 } CorePluginState;
 
 static CorePluginState core_plugin_state;
+static const char *core_plugin_decompiler_json;
 
 static bool test_core_plugin_init(RCorePluginSession *cps) {
 	core_plugin_state = (CorePluginState) { 0 };
@@ -366,8 +367,12 @@ static RCmdResult test_core_plugin_call(RCmdContext *ctx) {
 
 static bool test_core_plugin_legacy_call(RCorePluginSession *cps, const char *input) {
 	CorePluginState *state = cps->data;
-	if (!strcmp (input, "legacyplug")) {
+	if (!strcmp (input, "legacyplug") || !strcmp (input, "pddA")
+			|| !strcmp (input, "yrs") || !strcmp (input, "yr?") || !strcmp (input, "yara list")) {
 		state->legacy_calls++;
+		if (core_plugin_decompiler_json && !strcmp (input, "pddA")) {
+			r_cons_print (cps->core->cons, core_plugin_decompiler_json);
+		}
 		return true;
 	}
 	return false;
@@ -393,9 +398,44 @@ static bool test_r_core_plugin_context_callback(void) {
 	mu_assert_true (core_plugin_state.context_ok, "plugin receives its session and command context");
 	mu_assert_eq (r_core_call (core, "legacyplug"), 1, "legacy callback remains available");
 	mu_assert_eq (core_plugin_state.legacy_calls, 1, "legacy callback called once");
+	r_config_set (core->config, "cmd.pdc", "pdd");
+	r_core_call (core, "pdcj");
+	mu_assert_eq (core_plugin_state.legacy_calls, 2, "pdcj requests r2dec offset annotations");
+	r_core_call (core, "pdcjb");
+	mu_assert_eq (core_plugin_state.legacy_calls, 3, "block JSON also requests r2dec offset annotations");
+	r_core_call (core, "yrs");
+	r_core_call (core, "yr?");
+	r_core_call (core, "yara list");
+	r_core_call (core, "yl");
+	mu_assert_eq (core_plugin_state.legacy_calls, 6, "YARA prefixes reach the plugin intact");
 	mu_assert_true (r_core_plugin_remove (core->rcmd, &plugin), "remove contextual core plugin");
 	r_core_call (core, "ctxplug?");
 	mu_assert_eq (core_plugin_state.calls, 1, "removed plugin is no longer dispatched");
+	r_core_free (core);
+	mu_end;
+}
+
+static bool test_core_plugin_twin_call(RCorePluginSession *cps, const char *input) {
+	return !strcmp (input, "twinplug");
+}
+
+static bool test_r_core_plugin_remove_same_name(void) {
+	RCore *core = r_core_new ();
+	RCorePlugin plugin = {
+		.meta = { .name = "test-twin-plugin" },
+		.init = test_core_plugin_init,
+		.call = test_core_plugin_legacy_call,
+	};
+	RCorePlugin twin = {
+		.meta = { .name = "test-twin-plugin" },
+		.call = test_core_plugin_twin_call,
+	};
+	mu_assert_true (r_core_plugin_add (core->rcmd, &plugin), "add core plugin");
+	mu_assert_true (r_core_plugin_add (core->rcmd, &twin), "add core plugin with the same name");
+	mu_assert_true (r_core_plugin_check (core->rcmd, "twinplug"), "twin plugin is dispatched");
+	mu_assert_true (r_core_plugin_remove (core->rcmd, &twin), "remove the twin plugin");
+	mu_assert_false (r_core_plugin_check (core->rcmd, "twinplug"), "removed twin is no longer dispatched");
+	mu_assert_true (r_core_plugin_check (core->rcmd, "legacyplug"), "plugin with the same name remains");
 	r_core_free (core);
 	mu_end;
 }
@@ -460,6 +500,90 @@ static bool test_r_cmd_alias_growth(void) {
 	mu_end;
 }
 
+static bool test_graph_block_decompiler(void) {
+	RCore *core = r_core_new ();
+	mu_assert_notnull (r_core_file_open (core, "malloc://64", R_PERM_RWX, 0), "open graph memory");
+	mu_assert_true (r_core_bin_load (core, "malloc://64", 0), "load graph memory");
+	r_config_set (core->config, "asm.arch", "x86");
+	r_config_set_i (core->config, "asm.bits", 64);
+	r_config_set_i (core->config, "scr.color", 0);
+	r_core_cmd0 (core, "wx b80100000085ff740483c002c331c0c3; af");
+	RCorePlugin plugin = {
+		.meta = { .name = "test-block-decompiler", .license = "MIT" },
+		.init = test_core_plugin_init,
+		.call = test_core_plugin_legacy_call,
+	};
+	mu_assert_true (r_core_plugin_add (core->rcmd, &plugin), "add decompiler backend");
+	core_plugin_decompiler_json = "{\"code\":\"one();\\ntwo();\\n\",\"annotations\":["
+		"{\"type\":\"offset\",\"offset\":0,\"start\":0,\"end\":6},"
+		"{\"type\":\"offset\",\"offset\":9,\"start\":7,\"end\":13}]}";
+	r_config_set (core->config, "cmd.pdc", "pdd");
+	r_config_set (core->config, "cmd.bbgraph", "pdcb");
+	char *output = r_core_cmd_str (core, "pdcb @ 12");
+	mu_assert_streq_free (output, "two();\n", "pdcb prints only the current block");
+	output = r_core_cmd_str (core, "agf");
+	mu_assert_notnull (strstr (output, "one();"), "first graph block rendered");
+	mu_assert_notnull (strstr (output, "two();"), "second graph block rendered");
+	free (output);
+	mu_assert_eq (core_plugin_state.legacy_calls, 2, "ASCII graph decompiles once per function");
+	output = r_core_cmd_str (core, "agfj");
+	RJson *json = r_json_parsedup (output);
+	free (output);
+	mu_assert_notnull (json, "parse graph JSON");
+	const RJson *blocks = r_json_get (r_json_item (json, 0), "blocks");
+	mu_assert_streq (r_json_get_str (r_json_item (blocks, 1), "body"), "two();\n", "JSON contains selected block content");
+	mu_assert_streq (r_json_get_str (r_json_item (blocks, 2), "body"), "", "optimized away block stays empty");
+	r_json_free (json);
+	mu_assert_eq (core_plugin_state.legacy_calls, 3, "JSON graph decompiles once per function");
+	output = r_core_cmd_str (core, "agf*");
+	mu_assert_notnull (strstr (output, "agn 0x9 base64:dHdvKCk7Cg=="), "export uses selected block contents");
+	free (output);
+	mu_assert_eq (core_plugin_state.legacy_calls, 4, "graph export decompiles once per function");
+	r_config_set_b (core->config, "graph.body", false);
+	output = r_core_cmd_str (core, "agf");
+	free (output);
+	mu_assert_eq (core_plugin_state.legacy_calls, 4, "hidden graph bodies skip decompilation");
+	r_config_set_b (core->config, "graph.body", true);
+	core_plugin_decompiler_json = "{\"code\":\"fresh();\",\"annotations\":[{\"type\":\"offset\",\"offset\":0,\"start\":0,\"end\":8}]}";
+	output = r_core_cmd_str (core, "pdcb");
+	mu_assert_streq_free (output, "fresh();", "new request refreshes decompilation and handles an unterminated line");
+	mu_assert_streq (r_config_get (core->config, "cmd.bbgraph"), "pdcb", "graph renderer restored after decompilation");
+	mu_assert_streq (r_config_get (core->config, "cmd.pdc"), "pdd", "decompiler selection restored");
+	mu_assert_true (r_core_plugin_remove (core->rcmd, &plugin), "remove decompiler backend");
+	core_plugin_decompiler_json = NULL;
+	r_core_free (core);
+	mu_end;
+}
+
+static bool test_flag_command_status(void) {
+	static const char *invalid[] = {
+		"file",
+		"f=bad",
+		"fZ",
+		"fvjj",
+		"f 123",
+		"f+ 123",
+		"fm 0x40",
+		"fr absent newname",
+		"fzs absent",
+	};
+	RCore *core = r_core_new ();
+	mu_assert_notnull (core, "create core");
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (invalid); i++) {
+		mu_assert_eq (r_core_cmd0 (core, invalid[i]), R_CMD_RC_FAILURE, invalid[i]);
+		mu_assert_eq (core->rc, R_CMD_RC_FAILURE, invalid[i]);
+	}
+	mu_assert_eq (r_core_cmd0 (core, "f present"), R_CMD_RC_SUCCESS, "create flag");
+	mu_assert_eq (r_core_cmd0 (core, "f?present"), R_CMD_RC_SUCCESS, "query existing flag");
+	mu_assert_eq (core->num->value, 1, "flag exists");
+	mu_assert_eq (core->rc, R_CMD_RC_SUCCESS, "query exit code");
+	mu_assert_eq (r_core_cmd0 (core, "f?absent"), R_CMD_RC_SUCCESS, "query missing flag");
+	mu_assert_eq (core->num->value, 0, "flag does not exist");
+	r_core_free (core);
+	mu_end;
+}
+
 static int all_tests(void) {
 	mu_run_test (test_r_cmd_register);
 	mu_run_test (test_r_cmd_unregister);
@@ -472,7 +596,10 @@ static int all_tests(void) {
 	mu_run_test (test_r_core_call_context_args);
 	mu_run_test (test_r_cmd_unregister_current);
 	mu_run_test (test_r_core_plugin_context_callback);
+	mu_run_test (test_r_core_plugin_remove_same_name);
 	mu_run_test (test_r_core_plugin_fini);
+	mu_run_test (test_graph_block_decompiler);
+	mu_run_test (test_flag_command_status);
 	return tests_passed != tests_run;
 }
 

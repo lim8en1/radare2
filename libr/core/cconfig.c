@@ -1,6 +1,7 @@
 /* radare - LGPL - Copyright 2009-2026 - pancake */
 
 #include <r_core.h>
+#include <r_core_priv.h>
 #include <r_types_base.h>
 #include <r_util/r_cfloat.h>
 #include <r_util/r_print.h>
@@ -14,12 +15,30 @@
 #define SETS(x, y, z) SETDESC(r_config_set(cfg, x, y), z)
 #define SETCB(w, x, y, z) SETDESC(NODECB(w, x, y), z)
 #define SETB(x, y, z) SETDESC(NODECB(x, y, boolify_var_cb), z)
+#define SET_SENSITIVE(x, y, z) r_config_node_set_sensitive (SETS(x, y, z), true)
+#define SET_SENSITIVE_CB(w, x, y, z) r_config_node_set_sensitive (SETCB(w, x, y, z), true)
+#define CONFIG_ALNUM "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
 static bool boolify_var_cb(void *user, void *data) {
 	RConfigNode *node = (RConfigNode *)data;
 	if (node->i_value || r_str_is_false (node->value)) {
 		free (node->value);
 		node->value = strdup (r_str_bool (node->i_value));
+	}
+	return true;
+}
+
+static bool cb_http_auth_bearer(void *user, void *data) {
+	RConfigNode *node = data;
+	if (!strcmp (node->value, "true")) {
+		char *token = r_str_random (64);
+		if (!token) {
+			R_LOG_ERROR ("Cannot generate HTTP bearer token");
+			return false;
+		}
+		free (node->value);
+		node->value = token;
+		node->i_value = 0;
 	}
 	return true;
 }
@@ -183,6 +202,13 @@ static bool cb_anal_jmpretpoline(void *user, void *data) {
 	RCore *core = (RCore *)user;
 	RConfigNode *node = (RConfigNode *)data;
 	core->anal->opt.retpoline = node->i_value;
+	return true;
+}
+
+static bool cb_anal_chain(void *user, void *data) {
+	RCore *core = (RCore *)user;
+	RConfigNode *node = (RConfigNode *)data;
+	core->anal->opt.chain = node->i_value;
 	return true;
 }
 
@@ -373,6 +399,7 @@ static bool cb_archdecoder(void *user, void *data) {
 	}
 	if (*node->value) {
 		if (r_arch_use_decoder (core->anal->arch, node->value)) {
+			r_core_esil_sync_addr_size (core);
 			return true;
 		}
 		R_LOG_ERROR ("arch.decoder: cannot find '%s'", node->value);
@@ -649,16 +676,8 @@ static bool cb_asmassembler(void *user, void *data) {
 
 static void update_cmdpdc_options(RCore *core, RConfigNode *node) {
 	R_RETURN_IF_FAIL (core && core->rasm && node);
-	RListIter *iter;
 	r_config_node_purge_options (node);
-	char *opts = r_core_cmd_str (core, "e cmd.pdc=?");
-	RList *optl = r_str_split_list (opts, "\n", 0);
-	char *opt;
-	r_list_foreach (optl, iter, opt) {
-		SETOPTIONS (node, opt, NULL);
-	}
-	r_list_free (optl);
-	free (opts);
+	r_core_list_decompilers (core, NULL, node);
 }
 
 static void update_asmcpu_options(RCore *core, RConfigNode *node) {
@@ -929,6 +948,7 @@ static bool cb_asmbits(void *user, void *data) {
 			R_LOG_ERROR ("asm.arch: Cannot setup '%d' bits analysis engine", bits);
 			ret = false;
 		}
+		r_core_esil_sync_addr_size (core);
 	}
 	r_debug_set_arch (core->dbg, core->anal->config->arch, bits);
 	const bool load_from_debug = r_config_get_b (core->config, "cfg.debug");
@@ -1035,9 +1055,9 @@ static bool cb_emuskip(void *user, void *data) {
 	return true;
 }
 
-static bool cb_tableformat(void *user, void *data) {
+static bool cb_options(void *user, void *data) {
 	RConfigNode *node = (RConfigNode *)data;
-	if (*node->value == '?') {
+	if (!strcmp (node->value, "?")) {
 		print_node_options (user, node);
 		return false;
 	}
@@ -1538,6 +1558,10 @@ static bool cb_cfgcharset(void *user, void *data) {
 		}
 		return false;
 	}
+	if (!r_muta_algo_supports (core->muta, cf, R_MUTA_TYPE_CHARSET)) {
+		R_LOG_ERROR ("Unknown string charset '%s'", cf);
+		return false;
+	}
 	r_muta_session_free (core->charset_session);
 	core->charset_session = r_muta_use (core->muta, cf);
 	bool rc = core->charset_session != NULL;
@@ -1703,20 +1727,22 @@ static bool cb_cfgsanbox_grain(void *user, void *data) {
 		r_cons_cmd_help (core->cons, help_msg_grain);
 		return false;
 	}
-	int gt;
-	if (!r_sandbox_grain_parse (node->value, &gt)) {
+	ut32 grain;
+	if (!r_sandbox_grain_parse (node->value, &grain)) {
 		R_LOG_ERROR ("Invalid sandbox grain expression '%s'", node->value);
 		return false;
 	}
 	if (!strcmp (node->name, "http.sandbox.grain")) {
 		return true;
 	}
-	int old_grain = r_sandbox_grain (gt);
-	if (r_sandbox_enable (false) && (gt & old_grain) != gt) {
+	ut32 old_grain = r_sandbox_grain (grain);
+	if (r_sandbox_enable (false) && (grain & old_grain) != grain) {
 		r_sandbox_grain (old_grain);
 		R_LOG_ERROR ("Cannot increase sandbox permissions");
 		return false;
 	}
+	RCorePriv *priv = core->priv;
+	priv->sandbox_grain = grain;
 	return true;
 }
 
@@ -1729,7 +1755,7 @@ static bool cb_cfgsanbox(void *user, void *data) {
 	return (!node->i_value && ret)? 0: 1;
 }
 
-static bool cb_str_escbslash(void *user, void *data) {
+static bool cb_scr_str_escape(void *user, void *data) {
 	RCore *core = (RCore *)user;
 	RConfigNode *node = (RConfigNode *)data;
 	core->print->esc_bslash = node->i_value;
@@ -1759,42 +1785,68 @@ static bool cb_cfg_fortunes_type(void *user, void *data) {
 	return true;
 }
 
+static void list_decompiler(RCore *core, PJ *pj, RConfigNode *node, const char *name) {
+	if (node) {
+		r_config_node_add_option (node, name);
+	} else if (pj) {
+		pj_s (pj, name);
+	} else {
+		r_cons_println (core->cons, name);
+	}
+}
+
+R_IPI void r_core_list_decompilers(RCore *core, PJ *pj, RConfigNode *node) {
+	list_decompiler (core, pj, node, "pdc");
+	list_decompiler (core, pj, node, "CLd"); // dwarf line-info source view
+	static const struct {
+		const char *plugin;
+		const char *command;
+	} decompilers[] = {
+		{ "r2retdec", "pdz" },
+		{ "decai", "decai" },
+		{ "r2jadx", "r2jadx" },
+		{ "r2ghidra", "pdg" },
+		{ "r2zword", "pdw" },
+		{ "r2sleigh", "pd:s" },
+		{ "decomp", "pd:vd" },
+		{ "core_hbc", "pd:h" },
+		{ "r2garlic", "pd:G" },
+		{ "revng", "pd:r" },
+		{ "pdq", "pdq" },
+	};
+	RListIter *iter;
+	RCorePluginSession *cps;
+	r_list_foreach (core->rcmd->libstore->plugins, iter, cps) {
+		const char *name = cps->plugin->meta.name;
+		size_t i;
+		for (i = 0; i < R_ARRAY_SIZE (decompilers); i++) {
+			if (!strcmp (name, decompilers[i].plugin)) {
+				list_decompiler (core, pj, node, decompilers[i].command);
+				break;
+			}
+		}
+	}
+	if (r_config_node_get (core->config, "r2dec.asm")) {
+		list_decompiler (core, pj, node, "pdd");
+	}
+	RAnalPlugin *ap;
+	r_list_foreach (core->anal->libstore->plugins, iter, ap) {
+		if (!strcmp (ap->meta.name, "sla")) {
+			list_decompiler (core, pj, node, "a:sla.dec");
+			break;
+		}
+	}
+}
+
 static bool cb_cmdpdc(void *user, void *data) {
 	RCore *core = (RCore *)user;
 	RConfigNode *node = (RConfigNode *)data;
 	if (*node->value == '?') {
-		r_cons_printf (core->cons, "pdc\n");
-		r_cons_printf (core->cons, "CLd\n"); // dwarf line-info source view
-		RListIter *iter;
-		RCorePluginSession *cps;
-		r_list_foreach (core->rcmd->libstore->plugins, iter, cps) {
-			RCorePlugin *cp = cps->plugin;
-			if (!strcmp (cp->meta.name, "r2retdec")) {
-				r_cons_println (core->cons, "pdz");
-			} else if (!strcmp (cp->meta.name, "decai")) {
-				r_cons_println (core->cons, "decai");
-			} else if (!strcmp (cp->meta.name, "r2jadx")) {
-				r_cons_println (core->cons, "r2jadx");
-			} else if (!strcmp (cp->meta.name, "r2ghidra")) {
-				r_cons_println (core->cons, "pdg");
-			}
-		}
-		RConfigNode *r2dec = r_config_node_get (core->config, "r2dec.asm");
-		if (r2dec) {
-			r_cons_printf (core->cons, "pdd\n");
-		}
-		/* Check for r2sleigh analysis plugin with decompiler support */
-		{
-			RListIter *it;
-			RAnalPlugin *ap;
-			r_list_foreach (core->anal->libstore->plugins, it, ap) {
-				if (!strcmp (ap->meta.name, "sla")) {
-					r_cons_println (core->cons, "a:sla.dec");
-					break;
-				}
-			}
-		}
+		r_core_list_decompilers (core, NULL, NULL);
 		return false;
+	}
+	if (*node->value) {
+		update_cmdpdc_options (core, node);
 	}
 	return true;
 }
@@ -1893,6 +1945,17 @@ static bool cb_scr_color_ophex(void *user, void *data) {
 	return true;
 }
 
+static bool cb_color_operands(void *user, void *data) {
+	RCore *core = (RCore *)user;
+	boolify_var_cb (user, data);
+	if (r_config_get_b (core->config, "scr.color.ops") && r_config_get_b (core->config, "scr.color.uniqimm")) {
+		core->print->flags |= R_PRINT_FLAGS_UNIQIMM;
+	} else {
+		core->print->flags &= ~R_PRINT_FLAGS_UNIQIMM;
+	}
+	return true;
+}
+
 static bool cb_color(void *user, void *data) {
 	RCore *core = (RCore *)user;
 	const int limit = core->cons->context->color_limit;
@@ -1922,10 +1985,10 @@ static bool cb_color(void *user, void *data) {
 		R_LOG_WARN ("Color mode %d requested but terminal only supports %d", requested_mode, limit);
 		// core->cons->context->color_mode = R_MIN (requested_mode, limit);
 	}
-	core->cons->context->color_mode = requested_mode;
-
-	// Regenerate palette strings for new color mode (escape sequences differ per mode)
-	r_cons_pal_reload (core->cons);
+	if (core->cons->context->color_mode != requested_mode) {
+		core->cons->context->color_mode = requested_mode;
+		r_cons_pal_reload (core->cons);
+	}
 	r_print_set_flags (core->print, core->print->flags);
 	r_log_set_colors (node->i_value);
 	return true;
@@ -1983,6 +2046,16 @@ static bool cb_addrbase(void *user, void *data) {
 		core->print->flags &= (~R_PRINT_FLAGS_ADDRDEC);
 	}
 	r_print_set_flags (core->print, core->print->flags);
+	return true;
+}
+
+static bool cb_stackreg(void *user, void *data) {
+	RConfigNode *node = (RConfigNode *)data;
+	const char *reg = node->value;
+	if (!*reg || reg[strspn (reg, CONFIG_ALNUM "_.:[]")]) {
+		R_LOG_ERROR ("stack.reg must be a register name");
+		return false;
+	}
 	return true;
 }
 
@@ -2224,6 +2297,16 @@ static bool cb_esilmaxbacksteps(void *user, void *data) {
 	if (core->esil.reg) {	//hack
 		r_core_esil_set_max_stepback (core, node->i_value);
 	}
+	return true;
+}
+
+static bool cb_esiladdrsize(void *user, void *data) {
+	RConfigNode *node = data;
+	if (node->i_value > 64 || !isdigit ((ut8)*node->value)) {
+		R_LOG_ERROR ("esil.addr.size must be 0 (auto) or between 1 and 64");
+		return false;
+	}
+	r_core_esil_sync_addr_size (user);
 	return true;
 }
 
@@ -2507,7 +2590,12 @@ static bool cb_mdevrange(void *user, void *data) {
 	RCore *core = user;
 	RConfigNode *node = data;
 	if (core) {
-		core_esil_set_cmd (&core->esil.cmds.mdev_range, node->value);
+		RRange *range = r_range_new_from_string (node->value);
+		if (!range) {
+			return false;
+		}
+		r_range_free (core->esil.cmds.mdev_range);
+		core->esil.cmds.mdev_range = range;
 	}
 	return true;
 }
@@ -2566,24 +2654,22 @@ static bool cb_cmd_esil_trap(void *user, void *data) {
 }
 
 static bool cb_fsview(void *user, void *data) {
-	int type = R_FS_VIEW_NORMAL;
-	RCore *core = (RCore *)user;
-	RConfigNode *node = (RConfigNode *)data;
+	RConfigNode *node = data;
 	if (*node->value == '?') {
 		print_node_options (user, node);
 		return false;
 	}
-	if (!strcmp (node->value, "all")) {
-		type = R_FS_VIEW_ALL;
+	const char *names[] = { "normal", "deleted", "special", "all" };
+	int views[] = { R_FS_VIEW_NORMAL, R_FS_VIEW_DELETED, R_FS_VIEW_SPECIAL, R_FS_VIEW_ALL };
+	int i;
+	for (i = 0; i < R_ARRAY_SIZE (names); i++) {
+		if (!strcmp (node->value, names[i])) {
+			node->i_value = views[i];
+			return true;
+		}
 	}
-	if (!strstr (node->value, "del")) {
-		type |= R_FS_VIEW_DELETED;
-	}
-	if (!strstr (node->value, "spe")) {
-		type |= R_FS_VIEW_SPECIAL;
-	}
-	r_fs_view (core->fs, type);
-	return true;
+	R_LOG_ERROR ("Invalid filesystem view: %s", node->value);
+	return false;
 }
 
 static bool cb_cmddepth(void *user, void *data) {
@@ -2601,7 +2687,7 @@ static bool cb_hexcols(void *user, void *data) {
 		R_LOG_ERROR ("hex.cols must be greater than 0");
 		return false;
 	}
-	int c = R_MIN (1024, node->i_value);
+	int c = R_MIN (R_PRINT_MAX_COLS, node->i_value);
 	core->print->cols = c; // & ~1;
 	core->dbg->options.regcols = c / 4;
 	return true;
@@ -2718,6 +2804,7 @@ static bool cb_iomask(void *user, void *data) {
 	RConfigNode *node = (RConfigNode *)data;
 	core->io->mask = node->i_value;
 	core->flags->mask = node->i_value;
+	core->print->colormask = node->i_value;
 	return true;
 }
 
@@ -2942,15 +3029,15 @@ static bool cb_scrflush(void *user, void *data) {
 	return true;
 }
 
-static bool cb_scrstrconv(void *user, void *data) {
+static bool cb_scr_str_conv(void *user, void *data) {
 	RCore *core = (RCore *)user;
 	RConfigNode *node = (RConfigNode *)data;
 	if (*node->value == '?') {
 		if (strlen (node->value) > 1 && node->value[1] == '?') {
 			RCore *core = (RCore *)user;
 			r_cons_printf (core->cons,
-				"Valid values for scr.strconv:\n"
-				"  asciiesc  convert to ascii with non-ascii chars escaped (see str.escbslash)\n"
+				"Valid values for scr.str.conv:\n"
+				"  asciiesc  convert to ascii with non-ascii chars escaped (see scr.str.escape)\n"
 				"  asciidot  non-printable chars are represented with a dot\n"
 				"  pascal    takes the first byte as the length for the string\n"
 				"  raw       perform no conversion from non-ascii chars\n");
@@ -2967,9 +3054,14 @@ static bool cb_scrstrconv(void *user, void *data) {
 
 static bool cb_graphformat(void *user, void *data) {
 	RConfigNode *node = (RConfigNode *)data;
-	if (*node->value == '?') {
+	const char *format = node->value;
+	if (*format == '?') {
 		RCore *core = (RCore *)user;
 		r_cons_printf (core->cons, "png\njpg\npdf\nps\nsvg\njson\n");
+		return false;
+	}
+	if (!*format || format[strspn (format, CONFIG_ALNUM "_.:-")]) {
+		R_LOG_ERROR ("Invalid image format in graph.gv.format");
 		return false;
 	}
 	return true;
@@ -3184,7 +3276,7 @@ static bool cb_config_file_output(void *user, void *data) {
 static bool cb_trace(void *user, void *data) {
 	RCore *core = (RCore *)user;
 	RConfigNode *node = (RConfigNode *)data;
-	core->dbg->trace->enabled = node->i_value;
+	core->dbg->trace->enabled = node->i_value != 0;
 	return true;
 }
 
@@ -3233,6 +3325,7 @@ static bool cb_zoombyte(void *user, void *data) {
 	case 'e':
 	case 'f':
 	case 'F':
+	case 'g':
 	case 'h':
 	case 'i':
 	case 'm':
@@ -3460,6 +3553,20 @@ static bool cb_binstralign(void *user, void *data) {
 	return true;
 }
 
+static bool cb_binstrnoise(void *user, void *data) {
+	RCore *core = (RCore *)user;
+	RConfigNode *node = (RConfigNode *)data;
+	if (node->i_value > 100 || !r_str_isnumber (node->value) || *node->value == '-') {
+		R_LOG_ERROR ("bin.str.noise must be an integer between 0 and 100");
+		return false;
+	}
+	if (core->bin && core->bin->options.strnoise != node->i_value) {
+		core->bin->options.strnoise = node->i_value;
+		r_bin_reset_strings (core->bin);
+	}
+	return true;
+}
+
 static bool cb_searchin(void *user, void *data) {
 	RCore *core = (RCore *)user;
 	RConfigNode *node = (RConfigNode *)data;
@@ -3468,6 +3575,14 @@ static bool cb_searchin(void *user, void *data) {
 			r_cons_printf (core->cons, "Valid values for search.in (depends on .from/.to and io.va):\n"
 						"range              search between .from/.to boundaries\n"
 						"raw                search the whole file\n"
+						"fs.free            search free filesystem ranges (fs.cwd)\n"
+						"fs.lost            search allocated ranges without a live owner (fs.cwd)\n"
+						"fs.allocated       search allocated ranges, including orphans (fs.cwd)\n"
+						"fs.bad             search bad filesystem ranges (fs.cwd)\n"
+						"fs.unknown         search filesystem ranges with unknown allocation state (fs.cwd)\n"
+						"fs.unwritten       search stale bytes in preallocated but unwritten extents (fs.cwd)\n"
+						"fs.deleted         search recoverable data of deleted entries (fs.cwd)\n"
+						"fs.slack           search allocated file bytes past EOF (fs.cwd)\n"
 						"flag               find boundaries in ranges defined by flags larger than 1 byte\n"
 						"flag:[glob]        find boundaries in flags matching given glob and larger than 1 byte\n"
 						"block              search in the current block\n"
@@ -4027,7 +4142,7 @@ R_API int r_core_config_init(RCore *core) {
 		}
 	}
 #endif
-	SETCB ("cmd.times", "", &cb_cmdtimes, "run when a command is repeated (number prefix)");
+	SET_SENSITIVE_CB ("cmd.times", "", &cb_cmdtimes, "run when a command is repeated (number prefix)");
 	SETCB ("cfg.taskmode", "thread", &cb_cfg_taskmode, "default execution mode for new core tasks (core, thread, fork)");
 	/* pdb */
 	SETS ("pdb.useragent", "microsoft-symbol-server/6.11.0001.402", "User agent for Microsoft symbol server");
@@ -4056,7 +4171,7 @@ R_API int r_core_config_init(RCore *core) {
 	SETB ("anal.mask", "false", "use the smart aobm command to compute the binary mask of the instruction"); // TODO: must be true by default
 	SETCB ("anal.roregs", "gp,zero", (RConfigCallback)&cb_anal_roregs, "comma separated list of register names to be readonly");
 	SETICB ("anal.cs", 0, (RConfigCallback)&cb_anal_cs, "set the value for the x86-16 CS segment register (see asm.addr.segment and asm.addr.segment.bits)");
-	SETICB ("anal.gp", 0, (RConfigCallback)&cb_anal_gp, "global pointer value: MIPS gp register / PPC64 ELFv1 TOC base (r2); auto-detected on file load");
+	SETICB ("anal.gp", 0, (RConfigCallback)&cb_anal_gp, "global pointer value for MIPS gp, PPC r2 or Amiga m68k a4, auto-detected on file load");
 	SETB ("anal.fixed.gp", "true", "set gp register to anal.gp before emulating each instruction in aae");
 	SETS ("anal.gpseed", "", "seed this register with anal.gp at the start of each ESIL function emulation (PIC base register, e.g. PPC32 r30)");
 	SETCB ("anal.fixed.arch", "false", &cb_anal_fixed_arch, "permit arch changes during analysis");
@@ -4083,6 +4198,7 @@ R_API int r_core_config_init(RCore *core) {
 	SETCB ("anal.jmp.tailcall", "true", &cb_anal_jmptailcall, "consume a branch as a call if delta is a function");
 	SETICB ("anal.jmp.tailcall.delta", 0, &cb_anal_jmptailcall_delta, "consume a branch as a call if delta is big");
 
+	SETCB ("anal.chain", "true", &cb_anal_chain, "register direct jump thunks and hint the original call/jump with the final destination");
 	SETCB ("anal.delay", "true", &cb_anal_delay, "enable delay slot analysis if supported by the architecture");
 #if __wasi__
 	SETI ("anal.depth", 32, "max depth of the callee recursion in af and of graph path searches");
@@ -4215,7 +4331,7 @@ R_API int r_core_config_init(RCore *core) {
 	SETI ("esil.stack.size", 0xf0000, "set stack size in ESIL VM");
 	SETI ("esil.stack.addr", 0x100000, "set stack address in ESIL VM");
 	SETS ("esil.stack.pattern", "0", "specify fill pattern to initialize the stack (0, w, d, i)");
-	SETI ("esil.addr.size", 64, "maximum address size in accessed by the ESIL VM");
+	SETICB ("esil.addr.size", 0, &cb_esiladdrsize, "wrap ESIL data accesses at this address width in bits (0 = architecture default, 64 = no truncation)");
 	SETB ("esil.breakoninvalid", "false", "break esil execution when instruction is invalid");
 	SETI ("esil.timeout", 0, "a timeout (in seconds) for when we should give up emulating");
 	SETCB ("esil.traprevert", "false", &cb_esiltraprevert, "Revert the entire expression, when esil traps, instead of just the pc");
@@ -4242,6 +4358,7 @@ R_API int r_core_config_init(RCore *core) {
 	SETB ("asm.midcursor", "false", "cursor in visual disasm mode breaks the instruction");
 	SETICB ("arch.codealign", 0, &cb_arch_codealign, "only recognize as valid instructions aligned to this value");
 	SETB ("asm.sub.jmp", "true", "always substitute jump, call and branch targets in disassembly");
+	SETB ("asm.switch", "true", "show cases below switch instructions with more than two destinations");
 	SETB ("asm.hints", "true", "disable all asm.hint* if false");
 	SETB ("asm.trycatch", "true", "annotate and highlight exception regions (requires asm.lines)");
 	SETB ("asm.hint.jmp", "false", "show jump hints [numbers] in disasm");
@@ -4401,7 +4518,6 @@ R_API int r_core_config_init(RCore *core) {
 	SETB ("asm.cmt.flgrefs", "true", "show comment flags associated to branch reference");
 	SETB ("asm.cmt.fold", "false", "fold comments, toggle with Vz");
 	SETB ("asm.cmt.off", "nodup", "show offset comment in disasm (true, false, nodup)");
-	SETB ("asm.cmt.patch", "false", "show patch comments in disasm");
 	SETB ("asm.cmt.pseudo", "false", "show pseudo disasm as comments (see asm.pseudo)");
 	SETB ("asm.cmt.refs", "false", "show flag and comments from refs in disasm");
 	SETB ("asm.cmt.reguse", "false", "show register-use comments in disassembly");
@@ -4448,6 +4564,7 @@ R_API int r_core_config_init(RCore *core) {
 	SETICB ("bin.maxsymlen", 0, &cb_binmaxsymlen, "maximum length for symbol names");
 	SETICB ("bin.str.min", 0, &cb_binminstr, "minimum string length for r_bin");
 	SETICB ("bin.str.max", 0, &cb_binmaxstr, "maximum string length for r_bin");
+	SETICB ("bin.str.noise", 100, &cb_binstrnoise, "string noise tolerance for iz, izz and /z (0 = strictest, 100 = no noise filter)");
 	SETICB ("bin.str.align", 0, &cb_binstralign, "only consider strings aligned to this value (0 = disabled)");
 	SETICB ("bin.str.maxbuf", 1024 * 1024 * 10, &cb_binmaxstrbuf, "maximum size of range to load strings from");
 	n = NODECB ("bin.str.enc", "guess", &cb_binstrenc);
@@ -4468,7 +4585,6 @@ R_API int r_core_config_init(RCore *core) {
 	SETB ("prj.files", "false", "save the target binary inside the project directory");
 	SETB ("prj.vc", "true", "use your version control system of choice (rvc, git) to manage projects");
 	SETB ("prj.zip", "false", "use ZIP format for project files");
-	SETB ("prj.gpg", "false", "TODO: encrypt project with GnuPGv2");
 	SETB ("prj.history", "false", "per-project command history");
 	SETB ("prj.sandbox", "false", "sandbox r2 while loading project files");
 	SETB ("prj.abspath", "true", "use absolute file paths when saving projects");
@@ -4493,7 +4609,7 @@ R_API int r_core_config_init(RCore *core) {
 	r_config_set (cfg, "cfg.editor", r_str_get_fail (p, "vi"));
 #endif
 	free (p);
-	r_config_desc (cfg, "cfg.editor", "select default editor program, portable %EDITOR");
+	r_config_node_set_sensitive (r_config_desc (cfg, "cfg.editor", "select default editor program, portable %EDITOR"), true);
 	char *whoami = r_sys_whoami ();
 	SETS ("cfg.user", whoami, "set current username/pid");
 	free (whoami);
@@ -4514,7 +4630,6 @@ R_API int r_core_config_init(RCore *core) {
 	SETB ("cfg.wseek", "false", "Seek after write");
 	SETCB ("cfg.bigendian", "false", &cb_bigendian, "use little (false) or big (true) endianness");
 	SETCB ("cfg.float", "ieee754", &cb_cfg_float, "FPU profile for floating point operations (use -e cfg.float=? for list)");
-	SETI ("cfg.cpuaffinity", 0, "run on cpuid");
 	// TODO: This is an experimental feature because it conflicts with the way RFlags are handled, that would work for 'get' but not for 'set' and may confuse some logic out there.. also slow downs some codepaths
 	SETCB ("cfg.regnums", "false", &cb_cfg_regnums, "Query register values before flags in RNum calls (EXPERIMENTAL)");
 
@@ -4563,7 +4678,6 @@ R_API int r_core_config_init(RCore *core) {
 	SETI ("diff.from", 0, "set source diffing address for px (uses cc command)");
 	SETI ("diff.to", 0, "set destination diffing address for px (uses cc command)");
 	SETB ("diff.bare", "false", "never show function names in diff output");
-	SETB ("diff.levenstein", "false", "use faster (and buggy) levenstein algorithm for buffer distance diffing");
 
 	/* dir */
 	SETI ("dir.depth", 10, "maximum depth when searching recursively for files");
@@ -4611,55 +4725,58 @@ R_API int r_core_config_init(RCore *core) {
 	char *zigndir = r_xdg_datadir ("zigns");
 	SETCB ("dir.zigns", r_str_get (zigndir), &cb_dirzigns, "default path for zignatures (see zo command)");
 	free (zigndir);
-	SETS ("stack.reg", "SP", "which register to use as stack pointer in the visual debug");
+	SETCB ("stack.reg", "SP", &cb_stackreg, "which register to use as stack pointer in the visual debug");
 	SETB ("stack.bytes", "true", "show bytes instead of words in stack");
 	SETB ("stack.annotated", "false", "show annotated hexdump in visual debug");
 	SETI ("stack.size", 64, "size in bytes of stack hexdump in visual debug");
 	SETI ("stack.delta", 0, "delta for the stack dump");
 
 	/* cmd */
-	SETICB ("cmd.depth", 10, &cb_cmddepth, "maximum command depth");
+	r_config_node_set_sensitive (SETICB ("cmd.depth", 10, &cb_cmddepth, "maximum command depth"), true);
 	SETS ("cmd.undo", "true", "stack `uc` undo commands when running some commands like w, af, CC, ..");
-	SETS ("cmd.bp", "", "run when a breakpoint is hit");
-	SETCB ("cmd.onsyscall", "", &cb_cmd_onsyscall, "deprecated alias for cmd.syscall.enter");
-	SETCB ("cmd.syscall.enter", "", &cb_cmd_syscall_enter, "run before a syscall is executed");
-	SETCB ("cmd.syscall.leave", "", &cb_cmd_syscall_leave, "run after a syscall returns");
-	SETICB ("cmd.hitinfo", 1, &cb_debug_hitinfo, "show info when a tracepoint/breakpoint is hit");
-	SETS ("cmd.stack", "", "command to display the stack in visual debug mode");
-	SETS ("cmd.cprompt", "", "column visual prompt commands");
-	SETS ("cmd.gprompt", "", "graph visual prompt commands");
-	SETS ("cmd.hit", "", "run when a search hit is found");
+	SET_SENSITIVE ("cmd.bp", "", "run when a breakpoint is hit");
+	SET_SENSITIVE_CB ("cmd.onsyscall", "", &cb_cmd_onsyscall, "deprecated alias for cmd.syscall.enter");
+	SET_SENSITIVE_CB ("cmd.syscall.enter", "", &cb_cmd_syscall_enter, "run before a syscall is executed");
+	SET_SENSITIVE_CB ("cmd.syscall.leave", "", &cb_cmd_syscall_leave, "run after a syscall returns");
+	r_config_node_set_sensitive (SETICB ("cmd.hitinfo", 1, &cb_debug_hitinfo, "show info when a tracepoint/breakpoint is hit"), true);
+	SET_SENSITIVE ("cmd.stack", "", "command to display the stack in visual debug mode");
+	SET_SENSITIVE ("cmd.cprompt", "", "column visual prompt commands");
+	SET_SENSITIVE ("cmd.gprompt", "", "graph visual prompt commands");
+	SET_SENSITIVE ("cmd.hit", "", "run when a search hit is found");
 #if R2__UNIX__
-	SETS ("cmd.usr1", "", "run when SIGUSR1 signal is received");
-	SETS ("cmd.usr2", "", "run when SIGUSR2 signal is received");
+	SET_SENSITIVE ("cmd.usr1", "", "run when SIGUSR1 signal is received");
+	SET_SENSITIVE ("cmd.usr2", "", "run when SIGUSR2 signal is received");
 #endif
-	SETS ("cmd.open", "", "run when file is opened");
-	SETS ("cmd.exit", "", "run command before leaving the shell (atexit)");
-	SETS ("cmd.load", "", "run when binary is loaded");
-	SETS ("cmd.bbgraph", "", "show the output of this command in the graph basic blocks");
+	SET_SENSITIVE ("cmd.open", "", "run when file is opened");
+	SET_SENSITIVE ("cmd.exit", "", "run command before leaving the shell (atexit)");
+	SET_SENSITIVE ("cmd.load", "", "run when binary is loaded");
+	SET_SENSITIVE_CB ("cmd.bbgraph", "", &cb_options, "basic block renderer (pdcb, CCb, CLLb, pdsb, or any command; empty for disassembly)");
+	SETOPTIONS (r_config_node_get (cfg, "cmd.bbgraph"), "pdb", "pdcb", "CCb", "CLLb", "pdsb", "pdb @e:asm.esil=true", NULL);
 	RConfigNode *cmdpdc = NODECB ("cmd.pdc", "", &cb_cmdpdc);
 	SETDESC (cmdpdc, "select pseudo-decompiler command to run after pdc");
+	r_config_node_set_sensitive (cmdpdc, true);
 	update_cmdpdc_options (core, cmdpdc);
-	SETCB ("cmd.log", "", &cb_cmdlog, "every time a new T log is added run this command");
-	SETS ("cmd.prompt", "", "prompt commands");
+	SETB ("pdc.highlight", "false", "highlight seek and PC lines in pdc outside visual and debugger modes");
+	SET_SENSITIVE_CB ("cmd.log", "", &cb_cmdlog, "every time a new T log is added run this command");
+	SET_SENSITIVE ("cmd.prompt", "", "prompt commands");
 	SETCB ("cmd.repeat", "false", &cb_cmdrepeat, "empty command an alias for '..' (repeat last command)");
 	SETS ("dbg.linkurl", "https://debuginfod.debian.net", "debuginfo daemon server URL (see idld command and DEBUGINFOD_URLS env)");
-	SETS ("cmd.fcn.new", "", "run when new function is analyzed");
-	SETS ("cmd.fcn.delete", "", "run when a function is deleted");
-	SETS ("cmd.fcn.rename", "", "run when a function is renamed");
-	SETS ("cmd.visual", "", "replace current print mode");
-	SETS ("cmd.vprompt", "", "commands to run (before) the visual prompt");
-	SETS ("cmd.vprompt2", "", "commands to execute (after) the visual prompt");
-	SETS ("cmd.step", "", "run command on every debugger step");
+	SET_SENSITIVE ("cmd.fcn.new", "", "run when new function is analyzed");
+	SET_SENSITIVE ("cmd.fcn.delete", "", "run when a function is deleted");
+	SET_SENSITIVE ("cmd.fcn.rename", "", "run when a function is renamed");
+	SET_SENSITIVE ("cmd.visual", "", "replace current print mode");
+	SET_SENSITIVE ("cmd.vprompt", "", "commands to run (before) the visual prompt");
+	SET_SENSITIVE ("cmd.vprompt2", "", "commands to execute (after) the visual prompt");
+	SET_SENSITIVE ("cmd.step", "", "run command on every debugger step");
 
-	SETCB ("cmd.esil.pin", "", &cb_cmd_esil_pin, "command to execute everytime a pin is hit by the program counter");
-	SETCB ("cmd.esil.step", "", &cb_cmd_esil_step, "command to run before performing a step in the emulator");
-	SETCB ("cmd.esil.stepout", "", &cb_cmd_esil_step_out, "command to run after performing a step in the emulator");
-	SETCB ("cmd.esil.mdev", "", &cb_cmd_esil_mdev, "command to run when memory device address is accessed");
-	SETCB ("cmd.esil.intr", "", &cb_cmd_esil_intr, "command to run when an esil interrupt happens");
-	SETCB ("cmd.esil.trap", "", &cb_cmd_esil_trap, "command to run when an esil trap happens");
-	SETCB ("cmd.esil.todo", "", &cb_cmd_esil_todo, "command to run when the esil instruction contains TODO");
-	SETCB ("cmd.esil.ioer", "", &cb_cmd_esil_ioer, "command to run when esil fails to IO (invalid read/write)");
+	SET_SENSITIVE_CB ("cmd.esil.pin", "", &cb_cmd_esil_pin, "command to execute everytime a pin is hit by the program counter");
+	SET_SENSITIVE_CB ("cmd.esil.step", "", &cb_cmd_esil_step, "command to run before performing a step in the emulator");
+	SET_SENSITIVE_CB ("cmd.esil.stepout", "", &cb_cmd_esil_step_out, "command to run after performing a step in the emulator");
+	SET_SENSITIVE_CB ("cmd.esil.mdev", "", &cb_cmd_esil_mdev, "command to run when memory device address is accessed");
+	SET_SENSITIVE_CB ("cmd.esil.intr", "", &cb_cmd_esil_intr, "command to run when an esil interrupt happens");
+	SET_SENSITIVE_CB ("cmd.esil.trap", "", &cb_cmd_esil_trap, "command to run when an esil trap happens");
+	SET_SENSITIVE_CB ("cmd.esil.todo", "", &cb_cmd_esil_todo, "command to run when the esil instruction contains TODO");
+	SET_SENSITIVE_CB ("cmd.esil.ioer", "", &cb_cmd_esil_ioer, "command to run when esil fails to IO (invalid read/write)");
 
 	SETCB ("dbg.maxsnapsize", "32M", &cb_dbg_maxsnapsize, "dont make snapshots of maps bigger than a specific size");
 	SETCB ("dbg.wrap", "false", &cb_dbg_wrap, "enable the ptrace-wrap abstraction layer (needed for debugging from iaito)");
@@ -4682,7 +4799,7 @@ R_API int r_core_config_init(RCore *core) {
 	SETCB ("dbg.clone", "false", &cb_dbg_clone, "stop execution if new thread is created");
 	SETCB ("dbg.aftersyscall", "true", &cb_dbg_aftersc, "stop execution before the syscall is executed (see dcs)");
 	SETCB ("dbg.fasttime", "false", &cb_dbg_fasttime, "skip nanosleep and clock_nanosleep while continuing (linux)");
-	SETCB ("dbg.profile", "", &cb_runprofile, "path to RRunProfile file (or base64:string)");
+	SET_SENSITIVE_CB ("dbg.profile", "", &cb_runprofile, "path to RRunProfile file (or base64:string)");
 	SETCB ("dbg.args", "", &cb_dbg_args, "set the args of the program to debug");
 	SETCB ("dbg.follow.child", "false", &cb_dbg_follow_child, "continue tracing the child process on fork. By default the parent process is traced");
 	SETCB ("dbg.trace.continue", "true", &cb_dbg_trace_continue, "trace every instruction between the initial PC position and the PC position at the end of continue's execution");
@@ -4744,7 +4861,7 @@ R_API int r_core_config_init(RCore *core) {
 	SETCB ("hex.align", "false", &cb_hex_align, "align hexdump with flag + flagsize");
 	SETCB ("hex.section", "false", &cb_hex_section, "show section name before the offset");
 	SETCB ("hex.compact", "false", &cb_hexcompact, "show smallest 16 byte col hexdump (60 columns)");
-	SETCB ("cmd.hexcursor", "", &cb_cmd_hexcursor, "if set and cursor is enabled display given pf format string");
+	SET_SENSITIVE_CB ("cmd.hexcursor", "", &cb_cmd_hexcursor, "if set and cursor is enabled display given pf format string");
 	SETI ("hex.flagsz", 0, "If non zero, overrides the flag size in pxa");
 	SETI ("hex.gaplines", 2, "minimum gap size in hexdump lines for pxs and /xs (see hex.cols)");
 	SETICB ("hex.cols", 16, &cb_hexcols, "number of columns in hexdump");
@@ -4817,9 +4934,9 @@ R_API int r_core_config_init(RCore *core) {
 		if (fallback) {
 			r_config_set (cfg, "http.browser", "firefox");
 		}
-		r_config_desc (cfg, "http.browser", "command to open HTTP URLs");
 	}
 #endif
+	r_config_node_set_sensitive (r_config_desc (cfg, "http.browser", "command to open HTTP URLs"), true);
 	SETI ("http.maxsize", 0, "maximum file size for upload");
 	SETS ("http.index", "index.html", "main html file to check in directory");
 	SETS ("http.bind", "localhost", "server address (use 'public' for binding to 0.0.0.0)");
@@ -4831,9 +4948,9 @@ R_API int r_core_config_init(RCore *core) {
 	char *wwwroot = get_www_root ();
 	SETS ("http.root", wwwroot, "http root directory");
 	free (wwwroot);
-	SETS ("http.port", "9090", "http server port");
+	SETS ("http.port", "0", "HTTP port (0 or -1 for automatic, min..max for an inclusive range)");
 	SETS ("http.basepath", "/", "define base path for http requests");
-	SETS ("http.maxport", "9999", "last HTTP server port");
+	SETS ("http.maxport", "9999", "exclusive upper bound for =ll with a fixed http.port");
 	SETS ("http.ui", "m", "default webui (m, t, f)");
 	SETB ("http.sandbox", "true", "run HTTP commands with restricted permissions (set before starting the server)");
 	SETCB ("http.sandbox.grain", "none", &cb_cfgsanbox_grain, "HTTP sandbox permissions using cfg.sandbox.grain syntax (set before starting the server)");
@@ -4844,9 +4961,10 @@ R_API int r_core_config_init(RCore *core) {
 	SETB ("http.upget", "false", "/up/ answers GET requests, in addition to POST");
 	SETB ("http.upload", "false", "enable file uploads to /up/<filename>");
 	SETS ("http.uri", "", "address of HTTP proxy");
-	SETB ("http.auth", "false", "enable/disable HTTP Authentification");
-	SETS ("http.authtok", "r2admin:r2admin", "http authentification user:password token");
-	SETS ("http.authfile", "", "http authentification user file");
+	SETB ("http.auth", "false", "enable HTTP authentication (configure http.auth.bearer, http.auth.lp or http.auth.file)");
+	SETCB ("http.auth.bearer", "", &cb_http_auth_bearer, "HTTP bearer token (true generates a new token, empty disables bearer authentication)");
+	SETS ("http.auth.lp", "", "HTTP Basic authentication login:password pair");
+	SETS ("http.auth.file", "", "HTTP Basic authentication file with one login:password pair per line");
 	tmpdir = r_file_tmpdir ();
 	r_config_set (cfg, "http.uproot", tmpdir);
 	free (tmpdir);
@@ -4897,14 +5015,14 @@ R_API int r_core_config_init(RCore *core) {
 	SETCB ("esil.romem", "false", &cb_romem, "set memory as read-only for ESIL");
 	SETB ("esil.stats", "false", "statistics from ESIL emulation stored in sdb");
 	SETCB ("esil.nonull", "false", &cb_esilnonull, "prevent memory read, memory write at null pointer");
-	SETCB ("esil.mdev.range", "", &cb_mdevrange, "specify a range of memory to be handled by cmd.esil.mdev");
+	SETCB ("esil.mdev.range", "", &cb_mdevrange, "comma separated addresses or inclusive ranges (0x100..0x1ff), ending below UT64_MAX, handled by cmd.esil.mdev");
 	SETB ("esil.dfg.mapinfo", "false", "use mapinfo for esil dfg");
 	SETB ("esil.dfg.maps", "false", "set ro maps for esil dfg");
 
 	/* table encodings */
 	SETI ("cfg.table.maxcol", 0, "Define maximum column width in tables");
 	SETB ("cfg.table.wrap", "false", "Wrap text to not exceed maxcol");
-	n = SETCB ("cfg.table.format", "", cb_tableformat, "Change the default output format for tables");
+	n = SETCB ("cfg.table.format", "", cb_options, "Change the default output format for tables");
 	SETOPTIONS (n, "simple", NULL);
 	SETOPTIONS (n, "fancy", NULL);
 	SETOPTIONS (n, "html", NULL);
@@ -5000,7 +5118,7 @@ R_API int r_core_config_init(RCore *core) {
 	n = NODECB ("scr.nkey", "flag", &cb_scrnkey);
 	SETDESC (n, "select visual seek mode (affects n/N visual commands)");
 	SETOPTIONS (n, "fun", "hit", "flag", NULL);
-	SETCB ("scr.pager", "", &cb_pager, "system program (or '..') to use when output exceeds screen boundaries");
+	SET_SENSITIVE_CB ("scr.pager", "", &cb_pager, "system program (or '..') to use when output exceeds screen boundaries");
 	SETI ("scr.scrollbar", 0, "show flagzone (fz) scrollbar in visual mode (0=no,1=right,2=top,3=bottom)");
 	SETB ("scr.randpal", "false", "random color palete or just get the next one from 'eco'");
 	SETCB ("scr.highlight.grep", "false", &cb_scr_color_grep_highlight, "highlight (INVERT) the grepped words");
@@ -5014,8 +5132,8 @@ R_API int r_core_config_init(RCore *core) {
 	SETB ("scr.prompt.flag", "false", "show flag name in the prompt");
 	SETB ("scr.prompt.sect", "false", "show section name in the prompt");
 	SETB ("scr.prompt.r2pm", "true", "prompt to rebuild or delete outdated r2pm plugins");
-	SETCB ("scr.prompt.format", "", &cb_cfg_prompt_format, "format string for r2 prompt (supports $(...) command substitution and ${COLOR} placeholders)");
-	SETCB ("scr.vprompt.format", "", &cb_cfg_prompt_format, "format string for visual prompt (supports $(...) command substitution and ${COLOR} placeholders)");
+	SET_SENSITIVE_CB ("scr.prompt.format", "", &cb_cfg_prompt_format, "format string for r2 prompt (supports $(...) command substitution and ${COLOR} placeholders)");
+	SET_SENSITIVE_CB ("scr.vprompt.format", "", &cb_cfg_prompt_format, "format string for visual prompt (supports $(...) command substitution and ${COLOR} placeholders)");
 	SETB ("scr.tts", "false", "use tts if available by a command (see ic)");
 	SETCB ("scr.prompt", "true", &cb_scrprompt, "show user prompt (used by r2 -q)");
 	SETICB ("scr.limit", 0, &cb_scr_limit, "stop printing after N bytes");
@@ -5030,7 +5148,9 @@ R_API int r_core_config_init(RCore *core) {
 	r_config_set_getter (cfg, "scr.color", (RConfigCallback)cb_color_getter);
 	SETCB ("scr.color.grep", "false", &cb_scr_color_grep, "enable colors when using ~grep");
 	SETB ("scr.color.pipe", "false", "enable colors when using pipes");
-	SETB ("scr.color.ops", "true", "colorize numbers and registers in opcodes");
+	SETCB ("scr.color.ops", "true", &cb_color_operands, "colorize numbers and registers in opcodes");
+	SETCB ("scr.color.uniqimm", "false", &cb_color_operands, "assign theme colors to distinct immediates within each disassembly (requires scr.color.ops)");
+	SETB ("scr.color.mnemonics", "true", "colorize instruction mnemonics by opcode type");
 	SETB ("scr.color.regs", "false", "colorize each register differently");
 	SETB ("scr.rainbow.regs", "false", "use static rainbow color palette for registers (requires scr.color.regs to be enabled, overrides theme colors)");
 	SETCB ("scr.color.ophex", "false", &cb_scr_color_ophex, "colorize in hexdump depending on opcode type (px)");
@@ -5049,17 +5169,15 @@ R_API int r_core_config_init(RCore *core) {
 	SETB ("scr.hist.save", "true", "always save history on exit");
 #endif
 	SETICB ("scr.hist.size", R_LINE_HISTSIZE, &cb_scr_histsize, "set input lines history size");
-	n = NODECB ("scr.strconv", "asciiesc", &cb_scrstrconv); // TODO: move this into asm. or sthg else?
+	n = NODECB ("scr.str.conv", "asciiesc", &cb_scr_str_conv);
 	SETDESC (n, "convert string before display");
 	SETOPTIONS (n, "asciiesc", "asciidot", "raw", "pascal", NULL); // TODO: add ebcdic here and other charset plugins here!!
+	SETCB ("scr.str.escape", "false", &cb_scr_str_escape, "escape literal backslashes in displayed strings");
 	SETB ("scr.confirmquit", "false", "Confirm on quit");
 	SETB ("scr.progressbar", "false", "display a progress bar when running scripts.");
 	n = NODECB ("scr.clippy", "clippy", &cb_scrclippy);
 	SETDESC (n, "default clippy avatar for ?E command");
 	SETOPTIONS (n, "clippy", "orangg", "croco", "cybercat", "mini", NULL);
-
-	/* str */
-	SETCB ("str.escbslash", "false", &cb_str_escbslash, "escape the backslash"); // XXX this is the only var starting with 'str.'
 
 	/* search */
 	SETCB ("search.contiguous", "true", &cb_contiguous, "accept contiguous/adjacent search hits");
@@ -5077,7 +5195,11 @@ R_API int r_core_config_init(RCore *core) {
 	SETI ("search.from", -1, "search start address");
 	n = NODECB ("search.in", "io.maps", &cb_searchin);
 	SETDESC (n, "specify search boundaries");
-	SETOPTIONS (n, "raw", "flag", "flag:", "block", "bin.section", "bin.sections", "bin.sections.rwx", "bin.sections.r", "bin.sections.rw", "bin.sections.rx", "bin.sections.wx", "bin.sections.x", "io.map", "io.maps", "io.maps.rwx", "io.maps.r", "io.maps.rw", "io.maps.rx", "io.maps.wx", "io.maps.x", "dbg.stack", "dbg.heap", "dbg.map", "dbg.maps", "dbg.maps.rwx", "dbg.maps.r", "dbg.maps.rw", "dbg.maps.rx", "dbg.maps.wx", "dbg.maps.x", "anal.fcn", "anal.bb", NULL);
+	SETOPTIONS (n, "fs.free", "fs.lost", "fs.allocated", "fs.bad", "fs.unknown", "fs.unwritten", "fs.deleted", "fs.slack", "raw", "flag", "flag:", "block",
+		"bin.section", "bin.sections", "bin.sections.rwx", "bin.sections.r", "bin.sections.rw", "bin.sections.rx", "bin.sections.wx", "bin.sections.x",
+		"io.map", "io.maps", "io.maps.rwx", "io.maps.r", "io.maps.rw", "io.maps.rx", "io.maps.wx", "io.maps.x",
+		"dbg.stack", "dbg.heap", "dbg.map", "dbg.maps", "dbg.maps.rwx", "dbg.maps.r", "dbg.maps.rw", "dbg.maps.rx", "dbg.maps.wx", "dbg.maps.x",
+		"anal.fcn", "anal.bb", NULL);
 	SETICB ("search.kwidx", 0, &cb_search_kwidx, "store last search index count");
 	SETS ("search.prefix", "hit", "prefix name in search hits label");
 	SETB ("search.show", "true", "show search results");
@@ -5108,7 +5230,7 @@ R_API int r_core_config_init(RCore *core) {
 	SETB ("io.exec", "true", "see !!r2 -h~-x");
 	SETICB ("io.0xff", 0xff, &cb_io_oxff, "use this value instead of 0xff to fill unallocated areas");
 	// SETCB ("dbg.aslr", "false", &cb_ioaslr, "disable ASLR for spawn and such");
-	SETCB ("bin.aslr", "false", &cb_binaslr, "pick a random bin.baddr to simulate ASLR for static analysis");
+	SETCB ("bin.aslr", "false", &cb_binaslr, "randomize bin.baddr for static analysis and avoid existing maps on o");
 	SETCB ("io.va", "true", &cb_iova, "use virtual address layout");
 	SETB ("io.voidwrites", "true", "handle writes to fully unmapped areas as valid operations (requires io.va to be set)");
 	SETI ("io.mapinc", 0x10000000, "increment map address when overlap with r_io_map_locate");
@@ -5134,8 +5256,8 @@ R_API int r_core_config_init(RCore *core) {
 	SETB ("rap.reverse", "true", "allow remote RAP servers to run commands in this r2 instance");
 
 	/* nkeys */
-	SETS ("key.s", "", "override step into action");
-	SETS ("key.S", "", "override step over action");
+	SET_SENSITIVE ("key.s", "", "override step into action");
+	SET_SENSITIVE ("key.S", "", "override step over action");
 	{
 		char buf[128];
 		for (i = 1; i < 13; i++) {
@@ -5144,8 +5266,7 @@ R_API int r_core_config_init(RCore *core) {
 			switch (i) {
 			default: p = ""; break;
 			}
-			r_config_set (cfg, buf, p);
-			r_config_desc (cfg, buf, buf + 10);
+			SET_SENSITIVE (buf, p, buf + 10);
 		}
 	}
 

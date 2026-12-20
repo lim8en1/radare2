@@ -2,6 +2,7 @@
 
 #include <r_core.h>
 #include "../i/private.h"
+#include "../format/go/go.h"
 #include "mach0/mach0.h"
 #include "objc/mach0_classes.h"
 #include <sdb/ht_uu.h>
@@ -114,28 +115,6 @@ static ut64 baddr(RBinFile *bf) {
 	return MACH0_(get_baddr)(mo);
 }
 
-static bool sections_vec(RBinFile *bf) {
-	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, false);
-	struct MACH0_(obj_t) *mo = bf->bo->bin_obj;
-	RVecSegment *segments = MACH0_(get_segments_vec) (bf, mo);
-	if (!segments) {
-		return false;
-	}
-	RVecRBinSection *dst_sections = &bf->bo->sections_vec;
-	RVecRBinSection_clear (dst_sections);
-	if (!RVecRBinSection_reserve (dst_sections, RVecSegment_length (segments))) {
-		return false;
-	}
-	RBinSection *section;
-	R_VEC_FOREACH (segments, section) {
-		RBinSection *dst = RVecRBinSection_emplace_back (dst_sections);
-		*dst = *section;
-		dst->name = section->name? strdup (section->name): NULL;
-		dst->format = section->format? strdup (section->format): NULL;
-	}
-	return true;
-}
-
 static RBinAddr *newEntry(RBinFile *bf, ut64 hpaddr, ut64 vaddr, int type, int bits) {
 	RBinAddr *ptr = R_NEW0 (RBinAddr);
 	ptr->paddr = UT64_MAX;
@@ -149,12 +128,12 @@ static RBinAddr *newEntry(RBinFile *bf, ut64 hpaddr, ut64 vaddr, int type, int b
 		ptr->vaddr--;
 	}
 	struct MACH0_(obj_t) *mo = bf->bo->bin_obj;
-	RVecSegment *segments = MACH0_(get_segments_vec) (bf, mo);
-	RBinSection *segment;
-	R_VEC_FOREACH (segments, segment) {
-		if (segment->is_segment && ptr->vaddr >= segment->vaddr
-				&& ptr->vaddr - segment->vaddr < segment->size) {
-			ptr->paddr = segment->paddr + (ptr->vaddr - segment->vaddr);
+	int i;
+	for (i = 0; i < mo->nsegs; i++) {
+		const struct MACH0_(segment_command) *seg = &mo->segs[i];
+		if (seg->initprot && ptr->vaddr >= seg->vmaddr
+				&& ptr->vaddr - seg->vmaddr < seg->filesize) {
+			ptr->paddr = bf->bo->boffset + seg->fileoff + (ptr->vaddr - seg->vmaddr);
 			break;
 		}
 	}
@@ -163,24 +142,26 @@ static RBinAddr *newEntry(RBinFile *bf, ut64 hpaddr, ut64 vaddr, int type, int b
 
 static void process_constructors(RBinFile *bf, RList *ret, int bits, int limit) {
 	struct MACH0_(obj_t) *mo = bf->bo->bin_obj;
-	RVecSegment *secs = MACH0_(get_segments_vec) (bf, mo);
-	RBinSection *sec;
-	int i, type;
-	R_VEC_FOREACH (secs, sec) {
-		if (sec->is_segment) {
-			continue;
-		}
+	int section_index;
+	for (section_index = 0; section_index < mo->nsects; section_index++) {
 		if (limit_reached (ret, limit)) {
 			break;
 		}
-		type = -1;
-		if (strstr (sec->name, "_mod_fini_func")) {
-			type  = R_BIN_ENTRY_TYPE_FINI;
-		} else if (strstr (sec->name, "_mod_init_func")) {
-			type  = R_BIN_ENTRY_TYPE_INIT;
+		const struct MACH0_(section) *sec = &mo->sects[section_index];
+		char name[sizeof (sec->sectname) + 1] = {0};
+		memcpy (name, sec->sectname, sizeof (sec->sectname));
+		int type = -1;
+		if (strstr (name, "_mod_fini_func")) {
+			type = R_BIN_ENTRY_TYPE_FINI;
+		} else if (strstr (name, "_mod_init_func")) {
+			type = R_BIN_ENTRY_TYPE_INIT;
 		}
 		if (type != -1) {
-			if (sec->size == 0 || sec->size > ST32_MAX) {
+			if (sec->flags == S_ZEROFILL || sec->size == 0 || sec->size > ST32_MAX) {
+				continue;
+			}
+			const ut64 bufsz = r_buf_size (bf->buf);
+			if (sec->offset > bufsz || sec->size > bufsz - sec->offset) {
 				continue;
 			}
 			int ss = sec->size;
@@ -188,19 +169,23 @@ static void process_constructors(RBinFile *bf, RList *ret, int bits, int limit) 
 			if (!buf) {
 				continue;
 			}
-			st64 nread = r_buf_read_at (bf->buf, sec->paddr - bf->bo->boffset, buf, ss);
+			ut64 paddr = (ut64)sec->offset + bf->bo->boffset;
+			st64 nread = r_buf_read_at (bf->buf, sec->offset, buf, ss);
 			if (nread != ss) {
-				R_LOG_ERROR ("process_constructors: cannot process section %s", sec->name);
+				char *qualified_name = MACH0_(section_name) (mo, section_index, NULL);
+				R_LOG_ERROR ("process_constructors: cannot process section %s", qualified_name? qualified_name: name);
+				free (qualified_name);
 				free (buf);
 				continue;
 			}
+			int i;
 			if (bits == 32) {
 				for (i = 0; i + 3 < ss; i += 4) {
 					if (limit_reached (ret, limit)) {
 						break;
 					}
 					ut32 addr32 = r_read_le32 (buf + i);
-					RBinAddr *ba = newEntry (bf, sec->paddr + i, (ut64)addr32, type, bits);
+					RBinAddr *ba = newEntry (bf, paddr + i, (ut64)addr32, type, bits);
 					r_list_append (ret, ba);
 				}
 			} else {
@@ -209,7 +194,7 @@ static void process_constructors(RBinFile *bf, RList *ret, int bits, int limit) 
 						break;
 					}
 					ut64 addr64 = r_read_le64 (buf + i);
-					RBinAddr *ba = newEntry (bf, sec->paddr + i, addr64, type, bits);
+					RBinAddr *ba = newEntry (bf, paddr + i, addr64, type, bits);
 					r_list_append (ret, ba);
 				}
 			}
@@ -261,9 +246,18 @@ static RList *entries(RBinFile *bf) {
 static bool symbols_vec(RBinFile *bf) {
 	struct MACH0_(obj_t) *mo = R_UNWRAP3 (bf, bo, bin_obj);
 	if (R_LIKELY (mo)) {
-		if (MACH0_(load_symbols) (mo)) {
-			return !RVecRBinSymbol_empty (&bf->bo->symbols_vec);
+		bool ok = MACH0_(load_symbols) (mo);
+		if (!RVecRBinSection_empty (&bf->bo->sections_vec) || MACH0_(load_sections_vec) (bf)) {
+			RBinGoLoader ld = {
+				.bf = bf,
+				.sections = &bf->bo->sections_vec,
+				.big_endian = mo->big_endian,
+			};
+			if (r_bin_go_load_symbols (&ld, &bf->bo->symbols_vec)) {
+				ok = true;
+			}
 		}
+		return ok && !RVecRBinSymbol_empty (&bf->bo->symbols_vec);
 	}
 	return false;
 }
@@ -280,27 +274,7 @@ static RBinImport *import_from_name(RBin *rbin, const char *orig_name, HtPP *imp
 
 	ptr = R_NEW0 (RBinImport);
 
-	char *name = (char*) orig_name;
-	const char *const _objc_class = "_OBJC_CLASS_$";
-	const char *const _objc_metaclass = "_OBJC_METACLASS_$";
-	const char *type = "FUNC";
-
-	if (r_str_startswith (name, _objc_class)) {
-		name += strlen (_objc_class);
-		type = "OBJC_CLASS";
-	} else if (r_str_startswith (name, _objc_metaclass)) {
-		name += strlen (_objc_metaclass);
-		type = "OBJC_METACLASS";
-	}
-
-	// Remove the extra underscore that every import seems to have in Mach-O.
-	if (*name == '_') {
-		name++;
-	}
-	ptr->name = r_bin_name_new (name);
-	ptr->bind = "NONE";
-	ptr->type = r_str_constpool_get (&rbin->constpool, type);
-
+	MACH0_(fill_import) (rbin, orig_name, ptr);
 	ht_pp_insert (imports_by_name, orig_name, ptr);
 
 	return ptr;
@@ -450,6 +424,13 @@ static RBinInfo *info(RBinFile *bf) {
 	ret->has_va = true;
 	ret->has_pi = MACH0_(is_pie) (mo);
 	ret->has_nx = MACH0_(has_nx) (mo);
+	if (!RVecRBinSection_empty (&bf->bo->sections_vec) || MACH0_(load_sections_vec) (bf)) {
+		RBinGoLoader ld = {
+			.bf = bf,
+			.sections = &bf->bo->sections_vec,
+		};
+		r_bin_go_load_buildinfo (&ld, ret);
+	}
 	return ret;
 }
 
@@ -499,6 +480,66 @@ static bool _patch_reloc(struct MACH0_(obj_t) *mo, RIOBind *iob, struct reloc_t 
 	return true;
 }
 
+static void write_fixups(RIOBind *iob, ut64 addr, const ut8 *buf, int size) {
+	if (size && !iob->overlay_write_at (iob->io, addr, buf, size)) {
+		R_LOG_ERROR ("write error at 0x%"PFMT64x, addr);
+	}
+}
+
+static void patch_fixups(struct MACH0_(obj_t) *mo, RIOBind *iob) {
+	RVecRBinReloc *fixups = &mo->reloc_fixups;
+	size_t count = RVecRBinReloc_length (fixups);
+	if (mo->limit > 0 && count > (size_t)mo->limit) {
+		R_LOG_WARN ("mo.limit for relocs");
+		count = mo->limit;
+	}
+	RIO *io = iob->io;
+	const bool batch = io->va && !io->mask && iob->read_at == r_io_nread_at
+		&& iob->overlay_write_at == r_io_vwrite_to_overlay_at;
+	ut8 page[4096];
+	ut64 base = 0;
+	int size = 0, start = 0, end = 0;
+	size_t i;
+	for (i = 0; i < count; i++) {
+		const RBinReloc *r = RVecRBinReloc_at (fixups, i);
+		ut64 addr;
+		if (!MACH0_(paddr_to_vaddr) (mo, r->paddr, &addr)) {
+			continue;
+		}
+		const int width = r->type / 8;
+		ut64 offset = addr - base;
+		const bool refill = !batch || addr < base || offset < end
+			|| size < width || offset > size - width;
+		// Only overlay changed, adjacent pointers. Gaps must stay file-backed.
+		if (refill || offset != end) {
+			write_fixups (iob, base + start, page + start, end - start);
+			start = end = 0;
+		}
+		if (refill) {
+			base = addr;
+			offset = 0;
+			const int len = batch && addr <= UT64_MAX - sizeof (page)? sizeof (page): width;
+			size = iob->read_at (io, addr, page, len);
+			if (size < width && len > width) {
+				size = iob->read_at (io, addr, page, width);
+			}
+			if (size < width) {
+				continue;
+			}
+		}
+		ut8 buf[8];
+		r_write_ble (buf, r->vaddr, false, r->type);
+		if (memcmp (buf, page + offset, width)) {
+			if (start == end) {
+				start = offset;
+			}
+			memcpy (page + offset, buf, width);
+			end = offset + width;
+		}
+	}
+	write_fixups (iob, base + start, page + start, end - start);
+}
+
 static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->rbin, NULL);
 
@@ -535,44 +576,7 @@ static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 		}
 		RVecExtReloc_push_back (&ext_relocs, &reloc);
 	}
-#if 1
-	// XXX for some reason we are patching this twice as relocs and fixups
-	// may be good to find out why and comment back this code with an if0
-	// fixups are now considered part of the relocs listing
-	RVecRBinReloc *fixups = &mo->reloc_fixups;
-	size_t relocs_count = RVecRBinReloc_length (fixups);
-	if (relocs_count > 0) {
-		ut8 buf[8], obuf[8];
-		RBinReloc *r;
-
-		size_t count = relocs_count;
-		if (mo->limit > 0) {
-			if (relocs_count > (size_t)mo->limit) {
-				R_LOG_WARN ("mo.limit for relocs");
-			}
-			count = mo->limit;
-		}
-		R_VEC_FOREACH (fixups, r) {
-			if (count-- == 0) {
-				break;
-			}
-			ut64 vaddr;
-			if (!MACH0_(paddr_to_vaddr) (mo, r->paddr, &vaddr)) {
-				continue;
-			}
-			const int width = r->type / 8;
-			r_write_ble (buf, r->vaddr, false, r->type);
-			if (iob->read_at (io, vaddr, obuf, width) != width) {
-				continue;
-			}
-			if (memcmp (buf, obuf, width)) {
-				if (!iob->overlay_write_at (io, vaddr, buf, width)) {
-					R_LOG_ERROR ("write error at 0x%"PFMT64x, vaddr);
-				}
-			}
-		}
-	}
-#endif
+	patch_fixups (mo, iob);
 	ut64 num_ext_relocs = RVecExtReloc_length (&ext_relocs);
 	if (!num_ext_relocs) {
 		goto beach;
@@ -824,32 +828,47 @@ static RList *classes(RBinFile *bf) {
 static bool load_resources(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, false);
 	struct MACH0_(obj_t) *mo = bf->bo->bin_obj;
-	RVecSegment *sections = MACH0_(get_segments_vec) (bf, mo);
-	if (!sections) {
-		return false;
-	}
 	ut32 index = 0;
-	RBinSection *section;
-	R_VEC_FOREACH (sections, section) {
-		const char *type = NULL;
-		if (strstr (section->name, ".__TEXT.__info_plist")) {
-			type = "plist";
-		} else if (strstr (section->name, ".__TEXT.__launchd_plist")) {
-			type = "launchd_plist";
-		} else if (strstr (section->name, ".__TEXT.__entitlements")) {
-			type = "entitlements";
+	int i;
+	for (i = 0; i < mo->nsects; i++) {
+		const struct MACH0_(section) *section = &mo->sects[i];
+		if (!section->size || section->flags == S_ZEROFILL) {
+			continue;
 		}
-		if (!type || !section->size) {
+		char raw_name[sizeof (section->sectname) + 1] = {0};
+		memcpy (raw_name, section->sectname, sizeof (section->sectname));
+		const char *type = NULL;
+		const char *qualified_prefix = NULL;
+		if (r_str_startswith (raw_name, "__info_plist")) {
+			type = "plist";
+			qualified_prefix = ".__TEXT.__info_plist";
+		} else if (r_str_startswith (raw_name, "__launchd_plist")) {
+			type = "launchd_plist";
+			qualified_prefix = ".__TEXT.__launchd_plist";
+		} else if (r_str_startswith (raw_name, "__entitlements")) {
+			type = "entitlements";
+			qualified_prefix = ".__TEXT.__entitlements";
+		}
+		if (!type) {
+			continue;
+		}
+		char *name = MACH0_(section_name) (mo, i, NULL);
+		if (!name) {
+			return false;
+		}
+		if (!strstr (name, qualified_prefix)) {
+			free (name);
 			continue;
 		}
 		RBinResource *resource = RVecRBinResource_emplace_back (&bf->bo->resources_vec);
 		if (!resource) {
+			free (name);
 			return false;
 		}
-		resource->name = strdup (section->name);
+		resource->name = name;
 		resource->type = strdup (type);
-		resource->paddr = section->paddr + bf->bo->loadaddr;
-		resource->vaddr = section->vaddr;
+		resource->paddr = (ut64)section->offset + bf->bo->boffset + bf->bo->loadaddr;
+		resource->vaddr = section->addr;
 		resource->size = section->size;
 		resource->id = UT64_MAX;
 		resource->index = index++;
@@ -890,6 +909,22 @@ static bool load_resources(RBinFile *bf) {
 		}
 	}
 	return true;
+}
+
+static RBinAddr *binsym(RBinFile *bf, int sym) {
+	if (sym != R_BIN_SYM_MAIN) {
+		return NULL;
+	}
+	struct MACH0_(obj_t) *mo = R_UNWRAP3 (bf, bo, bin_obj);
+	ut64 offset;
+	ut64 addr = MACH0_(get_main) (mo, &offset);
+	if (addr == UT64_MAX || !addr) {
+		return NULL;
+	}
+	RBinAddr *ret = R_NEW0 (RBinAddr);
+	ret->vaddr = addr;
+	ret->paddr = (offset != UT64_MAX)? offset + bf->bo->boffset: UT64_MAX;
+	return ret;
 }
 
 #if !R_BIN_MACH064
@@ -1173,31 +1208,25 @@ static RBuffer *create(RBin *bin, const ut8 *code, int clen, const ut8 *data, in
 	return buf;
 }
 
-static RBinAddr *binsym(RBinFile *bf, int sym) {
-	RBinAddr *ret = NULL;
-	if (sym == R_BIN_SYM_MAIN) {
-		struct MACH0_(obj_t) *mo = R_UNWRAP3 (bf, bo, bin_obj);
-		ut64 addr = MACH0_(get_main) (mo);
-		if (addr != UT64_MAX && addr != 0) {
-			ret = R_NEW0 (RBinAddr);
-			ret->vaddr = ((addr >> 1) << 1);
-			ret->paddr = ret->vaddr;
-		}
-	}
-	return ret;
-}
-
 static ut64 size(RBinFile *bf) {
-	RVecSegment *segments = MACH0_(get_segments_vec) (bf, bf->bo->bin_obj);
+	struct MACH0_(obj_t) *mo = bf->bo->bin_obj;
 	ut64 off = 0;
 	ut64 len = 0;
-	if (segments) {
-		RBinSection *section;
-		R_VEC_FOREACH (segments, section) {
-			if (section->paddr > off) {
-				off = section->paddr;
-				len = section->size;
-			}
+	int i;
+	for (i = 0; i < mo->nsegs; i++) {
+		const struct MACH0_(segment_command) *seg = &mo->segs[i];
+		ut64 paddr = (ut64)seg->fileoff + bf->bo->boffset;
+		if (seg->initprot && paddr > off) {
+			off = paddr;
+			len = seg->filesize;
+		}
+	}
+	for (i = 0; i < mo->nsects; i++) {
+		const struct MACH0_(section) *sect = &mo->sects[i];
+		ut64 paddr = (ut64)sect->offset + bf->bo->boffset;
+		if (paddr > off) {
+			off = paddr;
+			len = sect->flags == S_ZEROFILL? 0: sect->size;
 		}
 	}
 	return off + len;
@@ -1224,8 +1253,13 @@ static RVecRBinTrycatch *trycatch(RBinFile *bf) {
 	if (!section || section->size < 28 || section->size > ST32_MAX) {
 		return result;
 	}
+	// the section size comes from the header, make sure the file holds it before allocating
+	const ut64 offset = r_bin_file_get_buffer_offset (bf, section->paddr);
+	const ut64 bufsz = r_buf_size (bf->buf);
+	if (offset > bufsz || section->size > bufsz - offset) {
+		return result;
+	}
 	ut8 *bytes = malloc (section->size);
-	ut64 offset = r_bin_file_get_buffer_offset (bf, section->paddr);
 	if (!bytes || r_buf_read_at (bf->buf, offset, bytes, section->size) != section->size) {
 		free (bytes);
 		return result;
@@ -1270,6 +1304,50 @@ static RVecRBinTrycatch *trycatch(RBinFile *bf) {
 	return result;
 }
 
+static char *mach0_cmd(RBinFile *bf, const char *cmd) {
+	struct MACH0_(obj_t) *mo = R_UNWRAP3 (bf, bo, bin_obj);
+	if (!mo || !cmd) {
+		return NULL;
+	}
+	if (!*cmd || *cmd == '?') {
+		return strdup ("Usage: i:f[j]  # mach0 commands\n"
+			"| i:f   list LC_FUNCTION_STARTS addresses (even with bin.unnamed=false)\n"
+			"| i:fj  same, as a json array\n");
+	}
+	const bool json = !strcmp (cmd, "fj");
+	if (!json && strcmp (cmd, "f")) {
+		return NULL;
+	}
+	PJ *pj = json? pj_new (): NULL;
+	RStrBuf *sb = json? NULL: r_strbuf_new ("");
+	if (pj) {
+		pj_a (pj);
+	}
+	ut64 addr = mo->baddr;
+	const ut8 *p = mo->func_start;
+	const ut8 *end = p? p + mo->func_size: NULL;
+	while (p && p < end && *p) {
+		ut64 delta = 0;
+		const char *error = NULL;
+		p = r_uleb128 (p, end - p, &delta, &error);
+		if (error) {
+			break;
+		}
+		addr += delta;
+		if (pj) {
+			pj_n (pj, addr);
+		} else {
+			r_strbuf_appendf (sb, "0x%08" PFMT64x "\n", addr);
+		}
+	}
+	if (pj) {
+		pj_end (pj);
+		r_strbuf_free (sb);
+		return pj_drain (pj);
+	}
+	return r_strbuf_drain (sb);
+}
+
 #if !R_BIN_MACH064
 
 RBinPlugin r_bin_plugin_mach0 = {
@@ -1288,7 +1366,7 @@ RBinPlugin r_bin_plugin_mach0 = {
 	.entries = &entries,
 	.signature = &entitlements,
 	.load_resources = &load_resources,
-	.sections_vec = &sections_vec,
+	.sections_vec = &MACH0_(load_sections_vec),
 	.symbols_vec = &symbols_vec,
 	.imports_vec = &imports_vec,
 	.size = &size,
@@ -1301,6 +1379,7 @@ RBinPlugin r_bin_plugin_mach0 = {
 	.create = &create,
 	.classes = &classes,
 	.trycatch = &trycatch,
+	.cmd = &mach0_cmd,
 	.write = &r_bin_write_mach0,
 };
 

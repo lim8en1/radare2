@@ -1,6 +1,7 @@
 /* radare - LGPL - Copyright 2010-2024 - pancake */
 
 #include <r_arch.h>
+#include <r_anal.h>
 #include "opcode.h"
 
 #define GETWIDE "32,v%u,<<,v%u,|"
@@ -13,10 +14,9 @@ static inline ut64 _anal_get_offset(RArch *a, int type, int idx) {
 	return UT64_MAX;
 }
 
-static inline char *_anal_get_name(RArch *a, int type, int idx) {
+static inline const char *_anal_get_name(RArch *a, int type, int idx) {
 	if (a && a->binb.bin && a->binb.get_name) {
-		const char *name = a->binb.get_name (a->binb.bin, type, idx, false);
-		return name? strdup (name): NULL;
+		return a->binb.get_name (a->binb.bin, type, idx, false);
 				// (bool)a->coreb.cfggeti (a->coreb.core, "asm.pseudo"));
 	}
 	return NULL;
@@ -257,6 +257,11 @@ static void esil_store(RAnalOp *op, const char *address, int size, ut32 src) {
 	}
 }
 
+static void esil_null_check(RAnalOp *op, ut32 object, bool store) {
+	r_strbuf_prependf (&op->esil, "v%u,!,?{,v%u,%d,TRAP,BREAK,},",
+		object, object, store? R_ANAL_TRAP_WRITE_ERR: R_ANAL_TRAP_READ_ERR);
+}
+
 static void array_access(RAnalOp *op, const ut8 *data, int len, RAnalOpMask mask, bool store) {
 	ut32 vA = 0;
 	ut32 vB = 0;
@@ -276,6 +281,7 @@ static void array_access(RAnalOp *op, const ut8 *data, int len, RAnalOpMask mask
 		} else {
 			esil_load (op, address, value.size, value.sign, vA);
 		}
+		esil_null_check (op, vB, store);
 		free (address);
 	}
 }
@@ -299,6 +305,7 @@ static void field_access(RArch *a, RAnalOp *op, const ut8 *data, int len, RAnalO
 		} else {
 			esil_load (op, address, value.size, value.sign, vA);
 		}
+		esil_null_check (op, vB, store);
 		free (address);
 	}
 }
@@ -343,6 +350,7 @@ static void quick_access(RAnalOp *op, const ut8 *data, int len, RAnalOpMask mask
 		} else {
 			esil_load (op, address, value.size, value.sign, vA);
 		}
+		esil_null_check (op, vB, store);
 		free (address);
 	}
 }
@@ -429,7 +437,7 @@ static int dalvik_disassemble(RArchSession *as, RAnalOp *op, ut64 addr, const ut
 
 	int vA, vB, vC, vD, vE, vF, vG, vH, payload = 0;
 	char str[1024], *strasm = NULL;
-	char *flag_str = NULL;
+	const char *flag_str = NULL;
 	ut64 offset;
 	ut8 opcode = buf[0];
 
@@ -607,7 +615,7 @@ static int dalvik_disassemble(RArchSession *as, RAnalOp *op, ut64 addr, const ut
 		case fmtoppAAAAAAAA:
 			vA = (st32)r_read_le32 (buf + 2);
 			//snprintf (str, sizeof (str), " %#08x", vA*2); // vA: word -> byte
-			snprintf (str, sizeof (str), " 0x%08"PFMT64x, addr + (vA*2)); // vA : word -> byte
+			snprintf (str, sizeof (str), " 0x%08"PFMT64x, addr + ((st64)vA * 2)); // vA : word -> byte
 			strasm = r_str_append (strasm, str);
 			break;
 		case fmtopvAvBpCCCC: // if-*
@@ -621,7 +629,7 @@ static int dalvik_disassemble(RArchSession *as, RAnalOp *op, ut64 addr, const ut
 		case fmtopvAApBBBBBBBB:
 			vA = buf[1];
 			vB = r_read_le32 (buf + 2);
-			snprintf (str, sizeof (str), " v%i, 0x%08"PFMT64x, vA, addr + (vB * 2) + 8);
+			snprintf (str, sizeof (str), " v%i, 0x%08"PFMT64x, vA, addr + ((st64)vB * 2) + 8);
 			strasm = r_str_append (strasm, str);
 			break;
 		case fmtoptinlineI:
@@ -756,7 +764,7 @@ static int dalvik_disassemble(RArchSession *as, RAnalOp *op, ut64 addr, const ut
 			break;
 		case fmtopvAAtBBBBBBBB:
 			vA = (int) buf[1];
-			vB = (st32)r_read_be32 (buf + 2);
+			vB = (st32)r_read_le32 (buf + 2);
 			offset = _anal_get_offset (a, 's', vB);
 			if (offset == UT64_MAX) {
 				snprintf (str, sizeof (str), " v%i, string+%i", vA, vB);
@@ -936,7 +944,6 @@ static int dalvik_disassemble(RArchSession *as, RAnalOp *op, ut64 addr, const ut
 	}
 
 	free (strasm);
-	free (flag_str);
 
 	return size;
 }
@@ -1234,6 +1241,7 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		if (mask & R_ARCH_OP_MASK_ESIL) {
 			format12x(len, data, &vA, &vB);
 			esilprintf (op, "v%u,[4],v%u,=", vB, vA);
+			esil_null_check (op, vB, false);
 		}
 		break;
 	case 0x22: // new-instance
@@ -1270,7 +1278,7 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		op->type = R_ANAL_OP_TYPE_STORE;
 		op->direction = R_ANAL_OP_DIR_WRITE;
 		if (len > 5) {
-			st32 delta = (st32)r_read_le32 (data + 2) * 2;
+			st64 delta = (st64)(st32)r_read_le32 (data + 2) * 2;
 			op->ptr = addr + delta;
 		}
 		if (mask & R_ARCH_OP_MASK_ESIL) {
@@ -1626,10 +1634,10 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 					esilprintf (op, "32,v%u,~," SETWIDE, vB, vA, vA+1);
 					break;
 				case 0x82:
-					esilprintf (op, "32,v%u,I2D,D2F,v%u,=", vB, vA);
+					esilprintf (op, "32,32,v%u,~,I2D,D2F,v%u,=", vB, vA);
 					break;
 				case 0x83:
-					esilprintf (op, "v%u,I2D," SETWIDE, vB, vA, vA+1);
+					esilprintf (op, "32,v%u,~,I2D," SETWIDE, vB, vA, vA+1);
 					break;
 				case 0x84:
 					esilprintf (op, "v%u,0xffffffff,&,v%u,=", vB, vA);
@@ -1641,19 +1649,19 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 					esilprintf (op, GETWIDE ",I2D," SETWIDE, vB+1, vB, vA, vA+1);
 					break;
 				case 0x87:
-					esilprintf (op, "32,v%u,F2D,D2I,v%u,=", vB, vA);
+					esilprintf (op, "32,v%u,F2D,32,D2IS,v%u,=", vB, vA);
 					break;
 				case 0x88:
-					esilprintf (op, "32,v%u,F2D,D2I," SETWIDE, vB, vA, vA+1);
+					esilprintf (op, "32,v%u,F2D,64,D2IS," SETWIDE, vB, vA, vA+1);
 					break;
 				case 0x89:
 					esilprintf (op, "32,v%u,F2D," SETWIDE, vB, vA, vA + 1);
 					break;
 				case 0x8a:
-					esilprintf (op, GETWIDE ",D2I,v%u,=", vB+1, vB, vA);
+					esilprintf (op, GETWIDE ",32,D2IS,v%u,=", vB+1, vB, vA);
 					break;
 				case 0x8b:
-					esilprintf (op, GETWIDE ",D2I," SETWIDE, vB+1, vB, vA, vA+1);
+					esilprintf (op, GETWIDE ",64,D2IS," SETWIDE, vB+1, vB, vA, vA+1);
 					break;
 				case 0x8c:
 					esilprintf (op, "32," GETWIDE ",D2F,v%u,=", vB+1, vB, vA);

@@ -10,16 +10,12 @@
 #define INSOP(n) insn->detail->sh.operands[n]
 
 #define CSINC SH
-#define CSINC_MODE 0
-	// CS_MODE_BIG_ENDIAN
+#define CSINC_MODE (R_ARCH_CONFIG_IS_BIG_ENDIAN (as->config)? CS_MODE_BIG_ENDIAN: CS_MODE_LITTLE_ENDIAN)
 #include "../capstone.inc.c"
 
 static void opex(RStrBuf *buf, csh handle, cs_insn *insn) {
 	int i;
 	PJ *pj = pj_new ();
-	if (!pj) {
-		return;
-	}
 	pj_o (pj);
 	pj_ka (pj, "operands");
 	cs_sh *x = &insn->detail->sh;
@@ -90,8 +86,8 @@ static void opex(RStrBuf *buf, csh handle, cs_insn *insn) {
 
 static csh cs_handle_for_session(RArchSession *as) {
 	R_RETURN_VAL_IF_FAIL (as && as->data, 0);
-	CapstonePluginData *pd = as->data;
-	return pd->cs_handle;
+	CapstonePluginData *cpd = as->data;
+	return r2cs_handle (as, cpd);
 }
 
 static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
@@ -106,7 +102,7 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 
 	op->size = 2;
 	RArchCSInsn csi;
-	bool ok = r_arch_cs_disasm_iter (handle, buf, len, addr, &csi);
+	bool ok = r2cs_disasm_iter (handle, buf, len, addr, &csi);
 	cs_insn *insn = &csi.insn;
 	if (!ok) {
 		op->type = R_ANAL_OP_TYPE_ILL;
@@ -170,26 +166,49 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 			break;
 		case SH_INS_BANDNOT:
 		case SH_INS_BCLR:
+			op->type = R_ANAL_OP_TYPE_AND;
+			break;
 		case SH_INS_BF:
-		case SH_INS_BF_S:
+		case SH_INS_BT:
+			op->type = R_ANAL_OP_TYPE_CJMP;
+			if (INSOP (0).type == SH_OP_MEM && INSOP (0).mem.address == SH_OP_MEM_PCR) {
+				op->jump = INSOP (0).mem.disp;
+			}
+			op->fail = op->addr + op->size;
+			break;
 		case SH_INS_BLD:
 		case SH_INS_BLDNOT:
+		case SH_INS_BST:
+			op->type = R_ANAL_OP_TYPE_MOV;
+			break;
 		case SH_INS_BOR:
 		case SH_INS_BORNOT:
+			op->type = R_ANAL_OP_TYPE_OR;
 			break;
 		case SH_INS_BRA:
-		case SH_INS_BRAF:
 			op->type = R_ANAL_OP_TYPE_JMP;
-			// XXX op->jump = insn->detail->sh.operands[0].mem.address;
+			if (INSOP (0).type == SH_OP_MEM && INSOP (0).mem.address == SH_OP_MEM_PCR) {
+				op->jump = INSOP (0).mem.disp;
+			}
+			break;
+		case SH_INS_BRAF:
+			op->type = R_ANAL_OP_TYPE_UJMP;
 			break;
 		case SH_INS_BSET:
+			op->type = R_ANAL_OP_TYPE_OR;
+			break;
 		case SH_INS_BSR:
 			op->type = R_ANAL_OP_TYPE_CALL;
+			if (INSOP (0).type == SH_OP_MEM && INSOP (0).mem.address == SH_OP_MEM_PCR) {
+				op->jump = INSOP (0).mem.disp;
+			}
+			// the delay slot runs before the branch is taken
+			op->fail = op->addr + 4;
 			break;
 		case SH_INS_BSRF:
-		case SH_INS_BST:
-		case SH_INS_BT:
-		case SH_INS_BT_S:
+			op->type = R_ANAL_OP_TYPE_UCALL;
+			op->fail = op->addr + 4;
+			break;
 		case SH_INS_BXOR:
 		case SH_INS_CLIPS:
 		case SH_INS_CLIPU:
@@ -251,9 +270,13 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		case SH_INS_ICBI:
 			break;
 		case SH_INS_JMP:
+			op->type = R_ANAL_OP_TYPE_UJMP;
+			break;
 		case SH_INS_JSR:
 		case SH_INS_JSR_N:
-			op->type = R_ANAL_OP_TYPE_JMP;
+			op->type = R_ANAL_OP_TYPE_UCALL;
+			// the delay slot runs before the branch is taken
+			op->fail = op->addr + 4;
 			break;
 		case SH_INS_LDBANK:
 		case SH_INS_LDC:
@@ -287,8 +310,6 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		case SH_INS_MULU_W:
 			op->type = R_ANAL_OP_TYPE_MUL;
 			break;
-		case SH_INS_NEG:
-		case SH_INS_NEGC:
 		case SH_INS_NOT:
 		case SH_INS_NOTT:
 			op->type = R_ANAL_OP_TYPE_NOT;
@@ -307,10 +328,12 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		case SH_INS_ROTCR:
 		case SH_INS_ROTL:
 		case SH_INS_ROTR:
-		case SH_INS_RTE:
 		case SH_INS_RTS:
-		case SH_INS_RTS_N:
+		case SH_INS_RTE:
 		case SH_INS_RTV_N:
+		case SH_INS_RTS_N:
+			op->type = R_ANAL_OP_TYPE_RET;
+			break;
 		case SH_INS_SETDMX:
 		case SH_INS_SETDMY:
 		case SH_INS_SETRC:
@@ -338,6 +361,8 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 		case SH_INS_STS:
 			op->type = R_ANAL_OP_TYPE_STORE;
 			break;
+		case SH_INS_NEG:
+		case SH_INS_NEGC:
 		case SH_INS_SUB:
 		case SH_INS_SUBC:
 		case SH_INS_SUBV:
@@ -375,7 +400,7 @@ static int archinfo(RArchSession *as, ut32 q) {
 
 static char *mnemonics(RArchSession *as, int id, bool json) {
 	CapstonePluginData *cpd = as->data;
-	return r_arch_cs_mnemonics (as, cpd->cs_handle, id, json);
+	return r2cs_mnemonics (as, r2cs_handle (as, cpd), id, json);
 }
 
 static bool init(RArchSession *as) {
@@ -386,8 +411,7 @@ static bool init(RArchSession *as) {
 	}
 	as->data = R_NEW0 (CapstonePluginData);
 	CapstonePluginData *cpd = (CapstonePluginData*)as->data;
-	if (!r_arch_cs_init (as, &cpd->cs_handle)) {
-		R_LOG_ERROR ("Cannot initialize capstone");
+	if (!r2cs_handle (as, cpd)) {
 		R_FREE (as->data);
 		return false;
 	}
@@ -397,7 +421,7 @@ static bool init(RArchSession *as) {
 static bool fini(RArchSession *as) {
 	R_RETURN_VAL_IF_FAIL (as, false);
 	CapstonePluginData *cpd = as->data;
-	cs_close (&cpd->cs_handle);
+	r2cs_fini (cpd);
 	R_FREE (as->data);
 	return true;
 }
@@ -416,6 +440,7 @@ const RArchPlugin r_arch_plugin_sh_cs = {
 		.license = "Apache-2.0",
 	},
 	.arch = "sh",
+	.endian = R_SYS_ENDIAN_LITTLE | R_SYS_ENDIAN_BIG,
 	.bits = R_SYS_BITS_PACK1 (32),
 	.decode = decode,
 	.info = archinfo,

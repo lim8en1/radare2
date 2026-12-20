@@ -1,11 +1,22 @@
-NAME=abp
+NAME=abp finds three routes through mac-ls2 and emits JSON
 FILE=bins/mach0/mac-ls2
 CMDS=<<EOF
 e anal.vars=false
 aaa
+?e Path to 0x10000168b
 abp 0x10000168b @ 0x1000011e8
+
+?e Path to 0x1000015ac
+abp 0x1000015ac @ 0x1000011e8
+
+?e Path to 0x1000016cd
+abp 0x1000016cd @ 0x1000011e8
+
+?e JSON path to 0x10000168b
+abpj 0x10000168b @ 0x1000011e8
 EOF
 EXPECT=<<EOF
+Path to 0x10000168b
 0x1000011e8
 0x100001216
 0x100001290
@@ -14,17 +25,7 @@ EXPECT=<<EOF
 0x1000012e7
 0x100001682
 0x10000168b
-EOF
-RUN
-
-NAME=abp2
-FILE=bins/mach0/mac-ls2
-CMDS=<<EOF
-e anal.vars=false
-aaa
-abp 0x1000015ac @ 0x1000011e8
-EOF
-EXPECT=<<EOF
+Path to 0x1000015ac
 0x1000011e8
 0x100001216
 0x100001290
@@ -33,17 +34,7 @@ EXPECT=<<EOF
 0x1000012e7
 0x100001301
 0x1000015ac
-EOF
-RUN
-
-NAME=abp3
-FILE=bins/mach0/mac-ls2
-CMDS=<<EOF
-e anal.vars=false
-aaa
-abp 0x1000016cd @ 0x1000011e8
-EOF
-EXPECT=<<EOF
+Path to 0x1000016cd
 0x1000011e8
 0x100001216
 0x100001290
@@ -54,17 +45,7 @@ EXPECT=<<EOF
 0x10000168b
 0x1000016aa
 0x1000016cd
-EOF
-RUN
-
-NAME=abpj
-FILE=bins/mach0/mac-ls2
-CMDS=<<EOF
-e anal.vars=false
-aaa
-abpj 0x10000168b @ 0x1000011e8
-EOF
-EXPECT=<<EOF
+JSON path to 0x10000168b
 [4294971880,4294971926,4294972048,4294972086,4294972102,4294972135,4294973058,4294973067]
 EOF
 RUN
@@ -178,7 +159,7 @@ pdb @@= 0x000067d0 0x00004df0 0x000132d0 0x000132de 0x00004960
 |           0x00004e00      4889f5         mov rbp, rsi                ; argv
 |           0x00004e03      53             push rbx
 |           0x00004e04      4883ec48       sub rsp, 0x48
-|           0x00004e08      488b3e         mov rdi, qword [rsi]        ; int64_t arg1
+|           0x00004e08      488b3e         mov rdi, qword [rsi]        ; char *arg1
 |           0x00004e0b      64488b0425..   mov rax, qword fs:[0x28]
 |           0x00004e14      4889442438     mov qword [canary], rax
 |           0x00004e19      31c0           xor eax, eax
@@ -230,7 +211,7 @@ EOF
 RUN
 
 NAME=abpe does not recurse forever through a self calling function
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 TIMEOUT=10
 CMDS=<<EOF

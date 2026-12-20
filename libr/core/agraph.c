@@ -65,7 +65,7 @@ static RCoreHelpMessage help_msg_visual_graph = {
 	"n/N", "next/previous scr.nkey (function/flag..)",
 	"o([A-Za-z]*)", "follow jmp/call identified by shortcut (like ;[oa])",
 	"O", "toggle asm.pseudo and asm.esil",
-	"p/P", "rotate graph modes (normal, display offsets, minigraph, summary)",
+	"p/P", "rotate graph modes (normal, offsets, mini, tiny, summary, comments, decompiler)",
 	"q", "back to Visual mode",
 	"r", "toggle jmphints/leahints",
 	"R", "change color theme or randomize colors (scr.randpal)",
@@ -76,7 +76,7 @@ static RCoreHelpMessage help_msg_visual_graph = {
 	"u/U", "undo/redo seek",
 	"V", "toggle basicblock / call graphs",
 	"w", "toggle between movements speed 1 and graph.scroll",
-	// W            AVAILABLE
+	"W", "toggle disassembly/decompiler blocks (cmd.bbgraph, cmd.pdc)",
 	"x/X", "jump to xref/ref",
 	"y", "toggle graph.comments",
 	"Y", "toggle tiny graph",
@@ -112,6 +112,7 @@ static RCoreHelpMessage help_msg_visual_graph = {
 #define BODY_OFFSETS 0x1
 #define BODY_SUMMARY 0x2
 #define BODY_COMMENTS 0x4
+#define BODY_PDC 0x8
 
 #define NORMALIZE_MOV(x) ((x) < 0? -1: ((x) > 0? 1: 0))
 
@@ -247,6 +248,9 @@ static int mode2opts(const RAGraph *g) {
 	}
 	if (is_summary (g)) {
 		opts |= BODY_SUMMARY;
+	}
+	if (g->mode == R_AGRAPH_MODE_PDC) {
+		opts |= BODY_PDC;
 	}
 	return opts;
 }
@@ -1434,16 +1438,14 @@ static void collect_changes(const RAGraph *g, int l, const RGraphNode *b, int fr
 	if (b) {
 		const RANode *ab = get_anode (b);
 		cx = R_NEW (struct len_pos_t);
-		if (cx) {
-			cx->len = is_left? INT_MAX: INT_MIN;
-			cx->pos = ab->x;
-			if (is_left) {
-				cx->pos += dist_nodes (g, b, vt);
-			} else {
-				cx->pos -= dist_nodes (g, vtp, b);
-			}
-			r_list_add_sorted (list, cx, lcmp);
+		cx->len = is_left? INT_MAX: INT_MIN;
+		cx->pos = ab->x;
+		if (is_left) {
+			cx->pos += dist_nodes (g, b, vt);
+		} else {
+			cx->pos -= dist_nodes (g, vtp, b);
 		}
+		r_list_add_sorted (list, cx, lcmp);
 	}
 }
 
@@ -2295,107 +2297,82 @@ static bool agraph_recolor_nodes(RAGraph *g, RCore *core) {
 }
 
 static char *get_body(RCore *core, ut64 addr, int size, int opts) {
-	char *body;
-	int disas_size = size;
 	RConfigHold *hc = r_config_hold_new (core->config);
 	if (!hc) {
 		return NULL;
 	}
-	r_config_hold (hc, "asm.lines", "asm.bytes", "asm.flags.inbytes",
+	r_config_hold (hc, "asm.lines", "asm.bytes", "asm.flags.inbytes", "scr.html", "asm.bbmiddle",
 		"asm.cmt.col", "asm.marks", "asm.addr", "asm.dwarf.file",
 		"asm.comments", "asm.cmt.right", "asm.lines.bb", NULL);
-	const bool o_comments = r_config_get_b (core->config, "graph.comments");
-	const bool o_cmtright = r_config_get_b (core->config, "graph.cmtright");
-	const bool o_bytes = r_config_get_b (core->config, "graph.bytes");
-	bool o_flags_in_bytes = r_config_get_b (core->config, "asm.flags.inbytes");
-	const bool o_graph_addr = r_config_get_b (core->config, "graph.addr");
-	const int graph_bb_maxsize = r_config_get_i (core->config, "graph.bb.maxsize");
-	const bool truncated = graph_bb_maxsize > 0 && disas_size > graph_bb_maxsize;
+	const int maxsize = r_config_get_i (core->config, "graph.bb.maxsize");
+	const bool truncated = !(opts & BODY_PDC) && maxsize > 0 && size > maxsize && R_STR_ISEMPTY (r_config_get (core->config, "cmd.bbgraph"));
 	if (truncated) {
-		disas_size = graph_bb_maxsize;
+		size = maxsize;
 	}
-	int o_cursor = core->print->cur_enabled;
+	const int cursor = core->print->cur_enabled;
+	const int width = r_config_get_i (core->config, "graph.bb.maxwidth");
+	const bool aeab = !(opts & BODY_COMMENTS) && r_config_get_b (core->config, "graph.aeab");
 	r_config_set_b (core->config, "asm.dwarf.file", false);
-	int mw = r_config_get_i (core->config, "graph.bb.maxwidth");
+	char *body;
 	if (opts & BODY_COMMENTS) {
 		r_core_visual_toggle_decompiler_disasm (core, true, false);
-		char *res = r_core_cmd_strf (core, "pD %d @ 0x%08" PFMT64x, disas_size, addr);
-		res = r_str_replace (res, "; ", "", true);
-		// res = r_str_replace (res, "\n", "(\n)", true);
-		r_str_trim (res);
-		res = r_str_trim_lines (res);
-		if (truncated && res) {
-			char *trunc_res = r_str_newf ("%s\n...", res);
-			free (res);
-			res = trunc_res;
-		}
-		if (mw > 0) {
-			res = r_str_ansi_crop (res, 0, 0, mw, -1);
-		}
+		body = r_core_cmd_strf (core, "pD %d @ 0x%08" PFMT64x, size, addr);
+		body = r_str_replace (body, "; ", "", true);
+		r_str_trim (body);
+		body = r_str_trim_lines (body);
 		r_core_visual_toggle_decompiler_disasm (core, true, false);
-		r_config_hold_restore (hc);
-		r_config_hold_free (hc);
-		return res;
-	}
-
-	// configure options
-	if (r_config_get_b (core->config, "cfg.debug")) {
-		r_config_set_b (core->config, "asm.flags.inbytes", true);
-		o_flags_in_bytes = true;
-	}
-	r_config_set_b (core->config, "asm.lines.bb", false);
-	r_config_set_b (core->config, "asm.lines", false);
-	r_config_set_i (core->config, "asm.cmt.col", 0);
-	r_config_set_b (core->config, "asm.marks", false);
-	r_config_set_b (core->config, "asm.cmt.right", (opts & BODY_SUMMARY) || o_cmtright);
-	r_config_set_b (core->config, "asm.comments", (opts & BODY_SUMMARY) || o_comments);
-	r_config_set_b (core->config, "asm.bytes",
-		(opts &(BODY_SUMMARY | BODY_OFFSETS)) || o_bytes || o_flags_in_bytes);
-	r_config_set_b (core->config, "asm.bbmiddle", false);
-	core->print->cur_enabled = false;
-
-	const bool asm_addr = (opts & BODY_OFFSETS || opts & BODY_SUMMARY || o_graph_addr);
-	r_config_set_b (core->config, "asm.addr", asm_addr);
-
-	const bool html = r_config_get_b (core->config, "scr.html");
-	r_config_set_b (core->config, "scr.html", false);
-
-	const char *cmd = (opts & BODY_SUMMARY)? "pds": "pD";
-	const char *bbcmd = r_config_get (core->config, "cmd.bbgraph");
-	if (R_STR_ISNOTEMPTY (bbcmd)) {
-		cmd = bbcmd;
-	}
-	if (r_config_get_b (core->config, "graph.aeab")) {
-		body = r_core_cmd_strf (core, "%s 0x%08" PFMT64x, "aeab", addr);
 	} else {
-		body = r_core_cmd_strf (core, "%s %d @ 0x%08" PFMT64x, cmd, disas_size, addr);
-		if (truncated && body) {
-			char *trunc_body = r_str_newf ("%s\n...", body);
-			free (body);
-			body = trunc_body;
+		const bool flags_in_bytes = r_config_get_b (core->config, "cfg.debug")
+			|| r_config_get_b (core->config, "asm.flags.inbytes");
+		r_config_set_b (core->config, "asm.flags.inbytes", flags_in_bytes);
+		r_config_set_b (core->config, "asm.lines.bb", false);
+		r_config_set_b (core->config, "asm.lines", false);
+		r_config_set_i (core->config, "asm.cmt.col", 0);
+		r_config_set_b (core->config, "asm.marks", false);
+		r_config_set_b (core->config, "asm.cmt.right", (opts & BODY_SUMMARY) || r_config_get_b (core->config, "graph.cmtright"));
+		r_config_set_b (core->config, "asm.comments", (opts & BODY_SUMMARY) || r_config_get_b (core->config, "graph.comments"));
+		r_config_set_b (core->config, "asm.bytes", (opts & (BODY_SUMMARY | BODY_OFFSETS))
+			|| flags_in_bytes || r_config_get_b (core->config, "graph.bytes"));
+		r_config_set_b (core->config, "asm.bbmiddle", false);
+		r_config_set_b (core->config, "asm.addr", (opts & (BODY_OFFSETS | BODY_SUMMARY)) || r_config_get_b (core->config, "graph.addr"));
+		r_config_set_b (core->config, "scr.html", false);
+		core->print->cur_enabled = false;
+		const char *cmd = (opts & BODY_PDC)? "pdcb": r_config_get (core->config, "cmd.bbgraph");
+		if (R_STR_ISNOTEMPTY (cmd)) {
+			body = r_core_cmd_str_at (core, addr, cmd);
+		} else {
+			cmd = (opts & BODY_SUMMARY)? "pds": "pD";
+			body = aeab? r_core_cmd_strf (core, "aeab 0x%08" PFMT64x, addr)
+				: r_core_cmd_strf (core, "%s %d @ 0x%08" PFMT64x, cmd, size, addr);
 		}
 	}
-	if (mw > 0) {
-		body = r_str_ansi_crop (body, 0, 0, mw, -1);
+	if (truncated && body && !aeab) {
+		body = r_str_append (body, "\n...");
 	}
-	r_config_set_b (core->config, "scr.html", html);
-	// r_cons_canvas_bgfill (g->can, n->x, n->y, n->w, n->h, get_node_bgcolor (color, cur));
-	// body = r_str_ansi_crop (body, 0, 0, 40, 20);
-	// body = r_str_ansi_resetbg (body, Color_BGRED); // color);
-	// r_str_ansi_filter (body, NULL, NULL, -1);
-	// restore original options
-	core->print->cur_enabled = o_cursor;
+	if (width > 0 && body) {
+		char *cropped = r_str_ansi_crop (body, 0, 0, width, -1);
+		free (body);
+		body = cropped;
+	}
+	core->print->cur_enabled = cursor;
 	r_config_hold_restore (hc);
 	r_config_hold_free (hc);
 	return body;
 }
 
-static char *get_bb_body(RCore *core, RAnalBlock *b, int opts, RAnalFunction *fcn, bool emu, ut64 saved_gp, ut8 *saved_arena, int saved_arena_size) {
+static char *get_bb_body(RCore *core, RAnalBlock *b, int opts, RAnalFunction *fcn, bool emu, ut64 saved_gp, ut8 *saved_arena, int saved_arena_size, HtUP *decompiled) {
+	if ((opts & BODY_PDC) || r_str_eq (r_config_get (core->config, "cmd.bbgraph"), "pdcb")) {
+		RStrBuf *body = decompiled? ht_up_find (decompiled, b->addr, NULL): NULL;
+		const char *text = body? r_strbuf_get (body): "";
+		int width = r_config_get_i (core->config, "graph.bb.maxwidth");
+		return width > 0? r_str_ansi_crop (text, 0, 0, width, -1): strdup (text);
+	}
 	if (emu) {
 		core->anal->gp = saved_gp;
 		if (b->parent_reg_arena) {
-			r_reg_arena_poke (core->anal->reg, b->parent_reg_arena, b->parent_reg_arena_size);
-			R_FREE (b->parent_reg_arena);
+			r_reg_arena_restore (core->anal->reg, b->parent_reg_arena);
+			r_reg_arena_free (b->parent_reg_arena);
+			b->parent_reg_arena = NULL;
 			ut64 gp = r_reg_getv (core->anal->reg, "gp");
 			if (gp) {
 				core->anal->gp = gp;
@@ -2408,105 +2385,24 @@ static char *get_bb_body(RCore *core, RAnalBlock *b, int opts, RAnalFunction *fc
 		core->anal->stackptr = b->parent_stackptr;
 	}
 	char *body = get_body (core, b->addr, b->size, opts);
-	if (b->jump != UT64_MAX) {
-		if (b->jump > b->addr) {
-			RAnalBlock *jumpbb = r_anal_get_block_at (b->anal, b->jump);
-			if (jumpbb && r_list_contains (jumpbb->fcns, fcn)) {
-				if (emu && core->anal->last_disasm_reg && !jumpbb->parent_reg_arena) {
-					jumpbb->parent_reg_arena = r_reg_arena_dup (core->anal->reg, core->anal->last_disasm_reg);
-				}
-				if (jumpbb->parent_stackptr == INT_MAX) {
-					jumpbb->parent_stackptr = core->anal->stackptr + b->stackptr;
-				}
-			}
-		}
-	}
-	if (b->fail != UT64_MAX) {
-		if (b->fail > b->addr) {
-			RAnalBlock *failbb = r_anal_get_block_at (b->anal, b->fail);
-			if (failbb && r_list_contains (failbb->fcns, fcn)) {
-				if (emu && core->anal->last_disasm_reg && !failbb->parent_reg_arena) {
-					failbb->parent_reg_arena = r_reg_arena_dup (core->anal->reg, core->anal->last_disasm_reg);
-				}
-				if (failbb->parent_stackptr == INT_MAX) {
-					failbb->parent_stackptr = core->anal->stackptr + b->stackptr;
-				}
-			}
-		}
-	}
-	// body = r_str_ansi_resetbg (body, Color_BGRED); // color);
-	// r_cons_canvas_bgfill (g->can, n->x, n->y, n->w, n->h, get_node_bgcolor (color, cur));
-	return body;
-}
-
-static void get_bbupdate(RAGraph *g, RCore *core, RAnalFunction *fcn) {
-	RAnalBlock *bb;
-	RAnalBlock **iter;
-	ut64 saved_gp = core->anal->gp;
-	ut8 *saved_arena = NULL;
-	int saved_arena_size = 0;
-	int saved_stackptr = core->anal->stackptr;
-	core->keep_asmqjmps = false;
-
-	const bool emu = r_config_get_b (core->config, "asm.emu");
-	if (emu) {
-		saved_arena = r_reg_arena_peek (core->anal->reg, &saved_arena_size);
-	}
-	if (!RVecAnalBlockPtr_empty (&fcn->bbs)) {
-		r_anal_function_sort_blocks (fcn);
-	}
-
-	int shortcuts = r_config_get_b (core->config, "graph.nodejmps");
-	RAGraphPalette palette;
-	graph_palette_begin (core, g, &palette);
-	R_VEC_FOREACH (&fcn->bbs, iter) {
-		bb = *iter;
-		if (bb->addr == UT64_MAX) {
+	ut64 targets[] = { b->jump, b->fail };
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (targets); i++) {
+		if (targets[i] == UT64_MAX || targets[i] <= b->addr) {
 			continue;
 		}
-		char *body = get_bb_body (core, bb, mode2opts (g), fcn, emu, saved_gp, saved_arena, saved_arena_size);
-		char *title = get_title (bb->addr);
-
-		// r_cons_canvas_bgfill (g->can, n->x, n->y, n->w, n->h, get_node_bgcolor (color, cur));
-		char *shortcut = shortcuts? r_core_add_asmqjmp (core, bb->addr): NULL;
-		RANode *node = r_agraph_get_node (g, title);
-		if (node) {
-			char *colored = palette.context? graph_color_body (body, &palette.saved): body;
-			if (!colored) {
-				free (body);
-				free (shortcut);
-				free (title);
-				continue;
-			}
-			ranode_set_shortcut (node, shortcut);
-			shortcut = NULL;
-			free (node->body);
-			node->body = colored;
-			ranode_cache_colors (node, palette.context? body: NULL);
-			if (palette.context) {
-				free (body);
-			}
-			R_FREE (node->color);
-			if (bb->color.r || bb->color.g || bb->color.b) {
-				node->color = r_cons_rgb_str (core->cons, NULL, -1, &bb->color);
-			}
-		} else {
-			free (body);
+		RAnalBlock *target = r_anal_get_block_at (core->anal, targets[i]);
+		if (!target || !r_list_contains (target->fcns, fcn)) {
+			continue;
 		}
-		free (shortcut);
-		free (title);
-		core->keep_asmqjmps = true;
-	}
-	graph_palette_end (&palette);
-
-	if (emu) {
-		core->anal->gp = saved_gp;
-		if (saved_arena) {
-			r_reg_arena_poke (core->anal->reg, saved_arena, saved_arena_size);
-			R_FREE (saved_arena);
+		if (emu && core->anal->last_disasm_reg && !target->parent_reg_arena) {
+			target->parent_reg_arena = r_reg_arena_clone (core->anal->last_disasm_reg);
+		}
+		if (target->parent_stackptr == INT_MAX) {
+			target->parent_stackptr = core->anal->stackptr + b->stackptr;
 		}
 	}
-	core->anal->stackptr = saved_stackptr;
+	return body;
 }
 
 static void fold_asm_trace(RCore *core, RAGraph *g) {
@@ -2642,9 +2538,15 @@ static int get_bbnodes(RAGraph *g, RCore *core, RAnalFunction *fcn) {
 		r_cons_break_push (core->cons, NULL, NULL);
 	}
 	RAGraphPalette palette;
+	const int opts = mode2opts (g);
+	HtUP *decompiled = g->show_node_body && ((opts & BODY_PDC)
+		|| r_str_eq (r_config_get (core->config, "cmd.bbgraph"), "pdcb"))? r_core_pdc_blocks (core, fcn): NULL;
 	graph_palette_begin (core, g, &palette);
-	R_VEC_FOREACH (&fcn->bbs, iter) {
-		bb = *iter;
+	// cmd.bbgraph can delete blocks or the function itself
+	const ut64 fcn_addr = fcn->addr;
+	size_t i;
+	RFreeze *blocks = r_anal_function_freeze_blocks (fcn);
+	r_freeze_foreach (blocks, i, bb) {
 		if (breakable && r_cons_is_breaked (core->cons)) {
 			goto interrupted;
 		}
@@ -2654,7 +2556,12 @@ static int get_bbnodes(RAGraph *g, RCore *core, RAnalFunction *fcn) {
 		if (few && !isbbfew (curbb, bb)) {
 			continue;
 		}
-		char *body = get_bb_body (core, bb, mode2opts (g), fcn, emu, saved_gp, saved_arena, saved_arena_size);
+		char *body = g->show_node_body? get_bb_body (core, bb, opts, fcn, emu, saved_gp, saved_arena, saved_arena_size, decompiled): strdup ("");
+		if (r_anal_get_function_at (core->anal, fcn_addr) != fcn) {
+			free (body);
+			fcn = NULL;
+			goto interrupted;
+		}
 		char *title = get_title (bb->addr);
 		char *color = (bb->color.r || bb->color.g || bb->color.b)
 			? r_cons_rgb_str (core->cons, NULL, -1, &bb->color)
@@ -2703,10 +2610,12 @@ interrupted:
 	}
 
 	delete_dup_edges (g);
-	ret = true;
+	ret = fcn != NULL;
 
 cleanup:
+	r_freeze_release (blocks);
 	graph_palette_end (&palette);
+	ht_up_free (decompiled);
 	if (emu) {
 		core->anal->gp = saved_gp;
 		if (saved_arena) {
@@ -2760,7 +2669,7 @@ static bool get_cgnodes(RAGraph *g, RCore *core, RAnalFunction *fcn) {
 				size = bb->size;
 			}
 
-			char *body = get_body (core, ref->addr, size, mode2opts (g));
+			char *body = g->show_node_body? get_body (core, ref->addr, size, mode2opts (g)): strdup ("");
 			title = get_title (ref->addr);
 
 			RANode *node = agraph_add_colored_node (g, title, body, NULL, &palette);
@@ -4135,7 +4044,7 @@ static int agraph_refresh(struct agraph_refresh_data *grd) {
 
 	int res = agraph_print (core, g, grd->fs, true, *fcn);
 
-	if (r_config_get_b (core->config, "scr.scrollbar")) {
+	if (r_config_get_i (core->config, "scr.scrollbar") > 0) {
 		r_core_print_scrollbar (core);
 	}
 
@@ -4150,8 +4059,15 @@ static void agraph_set_need_reload_nodes(struct agraph_refresh_data *grd) {
 	grd->g->need_reload_nodes = true;
 }
 
+// graph.scroll is the amount of lines or nodes moved per keypress, so a zero
+// or negative value would freeze the canvas. Treat it as the minimum speed
+static int agraph_config_speed(RConfig *cfg) {
+	const int speed = (int)r_config_get_i (cfg, "graph.scroll");
+	return speed < 1? DEFAULT_SPEED: speed;
+}
+
 static void agraph_toggle_speed(RAGraph *g, RCore *core) {
-	const int alt = r_config_get_b (core->config, "graph.scroll");
+	const int alt = agraph_config_speed (core->config);
 	g->movspeed = g->movspeed == DEFAULT_SPEED? alt: DEFAULT_SPEED;
 }
 
@@ -4345,7 +4261,7 @@ R_API RANode *r_agraph_add_node(const RAGraph *g, const char *title, const char 
 	return res;
 }
 
-R_API bool r_agraph_del_node(const RAGraph *g, const char *title) {
+R_API bool r_agraph_del_node(RAGraph *g, const char *title) {
 	R_RETURN_VAL_IF_FAIL (g && title, false);
 	r_strf_buffer (128);
 	char *title_trunc = r_str_trunc_ellipsis (title, 255);
@@ -4378,6 +4294,14 @@ R_API bool r_agraph_del_node(const RAGraph *g, const char *title) {
 		}
 	}
 
+	// the graph must not keep pointing at the node once it is freed
+	if (g->curnode == res->gnode) {
+		g->curnode = NULL;
+		sdb_unset (g->db, "agraph.curnode", 0);
+	}
+	if (g->update_seek_on == res) {
+		g->update_seek_on = NULL;
+	}
 	r_graph_del_node (g->graph, res->gnode);
 	res->gnode = NULL;
 
@@ -4895,7 +4819,7 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 			return false;
 		}
 	}
-	can->linemode = r_config_get_b (core->config, "graph.linemode");
+	can->linemode = r_config_get_i (core->config, "graph.linemode");
 	can->color = r_config_get_i (core->config, "scr.color");
 
 	if (!g) {
@@ -4925,7 +4849,7 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 	}
 
 	g->can = can;
-	g->movspeed = r_config_get_i (core->config, "graph.scroll");
+	g->movspeed = agraph_config_speed (core->config);
 	const int graph_zoom = r_config_get_i (core->config, "graph.zoom");
 	if (graph_zoom) {
 		agraph_set_zoom (g, graph_zoom);
@@ -5305,10 +5229,7 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 			}
 			g->edgemode = r_config_get_i (core->config, "graph.edges");
 			if (!agraph_recolor_nodes (g, core)) {
-				fcn = r_anal_get_fcn_in (core->anal, core->addr, 0);
-				if (fcn) {
-					get_bbupdate (g, core, fcn);
-				}
+				g->need_reload_nodes = true;
 			}
 			break;
 		case '$':
@@ -5317,10 +5238,14 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 			g->need_reload_nodes = true;
 			break;
 		case '!':
-			r_core_panels_root (core, core->panels_root);
+			visual_panels_open (core);
 			break;
 		case 'y':
 			r_config_toggle (core->config, "graph.comments");
+			g->need_reload_nodes = true;
+			break;
+		case 'W':
+			r_config_set (core->config, "cmd.bbgraph", r_str_eq (r_config_get (core->config, "cmd.bbgraph"), "pdcb")? "": "pdcb");
 			g->need_reload_nodes = true;
 			break;
 		case '[':
@@ -5418,10 +5343,7 @@ R_API bool r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int
 			{
 				showcursor (core, true);
 				r_core_visual_define (core, "", 0);
-				RAnalFunction *fcn = r_anal_get_fcn_in (core->anal, core->addr, 0);
-				if (fcn) {
-					get_bbupdate (g, core, fcn);
-				}
+				g->need_reload_nodes = true;
 				showcursor (core, false);
 			}
 			break;

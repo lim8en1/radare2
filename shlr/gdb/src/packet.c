@@ -4,6 +4,7 @@
 #include "utils.h"
 #include "gdbr_common.h"
 #include <r_util.h>
+#include <r_cons.h>
 
 #define READ_TIMEOUT (250 * 1000)
 
@@ -12,6 +13,7 @@ enum {
 	CHKSUM	= 1 << 1,
 	DUP	= 1 << 2,
 	ESC	= 1 << 3,
+	NOTIFY	= 1 << 4,
 };
 
 struct parse_ctx {
@@ -22,8 +24,8 @@ struct parse_ctx {
 };
 
 static bool append(libgdbr_t *g, const char ch) {
-	R_RETURN_VAL_IF_FAIL (g, -1);
-	if (!gdbr_data_reserve (g, g->data_len + 1)) {
+	const size_t limit = g->is_server? g->read_max - 1: GDBR_XFER_MAX;
+	if ((size_t)g->data_len >= limit || !gdbr_data_reserve (g, g->data_len + 1)) {
 		R_LOG_ERROR ("%s: Failed to reallocate buffer", __func__);
 		return false;
 	}
@@ -31,72 +33,77 @@ static bool append(libgdbr_t *g, const char ch) {
 	return true;
 }
 
-static int unpack(libgdbr_t *g, struct parse_ctx *ctx, int len) {
-	R_RETURN_VAL_IF_FAIL (g, -1);
-	int i = 0;
-	int j = 0;
-	bool first = true;
-	g->read_buff[len] = '\0';
-	for (i = 0; i < len; i++) {
-		char cur = g->read_buff[i];
+enum {
+	PACKET_READY,
+	PACKET_PARTIAL,
+	PACKET_CORRUPT,
+};
+
+static void consume(libgdbr_t *g, int count) {
+	g->read_len -= count;
+	memmove (g->read_buff, g->read_buff + count, g->read_len);
+}
+
+static int unpack(libgdbr_t *g, struct parse_ctx *ctx) {
+	int i;
+	for (i = 0; i < g->read_len; i++) {
+		const ut8 cur = g->read_buff[i];
+		if (!(ctx->flags & HEADER)) {
+			if (cur == '$' || cur == '%') {
+				ctx->flags = HEADER | (cur == '%'? NOTIFY: 0);
+			} else if (!g->no_ack && cur == '+') {
+				g->ack_retries = -1;
+			} else if (!g->no_ack && cur == '-' && g->ack_retries >= 0) {
+				if (g->ack_retries++ >= g->num_retries || send_packet (g) < 0) {
+					g->ack_retries = -1;
+					g->read_len = 0;
+					return -1;
+				}
+			}
+			continue;
+		}
 		if (ctx->flags & CHKSUM) {
-			ctx->sum -= hex2int (cur) << (ctx->chksum_nibble * 4);
-			if (!--ctx->chksum_nibble) {
+			const int digit = hex2int (cur);
+			if (digit < 0) {
+				consume (g, i + (cur != '$'));
+				return PACKET_CORRUPT;
+			}
+			ctx->sum -= digit << (ctx->chksum_nibble * 4);
+			if (ctx->chksum_nibble--) {
 				continue;
 			}
-			if (ctx->sum != '#') {
-				R_LOG_ERROR ("%s: Invalid checksum", __func__);
-				return -1;
-			}
-			if (i != len - 1) {
-				if (g->read_buff[i + 1] == '$' ||
-				    (g->read_buff[i + 1] == '+' && g->read_buff[i + 2] == '$')) {
-					// Packets clubbed together
-					g->read_len = len - i - 1;
-					memmove (g->read_buff, g->read_buff + i + 1, g->read_len);
-					g->read_buff[g->read_len] = '\0';
-					return 0;
-				}
-				R_LOG_ERROR ("%s: Garbage at end of packet: %s (%s)",
-					 __func__, g->read_buff + i + 1, g->read_buff + i + 1);
-			}
-			g->read_len = 0;
-			return 0;
+			consume (g, i + 1);
+			return ctx->sum == 0? PACKET_READY: PACKET_CORRUPT;
 		}
 		ctx->sum += cur;
 		if (ctx->flags & ESC) {
-			if (!append (g, cur ^ 0x20)) {
+			ctx->last = cur ^ 0x20;
+			if (!append (g, ctx->last)) {
 				return -1;
 			}
 			ctx->flags &= ~ESC;
 			continue;
 		}
 		if (ctx->flags & DUP) {
-			if (cur < 32 || cur > 126) {
-				R_LOG_ERROR ("%s: Invalid repeat count: %d",
-					 __func__, cur);
-				return -1;
+			if (cur < 32 || cur > 126 || cur == '$' || cur == '#') {
+				consume (g, i + (cur != '$'));
+				return PACKET_CORRUPT;
 			}
-			for (j = cur - 29; j > 0; j--) {
+			int count;
+			for (count = cur - 29; count > 0; count--) {
 				if (!append (g, ctx->last)) {
 					return -1;
 				}
 			}
-			ctx->last = 0;
 			ctx->flags &= ~DUP;
 			continue;
 		}
 		switch (cur) {
 		case '$':
-			if (ctx->flags & HEADER) {
-				R_LOG_ERROR ("%s: More than one $", __func__);
-				return -1;
-			}
-			ctx->flags |= HEADER;
-			/* Disregard any characters preceding $ */
-			ctx->sum = 0;
-			break;
+			consume (g, i);
+			return PACKET_CORRUPT;
 		case '#':
+			ctx->sum -= cur;
 			ctx->flags |= CHKSUM;
 			ctx->chksum_nibble = 1;
 			break;
@@ -104,82 +111,119 @@ static int unpack(libgdbr_t *g, struct parse_ctx *ctx, int len) {
 			ctx->flags |= ESC;
 			break;
 		case '*':
-			if (first) {
-				R_LOG_ERROR ("%s: Invalid repeat", __func__);
-				return -1;
+			if (!g->data_len) {
+				consume (g, i + 1);
+				return PACKET_CORRUPT;
 			}
 			ctx->flags |= DUP;
 			break;
-		case '+':
-		case '-':
-			if (!(ctx->flags & HEADER)) {
-				/* TODO: Handle acks/nacks */
-				if (!g->no_ack) {
-					R_LOG_DEBUG ("[received '%c' (0x%x)]", cur, (int) cur);
-				}
-				break;
-			}
-			/* Fall-through */
 		default:
-			first = false;
 			if (!append (g, cur)) {
 				return -1;
 			}
 			ctx->last = cur;
+			break;
 		}
 	}
-	return 1;
+	g->read_len = 0;
+	return PACKET_PARTIAL;
+}
+
+static bool send_pending_interrupt(libgdbr_t *g, bool polling) {
+	if (!g->isbreaked) {
+		return true;
+	}
+	if (!polling || !g->connected) {
+		return false;
+	}
+	g->isbreaked = false;
+	if (r_socket_write (g->sock, "\x03", 1) != 1) {
+		return false;
+	}
+	r_cons_break_clear (r_cons_singleton ());
+	return true;
 }
 
 int read_packet(libgdbr_t *g, bool vcont) {
 	R_RETURN_VAL_IF_FAIL (g, -1);
 	struct parse_ctx ctx = {0};
-	int ret, i;
+	int timeouts = 0;
+	int corrupt = 0;
 	g->data_len = 0;
-	if (g->read_len > 0) {
-		if (unpack (g, &ctx, g->read_len) == 0) {
-			// TODO: Evaluate if partial packets are clubbed
-			g->data[g->data_len] = '\0';
-			R_LOG_DEBUG ("getpkt (\"%s\");  %s", g->data,
-					g->no_ack ? "[no ack sent]" : "[sending ack]");
-			return 0;
+	while (timeouts < g->num_retries) {
+		if (g->non_stop && g->isbreaked && vcont && !(ctx.flags & HEADER)) {
+			return GDBR_READ_INTERRUPTED;
 		}
-	}
-	g->data_len = 0;
-	for (i = 0; i < g->num_retries && !g->isbreaked; i++) {
-		ret = r_socket_ready (g->sock, 0, READ_TIMEOUT);
-		if (ret == 0 && !vcont) {
+		if ((!g->non_stop || !vcont) && !send_pending_interrupt (g, vcont)) {
+			return -1;
+		}
+		if (g->read_len > 0) {
+			int ret = unpack (g, &ctx);
+			if (ret < 0) {
+				return -1;
+			}
+			if (ret == PACKET_READY) {
+				g->data[g->data_len] = '\0';
+				if (!(ctx.flags & NOTIFY)) {
+					g->ack_retries = -1;
+					return send_ack (g) < 0 || (!g->non_stop && !send_pending_interrupt (g, vcont))? -1: 0;
+				}
+				if (g->non_stop && !g->draining_stops && !g->stop_notification
+				    && g->data_len > 5 && !memcmp (g->data, "Stop:", 5)
+				    && !memchr (g->data, '\0', g->data_len)) {
+					g->stop_notification = strdup (g->data + 5);
+					if (!g->stop_notification) {
+						return -1;
+					}
+					if (vcont) {
+						return GDBR_READ_NOTIFICATION;
+					}
+				}
+			}
+			if (ret == PACKET_CORRUPT && !(ctx.flags & NOTIFY)) {
+				if (g->no_ack || r_socket_write (g->sock, "-", 1) != 1 || ++corrupt > g->num_retries) {
+					return -1;
+				}
+			}
+			if (ret != PACKET_PARTIAL) {
+				ctx = (struct parse_ctx){0};
+				g->data_len = 0;
+			}
 			continue;
 		}
-		if (ret <= 0) {
+		int ready = r_socket_ready (g->sock, 0, READ_TIMEOUT);
+		if (ready < 0) {
+			if (vcont && g->connected && g->isbreaked) {
+				continue;
+			}
 			return -1;
 		}
-		int sz = r_socket_read (g->sock, (void *)g->read_buff, g->read_max - 1);
-		if (sz <= 0) {
-			R_LOG_ERROR ("%s: read failed", __func__);
+		if (!ready) {
+			if (vcont && !(ctx.flags & HEADER)) {
+				return GDBR_READ_TIMEOUT;
+			}
+			if (!g->is_server || (ctx.flags & HEADER)) {
+				timeouts++;
+			}
+			continue;
+		}
+		int size = r_socket_read (g->sock, (ut8 *)g->read_buff, g->read_max - 1);
+		if (size < 0 && vcont && g->connected && g->isbreaked) {
+			continue;
+		}
+		if (size <= 0) {
 			return -1;
 		}
-		ret = unpack (g, &ctx, sz);
-		if (ret < 0) {
-			R_LOG_ERROR ("%s: unpack failed", __func__);
-			return -1;
-		}
-		if (!ret) {
-			g->data[g->data_len] = '\0';
-			R_LOG_DEBUG ("getpkt (\"%s\");  %s", g->data,
-					g->no_ack ? "[no ack sent]" : "[sending ack]");
-			return 0;
-		}
+		g->read_len = size;
+		timeouts = 0;
 	}
 	return -1;
 }
 
 int send_packet(libgdbr_t *g) {
 	R_RETURN_VAL_IF_FAIL (g, -1);
-	g->send_buff[g->send_len] = '\0';
-	R_LOG_DEBUG ("putpkt (\"%s\");  %s", g->send_buff,
-			g->no_ack ? "[noack mode]" : "[looking for ack]");
-	return r_socket_write (g->sock, g->send_buff, g->send_len);
+	R_LOG_DEBUG ("putpkt (\"%s\")", g->send_buff);
+	return r_socket_write (g->sock, g->send_buff, g->send_len) == g->send_len? g->send_len: -1;
 }
 
 int pack(libgdbr_t *g, const char *msg) {
@@ -188,21 +232,24 @@ int pack(libgdbr_t *g, const char *msg) {
 	size_t msg_len;
 	const char *src;
 	char prev;
-	/* Buffer layout: '$' + payload + "#xx" + '\0'. Reserve 5 bytes overhead. */
-	const size_t payload_max = (g->send_max > 5) ? (size_t)g->send_max - 5 : 0;
+	// Reserve the framing bytes and terminator separately from the peer's payload limit.
+	if (!g->send_buff || g->send_max < 5) {
+		return -1;
+	}
+	size_t payload_max = (size_t)g->send_max - 5;
+	if (!g->is_server) {
+		payload_max = R_MIN (payload_max, g->stub_features.pkt_sz);
+	}
 	msg_len = strlen (msg);
 	if (msg_len > payload_max) {
 		R_LOG_ERROR ("%s: message too long: %s", __func__, msg);
-		return -1;
-	}
-	if (!g->send_buff) {
 		return -1;
 	}
 	g->send_buff[0] = '$';
 	g->send_len = 1;
 	src = msg;
 	while (*src) {
-		if (*src == '#' || *src == '$' || *src == '}') {
+		if (*src == '#' || *src == '$' || *src == '}' || *src == '*') {
 			msg_len += 1;
 			if (msg_len > payload_max) {
 				R_LOG_ERROR ("%s: message too long: %s", __func__, msg);
@@ -228,8 +275,11 @@ int pack(libgdbr_t *g, const char *msg) {
 			continue;
 		}
 		run_len += 29;                        // Encode as printable character
-		if (run_len == 35 || run_len == 36) { // Cannot use '$' or '#'
-			run_len = 34;
+		if (run_len == '#' || run_len == '$' || run_len == '+' || run_len == '-') {
+			run_len--;
+			if (run_len == '#') {
+				run_len--;
+			}
 		} else if (run_len > 126) {           // Max printable ascii value
 			run_len = 126;
 		}

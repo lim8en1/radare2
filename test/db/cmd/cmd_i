@@ -157,6 +157,8 @@ NAME=i (all) (malloc)
 FILE=malloc://1025
 ARGS=-a x86 -b 64
 CMDS=<<EOF
+iq
+?e --
 i
 ii
 ii*
@@ -170,6 +172,9 @@ iz
 iz*
 EOF
 EXPECT=<<EOF
+file malloc://1025
+size 0x401
+--
 fd       3
 file     malloc://1025
 size     0x401
@@ -316,6 +321,11 @@ iD swift _TFSSCfT21_builtinStringLiteralBp8byteSizeBw7isASCIIBi1__SS
 iDj swift _TFSSCfT21_builtinStringLiteralBp8byteSizeBw7isASCIIBi1__SS
 EOF
 EXPECT=<<EOF
+file bins/elf/libmagic.so
+size 0x16558
+baddr 0x0
+bintype elf
+lang jni
 arch arm
 bits 16
 os android
@@ -323,6 +333,11 @@ endian little
 --
 0   0x00000000 91480 arm_16 abi=eabi5 machine=ARM
 --
+file bins/elf/libmagic.so
+size 0x16558
+baddr 0x0
+bintype elf
+lang jni
 arch arm
 bits 16
 os android
@@ -2506,7 +2521,7 @@ vaddr      paddr      type   ntype name
 0x080496a8 0x000006a8 SET_32 7     __libc_start_main
 --
 fs relocs
-'f reloc.__gmon_start__ 4 0x08049690
+'f reloc.__gmon_start__.0 4 0x08049690
 '@0x08049690'Cd 4
 'f reloc.puts 4 0x080496a0
 '@0x080496a0'Cd 4
@@ -3601,19 +3616,19 @@ EOF
 RUN
 
 NAME=iu help
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 iu?~iux
 iu?~overwritten
 EOF
 EXPECT=<<EOF
-| iux [directory]   extract all resources (default: <file>.resources; alias for ixu)
-|                   output names are sanitized and existing files are never overwritten
+| iux [directory]      extract all resources (default: <file>.resources; alias for ixu)
+|                      output names are sanitized and existing files are never overwritten
 EOF
 RUN
 
 NAME=iu subcommand help
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 iu,?
 iu*?
@@ -3633,7 +3648,7 @@ EOF
 RUN
 
 NAME=iu invalid subcommand
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 iuy
 s 0
@@ -3644,7 +3659,7 @@ EOF
 RUN
 
 NAME=ix help
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 ix?~extract all
 iS?~extract all
@@ -3816,7 +3831,7 @@ EOF
 RUN
 
 NAME=it
-FILE=-
+FILE=malloc://512
 ARGS=-w
 CMDS=it ; wx 0x90 ; it
 EXPECT=<<EOF
@@ -3956,7 +3971,7 @@ EOF
 RUN
 
 NAME=ii respects bin.limit after open (elf)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e bin.relocs=false
 e bin.limit=2
@@ -3972,7 +3987,7 @@ EOF
 RUN
 
 NAME=mach0 listings respect bin.limit after open
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e bin.relocs=false
 e bin.limit=3
@@ -4001,7 +4016,7 @@ EOF
 RUN
 
 NAME=pe listings respect bin.limit after open
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e bin.relocs=false
 e bin.limit=3
@@ -4014,8 +4029,8 @@ EOF
 EXPECT=<<EOF
 nth paddr      vaddr      bind   type size lib name                      demangled
 ----------------------------------------------------------------------------------
-0   0x00000400 0x00401000 GLOBAL FUNC 0        __gnu_exception_handler@4
-1   0x00000550 0x00401150 GLOBAL FUNC 0        ___mingw_CRTStartup
+0   0x00000400 0x00401000 LOCAL  FUNC 0        __gnu_exception_handler@4
+1   0x00000550 0x00401150 LOCAL  FUNC 0        ___mingw_CRTStartup
 2   0x00000680 0x00401280 GLOBAL FUNC 0        _mainCRTStartup
 nth vaddr      bind type lib          name
 ------------------------------------------
@@ -4031,7 +4046,7 @@ EOF
 RUN
 
 NAME=dex listings respect bin.limit after open
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e bin.relocs=false
 e bin.limit=3
@@ -4094,7 +4109,7 @@ EOF
 RUN
 
 NAME=iL plugin details preserve exact and prefix lookup
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 iL elf
 iL elf64
@@ -4135,7 +4150,7 @@ EOF
 RUN
 
 NAME=iLj plugin details use shared JSON metadata
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 iLj elf
 iLj elf64
@@ -4155,7 +4170,7 @@ EOF
 RUN
 
 NAME=iL unknown plugin reports an error
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 iL aitodo_missing_plugin
 EOF
@@ -4167,7 +4182,7 @@ EOF
 RUN
 
 NAME=iD msvc with unknown operator codes
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 "iD msvc ??_!A@@YAXXZ"
 "iD msvc ??_R1A@@"
@@ -4179,5 +4194,69 @@ EOF
 EXPECT_ERR=<<EOF
 ERROR: Cannot demangle string
 ERROR: Cannot demangle string
+EOF
+RUN
+
+NAME=iD msvc with a quoted or escaped symbol
+FILE=malloc://512
+CMDS=<<EOF
+iD msvc "??$f@H@@YAXH@Z"
+iD msvc '?f@A@@QAEXXZ'
+iD msvc ?f\@A\@\@QAEXXZ
+iDj msvc "?f@A@@QAEXXZ"
+EOF
+EXPECT=<<EOF
+void __cdecl f<int>(int)
+public: void __thiscall A::f(void)
+public: void __thiscall A::f(void)
+{"lang":"msvc","mangled":"?f@A@@QAEXXZ","demangled":"public: void __thiscall A::f(void)"}
+EOF
+RUN
+
+NAME=i static false for an ELF with PT_DYNAMIC and no DT_NEEDED
+FILE=bins/elf/libflutterapp.so
+CMDS=<<EOF
+i~^static
+EOF
+EXPECT=<<EOF
+static   false
+EOF
+RUN
+
+NAME=i static true for a static PIE
+FILE=bins/elf/rust_nonnull_x86_64
+CMDS=<<EOF
+i~^static
+EOF
+EXPECT=<<EOF
+static   true
+EOF
+RUN
+
+NAME=i static true for a static PIE without DF_1_PIE
+FILE=malloc://0x6b9a8
+CMDS=<<EOF
+wff bins/elf/rust_nonnull_x86_64
+wx 00 @ 0x69c8b
+oba 0
+i~^static
+ij~{bin.static}
+EOF
+EXPECT=<<EOF
+static   true
+true
+EOF
+RUN
+
+NAME=i static false when bin.limit cuts the dynsym walk before the first export
+FILE=bins/elf/x86_64-import-addend-range.so
+ARGS=-e bin.limit=3
+CMDS=<<EOF
+i~^static
+ij~{bin.static}
+EOF
+EXPECT=<<EOF
+static   false
+false
 EOF
 RUN

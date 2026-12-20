@@ -64,7 +64,6 @@ R_LIB_VERSION_HEADER(r_core);
 #define R_FLAGS_FS_STRINGS "strings"
 #define R_FLAGS_FS_TRYCATCH "trycatch"
 #define R_FLAGS_FS_SYMBOLS "symbols"
-#define R_FLAGS_FS_SYMBOLS_SECTIONS "symbols.sections"
 #define R_FLAGS_FS_SYSCALLS "syscalls"
 
 #define R_GRAPH_FORMAT_NO 0
@@ -93,7 +92,8 @@ typedef enum {
 	R_CORE_VISUAL_MODE_PD = 1,
 	R_CORE_VISUAL_MODE_DB = 2,
 	R_CORE_VISUAL_MODE_OV = 3,
-	R_CORE_VISUAL_MODE_CD = 4
+	R_CORE_VISUAL_MODE_CD = 4,
+	R_CORE_VISUAL_MODE_DC = 5
 } RCoreVisualMode;
 
 typedef struct r_core_plugin_session_t {
@@ -349,7 +349,7 @@ typedef struct r_esil_cmds_t {
 	char *step;
 	char *step_out;
 	char *ioer;
-	char *mdev_range;
+	RRange *mdev_range;
 } REsilCmds;
 
 typedef struct r_esil_stepback_t {
@@ -655,12 +655,6 @@ R_API ut64 r_core_get_asmqjmps(RCore *core, const char *str);
 R_API void r_core_set_asmqjmps(RCore *core, char *str, size_t len, int i);
 R_API char* r_core_add_asmqjmp(RCore *core, ut64 addr);
 
-// core/panels.c
-R_API bool r_core_panels_root(RCore *core, RPanelsRoot *panels_root);
-R_API void r_panels_root_free(RPanelsRoot *panels_root);
-R_API void r_core_panels_save(RCore *core, const char *_name);
-R_API bool r_core_panels_load(RCore *core, const char *_name);
-
 R_API void r_core_anal_type_init(RCore *core);
 R_API char *r_core_anal_hasrefs_to_depth(RCore *core, ut64 value, PJ *pj, int depth);
 R_API void r_core_link_stroff(RCore *core, RAnalFunction *fcn);
@@ -717,22 +711,9 @@ R_API RList *r_core_fortune_types(RCore *core);
 R_API void r_core_fortune_print_random(RCore *core);
 
 #define R_CORE_FOREIGN_ADDR -1
-R_API bool r_core_yank(RCore *core, ut64 addr, int len);
-R_API void r_core_yank_unset(RCore *core);
-R_API bool r_core_yank_string(RCore *core, ut64 addr, int maxlen);
-R_API bool r_core_yank_hexpair(RCore *core, const char *input);
-R_API bool r_core_yank_paste(RCore *core, ut64 addr, int len);
-R_API bool r_core_yank_set(RCore *core, ut64 addr, const ut8 *buf, ut32 len);  // set yank buffer bytes
-R_API bool r_core_yank_set_str(RCore *core, ut64 addr, const char *buf, ut32 len); // Null terminate the bytes
-R_API bool r_core_yank_to(RCore *core, const char *arg);
-R_API bool r_core_yank_dump(RCore *core, ut64 pos, int format);
-R_API bool r_core_yank_hexdump(RCore *core, ut64 pos);
-R_API bool r_core_yank_cat(RCore *core, ut64 pos);
-R_API bool r_core_yank_cat_string(RCore *core, ut64 pos);
-R_API bool r_core_yank_hud_file(RCore *core, const char *input);
-R_API bool r_core_yank_hud_path(RCore *core, const char *input, int dir);
-R_API bool r_core_yank_file_ex(RCore *core, const char *input);
-R_API bool r_core_yank_file_all(RCore *core, const char *input);
+R_API bool r_core_yank(RCore *core, ut64 addr, ut32 len);
+R_API bool r_core_yank_paste(RCore *core, ut64 addr, ut32 len);
+R_API bool r_core_yank_set(RCore *core, ut64 addr, const ut8 *buf, ut32 len);
 
 #define R_CORE_LOADLIBS_ALL R_LIB_LOAD_ALL
 
@@ -820,6 +801,7 @@ typedef struct r_core_asm_hit {
 	ut64 addr;
 } RCoreAsmHit;
 
+// Compile a syscall stub from Egg arguments (printf-style for syscallf). The buffer belongs to core->egg.
 R_API RBuffer *r_core_syscall(RCore *core, const char *name, const char *args);
 R_API RBuffer *r_core_syscallf(RCore *core, const char *name, const char *fmt, ...) R_PRINTF_CHECK(3, 4);
 R_API RCoreAsmHit *r_core_asm_hit_new(void);
@@ -839,6 +821,8 @@ enum r_pdu_condition_t {
 	pdu_opcode
 };
 R_API int r_core_print_disasm(RCore *core, ut64 addr, ut8 *buf, int len, int count, enum r_pdu_condition_t pdu_condition_type, const void *pdu_condition, bool count_bytes, bool json, PJ *pj, RAnalFunction *pdf);
+// Optional ops receives opcode summaries in instruction address order.
+R_IPI int r_core_print_disasm_with_ops(RCore *core, ut64 addr, ut8 *buf, int len, int count, enum r_pdu_condition_t pdu_condition_type, const void *pdu_condition, bool count_bytes, bool json, PJ *pj, RAnalFunction *pdf, RVecDisasmOp *ops, bool assembly);
 R_API int r_core_print_disasm_json(RCore *core, ut64 addr, ut8 *buf, int len, int lines, PJ *pj);
 R_IPI int r_core_print_disasm_json_ipi(RCore *core, ut64 addr, ut8 *buf, int len, int lines, PJ *pj, const void *pdu_condition); // R2_600 - replace with api
 R_API int r_core_print_disasm_instructions_with_buf(RCore *core, ut64 address, ut8 *buf, int nb_bytes, int nb_opcodes);
@@ -1038,7 +1022,7 @@ R_API void r_core_log_del(RCore *core, int n);
 // TODO MOVE SOMEWHERE ELSE
 typedef char *(*PrintItemCallback)(void *user, void *p, bool selected);
 R_API char *r_str_widget_list(void *user, RList *list, int rows, int cur, PrintItemCallback cb);
-R_API PJ *r_core_pj_new(RCore *core);
+R_API PJ * R_NONNULL r_core_pj_new(RCore *core);
 R_API RTable *r_core_table_new(RCore *core, const char *title);
 R_API char *r_core_md2txt(RCore *core, const char *md, bool slide_titles);
 

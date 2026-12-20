@@ -3,6 +3,7 @@ r_fs_sources = [
   'fs_file.c',
   'fs_shell.c',
   'p/fs_io.c',
+  'p/fs_omflib.c',
   'p/fs_p9.c',
   'p/fs_posix.c',
   'p/fs_r2.c',
@@ -13,6 +14,11 @@ r_fs_sources = [
   'p/fs_fossil.c',
   'p/fs_sep64.c',
   'p/fs_apfs.c',
+  'p/fs_amiga.c',
+  'p/fs_ffs.c',
+  'p/fs_ofs.c',
+  'p/fs_fat.c',
+  'p/fs_btrfs.c',
 ]
 
 if get_option('use_zip')
@@ -25,13 +31,26 @@ if get_option('blob')
   r_fs_static_deps = [ r_util_static_dep, r_socket_static_dep ]
 endif
 
+zstd_dep = dependency('libzstd', version: '>=1.4.0', required: false)
+if zstd_dep.found() and cc.links('''
+  #include <zstd.h>
+  int main(void) {
+    return ZSTD_isError(ZSTD_findFrameCompressedSize("", 0));
+  }
+''', dependencies: zstd_dep, name: 'usable libzstd')
+  r_fs_cflags += ['-DBTRFS_HAVE_ZSTD=1']
+  r_fs_deps += [zstd_dep]
+  if get_option('blob')
+    r_fs_static_deps += [zstd_dep]
+  endif
+endif
+
 grub_inc = []
 if not user_plugins.contains('nogrub') and not get_option('nogpl')
   grub_inc = [include_directories('p/grub', 'p/grub/include')]
   r_fs_sources += [
     'p/fs_cpio.c',
     'p/fs_ext2.c',
-    'p/fs_fat.c',
     'p/fs_fb.c',
     'p/fs_hfs.c',
     'p/fs_hfsplus.c',
@@ -50,7 +69,6 @@ if not user_plugins.contains('nogrub') and not get_option('nogpl')
     # grub sources (now integrated directly)
     'p/grub/fs/cpio.c',
     'p/grub/fs/ext2.c',
-    'p/grub/fs/fat.c',
     'p/grub/fs/fb.c',
     'p/grub/fs/fshelp.c',
     'p/grub/fs/hfs.c',

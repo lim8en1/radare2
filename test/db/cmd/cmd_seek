@@ -100,7 +100,7 @@ EOF
 RUN
 
 NAME=s0x
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 s0x33
 s
@@ -111,7 +111,7 @@ EOF
 RUN
 
 NAME=seek far offset
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 s 0x7fffff8000b54000 ; ?v $$
 s 0x8fffff8000b54000 ; ?v $$
@@ -134,7 +134,7 @@ EOF
 RUN
 
 NAME=seek invalid symbol keeps offset
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 s 0x42
 s noSuchSymbolEndingT
@@ -149,7 +149,7 @@ EOF
 RUN
 
 NAME=seek opcodes
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -164,7 +164,7 @@ EOF
 RUN
 
 NAME=seek opcodes advances over invalid instructions
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 wx 0f040f040f040f040f040f040f040f04
@@ -262,7 +262,7 @@ EOF
 RUN
 
 NAME=seek silent
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 s 0x100
 s
@@ -291,7 +291,7 @@ EOF
 RUN
 
 NAME=seek silent to register
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=32
@@ -460,7 +460,7 @@ EOF
 RUN
 
 NAME=relative tmp seek
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 s 0x10
 ?v $$ @ +0x10
@@ -471,7 +471,7 @@ EOF
 RUN
 
 NAME=relative large seek
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 s
 s+0x1000000000
@@ -484,7 +484,7 @@ EOF
 RUN
 
 NAME=relative plus alias
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 +3
 s
@@ -512,7 +512,7 @@ EOF
 RUN
 
 NAME=partial seek history issue
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 s
 s..33
@@ -561,7 +561,7 @@ EOF
 RUN
 
 NAME=seek history string formats
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 f start @ 0
 f mark @ 0x10
@@ -604,6 +604,39 @@ ERROR: Cannot seek to unknown address 'foo' (invalid octal number)
 EOF
 EXPECT=<<EOF
 0x100
+EOF
+RUN
+
+NAME=s/ uses the configured hit prefix and restores the search range
+FILE=malloc://16
+CMDS=<<EOF
+wx 0000410041
+s 1
+e search.from=7
+e search.maxhits=4
+e search.show=false
+e search.prefix=next-item
+s/x 41
+s
+f~next~?
+e search.from
+e search.maxhits
+s-
+s
+s/x ff
+s
+EOF
+EXPECT=<<EOF
+next_item0_0
+0x2
+0
+7
+4
+0x1
+0x1
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Cannot seek to unknown address 'next_item1_0'
 EOF
 RUN
 
@@ -700,5 +733,67 @@ EOF
 EXPECT_ERR=<<EOF
 ERROR: Line must be between 1 and 20
 ERROR: Line must be between 1 and 20
+EOF
+RUN
+
+NAME=seek preludes across sparse maps
+FILE=malloc://16
+ARGS=-a x86 -b 64
+TIMEOUT=10
+CMDS=<<EOF
+b 6
+oms 1 6
+om 3 6 2 6 rwx
+om 3 0x10000000000 8 8 rwx
+wx 554889e5 @ 4
+wx 554889e5 @ 0x10000000004
+snp; s
+snp; s
+s 0x10000000008
+snp; s
+spp; s
+spp; s
+om-*
+snp; s
+e io.va=false
+snp; s
+EOF
+EXPECT=<<EOF
+0x4
+0x10000000004
+0x10000000008
+0x10000000004
+0x4
+0x4
+0xc
+EOF
+RUN
+
+NAME=seek kinds and nearest adjacent prelude
+FILE=malloc://32
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 554889e5 @ 1
+f other.flag 1 0x10
+f hit.word 1 0x18
+sn hit; s
+sp flag; s
+s 0
+snp; s
+s-; s
+s 2
+spp; s
+sn typo; s
+EOF
+EXPECT=<<EOF
+0x18
+0x10
+0x1
+0x0
+0x1
+0x1
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Unknown seek kind 'typo' (see sn?)
 EOF
 RUN

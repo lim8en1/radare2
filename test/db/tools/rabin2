@@ -191,6 +191,14 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=rabin2 -z skips 64bit pointers into the image
+FILE=bins/pe/dhcpssvc.dll
+CMDS=!!rabin2 -z ${R2_FILE}~?
+EXPECT=<<EOF
+469
+EOF
+RUN
+
 NAME=rabin2 -zz pe
 FILE=bins/pe/ioli/w32/crackme0x00.exe
 CMDS=!rabin2 -zz ${R2_FILE} | grep "Password:"
@@ -391,7 +399,7 @@ nth vaddr       bind type lib name
 ----------------------------------
 0   0x100000f40 NONE FUNC     exit
 1   ----------  NONE FUNC     dyld_stub_binder
-[{"ordinal":0,"bind":"NONE","type":"FUNC","sig":true,"name":"exit","plt":4294971200},{"ordinal":1,"bind":"NONE","type":"FUNC","sig":false,"name":"dyld_stub_binder"}]
+[{"ordinal":0,"bind":"NONE","type":"FUNC","sig":true,"name":"exit","rawname":"_exit","plt":4294971200},{"ordinal":1,"bind":"NONE","type":"FUNC","sig":false,"name":"dyld_stub_binder"}]
 EOF
 RUN
 
@@ -924,7 +932,7 @@ NAME=rabin2 -D swift TODO
 FILE=--
 CMDS=!rabin2 -D swift  's9Alamofire10HTTPMethodO8rawValueACSgSS_tcfC'
 EXPECT=<<EOF
-Alamofire.HTTPMethod.rawValue.SgSS_tcfC
+Alamofire.HTTPMethod.init(rawValue: Swift.String) -> Alamofire.HTTPMethod?
 EOF
 RUN
 
@@ -932,7 +940,7 @@ NAME=rabin2 -D swift deinit
 FILE=--
 CMDS=!rabin2 -D swift  's16IOSSecuritySuiteAACfD'
 EXPECT=<<EOF
-IOSSecuritySuite...deinit.deallocating
+IOSSecuritySuite.IOSSecuritySuite.__deallocating_deinit
 EOF
 RUN
 
@@ -940,7 +948,7 @@ NAME=rabin2 -D swift conforms
 FILE=--
 CMDS=!rabin2 -D swift  '_$s16IOSSecuritySuite11FailedCheckOSQAAMc'
 EXPECT=<<EOF
-IOSSecuritySuite.FailedCheck.conformsto.Equatable(...QAAMc)
+protocol conformance descriptor for IOSSecuritySuite.FailedCheck : Swift.Equatable in IOSSecuritySuite
 EOF
 RUN
 
@@ -956,7 +964,7 @@ NAME=rabin2 -D swift O attribute
 FILE=--
 CMDS=!rabin2 -D swift '_$s16IOSSecuritySuite11FailedCheckO13symbolicLinksyA2CmFWC'
 EXPECT=<<EOF
-IOSSecuritySuite.FailedCheck.symbolicLinks(...A2CmFWC)
+enum case for IOSSecuritySuite.FailedCheck.symbolicLinks(IOSSecuritySuite.FailedCheck.Type) -> IOSSecuritySuite.FailedCheck
 EOF
 RUN
 
@@ -1001,7 +1009,7 @@ EOF
 RUN
 
 NAME=rabin2 -O bad op
-FILE=-
+FILE=malloc://512
 CMDS=!rabin2 -O bad_op -
 EXPECT_ERR=<<EOF
 ERROR: Unknown operation. use -O help
@@ -1009,7 +1017,7 @@ EOF
 RUN
 
 NAME=rabin2 -v
-FILE=-
+FILE=malloc://512
 CMDS=!rabin2 -v | grep -c birth
 EXPECT=<<EOF
 1
@@ -1017,7 +1025,7 @@ EOF
 RUN
 
 NAME=rabin2 -L
-FILE=-
+FILE=malloc://512
 CMDS=!rabin2 -L | grep -c null
 EXPECT=<<EOF
 1
@@ -1025,7 +1033,7 @@ EOF
 RUN
 
 NAME=rabin2 -Lq
-FILE=-
+FILE=malloc://512
 CMDS=!rabin2 -Lq | grep -c null
 EXPECT=<<EOF
 1
@@ -1033,7 +1041,7 @@ EOF
 RUN
 
 NAME=rabin2 -Lj
-FILE=-
+FILE=malloc://512
 CMDS=!rabin2 -Lj | grep -c null
 EXPECT=<<EOF
 1
@@ -1041,7 +1049,7 @@ EOF
 RUN
 
 NAME=rabin2 -L lists demanglers
-FILE=-
+FILE=malloc://512
 CMDS=!rabin2 -L | grep -c '^dem  c++'
 EXPECT=<<EOF
 1
@@ -1049,7 +1057,7 @@ EOF
 RUN
 
 NAME=rabin2 -Lj lists demanglers
-FILE=-
+FILE=malloc://512
 CMDS=!rabin2 -Lj | grep -c '"dem":'
 EXPECT=<<EOF
 1
@@ -1057,7 +1065,7 @@ EOF
 RUN
 
 NAME=rabin2 -Lj null
-FILE=-
+FILE=malloc://512
 CMDS=!rabin2 -Lj null | grep -c Dummy
 EXPECT=<<EOF
 1
@@ -1065,7 +1073,7 @@ EOF
 RUN
 
 NAME=rabin2 -L elf
-FILE=-
+FILE=malloc://512
 CMDS=!rabin2 -L elf
 EXPECT=<<EOF
 Name: elf
@@ -1076,7 +1084,7 @@ EOF
 RUN
 
 NAME=rabin2 -L elf64
-FILE=-
+FILE=malloc://512
 CMDS=!rabin2 -L elf64
 EXPECT=<<EOF
 Name: elf64
@@ -1288,7 +1296,7 @@ EXPECT=<<EOF
             "offset": 0
           },
           {
-            "member_type": "uint16_t",
+            "member_type": "int16_t",
             "member_name": "b",
             "offset": 1
           },
@@ -1366,7 +1374,7 @@ EXPECT=<<EOF
             "offset": 0
           },
           {
-            "member_type": "uint16_t",
+            "member_type": "int16_t",
             "member_name": "b",
             "offset": 0
           },
@@ -1416,7 +1424,7 @@ EOF
 RUN
 
 NAME=rabin2 -S ""
-FILE=-
+FILE=malloc://512
 CMDS=!rabin2 -S ""
 EXPECT_ERR=<<EOF
 ERROR: Cannot open empty path
@@ -1424,11 +1432,31 @@ EOF
 RUN
 
 NAME=rabin2 lists RABIN2_RESRAW
-FILE=-
+FILE=malloc://512
 CMDS=!rabin2 -J | grep '^RABIN2_RESRAW='
 EXPECT=<<EOF
 RABIN2_RESRAW=
 EOF
+RUN
+
+NAME=rabin2 -O d/s skips symbols without file offsets
+FILE=--
+CMDS=rabin2 -O d/s/8 bins/elf/arm-abs-thumb.o
+EXPECT=<<EOF
+$t fff7feff7047d4d4
+.text fff7feff7047d4d4
+f fff7feff7047d4d4
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=rabin2 -O d/s skips the absolute COFF symbols of a PE
+FILE=--
+CMDS=rabin2 -O d/s/8 bins/pe/a2.exe~?
+EXPECT=<<EOF
+128
+EOF
+EXPECT_ERR=
 RUN
 
 NAME=rabin2 -O invalid arguments (#15449)
@@ -1452,6 +1480,7 @@ RUN
 NAME=rabin2 -O section resize and permissions (#15449)
 FILE=bins/elf/analysis/x86-helloworld-gcc
 CMDS=<<EOF
+mkdir .tmp
 rmrf .tmp/rabin2-mod
 !rabin2 -O r/.data/1024 -o .tmp/rabin2-mod ${R2_FILE} 2>/dev/null
 !rabin2 -S .tmp/rabin2-mod | grep '\.data$'
@@ -1462,6 +1491,65 @@ EOF
 EXPECT=<<EOF
 24  0x000006ac  0x400 0x080496ac  0x400 -rw- 0x3   PROGBITS    .data
 24  0x000006ac    0x8 0x080496ac    0x8 -rwx 0x7   PROGBITS    .data
+EOF
+RUN
+
+NAME=rabin2 -O section resize with partial .rela.plt entry
+FILE=--
+CMDS=<<EOF
+mkdir .tmp
+cp bins/elf/analysis/hello-linux-x86_64 .tmp/rabin2-relaplt
+!rabin2 -O r/.interp/0x2a -o .tmp/rabin2-relaplt-mod .tmp/rabin2-relaplt 2>/dev/null
+on .tmp/rabin2-relaplt-mod
+pv8 @@= 0x370 0x388 0x3a0
+p8 26 @ 0x3b8
+o-*
+on .tmp/rabin2-relaplt 0 rw
+wx 49 @ 0xcd0
+o-*
+!rabin2 -O r/.interp/0x2a -o .tmp/rabin2-relaplt-mod .tmp/rabin2-relaplt 2>/dev/null
+on .tmp/rabin2-relaplt-mod
+pv8 @@= 0x370 0x388 0x3a0
+p8 26 @ 0x3b8
+o-*
+rm .tmp/rabin2-relaplt
+rm .tmp/rabin2-relaplt-mod
+EOF
+EXPECT=<<EOF
+0x00000000006008f8
+0x0000000000600900
+0x0000000000600908
+4883ec08488b05150520004885c07405e8430000004883c408c3
+0x00000000006008f8
+0x0000000000600900
+0x0000000000600908
+4883ec08488b05150520004885c07405e8430000004883c408c3
+EOF
+RUN
+
+NAME=rabin2 -O section operations on ELF without section headers
+FILE=--
+CMDS=<<EOF
+rabin2 -O r/.data/1024 -o /dev/null bins/elf/elf_stripped
+rabin2 -O p/.data/rwx -o /dev/null bins/elf/elf_stripped
+rabin2 -O r/.data/1024 -o /dev/null bins/elf/x86_64-abs-sym-shoff-eof.so
+rabin2 -O p/.data/rwx -o /dev/null bins/elf/x86_64-abs-sym-shoff-eof.so
+?e alive
+EOF
+EXPECT=<<EOF
+alive
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Cannot resize sections without a valid section header table
+ERROR: Cannot perform operation
+ERROR: Cannot patch section permissions without a valid section header table
+ERROR: Cannot patch section '.data' permissions (unsupported or not found)
+ERROR: Cannot perform operation
+ERROR: Cannot resize sections without a valid section header table
+ERROR: Cannot perform operation
+ERROR: Cannot patch section permissions without a valid section header table
+ERROR: Cannot patch section '.data' permissions (unsupported or not found)
+ERROR: Cannot perform operation
 EOF
 RUN
 
@@ -1480,5 +1568,296 @@ ERROR: Cannot perform operation
 EOF
 RUN
 
+NAME=rabin2 -O c verifies the DT_CHECKSUM of a solaris ELF
+FILE=bins/elf/elf-solaris-sparc-ls
+CMDS=<<EOF
+!rabin2 -O c ${R2_FILE}
+EOF
+EXPECT=<<EOF
+elf 0x0001ff4c 0000a6e0 ok
+EOF
+RUN
 
+NAME=rabin2 -O c without a DT_CHECKSUM in the ELF
+FILE=bins/elf/hello.ppc
+CMDS=<<EOF
+!rabin2 -O c ${R2_FILE}
+EOF
+EXPECT_ERR=<<EOF
+ERROR: No checksums to verify in this file
+EOF
+RUN
 
+NAME=rabin2 -O c verifies code signature hashes of 16K pages
+FILE=bins/mach0/codesign-16k-pages
+CMDS=<<EOF
+!rabin2 -O c ${R2_FILE}
+EOF
+EXPECT=<<EOF
+codedirectory 0x000040d4 version=0x20400 flags=0x2 ident=codesign-16k hash=sha256 pagesize=16384 codelimit=0x40b0
+sha256 0x00004179 f5d10d8633936dc435113b2852d3df6d6ebe009a5bcf36602a686aca4b8c8912 ok
+sha256 0x00004199 663227137079294b7b1c835397b1da09de2e9815a8bb2c87eceb2255cae60c40 ok
+cdhash 0x000040d4 4de4e7860b4e23f2f987b18815fab9728f3617e1cf7b92aa75add5f45d9047e0
+EOF
+RUN
+
+NAME=rabin2 -O c reports the page hash that does not match
+FILE=bins/mach0/codesign-16k-pages-tampered
+CMDS=<<EOF
+!rabin2 -O c ${R2_FILE}
+EOF
+EXPECT=<<EOF
+codedirectory 0x000040d4 version=0x20400 flags=0x2 ident=codesign-16k hash=sha256 pagesize=16384 codelimit=0x40b0
+sha256 0x00004179 f5d10d8633936dc435113b2852d3df6d6ebe009a5bcf36602a686aca4b8c8912 ok
+sha256 0x00004199 663227137079294b7b1c835397b1da09de2e9815a8bb2c87eceb2255cae60c40 bad 132041fffd763b3318fa00ac3ec1e992f6863e5ade9dac70b4ce5f40f5cf1e96
+cdhash 0x000040d4 4de4e7860b4e23f2f987b18815fab9728f3617e1cf7b92aa75add5f45d9047e0
+EOF
+RUN
+
+NAME=rabin2 -O c verifies sha384, truncated sha256 and sha512 code signatures
+FILE=bins/mach0/codesign-sha384
+CMDS=<<EOF
+!rabin2 -O c ${R2_FILE}
+!rabin2 -O c bins/mach0/codesign-sha256t
+!rabin2 -O c bins/mach0/codesign-sha512-synthetic
+EOF
+EXPECT=<<EOF
+codedirectory 0x000040d4 version=0x20400 flags=0x2 ident=codesign-sha384 hash=sha384 pagesize=16384 codelimit=0x40b0
+sha384 0x0000419c 1d85ac600d0b7e1b21cc592b431deab7542fcad05b31db2ca312f5490c064e43455d52b63629728d363b239ea282aec2 ok
+sha384 0x000041cc 042053f5edc65f15a4e7c8905f3f98f23411acc36ce4b68c91ff85df7822e7efe6ab94969a1ad7a5b51f913781077df5 ok
+cdhash 0x000040d4 3255e5158d697908a4c0cd527e68025beafff96733ff92811c2e99ec1c3a97c2b853f05b2526d91128b91fbd3bbfe0a3
+codedirectory 0x000040d4 version=0x20400 flags=0x2 ident=codesign-sha256t hash=sha256 pagesize=16384 codelimit=0x40b0
+sha256 0x00004165 5312d1268edb8b607ee3c3801f07c2abd4e24e94 ok
+sha256 0x00004179 663227137079294b7b1c835397b1da09de2e9815 ok
+cdhash 0x000040d4 3be4d4d859013b4add7a1c51d8a6c23d0af062aaaf01746df714f3c169b768eb
+codedirectory 0x000040d4 version=0x20400 flags=0x2 ident=codesign-16k hash=sha512 pagesize=16384 codelimit=0x40b0
+sha512 0x000041b9 2220752e6e059d59d22b819e05e17ed066c3e1c63bd300a198e858aca4de7198704ea39a9220673a34c216e5c0776e3a1fca5562ebc7535f5546323000e1c4d3 ok
+sha512 0x000041f9 7e02fc1336c76047f690a64ebbaf265fdd74fa1c21ba8d2dcdef307fa9d6c7e8b6d80a76a2c64c91437f7a83684178eee802a0ebb30e88bcd63d4ccc761c675a ok
+cdhash 0x000040d4 76896a13019190cd4d3603c25818a9aec16b94d55997e89fedf405d844b691e112206046ce7fdcbd427ee22cd7504c86a02e0751661c9a2625b6ab69ec42bf6d
+EOF
+RUN
+
+NAME=rabin2 -O c verifies every slice of a fat mach0
+FILE=bins/mach0/codesign-fat
+CMDS=<<EOF
+!rabin2 -O c ${R2_FILE}
+EOF
+EXPECT=<<EOF
+slice 0x00001000 x86_64
+codedirectory 0x000010d4 version=0x20400 flags=0x2 ident=codesign-fat hash=sha256 pagesize=4096 codelimit=0x10b0
+sha256 0x00001179 29cba90812a0491cf2228a5b6d23f93ef66e90b3fc4ba216043d011f03883d7f ok
+sha256 0x00001199 571b8cdf937fb02f116fa3a89a92e7ecb2bad73c505f6b780e9d58e9a63637c8 ok
+cdhash 0x000010d4 92155aaeac0435a183b21972ba47747de7fbb4516313ea80d8cc003ae2b7f98c
+slice 0x00004000 arm_64
+codedirectory 0x000040d4 version=0x20400 flags=0x2 ident=codesign-fat hash=sha256 pagesize=16384 codelimit=0x40b0
+sha256 0x00004179 f5d10d8633936dc435113b2852d3df6d6ebe009a5bcf36602a686aca4b8c8912 ok
+sha256 0x00004199 663227137079294b7b1c835397b1da09de2e9815a8bb2c87eceb2255cae60c40 ok
+cdhash 0x000040d4 7a33eca2f18d3c4e44a48454a4dbac9c8dccaabe92a2ead7688a32b21a28b7b1
+EOF
+RUN
+
+NAME=rabin2 -O c verifies only the slice selected with -a
+FILE=bins/mach0/codesign-fat
+CMDS=<<EOF
+!rabin2 -a x86 -b 64 -O c ${R2_FILE}
+!rabin2 -a arm -b 64 -O c ${R2_FILE}
+EOF
+EXPECT=<<EOF
+slice 0x00001000 x86_64
+codedirectory 0x000010d4 version=0x20400 flags=0x2 ident=codesign-fat hash=sha256 pagesize=4096 codelimit=0x10b0
+sha256 0x00001179 29cba90812a0491cf2228a5b6d23f93ef66e90b3fc4ba216043d011f03883d7f ok
+sha256 0x00001199 571b8cdf937fb02f116fa3a89a92e7ecb2bad73c505f6b780e9d58e9a63637c8 ok
+cdhash 0x000010d4 92155aaeac0435a183b21972ba47747de7fbb4516313ea80d8cc003ae2b7f98c
+slice 0x00004000 arm_64
+codedirectory 0x000040d4 version=0x20400 flags=0x2 ident=codesign-fat hash=sha256 pagesize=16384 codelimit=0x40b0
+sha256 0x00004179 f5d10d8633936dc435113b2852d3df6d6ebe009a5bcf36602a686aca4b8c8912 ok
+sha256 0x00004199 663227137079294b7b1c835397b1da09de2e9815a8bb2c87eceb2255cae60c40 ok
+cdhash 0x000040d4 7a33eca2f18d3c4e44a48454a4dbac9c8dccaabe92a2ead7688a32b21a28b7b1
+EOF
+RUN
+
+NAME=rabin2 -O c/fix rewrites the bad page hash inside a fat mach0
+FILE=bins/mach0/codesign-fat-tampered
+CMDS=<<EOF
+mkdir .tmp
+rmrf .tmp/rabin2-csum-fat
+!rabin2 -a arm -b 64 -O c ${R2_FILE}
+!rabin2 -O c/fix -o .tmp/rabin2-csum-fat ${R2_FILE}
+!rabin2 -O c .tmp/rabin2-csum-fat
+rmrf .tmp/rabin2-csum-fat
+EOF
+EXPECT=<<EOF
+slice 0x00004000 arm_64
+codedirectory 0x000040d4 version=0x20400 flags=0x2 ident=codesign-fat hash=sha256 pagesize=16384 codelimit=0x40b0
+sha256 0x00004179 f5d10d8633936dc435113b2852d3df6d6ebe009a5bcf36602a686aca4b8c8912 ok
+sha256 0x00004199 663227137079294b7b1c835397b1da09de2e9815a8bb2c87eceb2255cae60c40 bad 132041fffd763b3318fa00ac3ec1e992f6863e5ade9dac70b4ce5f40f5cf1e96
+cdhash 0x000040d4 7a33eca2f18d3c4e44a48454a4dbac9c8dccaabe92a2ead7688a32b21a28b7b1
+slice 0x00001000 x86_64
+codedirectory 0x000010d4 version=0x20400 flags=0x2 ident=codesign-fat hash=sha256 pagesize=4096 codelimit=0x10b0
+sha256 0x00001179 29cba90812a0491cf2228a5b6d23f93ef66e90b3fc4ba216043d011f03883d7f ok
+sha256 0x00001199 571b8cdf937fb02f116fa3a89a92e7ecb2bad73c505f6b780e9d58e9a63637c8 ok
+cdhash 0x000010d4 92155aaeac0435a183b21972ba47747de7fbb4516313ea80d8cc003ae2b7f98c
+slice 0x00004000 arm_64
+codedirectory 0x000040d4 version=0x20400 flags=0x2 ident=codesign-fat hash=sha256 pagesize=16384 codelimit=0x40b0
+sha256 0x00004179 f5d10d8633936dc435113b2852d3df6d6ebe009a5bcf36602a686aca4b8c8912 ok
+sha256 0x00004199 132041fffd763b3318fa00ac3ec1e992f6863e5ade9dac70b4ce5f40f5cf1e96 fixed
+cdhash 0x000040d4 ee6735dfe6f44bb5342476c414367e6b6dad8eb9c335721452517071d332b75c
+slice 0x00001000 x86_64
+codedirectory 0x000010d4 version=0x20400 flags=0x2 ident=codesign-fat hash=sha256 pagesize=4096 codelimit=0x10b0
+sha256 0x00001179 29cba90812a0491cf2228a5b6d23f93ef66e90b3fc4ba216043d011f03883d7f ok
+sha256 0x00001199 571b8cdf937fb02f116fa3a89a92e7ecb2bad73c505f6b780e9d58e9a63637c8 ok
+cdhash 0x000010d4 92155aaeac0435a183b21972ba47747de7fbb4516313ea80d8cc003ae2b7f98c
+slice 0x00004000 arm_64
+codedirectory 0x000040d4 version=0x20400 flags=0x2 ident=codesign-fat hash=sha256 pagesize=16384 codelimit=0x40b0
+sha256 0x00004179 f5d10d8633936dc435113b2852d3df6d6ebe009a5bcf36602a686aca4b8c8912 ok
+sha256 0x00004199 132041fffd763b3318fa00ac3ec1e992f6863e5ade9dac70b4ce5f40f5cf1e96 ok
+cdhash 0x000040d4 ee6735dfe6f44bb5342476c414367e6b6dad8eb9c335721452517071d332b75c
+EOF
+RUN
+
+NAME=rabin2 -O c verifies dex checksums
+FILE=bins/dex/Hello.dex
+CMDS=<<EOF
+!rabin2 -O c ${R2_FILE}
+EOF
+EXPECT=<<EOF
+sha1 0x0000000c 3c99817dcd0cc2d8e87b30c4935949c532997f13 ok
+adler32 0x00000008 b5791f1b ok
+EOF
+RUN
+
+NAME=rabin2 -O c/fix rewrites dex checksums
+FILE=bins/dex/Hello-tampered.dex
+CMDS=<<EOF
+mkdir .tmp
+rmrf .tmp/rabin2-csum-dex
+!rabin2 -O c ${R2_FILE} 2>/dev/null
+!rabin2 -O c/fix -o .tmp/rabin2-csum-dex ${R2_FILE} 2>/dev/null
+!rabin2 -O c .tmp/rabin2-csum-dex
+rmrf .tmp/rabin2-csum-dex
+EOF
+EXPECT=<<EOF
+sha1 0x0000000c 3c99817dcd0cc2d8e87b30c4935949c532997f13 bad 62afb4337a0f658d6e6ae41b6685f2a16df72686
+adler32 0x00000008 b5791f1b bad 9e7a65c0
+sha1 0x0000000c 62afb4337a0f658d6e6ae41b6685f2a16df72686 fixed
+adler32 0x00000008 827a5c4b fixed
+sha1 0x0000000c 62afb4337a0f658d6e6ae41b6685f2a16df72686 ok
+adler32 0x00000008 827a5c4b ok
+EOF
+RUN
+
+NAME=rabin2 -O c verifies pe checksums
+FILE=bins/pe/a.exe
+CMDS=<<EOF
+!rabin2 -O c ${R2_FILE}
+!rabin2 -O c bins/pe/notputty.exe
+!rabin2 -O c bins/pe/96emptysections.exe
+EOF
+EXPECT=<<EOF
+pe 0x000000d8 e25e0000 ok
+pe 0x000000d0 c2361200 bad e3241200
+pe 0x00000098 00000000 unset
+EOF
+RUN
+
+NAME=rabin2 -O c/fix rewrites the pe checksum
+FILE=bins/pe/notputty.exe
+CMDS=<<EOF
+mkdir .tmp
+rmrf .tmp/rabin2-csum-pe
+!rabin2 -O c/fix -o .tmp/rabin2-csum-pe ${R2_FILE}
+!rabin2 -O c .tmp/rabin2-csum-pe
+rmrf .tmp/rabin2-csum-pe
+EOF
+EXPECT=<<EOF
+pe 0x000000d0 e3241200 fixed
+pe 0x000000d0 e3241200 ok
+EOF
+RUN
+
+NAME=rabin2 -O c/fix rewrites the snes rom checksum
+FILE=bins/snes/speed_test_v51.sfc
+CMDS=<<EOF
+mkdir .tmp
+rmrf .tmp/rabin2-csum-sfc
+!rabin2 -O c ${R2_FILE}
+!rabin2 -O c bins/snes/speed_test_v51-headered.smc
+!rabin2 -O c/fix -o .tmp/rabin2-csum-sfc ${R2_FILE}
+!rabin2 -O c .tmp/rabin2-csum-sfc
+rmrf .tmp/rabin2-csum-sfc
+EOF
+EXPECT=<<EOF
+sfc 0x00007fdc 0000ffff bad e67c1983
+sfc 0x000081dc 0000ffff bad e67c1983
+sfc 0x00007fdc e67c1983 fixed
+sfc 0x00007fdc e67c1983 ok
+EOF
+RUN
+
+NAME=rabin2 -O c/fix rewrites the mega drive rom checksum
+FILE=bins/smd/jump-crackme.bin
+CMDS=<<EOF
+mkdir .tmp
+rmrf .tmp/rabin2-csum-smd
+!rabin2 -O c ${R2_FILE} 2>/dev/null
+!rabin2 -O c bins/smd/LiquidSpaceDodgerV3.bin 2>/dev/null
+!rabin2 -O c/fix -o .tmp/rabin2-csum-smd bins/smd/LiquidSpaceDodgerV3.bin 2>/dev/null
+!rabin2 -O c .tmp/rabin2-csum-smd 2>/dev/null
+rmrf .tmp/rabin2-csum-smd
+EOF
+EXPECT=<<EOF
+smd 0x0000018e be0c ok
+smd 0x0000018e dead bad 28c9
+smd 0x0000018e 28c9 fixed
+smd 0x0000018e 28c9 ok
+EOF
+RUN
+
+NAME=rabin2 -O c/fix rewrites the master system rom checksum
+FILE=bins/sms/demo.sms
+CMDS=<<EOF
+mkdir .tmp
+rmrf .tmp/rabin2-csum-sms
+!rabin2 -O c ${R2_FILE} 2>/dev/null
+!rabin2 -O c/fix -o .tmp/rabin2-csum-sms ${R2_FILE} 2>/dev/null
+!rabin2 -O c .tmp/rabin2-csum-sms 2>/dev/null
+rmrf .tmp/rabin2-csum-sms
+EOF
+EXPECT=<<EOF
+sms 0x00007ffa 0000 bad 8c92
+sms 0x00007ffa 8c92 fixed
+sms 0x00007ffa 8c92 ok
+EOF
+RUN
+
+NAME=rabin2 -O c on a format without checksums
+FILE=bins/elf/analysis/x86-helloworld-gcc
+CMDS=!rabin2 -O c ${R2_FILE}
+EXPECT_ERR=<<EOF
+ERROR: No checksums to verify in this file
+EOF
+RUN
+
+NAME=rabin2 signature metadata without entitlements
+FILE=bins/mach0/hello-macos-arm64-chained
+CMDS=!!rabin2 -Tj ${R2_FILE}~{signature.code_directory.identifier}
+EXPECT=<<EOF
+hello-macos-arm64-chained
+EOF
+EXPECT_ERR=<<EOF
+EOF
+RUN
+
+NAME=rabin2 selects the sub-bin at a physical file offset
+FILE=bins/mach0/fatmach0-3true
+CMDS=<<COMMANDS
+!!rabin2 -f "@0x5000" -Ij ${R2_FILE}~{info.bits}
+!!rabin2 -f "@36864" -Ij ${R2_FILE}~{info.arch}
+!!rabin2 -f "@4096" -Ij ${R2_FILE}~{subbin.size}
+COMMANDS
+EXPECT=<<END
+32
+ppc
+13792
+END
+RUN

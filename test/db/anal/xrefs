@@ -1,5 +1,5 @@
 NAME=aar scans the range tail and preserves instruction alignment across chunks
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 o malloc://128 0x20000 rw
@@ -22,6 +22,81 @@ axd 0x20000 0x0
 axd 0x20000 0x3ffe
 0
 EOF
+RUN
+
+NAME=aar skips fill bytes and resumes searching for references
+FILE=malloc://0x9000
+ARGS=-a 6502
+CMDS=<<EOF
+wx 4c1000
+wx 4c1000 @ 0x8010
+aar
+axtq @ 0x10
+ax-*
+b 0x6000
+wX ff @ 0x2000
+aar
+axtq @ 0x10
+ax-*
+b 0x1000
+wX ff @ 0x8000
+aar
+axtq @ 0x10
+EOF
+EXPECT=<<EOF
+0x0
+0x8010
+0x0
+0x8010
+0x0
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=aarr filters non-executable references in a binary with a known architecture
+FILE=bins/elf/analysis/x86-helloworld-gcc
+CMDS=<<EOF
+o malloc://512 0x10000 rw
+o malloc://512 0x20000 rwx
+wx b800000000c39090909090909090 @ 0x10000
+wx b800000000c39090909090909090 @ 0x20000
+ob 0
+af+ 0x8048300 seed
+afb+ 0x8048300 0x8048300 2
+axd 0x10000 0x8048300
+axd 0x20000 0x8048300
+e log.hints=true
+aarr
+aflq
+EOF
+EXPECT=<<EOF
+0x08048300
+0x00020000
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=aarr uses executable maps without binary sections
+FILE=malloc://512
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+o malloc://512 0x10000 rw
+o malloc://512 0x20000 rwx
+wx b800000000c39090909090909090 @ 0x10000
+wx c3 @ 0x20000
+wx b800000000c39090909090909090 @ 0x20020
+af @ 0x20000
+axd 0x10000 0x20000
+axd 0x20020 0x20000
+e log.hints=true
+aarr
+aflq
+EOF
+EXPECT=<<EOF
+0x00020000
+0x00020020
+EOF
+EXPECT_ERR=
 RUN
 
 NAME=axt creates
@@ -166,11 +241,11 @@ ARGS=-a x86 -b 64
 CMDS=<<EOF
 wx 554889e5e800000000c3
 af
-afll~^0x[10]
+afll~^0x[9]
 axC 0x20 @ 0x1
-afll~^0x[10]
+afll~^0x[9]
 ax- 0x20 @ 0x1
-afll~^0x[10]
+afll~^0x[9]
 EOF
 EXPECT=<<EOF
 1
@@ -184,9 +259,9 @@ FILE=malloc://64
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 af+ 0x20 foo
-afll~^0x[13]
+afll~^0x[12]
 axC 0x20 @ 0x1
-afll~^0x[13]
+afll~^0x[12]
 EOF
 EXPECT=<<EOF
 0
@@ -201,9 +276,9 @@ CMDS=<<EOF
 wx c3 @ 0
 wx e8ebffffffc3 @ 0x10
 af @ 0
-afll~^0x0000000000000000[13]
+afll~^0x0000000000000000[12]
 af @ 0x10
-afll~^0x0000000000000000[13]
+afll~^0x0000000000000000[12]
 EOF
 EXPECT=<<EOF
 0
@@ -217,10 +292,10 @@ ARGS=-a x86 -b 64
 CMDS=<<EOF
 wx 554889e5e800000000c3
 af
-afll~^0x[10]
+afll~^0x[9]
 ax-*
 axd 0x21 @ 0x1
-afll~^0x[10]
+afll~^0x[9]
 EOF
 EXPECT=<<EOF
 1
@@ -235,10 +310,10 @@ CMDS=<<EOF
 wx e80b000000c3 @ 0x20
 af+ 0x20 foo
 axC 0x30 @ 0x20
-afll~^0x[10]
+afll~^0x[9]
 afb+ 0x20 0x20 6
 axC 0x30 @ 0x20
-afll~^0x[10]
+afll~^0x[9]
 EOF
 EXPECT=<<EOF
 0

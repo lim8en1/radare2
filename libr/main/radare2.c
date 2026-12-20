@@ -13,13 +13,15 @@
 
 #define USE_THREADS 1
 #define ALLOW_THREADED 1
+// 1: `r2 -` is an alias for `r2 malloc://512`; 0: `r2 -` reads the file from stdin
+#define DASH_IS_MALLOC 1
 #ifdef _MSC_VER
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #endif
 
-#include <r_core.h>
+#include "private.h"
 
 static char *get_file_in_cur_dir(const char *filepath) {
 	filepath = r_file_basename (filepath);
@@ -294,13 +296,20 @@ static int r_main_version_verify(RCore *core, bool show, bool json) {
 static int main_help(int line) {
 	if (line < 2) {
 		printf ("Usage: r2 [-ACdfjLMnNqStuvwzX] [-P patch] [-p prj] [-a arch] [-b bits] [-c cmd]\n"
-		"          [-s addr] [-B baddr] [-m maddr] [-i script] [-e k=v] file|pid|-|--|=\n");
+		"          [-s addr] [-B baddr] [-m maddr] [-i script] [-e k=v] [--] file|pid|-|--|=\n"
+		"       r2 -C [host:port|uri] | -CC | -Cj\n"
+		"       r2 -E [cmd ...]\n");
 	}
 	if (line != 1) {
 		printf (
-			" --           run radare2 without opening any file\n"
+			" --           end option parsing (start without a file if nothing follows)\n"
+#if DASH_IS_MALLOC
 			" -            same as 'r2 malloc://512'\n"
 			" =            read file from stdin (use -i and -c to run cmds)\n"
+#else
+			" -            read file from stdin (use malloc://512 for a scratch buffer)\n"
+			" =            read file from stdin and reopen the console on /dev/tty\n"
+#endif
 			" -=           perform !=! command to run all commands remotely\n"
 			" -0           print \\x00 after init and every command\n"
 			" -1           redirect stderr to stdout\n"
@@ -310,11 +319,13 @@ static int main_help(int line) {
 			" -b [bits]    set asm.bits\n"
 			" -B [baddr]   set base address for PIE binaries\n"
 			" -c 'cmd..'   execute radare command\n"
-			" -C           file is host:port (alias for -c+=http://%%s/cmd/)\n"
+			" -C [target]  connect to host:port or URI, or list local sessions\n"
+			" -CC          connect to the last local r2 webserver listed by -C\n"
+			" -Cj          list local sessions in JSON\n"
 			" -d           debug the executable 'file' or running process 'pid'\n"
 			" -D [backend] enable debug mode (e cfg.debug=true)\n"
 			" -e k=v       evaluate config var\n"
-			" -E           open cfg.editor with the user rc file\n"
+			" -E [cmd ...] append missing command lines to the user rc file; no args: edit\n"
 			" -f           block size = file size\n"
 			" -F [binplug] force to use that rbin plugin\n"
 			" -h, -hh      show help message, -hh for long\n"
@@ -413,6 +424,48 @@ static int main_help(int line) {
 		}
 	}
 	return 0;
+}
+
+static int main_rc_append(int argc, const char **argv) {
+	char *rcfile = r_sys_getenv ("R2_RCFILE");
+	if (R_STR_ISEMPTY (rcfile)) {
+		free (rcfile);
+		rcfile = r_file_home (".radare2rc");
+	}
+	if (!rcfile) {
+		return 1;
+	}
+	size_t size = 0;
+	char *script = r_file_slurp (rcfile, &size);
+	if (!script && r_file_exists (rcfile)) {
+		R_LOG_ERROR ("Cannot read '%s'", rcfile);
+		free (rcfile);
+		return 1;
+	}
+	bool needs_newline = size && script[size - 1] != '\n';
+	if (script) {
+		r_str_normalize_newlines (script);
+	}
+	RStrBuf *lines = r_strbuf_new ("");
+	bool ok = r_strbuf_appendf (lines, "\n%s\n", r_str_get (script));
+	int i;
+	for (i = 0; ok && i < argc; i++) {
+		char *line = r_str_newf ("\n%s\n", argv[i]);
+		if (!line) {
+			ok = false;
+			break;
+		}
+		if (!strstr (r_strbuf_get (lines), line)) {
+			ok = r_strbuf_append (lines, line + 1)
+				&& r_file_dump (rcfile, (const ut8 *)(needs_newline? line: line + 1), -1, true);
+			needs_newline = false;
+		}
+		free (line);
+	}
+	r_strbuf_free (lines);
+	free (script);
+	free (rcfile);
+	return ok? 0: 1;
 }
 
 static int main_print_var(const char *var_name) {
@@ -765,6 +818,7 @@ typedef struct {
 	int debug;
 	int zflag;
 	bool do_connect;
+	bool connect_last;
 	bool fullfile;
 	bool zerosep;
 	int help;
@@ -794,6 +848,7 @@ typedef struct {
 	RThread *th_ana;
 	RList *cmds;
 	RList *evals;
+	RList *pending; // -e options of keys not registered yet
 	RList *files;
 	RList *prefiles;
 	bool show_version;
@@ -821,6 +876,7 @@ static void mainr2_init(RMainRadare2 *mr) {
 	mr->perms = R_PERM_RX;
 	mr->cmds = r_list_newf (free);
 	mr->evals = r_list_newf (free);
+	mr->pending = r_list_newf (free);
 	mr->files = r_list_newf (free);
 	mr->prefiles = r_list_newf (free);
 }
@@ -828,6 +884,7 @@ static void mainr2_init(RMainRadare2 *mr) {
 static void mainr2_fini(RMainRadare2 *mr) {
 	r_list_free (mr->cmds);
 	r_list_free (mr->evals);
+	r_list_free (mr->pending);
 	r_list_free (mr->files);
 	r_list_free (mr->prefiles);
 	free (mr->patchfile);
@@ -883,6 +940,42 @@ static int main_radare2_repl(int argc, const char **argv) {
 
 R_API int r_main_radare2(int argc, const char **argv) {
 	return main_radare2 (argc, argv, true);
+}
+
+// same as the e command, but the key may not exist until a plugin registers it
+static bool eval_option(RCore *r, const char *arg, bool report) {
+	bool error;
+	char *res = r_config_eval (r->config, arg, 0, report? NULL: &error);
+	if (!res) {
+		return false;
+	}
+	r_cons_print (r->cons, res);
+	free (res);
+	return true;
+}
+
+static void eval_list(RCore *r, RList *evals) {
+	RListIter *iter;
+	const char *arg;
+	r_list_foreach (evals, iter, arg) {
+		eval_option (r, arg, false);
+	}
+}
+
+static void eval_pending(RCore *r, RMainRadare2 *mr, bool report) {
+	RListIter *iter, *tmp;
+	const char *arg;
+	r_list_foreach_safe (mr->pending, iter, tmp, arg) {
+		if (eval_option (r, arg, report)) {
+			if (!strstr (arg, "=?")) { // queries run once
+				r_list_append (mr->evals, strdup (arg));
+			}
+			r_list_delete (mr->pending, iter);
+		}
+	}
+	if (report) {
+		r_list_purge (mr->pending);
+	}
 }
 
 static int main_radare2(int argc, const char **argv, bool standalone) {
@@ -1066,13 +1159,18 @@ static int main_radare2(int argc, const char **argv, bool standalone) {
 			r_config_set_b (r->config, "bin.usextr", false);
 			break;
 		case 'E':
-			ret = r_core_call (r, "ed!");
+			if (R_STR_ISEMPTY (opt.place) && opt.ind < argc && argv[opt.ind][0] != '-') {
+				ret = main_rc_append (argc - opt.ind, argv + opt.ind)? R_CMD_RC_FAILURE: R_CMD_RC_SUCCESS;
+			} else {
+				ret = r_core_call (r, "ed!");
+			}
 			mainr2_fini (&mr);
 			return ret == R_CMD_RC_SUCCESS? 0: 1;
 		case 'c':
 			r_list_append (mr.cmds, (void *)strdup (opt.arg));
 			break;
 		case 'C':
+			mr.connect_last = mr.do_connect;
 			mr.do_connect = true;
 			break;
 		case 'd':
@@ -1107,11 +1205,8 @@ static int main_radare2(int argc, const char **argv, bool standalone) {
 					r_core_cmd0 (r, "eq");
 				} else {
 					if (strchr (opt.arg, '=')) {
-						// TODO: i think r_config_eval must disapear
-						char *res = r_config_eval (r->config, opt.arg, false, NULL);
-						r_cons_print (r->cons, res);
-						free (res);
-						r_list_append (mr.evals, (void *)strdup (opt.arg));
+						r_list_append (mr.pending, strdup (opt.arg));
+						eval_pending (r, &mr, false);
 					} else {
 						R_LOG_ERROR ("Needed -e key=value");
 					}
@@ -1323,6 +1418,7 @@ static int main_radare2(int argc, const char **argv, bool standalone) {
 	}
 
 	if (mr.do_list_core_plugins) { // "-LL"
+		eval_pending (r, &mr, true);
 		r_core_cmd0 (r, mr.json? "Lcj": "Lc");
 		r_cons_flush (r->cons);
 		mainr2_fini (&mr);
@@ -1333,6 +1429,7 @@ static int main_radare2(int argc, const char **argv, bool standalone) {
 			r_core_loadlibs (r, R_LIB_LOAD_ALL, NULL);
 		}
 		run_commands (r, NULL, mr.prefiles, false, mr.do_analysis);
+		eval_pending (r, &mr, true);
 		run_commands (r, mr.cmds, mr.files, mr.quiet, mr.do_analysis);
 		if (mr.quiet_leak) {
 			if (standalone) {
@@ -1350,6 +1447,21 @@ static int main_radare2(int argc, const char **argv, bool standalone) {
 		r_cons_flush (r->cons);
 		mainr2_fini (&mr);
 		return 0;
+	}
+	if (mr.connect_last && (mr.json || opt.ind < argc)) {
+		R_LOG_ERROR ("-CC takes no target or -j");
+		mainr2_fini (&mr);
+		return 1;
+	}
+	if (mr.do_connect && !mr.connect_last && (mr.json || opt.ind >= argc)) {
+		if (opt.ind < argc) {
+			R_LOG_ERROR ("-Cj does not take a target");
+			mainr2_fini (&mr);
+			return 1;
+		}
+		ret = r_main_list_sessions (r, mr.json);
+		mainr2_fini (&mr);
+		return ret;
 	}
 	if (mr.json) {
 		if (mr.qjs_script) {
@@ -1409,24 +1521,30 @@ static int main_radare2(int argc, const char **argv, bool standalone) {
 	ret = run_commands (r, NULL, mr.prefiles, false, mr.do_analysis);
 	r_list_free (mr.prefiles);
 	mr.prefiles = NULL;
+	eval_pending (r, &mr, false);
 
 	r_bin_force_plugin (r->bin, mr.forcebin);
 
-	if (mr.do_connect) {
-		const char *uri = argv[opt.ind];
-		if (opt.ind >= argc) {
-			R_LOG_ERROR ("Missing URI for -C");
+	if (mr.connect_last) {
+		if (r_core_call (r, "=lc") != R_CMD_RC_SUCCESS) {
 			mainr2_fini (&mr);
 			return 1;
 		}
+		free (mr.pfile);
+		mr.pfile = strdup ("malloc://512");
+	} else if (mr.do_connect) {
+		const char *uri = argv[opt.ind];
 		if (strstr (uri, "://")) {
 			r_core_cmdf (r, "=+ %s", uri);
 		} else {
-			argv[opt.ind] = r_str_newf ("http://%s/cmd/", argv[opt.ind]);
-			r_core_cmdf (r, "=+ %s", argv[opt.ind]);
+			r_core_cmdf (r, "=+ http://%s/cmd/", uri);
 		}
 		r_core_cmd0 (r, "=!=0");
+#if DASH_IS_MALLOC
 		argv[opt.ind] = "-";
+#else
+		argv[opt.ind] = "malloc://512";
+#endif
 	}
 
 	switch (mr.zflag) {
@@ -1447,14 +1565,12 @@ static int main_radare2(int argc, const char **argv, bool standalone) {
 	} else {
 		r_config_set_b (r->config, "scr.utf8", false);
 	}
+	eval_pending (r, &mr, false);
 	// open the project after the rc files so prj.sandbox and dir.projects are honored
 	if (mr.project_name) {
-		RListIter *iter;
-		char *cmdn;
-		r_list_foreach (mr.evals, iter, cmdn) {
-			free (r_config_eval (r->config, cmdn, false, NULL));
-		}
+		eval_list (r, mr.evals);
 		if (!r_core_project_open (r, mr.project_name)) {
+			eval_pending (r, &mr, true);
 			R_LOG_ERROR ("Cannot find project");
 			mainr2_fini (&mr);
 			return 1;
@@ -1472,7 +1588,11 @@ static int main_radare2(int argc, const char **argv, bool standalone) {
 		autoload_zigns (r);
 	}
 
+#if DASH_IS_MALLOC
 	if (R_STR_ISNOTEMPTY (mr.pfile) && r_file_is_directory (mr.pfile)) {
+#else
+	if (R_STR_ISNOTEMPTY (mr.pfile) && (mr.debug || strcmp (mr.pfile, "-")) && r_file_is_directory (mr.pfile)) {
+#endif
 		if (mr.debug) {
 			R_LOG_ERROR ("Cannot debug directories, yet");
 			mainr2_fini (&mr);
@@ -1524,7 +1644,7 @@ static int main_radare2(int argc, const char **argv, bool standalone) {
 			mainr2_fini (&mr);
 			return 1;
 		}
-	} else if (strcmp (argv[opt.ind - 1], "--") && !mr.project_name) {
+	} else if (!mr.project_name && (opt.ind < argc || mr.connect_last || strcmp (argv[opt.ind - 1], "--"))) {
 		if (mr.asmarch) {
 			r_config_set (r->config, "asm.arch", mr.asmarch);
 		}
@@ -1729,11 +1849,20 @@ static int main_radare2(int argc, const char **argv, bool standalone) {
 #else
 					mr.pfile = strdup (argv[opt.ind++]);
 #endif
+#if DASH_IS_MALLOC
 					mr.fh = r_core_file_open (r, mr.pfile, mr.perms, mr.mapaddr);
 					if (!mr.fh && mr.perms & R_PERM_W) {
 						mr.perms |= R_PERM_CREAT;
 						mr.fh = r_core_file_open (r, mr.pfile, mr.perms, mr.mapaddr);
 					}
+#else
+					const char *input = !mr.debug && r_str_eq (mr.pfile, "-")? "stdin://": mr.pfile;
+					mr.fh = r_core_file_open (r, input, mr.perms, mr.mapaddr);
+					if (!mr.fh && mr.perms & R_PERM_W) {
+						mr.perms |= R_PERM_CREAT;
+						mr.fh = r_core_file_open (r, input, mr.perms, mr.mapaddr);
+					}
+#endif
 					if (mr.perms & R_PERM_CREAT) {
 						if (mr.fh) {
 							r_config_set_i (r->config, "io.va", false);
@@ -1862,6 +1991,7 @@ static int main_radare2(int argc, const char **argv, bool standalone) {
 			mr.pfile = mr.file;
 		}
 		if (!mr.fh) {
+			eval_pending (r, &mr, true);
 			if (R_STR_ISNOTEMPTY (mr.pfile)) {
 				r_cons_flush (r->cons);
 				if (mr.perms & R_PERM_W) {
@@ -1891,14 +2021,8 @@ static int main_radare2(int argc, const char **argv, bool standalone) {
 		if (mr.mapaddr) {
 			r_core_seek (r, mr.mapaddr, true);
 		}
-		RListIter *iter;
-		char *cmdn;
-		r_list_foreach (mr.evals, iter, cmdn) {
-			char *res = r_config_eval (r->config, cmdn, false, NULL);
-			r_cons_print (r->cons, res);
-			free (res);
-			r_cons_flush (r->cons);
-		}
+		eval_list (r, mr.evals);
+		eval_pending (r, &mr, false);
 		if (mr.asmbits) {
 			r_config_set (r->config, "asm.bits", mr.asmbits);
 		}
@@ -1963,12 +2087,7 @@ static int main_radare2(int argc, const char **argv, bool standalone) {
 
 		r_core_seek (r, r->addr, true); // read current block
 
-		r_list_foreach (mr.evals, iter, cmdn) {
-			char *res = r_config_eval (r->config, cmdn, false, NULL);
-			r_cons_print (r->cons, res);
-			free (res);
-			r_cons_flush (r->cons);
-		}
+		eval_list (r, mr.evals);
 
 		// no flagspace selected by default the beginning
 		r_flag_space_set (r->flags, NULL);
@@ -2006,6 +2125,7 @@ static int main_radare2(int argc, const char **argv, bool standalone) {
 		}
 		free (global_rc);
 	}
+	eval_pending (r, &mr, true);
 
 	// only analyze if file contains entrypoint
 	{

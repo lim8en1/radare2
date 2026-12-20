@@ -1,0 +1,431 @@
+NAME=ext3 journal recovers committed inode and file data
+FILE=gzip://bins/fs/ext-journal/ext3.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal /root~[0,3]
+m:ext2 journal-inodej /root 100 13~{size}
+m:ext2 journal-recover /root 100 13 -
+EOF2
+EXPECT=<<EOF2
+99 committed
+100 committed
+101 committed
+102 revoked
+102 revoked
+28
+Deleted through the journal
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext3 journal verifies legacy transaction checksums
+FILE=gzip://bins/fs/ext-journal/ext3-crc.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal-recover /root 100 13 -
+EOF2
+EXPECT=<<EOF2
+Deleted through the journal
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext4 journal checksum v2 recovers historical extent inode data
+FILE=gzip://bins/fs/ext-journal/ext4-v2.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal-inodej /root 100 13~{flags}
+m:ext2 journal-recover /root 100 13 -
+EOF2
+EXPECT=<<EOF2
+524288
+Deleted through the journal
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext4 journal checksum v3 recovers historical extent inode data
+FILE=gzip://bins/fs/ext-journal/ext4-v3.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal-inodej /root 100 13~{size}
+m:ext2 journal-recover /root 100 13 -
+EOF2
+EXPECT=<<EOF2
+28
+Deleted through the journal
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=journal recovery excludes revoked and uncommitted versions
+FILE=gzip://bins/fs/ext-journal/ext4-v3.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal /root 102 3501 -
+m:ext2 journal /root 103 3502 -
+echo done
+EOF2
+EXPECT=<<EOF2
+done
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=journal transaction crosses the end of the ring
+FILE=gzip://bins/fs/ext-journal/ext4-wrap.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal /root~[0,3]
+EOF2
+EXPECT=<<EOF2
+4294967295 committed
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=journal revocations across the ring apply to retained data
+FILE=gzip://bins/fs/ext-journal/ext4-wrap-revoke.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal /root~[0,3]
+m:ext2 journal /root 0xffffffff 3500 -
+echo done
+EOF2
+EXPECT=<<EOF2
+4294967295 revoked
+4294967295 revoked
+done
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=journal recovery rejects invalid numeric arguments
+FILE=gzip://bins/fs/ext-journal/ext4-v3.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal /root 1/0 3500 -
+m:ext2 journal /root "" 3500 -
+m:ext2 journal /root -1 3500 -
+m:ext2 journal /root 101 1/0 -
+m:ext2 journal /root 101 -1 -
+echo done
+EOF2
+EXPECT=<<EOF2
+done
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=journal inode discovery lists retained versions without known IDs
+FILE=gzip://bins/fs/ext-journal/ext4-v3.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal-inodes /root 100~[0,1,2]
+m:ext2 journal-inodesj /root 99
+EOF2
+EXPECT=<<EOF2
+100 13 28
+[]
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext3 journal metadata recovers surviving unowned free data
+FILE=gzip://bins/fs/ext-journal/ext3-metadata.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal-recover /root 100 13 -
+m:ext2 journal-recover /root 100 13 - journal
+m:ext2 journal-recover /root 100 13 - free
+EOF2
+EXPECT=<<EOF2
+Deleted through the journal
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext4 journal metadata recovers surviving unowned free extent data
+FILE=gzip://bins/fs/ext-journal/ext4-metadata.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal-recover /root 100 13 - free
+EOF2
+EXPECT=<<EOF2
+Deleted through the journal
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=free-space journal recovery requires a committed selected transaction
+FILE=gzip://bins/fs/ext-journal/ext4-metadata.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal-recover /root 103 13 - free
+echo done
+EOF2
+EXPECT=<<EOF2
+done
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=journal recovery help documents its free-space mode
+FILE=gzip://bins/fs/ext-journal/ext4-metadata.img.gz
+CMDS=<<EOF2
+m:ext2?~free mode
+EOF2
+EXPECT=<<EOF2
+Recovery defaults to journal bytes; free mode also reads unowned free blocks when the inode generation matches.
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext3 journal names reconstruct nested paths and hard links
+FILE=gzip://bins/fs/ext-journal/ext3-names.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal-names /root 200 13
+EOF2
+EXPECT=<<EOF2
+200 2 13 slack /victim
+200 14 13 entry /archive/second.txt
+200 15 13 entry /archive/nested/report.txt
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=ext4 journal names preserve renamed and deleted directory entries
+FILE=gzip://bins/fs/ext-journal/ext4-names.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal-names /root 201 13
+EOF2
+EXPECT=<<EOF2
+201 2 13 slack /victim
+201 14 13 entry /archive/second.txt
+201 15 13 slack /archive/nested/report.txt
+201 15 13 entry /archive/nested/renamed.txt
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=historical name JSON links a symlink name to its inode version
+FILE=gzip://bins/fs/ext-journal/ext4-names.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal-namesj /root 200 16
+EOF2
+EXPECT=<<EOF2
+[{"sequence":200,"directory":14,"directory_sequence":200,"block":1060,"block_sequence":200,"inode":16,"name":"symlink","path":"/archive/symlink","inode_sequence":200,"generation":0,"deleted":false,"conflict":false,"heuristic":true}]
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=historical name recovery never substitutes current directory contents
+FILE=gzip://bins/fs/ext-journal/ext4-metadata.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal-namesj /root 100
+EOF2
+EXPECT=<<EOF2
+[]
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=historical name recovery rejects invalid numeric arguments
+FILE=gzip://bins/fs/ext-journal/ext4-names.img.gz
+CMDS=<<EOF2
+e log.level=0
+m:ext2 journal-namesj /root 1/0
+m:ext2 journal-namesj /root -1
+m:ext2 journal-namesj /root 200 0
+m:ext2 journal-namesj /root 200 1/0
+m:ext2 journal-namesj /root 200 -1
+m:ext2 journal-namesj /root 200 4294967296
+echo done
+EOF2
+EXPECT=<<EOF2
+done
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=Generic versions list a retained ext4 inode and skip revoked records
+FILE=gzip://bins/fs/ext-journal/ext4-v3.img.gz
+CMDS=<<EOF2
+mivj /root 13~{versions[0].match}
+mivj /root 13~{versions[0].transaction}
+mivj /root/live~{versions[0].id}
+EOF2
+EXPECT=<<EOF2
+object_id
+100
+12
+EOF2
+EXPECT_ERR=<<EOF2
+WARN: Ignoring incomplete or invalid journal transaction at block 14
+WARN: Ignoring incomplete or invalid journal transaction at block 14
+WARN: Ignoring incomplete or invalid journal transaction at block 14
+EOF2
+RUN
+
+NAME=Generic versions report unsupported on ext2 without a journal
+FILE=bins/fs/ext2.img
+CMDS=mivj /root/README.md
+EXPECT=<<EOF2
+{"versions":[],"status":"unsupported"}
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=miv lists ext4 overwrites by path and skips a reused inode generation
+FILE=gzip://bins/fs/ext-journal/ext4-versions.img.gz
+CMDS=miv /root/live
+EXPECT=<<EOF2
+current identity object=12 size=9 id=0xc
+journal identity object=12 size=9 transaction=201
+journal identity object=12 size=9 transaction=202
+journal identity object=12 size=9 transaction=203
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=mivj lists ext4 overwrites by inode with their generation and transactions
+FILE=gzip://bins/fs/ext-journal/ext4-versions.img.gz
+CMDS=<<EOF2
+mivj /root 12~{versions[0].source}
+mivj /root 12~{versions[1].generation}
+mivj /root 12~{versions[1].transaction}
+mivj /root 12~{versions[2].transaction}
+mivj /root 12~{versions[3].transaction}
+mivj /root 12~{status}
+EOF2
+EXPECT=<<EOF2
+current
+2
+201
+202
+203
+complete
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=Ext4 version references reopen journal bytes and map their retained storage
+FILE=gzip://bins/fs/ext-journal/ext4-versions.img.gz
+CMDS=<<EOF2
+mgv `mivj /root/live~{versions[0].ref}` -
+mgv `mivj /root/live~{versions[1].ref}` -
+mgv `mivj /root/live~{versions[2].ref}` -
+mij `mivj /root/live~{versions[1].ref}`~{size}
+miej `mivj /root/live~{versions[3].ref}`
+EOF2
+EXPECT=<<EOF2
+version3
+version1
+version2
+9
+{"ranges":[{"logical":0,"physical":33792,"size":9,"flags":2}],"status":"complete","flags":0}
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=Ext4 journal recovers each overwrite of one block and the earlier inode generation
+FILE=gzip://bins/fs/ext-journal/ext4-versions.img.gz
+CMDS=<<EOF2
+m:ext2 journal-recover /root 200 12 -
+m:ext2 journal-recover /root 201 12 -
+m:ext2 journal-recover /root 202 12 -
+m:ext2 journal-recover /root 203 12 -
+EOF2
+EXPECT=<<EOF2
+old file
+version1
+version2
+version3
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=Scoped ext4 commands use fs.cwd with multiple filesystems mounted
+FILE=gzip://bins/fs/ext-journal/ext4-versions.img.gz
+CMDS=<<EOF2
+m /other posix 0
+e fs.cwd=/root/lost+found
+m:journal-inodej 201 12~{size}
+m:journal-recover 201 12 -
+e fs.cwd=/other
+m:ext2 journal-recover /root 202 12 -
+EOF2
+EXPECT=<<EOF2
+9
+version1
+version2
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=m:? shows scoped syntax for the ext4 mount selected by fs.cwd or @m:
+FILE=gzip://bins/fs/ext-journal/ext4-versions.img.gz
+CMDS=<<EOF2
+m /other posix 0
+e fs.cwd=/root/lost+found
+m:?~Usage:
+e fs.cwd=/other
+m:?~Usage:
+m:? @m:/root~Usage:
+m:journal-recover 202 12 - @m:/root
+e fs.cwd
+m:ext2?~Usage:
+EOF2
+EXPECT=<<EOF2
+Usage: m:journal[j] [sequence block output|-]
+Usage: m:<command>  run a command on the filesystem containing fs.cwd
+Usage: m:journal[j] [sequence block output|-]
+version2
+/other
+Usage: m:ext2 journal[j] /mount [sequence block output|-]
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=mcvj opens an ext4 version on the issuing mount and identifies its transaction
+FILE=gzip://bins/fs/ext-journal/ext4-versions.img.gz
+CMDS=<<EOF
+mij base64:L3Jvb3QvbGl2ZQ==~{size}
+miej base64:L3Jvb3QvbGl2ZQ==~{ranges[0].size}
+mcvj base64:L3Jvb3QvbGl2ZQ== 1~{version.transaction}
+mcvj /root/live 1~{hex}
+mcvj /root 2 3 12~{hex}
+mcvj /root/live 8
+EOF
+EXPECT=<<EOF
+9
+9
+201
+76657273696f6e310a
+73696f6e320a
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Cannot open filesystem version at index 8 (complete)
+EOF
+RUN
+
+NAME=mdxv lists retained file versions with reusable references
+FILE=gzip://bins/fs/ext-journal/ext4-versions.img.gz
+CMDS=<<EOF2
+mdxv /root/live
+mdxvj /root/live~{[0].transaction}
+mij `mdxvj /root/live~{[0].ref}`~{size}
+EOF2
+EXPECT=<<EOF2
+retained journal live size=9 generation=2 transaction=201 object=12 match=identity
+retained journal live size=9 generation=2 transaction=202 object=12 match=identity
+retained journal live size=9 generation=2 transaction=203 object=12 match=identity
+201
+9
+EOF2
+EXPECT_ERR=
+RUN

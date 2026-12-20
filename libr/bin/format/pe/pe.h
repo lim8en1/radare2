@@ -7,10 +7,10 @@
 #ifndef _INCLUDE_R_BIN_PE_H_
 #define _INCLUDE_R_BIN_PE_H_
 
-#define R_BIN_PE_SCN_IS_SHAREABLE(x)       x & PE_IMAGE_SCN_MEM_SHARED
-#define R_BIN_PE_SCN_IS_EXECUTABLE(x)      x & PE_IMAGE_SCN_MEM_EXECUTE
-#define R_BIN_PE_SCN_IS_READABLE(x)        x & PE_IMAGE_SCN_MEM_READ
-#define R_BIN_PE_SCN_IS_WRITABLE(x)        x & PE_IMAGE_SCN_MEM_WRITE
+#define R_BIN_PE_SCN_IS_SHAREABLE(x)       ((x) & PE_IMAGE_SCN_MEM_SHARED)
+#define R_BIN_PE_SCN_IS_EXECUTABLE(x)      ((x) & PE_IMAGE_SCN_MEM_EXECUTE)
+#define R_BIN_PE_SCN_IS_READABLE(x)        ((x) & PE_IMAGE_SCN_MEM_READ)
+#define R_BIN_PE_SCN_IS_WRITABLE(x)        ((x) & PE_IMAGE_SCN_MEM_WRITE)
 
 typedef struct r_bin_pe_addr_t {
 	ut64 vaddr;
@@ -58,6 +58,8 @@ struct r_bin_pe_import_t {
 R_VEC_TYPE (RVecPEImport, struct r_bin_pe_import_t);
 
 struct r_bin_pe_export_t {
+	const char *bind;
+	const char *type;
 	ut8 name[PE_NAME_LENGTH + 1];
 	ut8 libname[PE_NAME_LENGTH + 1];
 	ut8 forwarder[PE_NAME_LENGTH + 1];
@@ -125,6 +127,12 @@ struct PE_(r_bin_pe_obj_t) {
 	PE_(image_metadata_header) * metadata_header;
 	PE_(image_metadata_stream) * *streams;
 	RList *dotnet_symbols;
+	struct {
+		int limit;
+		bool valid;
+		bool details;
+		bool load_unnamed;
+	} dotnet_classes;
 	RVecRBinTrycatch trycatch;
 	bool trycatch_loaded;
 
@@ -135,6 +143,7 @@ struct PE_(r_bin_pe_obj_t) {
 	ut64 rich_header_offset;
 	ut64 nt_header_offset;
 	ut64 section_header_offset;
+	ut64 coff_strings_offset;
 	ut64 import_directory_offset;
 	ut64 export_directory_offset;
 	ut64 resource_directory_offset;
@@ -143,9 +152,11 @@ struct PE_(r_bin_pe_obj_t) {
 	int import_directory_size;
 	int delay_import_directory_size;
 	int size;
-	int num_sections;
+	ut32 coff_strings_size;
+	int num_sections; // Original headers include empty sections and exclude synthetic ones
 	int endian;
 	bool verbose;
+	bool has_uncaps;
 	int big_endian;
 	RList* rich_entries;
 	RVecRBinReloc relocs; // one per import, moved out by the relocs() callback

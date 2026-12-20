@@ -19,8 +19,19 @@
 .Op Fl r Ar rarun2
 .Op Fl R Ar rr2rule
 .Op Fl s Ar addr
-.Op Fl 012AdDEjwntLquvVxX
+.Op Fl 012AdDjwntLquvVxX
+.Op Fl Fl
 .Ar -|--|=|file
+.Nm radare2
+.Fl C
+.Op Ar target
+.Nm radare2
+.Fl CC
+.Nm radare2
+.Fl Cj
+.Nm radare2
+.Fl E
+.Op Ar cmd ...
 .Sh DESCRIPTION
 An advanced command-line hex editor, disassembler, and debugger, providing interactive reverse engineering, scripting, and automation capabilities for binary analysis and vulnerability research.
 .Pp
@@ -28,15 +39,17 @@ The alias 'r2' may be used as a shorthand for radare2.
 .Pp
 Binary projects are detected by their RPRJ header. Opening one as a file
 (for example, 'r2 session.prj') restores it using 'prj open', including its
-maps and analysis. Embedded commands and command hooks (cmd.*, key.*,
-scr.pager, cfg.editor) are listed and only run after confirmation when
-scr.interactive is set, they are skipped otherwise, and prj.sandbox confines
-them. Use -n to inspect the project bytes instead.
+maps and analysis. Embedded commands and changes to local settings such as
+prompt formats, logging, editor and debugger profiles are listed for
+confirmation when scr.interactive is set. They are skipped otherwise.
+The prj.sandbox setting confines project loading. Use -n to inspect the project
+bytes instead.
 .Pp
 The options are:
 .Bl -tag -width Fl
 .It Fl Fl
-Open radare2 on an empty file
+End option parsing.
+If no file follows, start radare2 without opening a file.
 .It Fl
 Equivalent of 'r2 malloc://512'
 .It Fl 0
@@ -55,14 +68,30 @@ force asm.bits (16, 32, 64)
 Specify the base address to be used when loading a new binary. See 'e?bin.baddr'
 .It Fl c Ar cmd
 Execute the given command before giving prompt
+.It Fl C Op Ar target
+Connect to a remote radare2 at the given host:port or URI.
+Without a target, list local sessions as in
+.Ic r2agent -L .
+.It Fl CC
+Connect to the last local radare2 webserver in the
+.Fl C
+listing.
+.It Fl Cj
+List local sessions in JSON, as in
+.Ic r2agent -Lj .
 .It Fl d
 Start in debugger mode
 .It Fl D Ar dbg.backend
 Enable debug mode. Set cfg.debug=true
 .It Fl e Ar k=v
 Set configuration eval variable key=value. For example \-e scr.color=false. When -e is passed after -j, it will set the script source to run instead of setting eval vars.
-.It Fl E
-Edit the user startup script using the cfg.editor (EDITOR env) of choice
+.It Fl E Op Ar cmd ...
+Append each command argument as a line at the end of the user startup script,
+skipping lines already present, including commands repeated in the same invocation.
+All remaining arguments are treated as commands, in the order given.
+For example, 'r2 -E "e scr.color=0" "e scr.utf8=false"'.
+The script is selected by R2_RCFILE, or ~/.radare2rc when unset.
+With no command arguments, edit the script using cfg.editor (EDITOR env).
 .It Fl f
 Blocksize = file size
 .It Fl j
@@ -131,6 +160,46 @@ Same as -e bin.usextr=false, do not use extract plugins, useful for dyldcache
 .Sh SHELL
 Type '?' for help
 .Pp
+.Sh HTTP AUTHENTICATION
+Set authentication credentials before starting the HTTP server
+with '=h' or '=h&'.
+The 'http.auth' setting enables authentication and defaults to false.
+When enabled, at least one credential must be configured:
+.Bl -tag -width http.auth.bearer
+.It Cm http.auth.bearer
+Bearer token accepted through the 'Authorization: Bearer <token>' header.
+Set to 'true' to generate a new 256-bit random token.
+Query
+.Sq e http.auth.bearer
+to read it.
+A supplied token may also be used.
+An empty value disables bearer authentication.
+Set to 'true' again to rotate it before starting or restarting the server.
+.It Cm http.auth.lp
+One login:password pair for HTTP Basic authentication.
+Browsers prompt for the username and password.
+Defaults to empty.
+.It Cm http.auth.file
+HTTP Basic authentication file with one plaintext login:password pair per line.
+Blank lines are ignored.
+Defaults to empty.
+.El
+.Pp
+Credentials from these settings are accepted as alternatives and are loaded when
+the server starts.
+For example:
+.Bd -literal -offset indent
+e http.auth.bearer=true
+e http.auth.bearer
+e http.auth=true
+=h
+.Ed
+.Pp
+The 'http.auth.file' and 'http.auth.lp' settings replace
+.Sq http.authfile
+and
+.Sq http.authtok ,
+respectively.
 .Sh VISUAL
 To enter visual mode use the 'V' command. Then press '?' for help
 .Sh DEBUGGER

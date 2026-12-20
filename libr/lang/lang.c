@@ -123,9 +123,6 @@ R_API bool r_lang_define(RLang *lang, const char *type, const char *name, void *
 		}
 	}
 	def = R_NEW0 (RLangDef);
-	if (!def) {
-		return false;
-	}
 	def->type = strdup (type);
 	def->name = strdup (name);
 	def->value = value;
@@ -158,7 +155,22 @@ R_API void r_lang_undef(RLang *lang, const char *name) {
 	}
 }
 
+// \brief true when the sandbox forbids running scripts in the current context
+static bool lang_sandboxed(void) {
+	if (!r_sandbox_check (R_SANDBOX_GRAIN_SCRIPT)) {
+		R_LOG_ERROR ("Scripting is disabled in sandbox mode");
+		return true;
+	}
+	return false;
+}
+
+/**
+ * \brief Sets up the lang plugin
+ */
 R_API bool r_lang_setup(RLang *lang) {
+	if (lang_sandboxed ()) {
+		return false;
+	}
 	RLangPlugin *p = R_UNWRAP3 (lang, session, plugin);
 	if (p) {
 		if (p->setup) {
@@ -220,15 +232,13 @@ R_API RLangPlugin *r_lang_get_by_name(RLang *lang, const char *name) {
 R_API RLangSession *r_lang_session(RLang *lang, RLangPlugin *h) {
 	R_RETURN_VAL_IF_FAIL (lang && h, NULL);
 	RLangSession *session = R_NEW0 (RLangSession);
-	if (session) {
-		session->lang = lang;
-		session->plugin = h;
-		if (h->init) {
-			// session->plugin_data = h->init (session);
-			if (!h->init (session)) {
-				R_LOG_ERROR ("Cannot initialize plugin for this rlang session");
-				R_FREE (session);
-			}
+	session->lang = lang;
+	session->plugin = h;
+	if (h->init) {
+		// session->plugin_data = h->init (session);
+		if (!h->init (session)) {
+			R_LOG_ERROR ("Cannot initialize plugin for this rlang session");
+			R_FREE (session);
 		}
 	}
 	return session;
@@ -281,14 +291,6 @@ R_API bool r_lang_set_argv(RLang *lang, int argc, char **argv) {
 	RLangPlugin *p = R_UNWRAP3 (lang, session, plugin);
 	if (p && p->set_argv) {
 		return p->set_argv (lang->session, argc, argv);
-	}
-	return false;
-}
-
-static bool lang_sandboxed(void) {
-	if (!r_sandbox_check (R_SANDBOX_GRAIN_SCRIPT)) {
-		R_LOG_ERROR ("Scripting is disabled in sandbox mode");
-		return true;
 	}
 	return false;
 }

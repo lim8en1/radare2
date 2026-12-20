@@ -34,6 +34,8 @@ typedef struct {
 
 typedef struct {
 	ut8 *imports;
+	const char **names;
+	RBuffer *symbols;
 	RSkipList *relocs;
 } RWalkBindChainsContext;
 
@@ -209,15 +211,16 @@ static ut64 entry_to_vaddr(struct MACH0_(obj_t) * bin) {
 	}
 }
 
-static ut64 addr_to_offset(struct MACH0_(obj_t) * mo, ut64 addr) {
+static ut64 addr_to_offset(struct MACH0_(obj_t) * mo, ut64 addr, bool filebacked) {
 	if (mo->segs) {
 		size_t i;
 		for (i = 0; i < mo->nsegs; i++) {
 			struct MACH0_(segment_command) *seg = &mo->segs[i];
-			const ut64 segment_base = (ut64)seg->vmaddr;
-			const ut64 segment_size = (ut64)seg->vmsize;
-			if (addr >= segment_base && addr < segment_base + segment_size) {
-				return seg->fileoff + (addr - segment_base);
+			ut64 segment_size = seg->vmsize;
+			if (addr >= seg->vmaddr
+					&& (!filebacked || segment_filebacked_size (mo, i, &segment_size))
+					&& addr - seg->vmaddr < segment_size) {
+				return seg->fileoff + (addr - seg->vmaddr);
 			}
 		}
 	}
@@ -846,135 +849,6 @@ static bool parse_dysymtab(struct MACH0_(obj_t) * mo, ut64 off) {
 	return true;
 }
 
-static char *readString(ut8 *p, int off, int len) {
-	if (off < 0 || off >= len) {
-		return NULL;
-	}
-	return r_str_ndup ((const char *)p + off, len - off);
-}
-
-static void parseCodeDirectory(RMutaBind *mb, RBuffer *b, int offset, ut32 datasize) {
-	ut64 off = offset;
-	// pad to the full struct so fixed-offset field reads stay in bounds on short blobs
-	ut8 *p = calloc (1, R_MAX (datasize, sizeof (CS_CodeDirectory)));
-	if (!p) {
-		return;
-	}
-	R_LOG_INFO ("Offset: 0x%08" PFMT64x, off);
-	r_buf_read_at (b, off, p, datasize);
-	CS_CodeDirectory cscd = { 0 };
-#define READFIELD(x) cscd.x = r_read_ble32(p + r_offsetof(CS_CodeDirectory, x), 1)
-#define READFIELD8(x) cscd.x = p[r_offsetof(CS_CodeDirectory, x)]
-	READFIELD (length);
-	READFIELD (version);
-	READFIELD (flags);
-	READFIELD (hashOffset);
-	READFIELD (identOffset);
-	READFIELD (nSpecialSlots);
-	READFIELD (nCodeSlots);
-	READFIELD (hashSize);
-	if (cscd.version >= 0x20200) {
-		READFIELD (teamIDOffset);
-	}
-	READFIELD8 (hashType);
-	READFIELD (pageSize);
-	READFIELD (codeLimit);
-	eprintf ("Version: %x\n", cscd.version);
-	eprintf ("Flags: %x\n", cscd.flags);
-	eprintf ("Length: %d\n", cscd.length);
-	eprintf ("PageSize: %d\n", cscd.pageSize);
-	eprintf ("hashOffset: %d\n", cscd.hashOffset);
-	eprintf ("codeLimit: %d\n", cscd.codeLimit);
-	eprintf ("hashSize: %d\n", cscd.hashSize);
-	eprintf ("hashType: %d\n", cscd.hashType);
-	char *identity = readString (p, cscd.identOffset, datasize);
-	eprintf ("Identity: %s\n", identity);
-	char *teamId = cscd.teamIDOffset? readString (p, cscd.teamIDOffset, datasize): NULL;
-	eprintf ("TeamID: %s\n", teamId);
-	eprintf ("CodeSlots: %d\n", cscd.nCodeSlots);
-	free (identity);
-	free (teamId);
-
-	int hashSize = 20; // SHA1 is default
-	const char *hashName = "sha1";
-	switch (cscd.hashType) {
-	case 0: // SHA1 == 20 bytes
-	case 1: // SHA1 == 20 bytes
-		hashSize = 20;
-		hashName = "sha1";
-		break;
-	case 2: // SHA256 == 32 bytes
-		hashSize = 32;
-		hashName = "sha256";
-		break;
-	}
-	// computed cdhash
-	int fofsz = cscd.length;
-	if (fofsz > 0 && fofsz < (r_buf_size (b) - off)) {
-		ut8 *fofbuf = calloc (fofsz, 1);
-		if (fofbuf) {
-			if (r_buf_read_at (b, off, fofbuf, fofsz) != fofsz) {
-				R_LOG_WARN ("Invalid cdhash offset/length values");
-			}
-			int outlen = 0;
-			ut8 *digest = mb->hash (mb, hashName, fofbuf, fofsz, &outlen);
-			if (digest) {
-				eprintf ("ph %s @ 0x%" PFMT64x "!%d\n", hashName, off, fofsz);
-				eprintf ("ComputedCDHash: ");
-				int i;
-				for (i = 0; i < hashSize; i++) {
-					eprintf ("%02x", digest[i]);
-				}
-				eprintf ("\n");
-				free (digest);
-			}
-			free (fofbuf);
-		}
-	}
-	/* At the moment the code in parse_signature guarantees that datasize > hashSize. Leaving this as a safeguard
-	   against future refactorings */
-	if (datasize < hashSize) {
-		R_LOG_WARN ("Code directory size is smaller than hashSize")
-	}
-	// show and check the rest of hashes
-	ut8 *hash = p + cscd.hashOffset;
-	int j;
-	eprintf ("Hashed region: 0x%08" PFMT64x " - 0x%08" PFMT64x "\n", (ut64)0, (ut64)cscd.codeLimit);
-	for (j = 0; j < cscd.nCodeSlots; j++) {
-		eprintf ("0x%08" PFMT64x "  ", off + cscd.hashOffset + j * hashSize);
-		if ((size_t) hash > (size_t)p + datasize - hashSize) {
-			R_LOG_WARN ("Hash points outside of allocated memory. Exiting");
-			goto beach;
-		}
-		int fof = 4096 * j;
-		int k;
-		for (k = 0; k < hashSize; k++) {
-			eprintf ("%02x", hash[k]);
-		}
-		ut8 fofbuf[4096];
-		int fofsz = R_MIN (sizeof (fofbuf), cscd.codeLimit - fof);
-		r_buf_read_at (b, fof, fofbuf, sizeof (fofbuf));
-		int outlen = 0;
-		ut8 *digest = mb->hash (mb, hashName, fofbuf, fofsz, &outlen);
-		if (digest) {
-			if (memcmp (hash, digest, hashSize)) {
-				eprintf ("  wx ");
-				int i;
-				for (i = 0; i < hashSize; i++) {
-					eprintf ("%02x", digest[i]);
-				}
-			} else {
-				eprintf ("  OK");
-			}
-			free (digest);
-		}
-		eprintf ("\n");
-		hash += hashSize;
-	}
-beach:
-	free (p);
-}
-
 static void set_malformed_entitlement(struct MACH0_(obj_t) * mo) {
 	free (mo->signature);
 	mo->signature = (ut8 *)strdup ("Malformed entitlement");
@@ -1008,6 +882,44 @@ static ut8 *parse_der(struct MACH0_(obj_t) *mo, ut64 slot_off, ut32 super_length
 	}
 	*out_size = der_size;
 	return der;
+}
+
+static void code_directory_string(Sdb *db, RBuffer *cd, ut32 at, const char *key) {
+	ut32 off = r_buf_read_be32_at (cd, at);
+	if (off >= 40 && off < r_buf_size (cd)) {
+		char *value = r_buf_get_string (cd, off);
+		if (R_STR_ISNOTEMPTY (value)) {
+			sdb_set (db, key, value, 0);
+		}
+		free (value);
+	}
+}
+
+static void record_code_directory(struct MACH0_(obj_t) *mo, ut64 off, ut32 size) {
+	RBuffer *cd = r_buf_new_slice (mo->b, off, size);
+	if (!cd) {
+		return;
+	}
+	ut32 version = r_buf_read_be32_at (cd, 8);
+	mo->cs_flags = r_buf_read_be32_at (cd, 12);
+	mo->cs_platform = r_buf_read8_at (cd, 38);
+	sdb_num_set (mo->kv, "mach0.cd.offset", off, 0);
+	sdb_num_set (mo->kv, "mach0.cd.size", size, 0);
+	sdb_num_set (mo->kv, "mach0.cd.version", version, 0);
+	sdb_num_set (mo->kv, "mach0.cd.hash_offset", r_buf_read_be32_at (cd, 16), 0);
+	sdb_num_set (mo->kv, "mach0.cd.ident_offset", r_buf_read_be32_at (cd, 20), 0);
+	sdb_num_set (mo->kv, "mach0.cd.n_special_slots", r_buf_read_be32_at (cd, 24), 0);
+	sdb_num_set (mo->kv, "mach0.cd.n_code_slots", r_buf_read_be32_at (cd, 28), 0);
+	sdb_num_set (mo->kv, "mach0.cd.code_limit", r_buf_read_be32_at (cd, 32), 0);
+	sdb_num_set (mo->kv, "mach0.cd.hash_size", r_buf_read8_at (cd, 36), 0);
+	sdb_num_set (mo->kv, "mach0.cd.hash_type", r_buf_read8_at (cd, 37), 0);
+	sdb_num_set (mo->kv, "mach0.cd.flags", mo->cs_flags, 0);
+	sdb_bool_set (mo->kv, "mach0.cd.runtime", mo->cs_flags & CS_RUNTIME, 0);
+	code_directory_string (mo->kv, cd, 20, "mach0.cd.identifier");
+	if (version >= 0x20200 && size >= 52) {
+		code_directory_string (mo->kv, cd, 48, "mach0.cd.team");
+	}
+	r_unref (cd);
 }
 
 // parse the Load Command
@@ -1048,7 +960,6 @@ static bool parse_signature(struct MACH0_(obj_t) * mo, ut64 off) {
 	ut64 max_slots = (super.blob.length - sizeof (struct super_blob_t)) / sizeof (struct blob_index_t);
 	ut32 slots = (ut32)R_MIN ((ut64)super.count, max_slots);
 	mo->cs_present = true;
-	const bool show_codesign = mo->options.show_codesign;
 	// to dump all certificates
 	// [0x00053f75]> b 5K;/x 30800609;wtf @@ hit*
 	// then do this:
@@ -1081,21 +992,7 @@ static bool parse_signature(struct MACH0_(obj_t) * mo, ut64 off) {
 				&& idx.offset <= super.blob.length - slot_size;
 			// Record flags/platform from the primary CodeDirectory only
 			if (slot_ok && idx.type == CSSLOT_CODEDIRECTORY) {
-				mo->cs_flags = r_buf_read_ble32_at (mo->b, slot_off + 12, mach0_endian);
-				ut8 platform = 0;
-				if (r_buf_read_at (mo->b, slot_off + 38, &platform, 1) == 1) {
-					mo->cs_platform = platform;
-				}
-			}
-			if (show_codesign) {
-				RBinFile *bf = mo->options.bf;
-				if (slot_ok) {
-					if (bf && bf->rbin && bf->rbin->mb.hash) {
-						parseCodeDirectory (&bf->rbin->mb, mo->b, slot_off, slot_size);
-					}
-				} else if (mo->verbose) {
-					R_LOG_DEBUG ("Invalid CodeDirectory slot size");
-				}
+				record_code_directory (mo, slot_off, slot_size);
 			}
 			continue;
 		}
@@ -1147,38 +1044,8 @@ static bool parse_signature(struct MACH0_(obj_t) * mo, ut64 off) {
 					mo->cs_has_cms = true;
 					mo->cert_paddr = slot_off;
 					mo->cert_size = sig_length;
-				}
-			}
-			if (show_codesign) {
-				ut8 header[8] = { 0 };
-				if (r_buf_read_at (mo->b, slot_off, header, sizeof (header)) != sizeof (header)) {
-					break;
-				}
-				ut32 length = R_MIN (UT16_MAX, r_read_ble32 (header + 4, 1));
-				if (!length || length > super.blob.length || idx.offset > super.blob.length - length) {
-					break;
-				}
-				ut8 *p = calloc (length, 1);
-				if (p) {
-					if (r_buf_read_at (mo->b, slot_off, p, length) < (int)length) {
-						free (p);
-						break;
-					}
-					if (length >= sizeof (ut32)) {
-						ut32 *words = (ut32 *)p;
-						eprintf ("Magic: %x\n", words[0]);
-					}
-					eprintf ("wtf DUMP @%d!%d\n",
-						(int)data + idx.offset + 8,
-						(int)length);
-					eprintf ("openssl pkcs7 -print_certs -text -inform der -in DUMP\n");
-					eprintf ("openssl asn1parse -offset %d -length %d -inform der -in /mo/ls\n",
-						(int)data + idx.offset + 8,
-						(int)length);
-					eprintf ("pFp@%d!%d\n",
-						(int)data + idx.offset + 8,
-						(int)length);
-					free (p);
+					sdb_num_set (mo->kv, "mach0.cs.cms.offset", slot_off, 0);
+					sdb_num_set (mo->kv, "mach0.cs.cms.size", sig_length, 0);
 				}
 			}
 			break;
@@ -1301,7 +1168,7 @@ static int parse_thread(struct MACH0_(obj_t) * mo, struct load_command *lc, ut64
 			if (ptr_thread + sizeof (struct x86_thread_state64) > mo->size) {
 				return false;
 			}
-			if (r_buf_fread_at (mo->b, ptr_thread, (ut8 *)&mo->thread_state.x86_64, "32l", 1) == -1) {
+			if (r_buf_fread_at (mo->b, ptr_thread, (ut8 *)&mo->thread_state.x86_64, "21l", 1) == -1) {
 				R_LOG_ERROR ("read (thread state x86_64)");
 				return false;
 			}
@@ -1358,11 +1225,11 @@ static int parse_thread(struct MACH0_(obj_t) * mo, struct load_command *lc, ut64
 		if (ptr_thread + sizeof (struct arm_thread_state64) > mo->size) {
 			return false;
 		}
-		if (r_buf_fread_at (mo->b, ptr_thread, (ut8 *)&mo->thread_state.arm_64, be? "34LI1I": "34Li1i", 1) == -1) {
+		if (r_buf_fread_at (mo->b, ptr_thread, (ut8 *)&mo->thread_state.arm_64, be? "33LI1I": "33li1i", 1) == -1) {
 			R_LOG_ERROR ("read (thread state arm)");
 			return false;
 		}
-		pc = r_read_be64 (&mo->thread_state.arm_64.pc);
+		pc = mo->thread_state.arm_64.pc;
 		pc_offset = ptr_thread + r_offsetof (struct arm_thread_state64, pc);
 		arw_ptr = (ut8 *)&mo->thread_state.arm_64;
 		arw_sz = sizeof (struct arm_thread_state64);
@@ -1400,10 +1267,6 @@ wrong_read:
 static bool parse_function_starts(struct MACH0_(obj_t) * mo, ut64 off) {
 	struct linkedit_data_command fc;
 	ut8 sfc[sizeof (struct linkedit_data_command)] = { 0 };
-	if (mo->nofuncstarts) {
-		return false;
-	}
-
 	if (off > mo->size || off + sizeof (struct linkedit_data_command) > mo->size) {
 		R_LOG_DEBUG ("Likely overflow while parsing LC_FUNCTION_STARTS command");
 	}
@@ -1421,16 +1284,15 @@ static bool parse_function_starts(struct MACH0_(obj_t) * mo, ut64 off) {
 	fc.datasize = r_read_ble32 (&sfc[12], be);
 
 	if ((int)fc.datasize > 0) {
-		ut8 *buf = calloc (1, fc.datasize + 1);
+		if (fc.dataoff > mo->size || (ut64)fc.dataoff + fc.datasize > mo->size) {
+			R_LOG_WARN ("Likely overflow while parsing LC_FUNCTION_STARTS command");
+			return false;
+		}
+		ut8 *buf = calloc (1, (size_t)fc.datasize + 1);
 		if (!buf) {
 			return false;
 		}
 		mo->func_size = fc.datasize;
-		if (fc.dataoff > mo->size || fc.dataoff + fc.datasize > mo->size) {
-			free (buf);
-			R_LOG_WARN ("Likely overflow while parsing LC_FUNCTION_STARTS command");
-			return false;
-		}
 		len = r_buf_read_at (mo->b, fc.dataoff, buf, fc.datasize);
 		if (len != fc.datasize) {
 			free (buf);
@@ -1925,9 +1787,6 @@ static bool parse_threaded_rebase(struct MACH0_(obj_t) * mo) {
 							cur_seg = mo->chained_starts[seg_idx];
 							if (!cur_seg) {
 								cur_seg = R_NEW0 (struct r_dyld_chained_starts_in_segment);
-								if (!cur_seg) {
-									break;
-								}
 								mo->chained_starts[seg_idx] = cur_seg;
 								cur_seg->pointer_format = DYLD_CHAINED_PTR_ARM64E;
 								cur_seg->threaded = true;
@@ -2144,7 +2003,6 @@ static int init_items(struct MACH0_(obj_t) * mo) {
 	mo->uuidn = 0;
 	mo->os = 0;
 	mo->has_crypto = false;
-	mo->segments_vec = NULL;
 	RVecMach0Lib_init (&mo->libs_cache);
 
 	if (mo->hdr.sizeofcmds > 0 && fits_in (mo->size, cmds_begin, mo->hdr.sizeofcmds)) {
@@ -2155,7 +2013,6 @@ static int init_items(struct MACH0_(obj_t) * mo) {
 		}
 		cmds_end = mo->size;
 	}
-	bool noFuncStarts = mo->nofuncstarts;
 	// bprintf ("Commands: %d\n", mo->hdr.ncmds);
 	for (i = 0, off = cmds_begin;
 		i < mo->hdr.ncmds;
@@ -2471,13 +2328,10 @@ static int init_items(struct MACH0_(obj_t) * mo) {
 			/* TODO */
 			break;
 		case LC_FUNCTION_STARTS:
-			if (noFuncStarts) {
-				// do nothing here
-			} else {
-				sdb_set (mo->kv, cmd_flagname, "function_starts", 0);
-				if (!parse_function_starts (mo, off)) {
-					R_LOG_DEBUG ("Unable to parse the LC_FUNCTION_STARTS");
-				}
+			// the table is always loaded for i:f, nofuncstarts only skips the func.* symbols
+			sdb_set (mo->kv, cmd_flagname, "function_starts", 0);
+			if (!parse_function_starts (mo, off)) {
+				R_LOG_DEBUG ("Unable to parse the LC_FUNCTION_STARTS");
 			}
 			break;
 		case LC_REEXPORT_DYLIB:
@@ -2624,16 +2478,22 @@ static const char *mach0_signing_class(struct MACH0_(obj_t) * mo);
 
 // Detects the __RESTRICT/__restrict section that dyld uses to mark a binary
 // as restricted (DYLD_* environment variables are ignored for such binaries).
-static bool mach0_has_restrict_section(struct MACH0_(obj_t) * mo) {
-	ut32 i;
+static void set_restrict_info(struct MACH0_(obj_t) *mo) {
+	bool restricted = false;
+	int i;
 	for (i = 0; i < mo->nsects; i++) {
-		struct MACH0_(section) *sect = &mo->sects[i];
-		if (!strncmp (sect->segname, "__RESTRICT", 16) &&
-			!strncmp (sect->sectname, "__restrict", 16)) {
-			return true;
+		const struct MACH0_(section) *sect = &mo->sects[i];
+		char name[sizeof (sect->sectname) + 1] = {0};
+		memcpy (name, sect->sectname, sizeof (sect->sectname));
+		if (strstr (name, "restrict") || strstr (name, "RESTRICT")) {
+			mo->has_libinjprot = true;
+		}
+		if (!strncmp (sect->segname, "__RESTRICT", sizeof (sect->segname))
+				&& !strncmp (sect->sectname, "__restrict", sizeof (sect->sectname))) {
+			restricted = true;
 		}
 	}
-	return false;
+	sdb_bool_set (mo->kv, "mach0.restrict", restricted, 0);
 }
 
 static bool init(struct MACH0_(obj_t) * mo) {
@@ -2652,7 +2512,7 @@ static bool init(struct MACH0_(obj_t) * mo) {
 	}
 	sdb_bool_set (mo->kv, "mach0.app_extension_safe",
 		(mo->hdr.flags & MH_APP_EXTENSION_SAFE) != 0, 0);
-	sdb_bool_set (mo->kv, "mach0.restrict", mach0_has_restrict_section (mo), 0);
+	set_restrict_info (mo);
 	return true;
 }
 
@@ -2688,10 +2548,9 @@ void *MACH0_(mach0_free)(struct MACH0_(obj_t) * mo) {
 	if (mo->sections_loaded) {
 		RVecSection_fini (&mo->sections_cache);
 	}
-	RVecSegment_free (mo->segments_vec);
-	mo->segments_vec = NULL;
 	if (mo->relocs_loaded) {
 		r_skiplist_free (mo->relocs_cache);
+		r_str_constpool_fini (&mo->reloc_names);
 	}
 	RVecRBinReloc_fini (&mo->reloc_fixups);
 	free_chained_starts (mo);
@@ -2708,7 +2567,6 @@ void MACH0_(opts_set_default)(struct MACH0_(opts_t) * options, RBinFile *bf) {
 	options->header_at = 0;
 	options->symbols_off = 0;
 	options->verbose = bf->rbin->options.verbose;
-	options->show_codesign = bf->rbin->options.show_codesign;
 	options->maxsymlen = bf->rbin->options.maxsymlen;
 	options->parse_start_symbols = false;
 	options->load_unnamed = bf->rbin->options.load_unnamed;
@@ -2721,7 +2579,7 @@ struct MACH0_(obj_t) * MACH0_(new_buf)(RBinFile *bf, RBuffer *buf, struct MACH0_
 	mo->main_addr = UT64_MAX;
 	RVecRBinReloc_init (&mo->reloc_fixups);
 	RVecRBinTrycatch_init (&mo->trycatch);
-	mo->kv = sdb_new (NULL, "bin.mach0", 0);
+	mo->kv = sdb_new0 ();
 	mo->imports_by_name = ht_pp_new0 ();
 	// probably unnecessary indirection if we pass bf or bo to the apis instead of mo
 	// RVecRBinSymbol_init (&options->bf->bo->symbols_vec);
@@ -2842,96 +2700,85 @@ static const char *macho_section_type_tostring(int flags) {
 	return "";
 }
 
-RVecSegment *MACH0_(get_segments_vec)(RBinFile *bf, struct MACH0_(obj_t) * mo) {
-	if (mo->segments_vec) {
-		return mo->segments_vec;
-	}
-
-	mo->segments_vec = RVecSegment_new ();
-
-	/* for core files */
-	if (mo->nsegs > 0) {
-		if (RVecSegment_reserve (mo->segments_vec, mo->nsegs)) {
-			size_t i;
-			for (i = 0; i < mo->nsegs; i++) {
-				struct MACH0_(segment_command) *seg = &mo->segs[i];
-				if (!seg->initprot) {
-					continue;
-				}
-
-				RBinSection *s = RVecSegment_emplace_back (mo->segments_vec);
-				memset (s, 0, sizeof (RBinSection)); // XXX redundant?
-
-				s->vaddr = seg->vmaddr;
-				s->vsize = seg->vmsize;
-				s->size = seg->filesize;
-				s->paddr = seg->fileoff;
-				s->paddr += bf->bo->boffset;
-				// TODO s->flags = seg->flags;
-				s->name = r_str_ndup (seg->segname, 16);
-				s->is_segment = true;
-				r_str_filter (s->name, -1);
-				s->perm = prot2perm (seg->initprot);
-				s->add = true;
+R_OWNED char *MACH0_(section_name)(struct MACH0_(obj_t) *mo, int index, ut32 *perm) {
+	const struct MACH0_(section) *sect = &mo->sects[index];
+	const char *segname = mo->nsegs > 0? mo->segs[0].segname: sect->segname;
+	int i;
+	for (i = 0; i < mo->nsegs; i++) {
+		const struct MACH0_(segment_command) *seg = &mo->segs[i];
+		if (sect->addr >= seg->vmaddr && sect->addr - seg->vmaddr < seg->vmsize) {
+			segname = seg->segname;
+			if (perm) {
+				*perm = prot2perm (seg->initprot);
 			}
+			break;
 		}
 	}
+	return r_str_newf ("%d.%.16s.%.16s", index, segname, sect->sectname);
+}
 
+bool MACH0_(load_sections_vec)(RBinFile *bf) {
+	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, false);
+	RBinObject *bo = bf->bo;
+	struct MACH0_(obj_t) *mo = bo->bin_obj;
+	RVecRBinSection *sections = &bo->sections_vec;
+	RVecRBinSection_clear (sections);
+	size_t count;
+	if (r_add_overflow_size_t (mo->nsegs, mo->nsects, &count)
+			|| !RVecRBinSection_reserve (sections, count)) {
+		return false;
+	}
+	int i;
+	for (i = 0; i < mo->nsegs; i++) {
+		const struct MACH0_(segment_command) *seg = &mo->segs[i];
+		if (!seg->initprot) {
+			continue;
+		}
+		RBinSection *s = RVecRBinSection_emplace_back (sections);
+		*s = (RBinSection){
+			.vaddr = seg->vmaddr,
+			.vsize = seg->vmsize,
+			.size = seg->filesize,
+			.paddr = (ut64)seg->fileoff + bo->boffset,
+			.name = r_str_ndup (seg->segname, sizeof (seg->segname)),
+			.is_segment = true,
+			.perm = prot2perm (seg->initprot),
+			.add = true,
+		};
+		if (!s->name) {
+			goto fail;
+		}
+		r_str_filter (s->name, -1);
+	}
 	const int ws = R_BIN_MACH0_WORD_SIZE;
-	if (mo->nsects > 0) {
-		const int last_section = R_MIN (mo->nsects, MACHO_MAX_SECTIONS);
-		const ut64 total_size = RVecSegment_length (mo->segments_vec) + last_section;
-		if (RVecSegment_reserve (mo->segments_vec, total_size)) {
-			size_t i;
-			for (i = 0; i < last_section; i++) {
-				RBinSection *s = RVecSegment_emplace_back (mo->segments_vec);
-				memset (s, 0, sizeof (RBinSection)); // XXX redundant?
-
-				struct MACH0_(section) *sect = &mo->sects[i];
-				s->vaddr = (ut64)sect->addr;
-				s->vsize = (ut64)sect->size;
-				s->is_segment = false;
-				s->size = (sect->flags == S_ZEROFILL)? 0: (ut64)sect->size;
-				s->type = macho_section_type_tostring (sect->flags);
-				s->flags = sect->flags;
-				s->paddr = (ut64)sect->offset + bf->bo->boffset;
-
-				int segment_index = 0;
-				size_t j;
-				for (j = 0; j < mo->nsegs; j++) {
-					struct MACH0_(segment_command) *seg = &mo->segs[j];
-					if (s->vaddr >= seg->vmaddr &&
-						s->vaddr < (seg->vmaddr + seg->vmsize)) {
-						s->perm = prot2perm (seg->initprot);
-						segment_index = j;
-						break;
-					}
-				}
-
-				char *section_name = r_str_ndup (sect->sectname, 16);
-				char *segment_name = r_str_newf ("%u.%s", (ut32)i, mo->segs[segment_index].segname);
-				s->name = r_str_newf ("%s.%s", segment_name, section_name);
-				if (strstr (s->name, "__const")) {
-					s->format = r_str_newf ("Cd %d %" PFMT64d, ws, s->size / ws);
-				}
-
-				s->is_data = is_data_section (s);
-				if (strstr (section_name, "interpos") || strstr (section_name, "__mod_")) {
-					free (s->format);
-					s->format = r_str_newf ("Cd %d[%" PFMT64d "]", ws, s->vsize / ws);
-				}
-				// https://github.com/radareorg/ideas/issues/104
-				// https://stackoverflow.com/questions/29665371/compiling-a-binary-immune-to-library-redirection-on-mac-os-x
-				if (strstr (section_name, "restrict") || strstr (section_name, "RESTRICT")) {
-					mo->has_libinjprot = true;
-				}
-				free (segment_name);
-				free (section_name);
-			}
+	for (i = 0; i < mo->nsects; i++) {
+		const struct MACH0_(section) *sect = &mo->sects[i];
+		RBinSection *s = RVecRBinSection_emplace_back (sections);
+		*s = (RBinSection){
+			.vaddr = sect->addr,
+			.vsize = sect->size,
+			.size = sect->flags == S_ZEROFILL? 0: sect->size,
+			.type = macho_section_type_tostring (sect->flags),
+			.flags = sect->flags,
+			.paddr = (ut64)sect->offset + bo->boffset,
+		};
+		s->name = MACH0_(section_name) (mo, i, &s->perm);
+		if (!s->name) {
+			goto fail;
 		}
+		char name[sizeof (sect->sectname) + 1] = {0};
+		memcpy (name, sect->sectname, sizeof (sect->sectname));
+		if (strstr (name, "interpos") || strstr (name, "__mod_")) {
+			s->format = r_str_newf ("Cd %d[%" PFMT64d "]", ws, s->vsize / ws);
+		} else if (strstr (s->name, "__const")) {
+			s->format = r_str_newf ("Cd %d %" PFMT64d, ws, s->size / ws);
+		}
+		s->is_data = is_data_section (s);
 	}
-
-	return mo->segments_vec;
+	return true;
+fail:
+	RVecRBinSection_clear (sections);
+	return false;
 }
 
 const RVecSection *MACH0_(load_sections)(struct MACH0_(obj_t) * mo) {
@@ -3127,6 +2974,11 @@ static bool is_defined_symbol(bool is_object, const struct MACH0_(nlist) *nl) {
 		return (nl->n_type & N_TYPE) == N_SECT;
 	}
 	return nl->n_value >= 100;
+}
+
+// a common symbol is an undefined external whose value is its size
+static bool is_common_symbol(const struct MACH0_(nlist) *nl) {
+	return !(nl->n_type & N_STAB) && (nl->n_type & N_TYPE) == N_UNDF && (nl->n_type & N_EXT) && nl->n_value;
 }
 
 static bool is_unnamed_symbol_name(const char *name) {
@@ -3357,8 +3209,64 @@ static void _handle_arm_thumb(RBinSymbol *sym) {
 	}
 }
 
+// Module.Type.member(...) -> Module.Type, skipping private discriminators and signatures
+static char *swift_classname(const char *dn) {
+	if (r_str_startswith (dn, "static ")) {
+		dn += strlen ("static ");
+	}
+	if (r_str_startswith (dn, "(extension in ")) {
+		const char *e = strstr (dn, "):");
+		if (!e) {
+			return NULL;
+		}
+		dn = e + 2;
+	}
+	if (r_str_startswith (dn, "__C.")) {
+		const char *s = dn + 4;
+		const char *e = s;
+		while (*e && (isalnum ((ut8)*e) || *e == '_')) {
+			e++;
+		}
+		return e > s && isupper ((ut8)*s)? r_str_ndup (s, e - s): NULL;
+	}
+	if (!isupper ((ut8)*dn)) {
+		return NULL;
+	}
+	const char *dot = dn;
+	while (*dot && (isalnum ((ut8)*dot) || *dot == '_')) {
+		dot++;
+	}
+	if (*dot != '.') {
+		return NULL;
+	}
+	const char *t = dot + 1;
+	const char *name = t;
+	size_t namelen = 0;
+	const char *end = NULL;
+	if (*t == '(') {
+		// private type: (Name in _DISCRIMINATOR)
+		name = t + 1;
+		const char *in = strstr (name, " in ");
+		const char *close = in? strchr (in, ')'): NULL;
+		if (!close) {
+			return NULL;
+		}
+		namelen = in - name;
+		end = close + 1;
+	} else {
+		end = t;
+		while (*end && (isalnum ((ut8)*end) || *end == '_')) {
+			end++;
+		}
+		namelen = end - t;
+	}
+	if (*end == '.' && namelen > 0 && isupper ((ut8)*name)) {
+		return r_str_newf ("%.*s.%.*s", (int)(dot - dn), dn, (int)namelen, name);
+	}
+	return r_str_ndup (dn, dot - dn);
+}
+
 static void _enrich_symbol(RBinFile *bf, struct MACH0_(obj_t) * bin, HtPP *symcache, RBinSymbol *sym, ut32 section_index) {
-	int wordsize = MACH0_(get_bits) (bin);
 
 	const char *oname = r_bin_name_tostring2 (sym->name, 'o');
 	if (oname) {
@@ -3369,23 +3277,7 @@ static void _enrich_symbol(RBinFile *bf, struct MACH0_(obj_t) * bin, HtPP *symca
 			char *demangled = r_bin_demangle (bf, oname, oname, sym->vaddr, false);
 			if (demangled) {
 				r_bin_name_demangled (sym->name, demangled);
-				// swift demangled names follow Module.Type.member pattern
-				char *p = strchr (demangled, '.');
-				if (p) {
-					char *p2 = strchr (p + 1, '.');
-					if (p2 && isupper (*demangled) && isupper (p[1])) {
-						// Module.Class.method - use Module.Class
-						sym->classname = r_str_ndup (demangled, p2 - demangled);
-					} else if (isupper (*demangled)) {
-						sym->classname = r_str_ndup (demangled, (p - demangled));
-					} else if (isupper (p[1])) {
-						sym->classname = strdup (p + 1);
-						p = strchr (sym->classname, '.');
-						if (p) {
-							*p = 0;
-						}
-					}
-				}
+				sym->classname = swift_classname (demangled);
 				free (demangled);
 			}
 		}
@@ -3419,7 +3311,9 @@ static void _enrich_symbol(RBinFile *bf, struct MACH0_(obj_t) * bin, HtPP *symca
 		}
 	}
 
-	if (bin->hdr.cputype == CPU_TYPE_ARM && wordsize < 64) {
+	// bit 0 is the Thumb mode marker, but only on code: a data symbol
+	// at an odd address must keep it (see N_ARM_THUMB_DEF and the export trie)
+	if (bin->hdr.cputype == CPU_TYPE_ARM && MACH0_(get_bits) (bin) < 64 && !strcmp (sym->type, R_BIN_TYPE_FUNC_STR)) {
 		_handle_arm_thumb (sym);
 	}
 
@@ -3519,6 +3413,12 @@ static bool dysym_bounds(struct MACH0_(obj_t) * mo, size_t s, ut64 *f, ut64 *t) 
 	ut32 from = 0;
 	ut32 to = 0;
 	struct dysymtab_command *ds = &mo->dysymtab;
+	if (ds->cmd != LC_DYSYMTAB) {
+		// a dSYM has no LC_DYSYMTAB: its symbols are the whole symbol table
+		*f = 0;
+		*t = mo->nsymtab;
+		return !s && *t > 0;
+	}
 	switch (s) {
 	case 0:
 		from = ds->iextdefsym;
@@ -3644,7 +3544,7 @@ static bool parse_symbols(RBinFile *bf, struct MACH0_(obj_t) * mo, HtPP *symcach
 				RBinSymbol *sym = RVecRBinSymbol_emplace_back (mo->symbols_vec);
 				memset (sym, 0, sizeof (RBinSymbol));
 				sym->vaddr = vaddr;
-				sym->paddr = addr_to_offset (mo, sym->vaddr) + obj->boffset;
+				sym->paddr = addr_to_offset (mo, sym->vaddr, false) + obj->boffset;
 				sym->attr.size = 0; /* TODO: Is it anywhere? */
 				sym->bits = nl->n_desc & N_ARM_THUMB_DEF? 16: bits;
 				sym->is_imported = false;
@@ -3657,6 +3557,11 @@ static bool parse_symbols(RBinFile *bf, struct MACH0_(obj_t) * mo, HtPP *symcach
 				sym->ordinal = ordinal++;
 				_update_main_addr_if_needed (mo, sym);
 				_enrich_symbol (bf, mo, symcache, sym, nl->n_sect);
+				// N_ARM_THUMB_DEF is the authoritative Thumb marker, also for
+				// symbols _enrich_symbol cannot type as FUNC
+				if (mo->hdr.cputype == CPU_TYPE_ARM && (nl->n_desc & N_ARM_THUMB_DEF)) {
+					_handle_arm_thumb (sym);
+				}
 				j++;
 				if (exceeds_bin_limit (limit, ordinal)) {
 					R_LOG_WARN ("symbols mo.limit reached");
@@ -3664,6 +3569,30 @@ static bool parse_symbols(RBinFile *bf, struct MACH0_(obj_t) * mo, HtPP *symcach
 				}
 			}
 		}
+	}
+
+	for (i = 0; is_object && i < mo->nsymtab && j < symbols_count; i++) {
+		struct MACH0_(nlist) *nl = &mo->symtab[i];
+		if (!is_common_symbol (nl)) {
+			continue;
+		}
+		char *sym_name = get_name (mo, nl->n_strx, false);
+		if (!sym_name) {
+			continue;
+		}
+		RBinSymbol *sym = RVecRBinSymbol_emplace_back (mo->symbols_vec);
+		memset (sym, 0, sizeof (RBinSymbol));
+		sym->vaddr = UT64_MAX;
+		sym->paddr = UT64_MAX;
+		sym->attr.size = nl->n_value;
+		sym->bits = bits;
+		sym->name = r_bin_name_new (sym_name);
+		free (sym_name);
+		sym->type = R_BIN_TYPE_OBJECT_STR;
+		sym->bind = R_BIN_BIND_GLOBAL_STR;
+		sym->forwarder = "NONE";
+		sym->ordinal = ordinal++;
+		j++;
 	}
 
 	to = R_MIN ((ut32)mo->nsymtab, ds->iundefsym + ds->nundefsym);
@@ -3711,7 +3640,8 @@ static bool parse_symbols(RBinFile *bf, struct MACH0_(obj_t) * mo, HtPP *symcach
 	}
 	free (stubs);
 
-	for (i = 0; i < mo->nsymtab && i < symbols_count; i++) {
+	const size_t text_count = ds->cmd == LC_DYSYMTAB? mo->nsymtab: 0;
+	for (i = 0; i < text_count && i < symbols_count; i++) {
 		struct MACH0_(nlist) *st = &mo->symtab[i];
 		if (st->n_type & N_STAB) {
 			continue;
@@ -3750,12 +3680,15 @@ static bool parse_symbols(RBinFile *bf, struct MACH0_(obj_t) * mo, HtPP *symcach
 			memset (sym, 0, sizeof (RBinSymbol));
 			sym->name = r_bin_name_new_from (sym_name);
 			sym->vaddr = vaddr;
-			sym->paddr = addr_to_offset (mo, vaddr) + obj->boffset;
+			sym->paddr = addr_to_offset (mo, vaddr, false) + obj->boffset;
 			sym->type = (st->n_type & N_EXT)? "EXT": "LOCAL";
 			sym->ordinal = ordinal++;
 
 			_update_main_addr_if_needed (mo, sym);
 			_enrich_symbol (bf, mo, symcache, sym, st->n_sect);
+			if (mo->hdr.cputype == CPU_TYPE_ARM && (st->n_desc & N_ARM_THUMB_DEF)) {
+				_handle_arm_thumb (sym);
+			}
 			j++;
 		}
 	}
@@ -3766,6 +3699,152 @@ static bool parse_symbols(RBinFile *bf, struct MACH0_(obj_t) * mo, HtPP *symcach
 	ht_pp_free (hash);
 	return has_strip_marker;
 }
+
+#if R_BIN_MACH064
+// The linker emits either a compact branch or a padded indirect jump through objc_msgSend.
+static int objc_stub_size(const ut8 *code, size_t len) {
+	if (len < 12 || (r_read_le32 (code) & 0x9f00001f) != 0x90000001
+			|| (r_read_le32 (code + 4) & 0xffc003ff) != 0xf9400021) {
+		return 0;
+	}
+	const ut32 op = r_read_le32 (code + 8);
+	if ((op & 0xfc000000) == 0x14000000) { // b
+		return 12;
+	}
+	if (len < 32) {
+		return 0;
+	}
+	// adrp x16; ldr x16, [x16, #off]; br x16
+	if ((op & 0x9f00001f) == 0x90000010 && (r_read_le32 (code + 12) & 0xffc003ff) == 0xf9400210
+			&& r_read_le32 (code + 16) == 0xd61f0200) {
+		return 32;
+	}
+	// adrp x17; add x17, x17, #off; ldr x16, [x17]; braa x16, x17
+	if ((op & 0x9f00001f) == 0x90000011 && (r_read_le32 (code + 12) & 0xffc003ff) == 0x91000231
+			&& r_read_le32 (code + 16) == 0xf9400230 && r_read_le32 (code + 20) == 0xd71f0a11) {
+		return 32;
+	}
+	return 0;
+}
+
+static bool arm64_adrp_page(ut32 adrp, ut64 pc, ut64 *result) {
+	const ut64 pages = (((adrp >> 5) & 0x7ffff) << 2) | ((adrp >> 29) & 3);
+	const ut64 base = pc & ~0xfffULL;
+	const ut64 page = base + (((pages ^ 0x100000) - 0x100000) << 12);
+	*result = page;
+	return (pages & 0x100000)? page < base: page >= base;
+}
+
+static char *objc_stub_name(RBuffer *buf, const ut8 *code, ut64 pc, const struct MACH0_(section) *refs, const struct MACH0_(section) *names, int maxlen) {
+	// adrp x1, page; ldr x1, [x1, #off] loads the selector from a rebased pointer slot.
+	const ut32 adrp = r_read_le32 (code);
+	const ut32 ldr = r_read_le32 (code + 4);
+	ut64 slot, page;
+	if (!arm64_adrp_page (adrp, pc, &page)
+			|| !UT64_ADD (&slot, page, ((ldr >> 10) & 0xfff) << 3)
+			|| slot < refs->addr || !fits_in (refs->size, slot - refs->addr, 8)) {
+		return NULL;
+	}
+	const ut64 addr = r_buf_read_le64_at (buf, refs->offset + (slot - refs->addr));
+	if (!addr || addr < names->addr || addr - names->addr >= names->size) {
+		return NULL;
+	}
+	char selector[R_BIN_MACH0_STRING_LENGTH];
+	const ut64 off = addr - names->addr;
+	const int len = R_MIN (sizeof (selector), names->size - off);
+	if (r_buf_read_at (buf, names->offset + off, (ut8 *)selector, len) != len
+			|| (!isalpha ((ut8)selector[0]) && selector[0] != '_')) {
+		return NULL;
+	}
+	int i;
+	for (i = 1; i < len && selector[i]; i++) {
+		if (!isalnum ((ut8)selector[i]) && selector[i] != '_' && selector[i] != ':') {
+			return NULL;
+		}
+	}
+	const char *prefix = "objc_msgSend$";
+	if (i == len || (maxlen > 0 && strlen (prefix) + i > (size_t)maxlen)) {
+		return NULL;
+	}
+	return r_str_newf ("%s%s", prefix, selector);
+}
+
+// R2R db/formats/mach0/objc
+static void parse_objc_stubs(RBinFile *bf, struct MACH0_(obj_t) *mo) {
+	if (mo->hdr.cputype != CPU_TYPE_ARM64 || mo->big_endian || !bf || !bf->buf || !bf->bo || bf->bo->bin_obj != mo) {
+		return;
+	}
+	const struct MACH0_(section) *stubs = NULL, *refs = NULL, *names = NULL;
+	int i;
+	for (i = 0; i < mo->nsects; i++) {
+		const struct MACH0_(section) *s = &mo->sects[i];
+		if (!fits_in (mo->size, s->offset, s->size) || !fits_in (UT64_MAX, s->addr, s->size)) {
+			continue;
+		}
+		if (!strncmp (s->sectname, "__objc_stubs", sizeof (s->sectname))) {
+			stubs = s;
+		} else if (!strncmp (s->sectname, "__objc_selrefs", sizeof (s->sectname))) {
+			refs = s;
+		} else if (!strncmp (s->sectname, "__objc_methname", sizeof (s->sectname))) {
+			names = s;
+		}
+	}
+	if (!stubs || !refs || !names || stubs->size < 12 || (stubs->addr & 3) || (refs->addr & 7)) {
+		return;
+	}
+	// Keep linker-provided names when local symbols have not been stripped.
+	SetU *named = set_u_new ();
+	if (!named) {
+		return;
+	}
+	RBinSymbol *sym;
+	R_VEC_FOREACH (mo->symbols_vec, sym) {
+		if (sym->vaddr >= stubs->addr && sym->vaddr - stubs->addr < stubs->size) {
+			set_u_add (named, sym->vaddr);
+		}
+	}
+	ut32 ordinal = RVecRBinSymbol_length (mo->symbols_vec);
+	ut64 off;
+	int stride;
+	for (off = 0; off <= stubs->size - 12; off += stride) {
+		if (mo->limit > 0 && ordinal >= (ut32)mo->limit) {
+			break;
+		}
+		ut8 code[32];
+		const int len = R_MIN (sizeof (code), stubs->size - off);
+		if (r_buf_read_at (bf->buf, stubs->offset + off, code, len) != len) {
+			break;
+		}
+		stride = objc_stub_size (code, len);
+		if (!stride) {
+			stride = 4;
+			continue;
+		}
+		const ut64 pc = stubs->addr + off;
+		if (set_u_contains (named, pc)) {
+			continue;
+		}
+		char *name = objc_stub_name (bf->buf, code, pc, refs, names, mo->maxsymlen);
+		if (!name) {
+			continue;
+		}
+		sym = RVecRBinSymbol_emplace_back (mo->symbols_vec);
+		memset (sym, 0, sizeof (RBinSymbol));
+		sym->name = r_bin_name_new_from (name);
+		sym->vaddr = pc;
+		sym->paddr = bf->bo->boffset + stubs->offset + off;
+		sym->attr.size = stride;
+		sym->bits = 64;
+		sym->type = R_BIN_TYPE_FUNC_STR;
+		sym->bind = R_BIN_BIND_LOCAL_STR;
+		sym->forwarder = "NONE";
+		sym->ordinal = ordinal++;
+	}
+	set_u_free (named);
+}
+
+#include "swift_async.inc.c"
+#endif
 
 static bool parse_function_start_symbols(RBinFile *bf, struct MACH0_(obj_t) * mo, HtPP *symcache) {
 	RBinObject *obj = bf? bf->bo: NULL;
@@ -3795,7 +3874,7 @@ static bool parse_function_start_symbols(RBinFile *bf, struct MACH0_(obj_t) * mo
 	strcpy (symstr, "sym0x");
 	ut32 total_funcs = 0;
 	ut32 named_funcs = 0;
-	while (temp + 3 < temp_end && *temp) {
+	while (temp < temp_end && *temp) {
 		temp = r_uleb128_decode (temp, NULL, &value);
 		address += value;
 		RBinSymbol *sym = RVecRBinSymbol_emplace_back (mo->symbols_vec);
@@ -3839,13 +3918,17 @@ static bool parse_function_start_symbols(RBinFile *bf, struct MACH0_(obj_t) * mo
 	return is_stripped;
 }
 
-static int is_debug_segment(const RBinSection *s, const void *user) {
-	return (s->name && strstr (s->name, ".__debug_line"))? 0: 1;
-}
-
-static bool is_debug_build(RBinFile *bf, struct MACH0_(obj_t) *mo) {
-	RVecSegment *segments = MACH0_(get_segments_vec) (bf, mo);
-	return segments && RVecSegment_find (segments, NULL, is_debug_segment) != NULL;
+static bool is_debug_build(struct MACH0_(obj_t) *mo) {
+	int i;
+	for (i = 0; i < mo->nsects; i++) {
+		const struct MACH0_(section) *sect = &mo->sects[i];
+		char name[sizeof (sect->sectname) + 2] = ".";
+		memcpy (name + 1, sect->sectname, sizeof (sect->sectname));
+		if (strstr (name, ".__debug_line")) {
+			return true;
+		}
+	}
+	return false;
 }
 
 const bool MACH0_(load_symbols)(struct MACH0_(obj_t) * mo) {
@@ -3863,6 +3946,10 @@ const bool MACH0_(load_symbols)(struct MACH0_(obj_t) * mo) {
 	mo->symbols_loaded = true;
 	HtPP *symcache = mo->options.load_unnamed && mo->parse_start_symbols? ht_pp_new0 (): NULL;
 	const bool has_strip_marker = parse_symbols (bf, mo, symcache);
+#if R_BIN_MACH064
+	parse_objc_stubs (bf, mo);
+	const size_t first_unnamed = RVecRBinSymbol_length (mo->symbols_vec);
+#endif
 	if (symcache) {
 		if (mo->parse_start_symbols && mo->options.load_unnamed) {
 			bool is_stripped = parse_function_start_symbols (bf, mo, symcache);
@@ -3872,6 +3959,9 @@ const bool MACH0_(load_symbols)(struct MACH0_(obj_t) * mo) {
 		}
 		ht_pp_free (symcache);
 	}
+#if R_BIN_MACH064
+	parse_swift_functions (bf, mo, first_unnamed);
+#endif
 	if (has_strip_marker) {
 		mo->dbg_info |= R_BIN_DBG_STRIPPED;
 	}
@@ -3881,7 +3971,7 @@ const bool MACH0_(load_symbols)(struct MACH0_(obj_t) * mo) {
 		mo->dbg_info &= ~R_BIN_DBG_UNCAPS;
 	}
 
-	if (is_debug_build (mo->options.bf, mo)) {
+	if (is_debug_build (mo)) {
 		mo->dbg_info |= R_BIN_DBG_LINENUMS;
 		mo->dbg_info &= ~R_BIN_DBG_STRIPPED;
 	}
@@ -3895,19 +3985,25 @@ static inline ut8 relfrom_wordsize(size_t ws) {
 	return 0;
 }
 
-// only the first section of the given type is taken into account
 static R_OWNED ut64 *index_import_ptrs(struct MACH0_(obj_t) * mo, ut32 stype) {
+	const size_t wordsize = get_word_size (mo);
+	ut64 *ptrs = NULL;
+	ut64 left = mo->nindirectsyms;
 	int i;
-	for (i = 0; i < mo->nsects; i++) {
-		if ((mo->sects[i].flags & SECTION_TYPE) == stype) {
-			ut64 *ptrs = indirectsyms_index_new (mo);
-			if (ptrs) {
-				indirectsyms_index_add (mo, ptrs, i, UT64_MAX);
-			}
-			return ptrs;
+	for (i = 0; i < mo->nsects && left > 0; i++) {
+		if ((mo->sects[i].flags & SECTION_TYPE) != stype) {
+			continue;
 		}
+		if (!ptrs) {
+			ptrs = indirectsyms_index_new (mo);
+			if (!ptrs) {
+				return NULL;
+			}
+		}
+		const ut64 slots = mo->sects[i].size / wordsize;
+		left -= indirectsyms_index_add (mo, ptrs, i, R_MIN (left, slots));
 	}
-	return NULL;
+	return ptrs;
 }
 
 static struct reloc_t *parse_import_ptr(struct MACH0_(obj_t) * mo, const ut64 *lazy_ptrs, const ut64 *nonlazy_ptrs, int jota) {
@@ -3917,14 +4013,21 @@ static struct reloc_t *parse_import_ptr(struct MACH0_(obj_t) * mo, const ut64 *l
 	}
 	const size_t wordsize = get_word_size (mo);
 	const bool lazy = (mo->symtab[idx].n_desc & REFERENCE_TYPE) == REFERENCE_FLAG_UNDEFINED_LAZY;
-	const ut32 stype = lazy? S_LAZY_SYMBOL_POINTERS: S_NON_LAZY_SYMBOL_POINTERS;
+	ut32 stype = lazy? S_LAZY_SYMBOL_POINTERS: S_NON_LAZY_SYMBOL_POINTERS;
 	const ut64 *ptrs = lazy? lazy_ptrs: nonlazy_ptrs;
+	const ut64 *other = lazy? nonlazy_ptrs: lazy_ptrs;
+	// The undefined symbol's reference flag can disagree with the actual pointer section.
+	if ((!ptrs || ptrs[idx] == UT64_MAX) && other && other[idx] != UT64_MAX) {
+		ptrs = other;
+		stype = lazy? S_NON_LAZY_SYMBOL_POINTERS: S_LAZY_SYMBOL_POINTERS;
+	}
 
 	int type = relfrom_wordsize (wordsize);
 	if (!type || !ptrs) {
 		return NULL;
 	}
 	struct reloc_t *reloc = R_NEW0 (struct reloc_t);
+	reloc->name = "";
 	reloc->addr = 0;
 	reloc->type = type;
 	reloc->offset = 0;
@@ -3939,9 +4042,9 @@ static struct reloc_t *parse_import_ptr(struct MACH0_(obj_t) * mo, const ut64 *l
 	return reloc;
 }
 
-static void fill_import(RBin *rbin, const char *orig_name, RBinImport *imp) {
+void MACH0_(fill_import)(RBin *rbin, const char *orig_name, RBinImport *imp) {
 	memset (imp, 0, sizeof (RBinImport));
-	char *name = (char *)orig_name;
+	const char *name = orig_name;
 	const char _objc_class[] = "_OBJC_CLASS_$";
 	const char _objc_metaclass[] = "_OBJC_METACLASS_$";
 	const char *type;
@@ -3960,9 +4063,10 @@ static void fill_import(RBin *rbin, const char *orig_name, RBinImport *imp) {
 	if (*name == '_') {
 		name++;
 	}
-	char *s = r_str_ndup (name, R_BIN_MACH0_STRING_LENGTH - 1);
-	imp->name = r_bin_name_new (s);
-	free (s);
+	imp->name = r_bin_name_new (orig_name);
+	if (name != orig_name) {
+		r_bin_name_demangled (imp->name, name);
+	}
 	imp->bind = "NONE";
 	imp->type = r_str_constpool_get (&rbin->constpool, type);
 }
@@ -3996,7 +4100,7 @@ RVecRBinImport *MACH0_(load_imports)(RBinFile *bf, struct MACH0_(obj_t) * bin) {
 		return NULL;
 	}
 
-	if (!bin->sects || !bin->symtab || !bin->symstr || !bin->indirectsyms) {
+	if (!bin->sects || !bin->symtab || !bin->symstr) {
 		return NULL;
 	}
 
@@ -4025,13 +4129,17 @@ RVecRBinImport *MACH0_(load_imports)(RBinFile *bf, struct MACH0_(obj_t) * bin) {
 		}
 
 		RBinImport *imp = RVecRBinImport_emplace_back (&bin->imports_cache);
-		fill_import (bf->rbin, imp_name, imp);
+		MACH0_(fill_import) (bf->rbin, imp_name, imp);
 		imp->ordinal = i;
 		check_for_special_import_names (bin, imp);
 		free (imp_name);
 	}
 
 	return &bin->imports_cache;
+}
+
+static const char *reloc_name(struct MACH0_(obj_t) *mo, const char *name) {
+	return r_str_get (r_str_constpool_get (&mo->reloc_names, name));
 }
 
 static int reloc_comparator(struct reloc_t *a, struct reloc_t *b) {
@@ -4094,11 +4202,27 @@ static void parse_relocation_info(struct MACH0_(obj_t) * mo, RSkipList *relocs, 
 		reloc->external = a_info.r_extern;
 		reloc->pc_relative = a_info.r_pcrel;
 		reloc->size = a_info.r_length;
-		r_str_ncpy (reloc->name, sym_name, sizeof (reloc->name) - 1);
+		reloc->name = reloc_name (mo, sym_name);
 		r_skiplist_insert_autofree (relocs, reloc);
 		free (sym_name);
 	}
 	free (info);
+}
+
+static const char *chained_import_name(RWalkBindChainsContext *ctx, struct MACH0_(obj_t) *mo, ut32 index, ut64 offset) {
+	if (ctx->names && ctx->names[index]) {
+		return ctx->names[index];
+	}
+	char *raw = r_buf_get_string (ctx->symbols, offset);
+	if (!raw) {
+		return NULL;
+	}
+	const char *name = reloc_name (mo, raw);
+	free (raw);
+	if (ctx->names) {
+		ctx->names[index] = name;
+	}
+	return name;
 }
 
 static bool walk_bind_chains_callback(void *context, RFixupEventDetails *ed) {
@@ -4107,8 +4231,6 @@ static bool walk_bind_chains_callback(void *context, RFixupEventDetails *ed) {
 	struct MACH0_(obj_t) *mo = ed->bin;
 	struct dyld_chained_fixups_header *fh = &mo->fixups_header;
 	ut32 imports_count = fh->imports_count;
-	ut32 fixups_offset = mo->fixups_offset;
-	ut32 fixups_size = mo->fixups_size;
 	ut32 imports_format = fh->imports_format;
 	ut32 import_index = ed->ordinal;
 	ut64 addend = 0;
@@ -4149,10 +4271,8 @@ static bool walk_bind_chains_callback(void *context, RFixupEventDetails *ed) {
 			return false;
 		}
 
-		ut64 symbols_offset = fh->symbols_offset + fixups_offset;
-
-		if (symbols_offset + name_offset + 1 < fixups_offset + fixups_size) {
-			char *name = r_buf_get_string (mo->b, symbols_offset + name_offset);
+		if (name_offset < r_buf_size (ctx->symbols)) {
+			const char *name = chained_import_name (ctx, mo, import_index, name_offset);
 			if (name) {
 				struct reloc_t *reloc = R_NEW0 (struct reloc_t);
 				reloc->addr = offset_to_vaddr (mo, ed->offset);
@@ -4161,9 +4281,8 @@ static bool walk_bind_chains_callback(void *context, RFixupEventDetails *ed) {
 				reloc->type = R_BIN_RELOC_64;
 				reloc->size = 8;
 				reloc->addend = addend;
-				r_str_ncpy (reloc->name, name, sizeof (reloc->name) - 1);
+				reloc->name = name;
 				r_skiplist_insert_autofree (ctx->relocs, reloc);
-				free (name);
 			} else if (mo->verbose) {
 				R_LOG_WARN ("Malformed chained bind: failed to read name");
 			}
@@ -4186,7 +4305,7 @@ static void walk_bind_chains(struct MACH0_(obj_t) * mo, RSkipList *relocs) {
 	ut32 imports_count = fh->imports_count;
 	ut32 fixups_offset = mo->fixups_offset;
 	ut32 imports_offset = fh->imports_offset;
-	if (!imports_count || !imports_offset) {
+	if (!imports_count || !imports_offset || fh->symbols_offset >= mo->fixups_size) {
 		return;
 	}
 	if (fh->symbols_format != 0) {
@@ -4213,11 +4332,21 @@ static void walk_bind_chains(struct MACH0_(obj_t) * mo, RSkipList *relocs) {
 		goto beach;
 	}
 
-	RWalkBindChainsContext ctx;
+	RWalkBindChainsContext ctx = {0};
+	ctx.symbols = r_buf_new_slice (mo->b, (ut64)fixups_offset + fh->symbols_offset, mo->fixups_size - fh->symbols_offset);
+	if (!ctx.symbols) {
+		goto beach;
+	}
 	ctx.imports = imports;
 	ctx.relocs = relocs;
+	size_t names_size;
+	if (!r_mul_overflow (imports_count, sizeof (*ctx.names), &names_size)) {
+		ctx.names = calloc (1, names_size);
+	}
 
 	MACH0_(iterate_chained_fixups) (mo, 0, UT64_MAX, R_FIXUP_EVENT_MASK_BIND_ALL, &walk_bind_chains_callback, &ctx);
+	free (ctx.names);
+	r_unref (ctx.symbols);
 
 beach:
 	free (imports);
@@ -4299,6 +4428,13 @@ static bool stop_bind_parsing(RBindOpState *state) {
 	return true;
 }
 
+// bind targets are pointer slots stored in the file, so the declared vmsize is not a bound
+static ut64 bind_segment_end_addr(struct MACH0_(obj_t) * mo, int seg_idx) {
+	ut64 vmaddr = mo->segs[seg_idx].vmaddr;
+	ut64 size = 0;
+	return segment_filebacked_size (mo, seg_idx, &size)? vmaddr + size: vmaddr;
+}
+
 static bool threaded_bind_fits(RVecRelocRef *threaded_binds, RBindOpState *state, ut64 count) {
 	if (!threaded_binds) {
 		return true;
@@ -4341,9 +4477,7 @@ static void insert_bind_reloc(struct MACH0_(obj_t) * mo, RVecRelocRef *threaded_
 	reloc->ntype = op;
 	reloc->ord = state->sym_ord;
 	reloc->type = rel_type;
-	if (state->sym_name) {
-		r_str_ncpy (reloc->name, state->sym_name, sizeof (reloc->name));
-	}
+	reloc->name = reloc_name (mo, state->sym_name);
 	if (threaded_binds) {
 		struct reloc_t **slot = RVecRelocRef_at (threaded_binds, state->sym_ord);
 		if (slot) {
@@ -4575,7 +4709,7 @@ static bool parse_bind_op(struct MACH0_(obj_t) * mo, RVecRelocRef **threaded_bin
 		{
 			struct MACH0_(segment_command) *seg = &mo->segs[state->seg_idx];
 			state->addr = seg->vmaddr + read_uleb128 (p, end);
-			state->segment_end_addr = seg->vmaddr + seg->vmsize;
+			state->segment_end_addr = bind_segment_end_addr (mo, state->seg_idx);
 		}
 		return true;
 	case BIND_OPCODE_ADD_ADDR_ULEB:
@@ -4662,7 +4796,7 @@ static bool _load_relocations(struct MACH0_(obj_t) * mo) {
 			state.seg_idx = -1;
 			state.sym_ord = -1;
 			state.addr = seg0->vmaddr;
-			state.segment_end_addr = seg0->vmaddr + seg0->vmsize;
+			state.segment_end_addr = bind_segment_end_addr (mo, 0);
 
 			ut8 *p = opcodes + opcodes_offset;
 			ut8 *end = p + partition_size;
@@ -4722,6 +4856,9 @@ const RSkipList *R_UNOWNED MACH0_(load_relocs)(struct MACH0_(obj_t) * mo) {
 	if (mo->relocs_loaded) {
 		return mo->relocs_cache;
 	}
+	if (!r_str_constpool_init (&mo->reloc_names)) {
+		return NULL;
+	}
 	mo->relocs_loaded = true;
 	mo->relocs_cache = r_skiplist_new ((RListFree)free, (RListComparator)reloc_comparator);
 	if (!mo->relocs_cache) {
@@ -4742,7 +4879,7 @@ struct addr_t *MACH0_(get_entrypoint)(struct MACH0_(obj_t) * mo) {
 	}
 	struct addr_t *entry = R_NEW0 (struct addr_t);
 	entry->addr = ea;
-	entry->offset = addr_to_offset (mo, entry->addr);
+	entry->offset = addr_to_offset (mo, entry->addr, false);
 	entry->haddr = sdb_num_get (mo->kv, "mach0.entry.offset", 0);
 	// the load command holding the entry is mapped with the header in __TEXT
 	entry->hvaddr = entry->haddr? offset_to_vaddr (mo, entry->haddr): 0;
@@ -5147,7 +5284,7 @@ char *MACH0_(get_filetype)(struct MACH0_(obj_t) * mo) {
 	return mo? MACH0_(get_filetype_from_hdr) (&mo->hdr): strdup ("Unknown");
 }
 
-ut64 MACH0_(get_main)(struct MACH0_(obj_t) * mo) {
+static ut64 main_vaddr(struct MACH0_(obj_t) * mo) {
 	ut64 addr = UT64_MAX;
 	int i;
 
@@ -5171,7 +5308,7 @@ ut64 MACH0_(get_main)(struct MACH0_(obj_t) * mo) {
 
 	if (!addr) {
 		ut8 b[128];
-		ut64 entry = addr_to_offset (mo, mo->entry);
+		ut64 entry = addr_to_offset (mo, mo->entry, true);
 		// XXX: X86 only and hacky!
 		if (entry > mo->size || entry + sizeof (b) > mo->size) {
 			return UT64_MAX;
@@ -5192,6 +5329,18 @@ ut64 MACH0_(get_main)(struct MACH0_(obj_t) * mo) {
 		}
 	}
 	return mo->main_addr = addr;
+}
+
+ut64 MACH0_(get_main)(struct MACH0_(obj_t) * mo, R_OUT ut64 * R_NULLABLE offset) {
+	ut64 addr = main_vaddr (mo);
+	if (addr && addr != UT64_MAX && mo->hdr.cputype == CPU_TYPE_ARM) {
+		addr &= ~1ULL;
+	}
+	if (offset) {
+		ut64 off = addr_to_offset (mo, addr, true);
+		*offset = off? off: UT64_MAX;
+	}
+	return addr;
 }
 
 typedef struct {
@@ -5703,6 +5852,10 @@ struct MACH0_(mach_header) * MACH0_(get_hdr)(RBuffer *buf) {
 #define IS_FMT_32BIT(x) (x == DYLD_CHAINED_PTR_32 || x == DYLD_CHAINED_PTR_32_CACHE || x == DYLD_CHAINED_PTR_32_FIRMWARE)
 
 static bool walk_fixup_chain(struct MACH0_(obj_t) * mo, ut64 cursor, ut64 chain_end, ut16 pointer_format, RBitmap *visited, ut64 limit_start, ut64 limit_end, ut32 event_mask, RFixupCallback callback, void *context) {
+	const int width = IS_FMT_32BIT (pointer_format)? 4: 8;
+	ut8 buf[4096];
+	ut64 base = cursor;
+	ut64 available = 0;
 	while (cursor < limit_end && cursor < chain_end) {
 		if (visited) {
 			if (r_bitmap_test (visited, cursor / 4)) {
@@ -5710,15 +5863,22 @@ static bool walk_fixup_chain(struct MACH0_(obj_t) * mo, ut64 cursor, ut64 chain_
 			}
 			r_bitmap_set (visited, cursor / 4);
 		}
-		ut8 tmp[8];
-		const int width = IS_FMT_32BIT (pointer_format)? 4: 8;
-		bool previous_rebasing = mo->rebasing_buffer;
-		mo->rebasing_buffer = true;
-		if (r_buf_read_at (mo->b, cursor, tmp, width) != width) {
+		if (available < width || cursor - base > available - width) {
+			const ut64 len = R_MAX (width, R_MIN (sizeof (buf), chain_end - cursor));
+			bool previous_rebasing = mo->rebasing_buffer;
+			mo->rebasing_buffer = true;
+			st64 n = r_buf_read_at (mo->b, cursor, buf, len);
+			if (n < width && len > width) {
+				n = r_buf_read_at (mo->b, cursor, buf, width);
+			}
 			mo->rebasing_buffer = previous_rebasing;
-			break;
+			if (n < width) {
+				break;
+			}
+			base = cursor;
+			available = n;
 		}
-		mo->rebasing_buffer = previous_rebasing;
+		const ut8 *tmp = buf + (cursor - base);
 		ut64 raw_ptr = IS_FMT_32BIT (pointer_format)? r_read_le32 (tmp): r_read_le64 (tmp);
 		ut64 ptr_value = raw_ptr;
 		ut64 delta = 0, stride = 0, addend = 0;
@@ -5765,20 +5925,21 @@ static bool walk_fixup_chain(struct MACH0_(obj_t) * mo, ut64 cursor, ut64 chain_
 				}
 			}
 			break;
+		case DYLD_CHAINED_PTR_ARM64E_USERLAND:
 		case DYLD_CHAINED_PTR_ARM64E_USERLAND24:
 			{
 				stride = 8;
 				if (IS_PTR_BIND (raw_ptr)) {
+					const int bits = pointer_format == DYLD_CHAINED_PTR_ARM64E_USERLAND? 16: 24;
+					ordinal = CHAIN_BITS (raw_ptr, 0, bits);
 					delta = CHAIN_BITS (raw_ptr, 51, 11);
 					if (IS_PTR_AUTH (raw_ptr)) {
 						event = R_FIXUP_EVENT_BIND_AUTH;
-						ordinal = CHAIN_BITS (raw_ptr, 0, 24);
 						key = CHAIN_BITS (raw_ptr, 49, 2);
 						addr_div = CHAIN_BITS (raw_ptr, 48, 1);
 						diversity = CHAIN_BITS (raw_ptr, 32, 16);
 					} else {
 						event = R_FIXUP_EVENT_BIND;
-						ordinal = CHAIN_BITS (raw_ptr, 0, 24);
 						addend = CHAIN_BITS (raw_ptr, 32, 19);
 					}
 				} else {

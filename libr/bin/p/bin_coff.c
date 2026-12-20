@@ -125,6 +125,7 @@ static bool _fill_bin_symbol(RBin *rbin, struct r_bin_coff_obj *bin, ut32 idx, R
 	ptr->forwarder = "NONE";
 	ptr->bind = R_BIN_BIND_LOCAL_STR;
 	ptr->is_imported = false;
+	ptr->attr.size = 4;
 	if (n_scnum < f_nscns + 1 && n_scnum > 0 && bin->scn_hdrs) {
 		//first index is 0 that is why -1
 		sc_hdr = &bin->scn_hdrs[n_scnum - 1];
@@ -145,16 +146,26 @@ static bool _fill_bin_symbol(RBin *rbin, struct r_bin_coff_obj *bin, ut32 idx, R
 		ptr->type = R_BIN_TYPE_SECTION_STR;
 		break;
 	case COFF_SYM_CLASS_EXTERNAL:
-		if (n_scnum == COFF_SYM_SCNUM_UNDEF) {
-			ptr->is_imported = true;
-			ptr->paddr = ptr->vaddr = UT64_MAX;
-			ptr->bind = "NONE";
-		} else {
+		if (n_scnum == COFF_SYM_SCNUM_UNDEF && n_value != 0
+			&& bin->type != COFF_TYPE_XCOFF) {
+			// A common symbol: n_value is its size in bytes, not an
+			// address. XCOFF is excluded: its undefined externals may
+			// carry an address in n_value (e.g. AIX shared libraries).
 			ptr->bind = R_BIN_BIND_GLOBAL_STR;
+			ptr->type = R_BIN_TYPE_OBJECT_STR;
+			ptr->attr.size = n_value;
+		} else {
+			if (n_scnum == COFF_SYM_SCNUM_UNDEF) {
+				ptr->is_imported = true;
+				ptr->paddr = ptr->vaddr = UT64_MAX;
+				ptr->bind = "NONE";
+			} else {
+				ptr->bind = R_BIN_BIND_GLOBAL_STR;
+			}
+			ptr->type = (DTYPE_IS_FUNCTION (n_type) || is_main)
+				? R_BIN_TYPE_FUNC_STR
+				: R_BIN_TYPE_UNKNOWN_STR;
 		}
-		ptr->type = (DTYPE_IS_FUNCTION (n_type) || is_main)
-			? R_BIN_TYPE_FUNC_STR
-			: R_BIN_TYPE_UNKNOWN_STR;
 		break;
 	case COFF_SYM_CLASS_STATIC:
 		if (n_scnum == COFF_SYM_SCNUM_ABS) {
@@ -181,7 +192,6 @@ static bool _fill_bin_symbol(RBin *rbin, struct r_bin_coff_obj *bin, ut32 idx, R
 		}
 		break;
 		}
-	ptr->attr.size = 4;
 	ptr->ordinal = 0;
 	free (coffname);
 	return true;
@@ -195,14 +205,23 @@ static bool is_imported_symbol(struct r_bin_coff_obj *bin, ut32 idx) {
 	if (!table.symbols || idx >= table.count) {
 		return false;
 	}
+	if (bin->type == COFF_TYPE_XCOFF) {
+		// XCOFF undefined externals may carry an address in n_value;
+		// they are still imports, not common symbols.
+		return true;
+	}
 	if (bin->type == COFF_TYPE_BIGOBJ) {
 		ut32 n_scnum = bin->bigobj_symbols[idx].n_scnum;
+		ut32 n_value = bin->bigobj_symbols[idx].n_value;
 		ut32 n_sclass = bin->bigobj_symbols[idx].n_sclass;
-		return n_scnum == COFF_SYM_SCNUM_UNDEF && n_sclass == COFF_SYM_CLASS_EXTERNAL;
+		return n_scnum == COFF_SYM_SCNUM_UNDEF && n_value == 0
+			&& n_sclass == COFF_SYM_CLASS_EXTERNAL;
 	} else {
 		ut32 n_scnum = bin->symbols[idx].n_scnum;
+		ut32 n_value = bin->symbols[idx].n_value;
 		ut32 n_sclass = bin->symbols[idx].n_sclass;
-		return n_scnum == COFF_SYM_SCNUM_UNDEF && n_sclass == COFF_SYM_CLASS_EXTERNAL;
+		return n_scnum == COFF_SYM_SCNUM_UNDEF && n_value == 0
+			&& n_sclass == COFF_SYM_CLASS_EXTERNAL;
 	}
 }
 
@@ -696,7 +715,7 @@ static RVecRBinReloc *_relocs_list(RBin *rbin, struct r_bin_coff_obj *co, bool p
 					if (symbol->is_imported && (co->scn_hdrs[i].s_flags & COFF_SCN_MEM_EXECUTE)) {
 						reloc->to_slot = true;
 						if (ht_uu_insert (slot_rows, sym_vaddr, 1)) {
-							r_bin_reloc_slot_row (list_rel, reloc, sym_vaddr);
+							r_bin_reloc_slot_row (list_rel, reloc, sym_vaddr, false);
 						}
 					}
 				}

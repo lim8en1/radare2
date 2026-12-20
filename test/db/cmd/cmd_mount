@@ -1,5 +1,5 @@
 NAME=mc missing arguments and malformed commands
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m /tmp tmp
 mc
@@ -16,13 +16,13 @@ EXPECT=<<EOF2
 EOF2
 EXPECT_ERR=<<EOF2
 ERROR: Usage: mc [filename]
-ERROR: Usage: mc [filename]
+ERROR: Invalid `x` subcommand, try `mc?`
 ERROR: Cannot open /tmp/missing
 EOF2
 RUN
 
 NAME=mc whitespace, empty files and return code reset
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m /tmp tmp
 mw /tmp/data hello
@@ -48,7 +48,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mc and mg help reset return code
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 ?=1
 mc?
@@ -58,17 +58,22 @@ mg?
 ?v $?
 EOF2
 EXPECT=<<EOF2
-| mc [file]  cat: Show the contents of the given file
+| mc [file]                       cat: Show the contents of the given file
+| mcj /file [offset]              read one block as hex JSON (supports base64: paths)
+| mcvj /path index [offset [id]]  read one block of a retained version by zero-based mivj index
 0x0
-| mg /foo [offset [size]]  dump file to disk; size 0 reads to EOF (supports base64:)
-| mg /directory  recursively dump a directory into the current directory
+| mg /foo [offset [size]]                 dump file to disk; size 0 reads to EOF (supports base64:)
+| mg /directory                           recursively dump a directory into the current directory
+| mgx /mount id output|- [mode [offset]]  recover by chain, contiguous guess or salvage at a logical offset
+| mgxj /mount id [mode [offset]]          read a checked block as hex JSON (chain, contiguous or salvage)
+| mgv version:ref output|-                export a file version referenced by mivj
 0x0
 EOF2
 EXPECT_ERR=
 RUN
 
 NAME=mg multi-block ranges and overwrite
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m /tmp tmp
 mw /tmp/r2r-mg-range 0123456789
@@ -111,7 +116,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mg rejects invalid arguments and preserves destination
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 e log.level=0
 m /tmp tmp
@@ -158,7 +163,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mg empty file and destination failure
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 e log.level=0
 m /tmp tmp
@@ -183,7 +188,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mg directory and base64 path
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m /tmp tmp
 md+ /tmp/dir
@@ -230,7 +235,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mg POSIX range contents across blocks
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 mkdir r2r-mg-posix-dir
 echo 0123456789 > r2r-mg-posix-dir/r2r-mg-posix
@@ -252,7 +257,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mg cached r2 filesystem contents
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m /r2 r2
 s 0x1234
@@ -329,7 +334,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mount reads use cached filesystem content
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m /r2 r2
 s 0x1234
@@ -351,7 +356,7 @@ EXPECT_ERR=
 RUN
 
 NAME=r2 filesystem paths and data are not parsed as commands
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 e log.level=0
 m /r2 r2
@@ -376,7 +381,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mount empty files do not read or replace the clipboard
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 e log.level=0
 m /tmp tmp
@@ -426,7 +431,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mount context quoted paths, data and escaped spaces
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m "/tmp space" tmp
 md+ "/tmp space/dir name"
@@ -443,13 +448,13 @@ EXPECT=<<EOF2
 a  b
 dir name/
 empty file
-[{"type":"unknown","size":4,"name":"a b"}]
+[{"type":"file","size":4,"name":"a b"}]
 EOF2
 EXPECT_ERR=
 RUN
 
 NAME=mount context quoted options and offset expression
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m tmp "/quoted mount" "1 + 2" "label=a  b"
 m
@@ -469,7 +474,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mount context write requires quoting multiple words
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m /tmp tmp
 mw /tmp/file original
@@ -489,7 +494,7 @@ EOF2
 RUN
 
 NAME=mount context mg quoted filename and range
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m /tmp tmp
 mw "/tmp/r2r-mount space" 0123456789
@@ -508,7 +513,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mount context find captures quoted paths
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m /tmp tmp
 mw "/tmp/a b" abc
@@ -521,13 +526,13 @@ EOF2
 EXPECT=<<EOF2
 /tmp/a b
 616263
-'f file 3 0x00000000
+size 3 offset unknown
 EOF2
 EXPECT_ERR=
 RUN
 
 NAME=mount context binary escapes retain argument length
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m /tmp tmp
 'mw /tmp/binary "A\x00B"
@@ -545,7 +550,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mount and host commands return consistent status
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 e log.level=0
 m /tmp tmp 0x1_0000 && echo mounted
@@ -615,7 +620,7 @@ EOF2
 RUN
 
 NAME=mktemp preserves literal arguments and returns the created path
-FILE=-
+FILE=malloc://512
 REQUIRE=unix
 CMDS=<<EOF2
 m /host posix
@@ -631,7 +636,7 @@ rm "`$temp`"
 EOF2
 EXPECT=<<EOF2
 0x0
-'f file 0 0x00000000
+size 0 offset unknown
 0x0
 directory-created
 EOF2
@@ -639,7 +644,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mktemp errors update status and take the failure branch
-FILE=-
+FILE=malloc://512
 REQUIRE=unix
 CMDS=<<EOF2
 e log.level=0
@@ -662,7 +667,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mount attached arguments share quoting and arity rules
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 e log.level=0
 m "/quoted mount" tmp
@@ -688,7 +693,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mount expressions and explicit plugin options are unambiguous
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 f mount_offset=7
 m /named tmp mount_offset
@@ -709,7 +714,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mount numeric consumers reject invalid expressions
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 e log.level=0
 m /tmp tmp
@@ -731,7 +736,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mount base64 paths share validation for listing and dumping
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 e log.level=0
 m /tmp tmp
@@ -752,7 +757,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mount plugin commands preserve their own grammar and reset status
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 e log.level=0
 ?=1
@@ -778,7 +783,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mdt sorted directory tree and depth limit
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m /tree tmp
 md+ /tree/z
@@ -804,7 +809,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mdt root mounts and empty directory
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m /z tmp
 m /a tmp
@@ -825,7 +830,7 @@ EXPECT_ERR=
 RUN
 
 NAME=mdt rejects missing paths and invalid depth
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 mdt /missing
 ?v $?
@@ -851,7 +856,7 @@ EOF2
 RUN
 
 NAME=mdt honors scr.utf8 and preserves UTF-8 names
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m /tree tmp
 md+ /tree/a
@@ -1286,6 +1291,7 @@ wx 4a46533101 @ 0x8000
 wx 1000000c @ 0x8011
 wx 010000000c @ 0xbc00
 wx 40 @ 0xc435
+wx 01 @ 0xc4f1
 wx 0100000000000000010000000e @ 0xc4f8
 wx 80 @ 0xc835
 wx 80 @ 0xd035
@@ -1303,6 +1309,85 @@ wx 00 @ 0xe045
 wx 00 @ 0xe065
 m /b jfs 0
 md /b
+?e done
+EOF2
+EXPECT=<<EOF2
+f he
+f wo
+done
+EOF2
+RUN
+
+NAME=jfs listing continues past empty leaf pages
+FILE=malloc://131072
+CMDS=<<EOF2
+wx 4a46533101 @ 0x8000
+wx 1000000c @ 0x8011
+wx 010000000c @ 0xbc00
+wx 40 @ 0xc435
+wx 0100000000000000010000000e @ 0xc4f8
+wx 01 @ 0xc4f1
+wx 80 @ 0xc835
+wx 80 @ 0xd035
+wx 0200030012 @ 0xd0f0
+wx 01000000010000000b @ 0xd104
+# two empty leaf pages chained before the one with entries
+wx 0f00000000000000 @ 0xe000
+wx 0200 @ 0xe010
+wx 01 @ 0xe015
+wx 1000000000000000 @ 0xf000
+wx 02 @ 0xf010
+wx 01 @ 0xf015
+wx 020200000001 @ 0x10010
+wx 0203 @ 0x10020
+wx 04000000ff0268006500 @ 0x10040
+wx 04000000ff0277006f00 @ 0x10060
+m /a jfs 0
+md /a
+?e done
+EOF2
+EXPECT=<<EOF2
+f he
+f wo
+done
+EOF2
+RUN
+
+NAME=jfs internal nodes without entries have no child to open
+FILE=malloc://131072
+CMDS=<<EOF2
+wx 4a46533101 @ 0x8000
+wx 1000000c @ 0x8011
+wx 010000000c @ 0xbc00
+wx 40 @ 0xc435
+wx 0100000000000000010000000e @ 0xc4f8
+wx 01 @ 0xc4f1
+wx 80 @ 0xc835
+wx 80 @ 0xd035
+wx 0200030012 @ 0xd0f0
+wx 01000000010000000b @ 0xd104
+# internal page whose only child slot leads to a leaf page with two entries
+wx 01 @ 0xe011
+wx 01 @ 0xe015
+wx 02 @ 0xe020
+wx 010000000f @ 0xe040
+wx 02 @ 0xf010
+wx 02 @ 0xf011
+wx 01 @ 0xf015
+wx 0203 @ 0xf020
+wx 04000000ff0268006500 @ 0xf040
+wx 04000000ff0277006f00 @ 0xf060
+m /a jfs 0
+md /a
+# the internal page no longer counts any entries, so the stale slot must not be followed
+wx 00 @ 0xe011
+m /b jfs 0
+md /b
+# neither may the entry-less root, whose stale slot leads to the same pages
+wx 01 @ 0xe011
+wx 00 @ 0xc4f1
+m /c jfs 0
+md /c
 ?e done
 EOF2
 EXPECT=<<EOF2
@@ -1330,21 +1415,12 @@ EOF2
 RUN
 
 NAME=mfn and mfo stop on a FAT directory that contains itself
-FILE=malloc://4096
+FILE=gzip://bins/fs/fat/fat12-dir-cycle.img.gz
+ARGS=-n
 CMDS=<<EOF2
-wx 020101000100000000f8 @ 0xc
-wx 08000000010000000000000002 @ 0x20
-wx 4641543332202020 @ 0x52
-wx f8ffff0fffffff0fffffff0fffffff0fffffff0fffffff0f @ 0x200
-wx 444952202020202020202010 @ 0x400
-wx 03 @ 0x41a
-wx 4e4f54452020202054585420 @ 0x600
-wx 05000f000000494e4e455220202020202010 @ 0x61a
-wx 03 @ 0x63a
-wx 68656c6c6f2066726f6d206661740a @ 0xa00
 m /root fat 0
 mfn /root *.txt~?
-mfo /root 0xa00~?
+mfo /root 0x3000~?
 EOF2
 EXPECT=<<EOF2
 63
@@ -1357,15 +1433,9 @@ EOF2
 RUN
 
 NAME=mdt bounds the tree of a directory that contains itself twice
-FILE=malloc://4096
+FILE=gzip://bins/fs/fat/fat12-tree-cycle.img.gz
+ARGS=-n
 CMDS=<<EOF2
-wx 00020101000100000000f8 @ 0xb
-wx 0800000001000000000000000200 @ 0x20
-w FAT32    @ 0x52
-wx f8ffff0fffffff0fffffff0fffffff0f @ 0x200
-wx 44495220202020202020201000000000000000000000000000000300 @ 0x400
-wx 41202020202020202020201000000000000000000000000000000300 @ 0x600
-wx 42202020202020202020201000000000000000000000000000000300 @ 0x620
 m /mnt fat 0
 mdt /mnt 2
 ?v $?
@@ -1535,4 +1605,161 @@ EXPECT=<<EOF2
 hey
 
 EOF2
+RUN
+
+NAME=mdj reports ISO file sizes from directory records
+FILE=bins/fs/iso-joliet-rockridge.iso
+ARGS=-n
+CMDS=<<EOF
+m /img iso9660 0
+mdj /img
+EOF
+EXPECT=<<EOF
+[{"type":"directory","size":0,"name":"."},{"type":"directory","size":0,"name":".."},{"type":"file","size":16,"name":"A"}]
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=mdj lists tar children at a nonzero offset without matching sibling prefixes
+FILE=malloc://4096
+CMDS=<<EOF
+s 5
+w ./doc/first
+w 00000000005 @ 5+124
+w ustar @ 5+257
+w hello @ 5+512
+w docs/other @ 5+1024
+w 00000000000 @ 5+1024+124
+w ustar @ 5+1024+257
+w file @ 5+1536
+w 00000000000 @ 5+1536+124
+w ustar @ 5+1536+257
+w doc/nested @ 5+1536+345
+m /img tar 5
+mdj /img/doc
+mdj /img/doc/nested
+mc /img/doc/first
+mdj /img/missing
+EOF
+EXPECT=<<EOF
+[{"type":"file","size":5,"name":"first"},{"type":"directory","size":0,"name":"nested"}]
+[{"type":"file","size":0,"name":"file"}]
+hello
+[]
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid path
+EOF
+RUN
+
+NAME=mcj pages member bytes including EOF and accepts base64 paths
+FILE=malloc://512
+CMDS=<<EOF
+m /tmp tmp
+mw /tmp/data abcde
+mw /tmp/empty
+b 3
+mcj /tmp/data
+mcj base64:L3RtcC9kYXRh 3
+mcj /tmp/data 5
+mcj /tmp/empty
+mcj /tmp/data 6
+mcj /tmp/missing
+EOF
+EXPECT=<<EOF
+{"size":5,"offset":0,"hex":"616263","next_offset":3}
+{"size":5,"offset":3,"hex":"6465"}
+{"size":5,"offset":5,"hex":""}
+{"size":0,"offset":0,"hex":""}
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Member offset exceeds file size
+ERROR: Cannot open filesystem member
+EOF
+RUN
+
+NAME=ZIP reads deflated class bytes at a nonzero mount offset
+FILE=hex://99999999504b030414000000080051648e5db0bddd1b0c0000000a00000009000000612f622e636c6173733bf56fd73e06412563975000504b0102140314000000080051648e5db0bddd1b0c0000000a000000090000000000000000000000800100000000612f622e636c617373504b0506000000000100010037000000330000000000
+CMDS=<<EOF
+m /z zip 4
+mdj /z/a
+b 4
+mcj /z/a/b.class 0
+mcj /z/a/b.class 7
+mcj /z/a/b.class 10
+EOF
+EXPECT=<<EOF
+[{"type":"file","size":10,"name":"b.class"}]
+{"size":10,"offset":0,"hex":"cafebabe","next_offset":4}
+{"size":10,"offset":7,"hex":"334455"}
+{"size":10,"offset":10,"hex":""}
+EOF
+RUN
+
+NAME=tar member size wrapping the offset back to its own header
+FILE=malloc://3072
+CMDS=<<EOF
+w a.txt
+w 00000000005 @ 124
+w ustar @ 257
+w first @ 512
+w b.txt @ 1024
+w 00000000005 @ 1024+124
+w ustar @ 1024+257
+w other @ 1536
+m /good tar 0
+md /good
+mc /good/b.txt
+m-/good
+w 37777777000 @ 1024+124
+m /loop tar 0
+?e done
+EOF
+EXPECT=<<EOF
+f a.txt
+f b.txt
+other
+done
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=cpio member size wrapping the offset back to its own header
+FILE=malloc://512
+CMDS=<<EOF
+wx c771 @ 0
+wx 0600 @ 20
+wx 0500 @ 24
+w a.txt @ 26
+w first @ 32
+wx c771 @ 38
+wx 0600 @ 58
+wx ffffe0ff @ 60
+w b.txt @ 64
+wx c771 @ 76
+wx 0b00 @ 96
+w TRAILER!!! @ 102
+m /loop cpio 0
+?e done
+EOF
+EXPECT=<<EOF
+done
+EOF
+RUN
+
+NAME=Verbose deleted entries keep the directory and ID selectors separate from mdx
+FILE=bins/fs/amiga/ofs.adf
+CMDS=<<EOF2
+mdxvj /root/Docs~{[0].name}
+mdxvj /root 958~{[0].id}
+mdxv /root 0~?Lost
+mdxj /root/Docs
+EOF2
+EXPECT=<<EOF2
+Lost
+959
+1
+[{"type":"file","size":515,"name":"Lost","id":961,"deleted":true,"flags":3}]
+EOF2
+EXPECT_ERR=
 RUN

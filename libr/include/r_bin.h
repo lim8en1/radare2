@@ -174,12 +174,12 @@ typedef struct r_pdb_t {
 	RList *pdb_streams2;
 	RBuffer *buf; // mmap of file
 	char *(*print_gvars)(struct r_pdb_t *pdb, ut64 img_base, PJ *pj, int format);
-	char *(*print_procs)(struct r_pdb_t *pdb, ut64 img_base, PJ *pj, int format);
 } RBinPdb;
 
 // TODO: use better api names
 R_API bool r_bin_pdb_parser(RBinPdb *pdb, const char *filename);
 R_API bool r_bin_pdb_parser_with_buf(RBinPdb *pdb, R_OWNED RBuffer *buf);
+R_API char *r_bin_pdb_guid(const RBinPdb *pdb);
 // PDB END
 
 // used for symbols, classes, methods... generic for elf, dex, pe, swift, ...
@@ -239,6 +239,9 @@ typedef uint64_t RBinAttribute;
 #define R_BIN_ATTR_ABSOLUTE (1ULL << 48) // ELF SHN_ABS: a value no rebase moves
 #define R_BIN_ATTR_FIELD_OFFSET (1ULL << 49) // field offset is known, including zero
 #define R_BIN_ATTR_TLS (1ULL << 50) // ELF STT_TLS: an offset in the thread block, not an address
+#define R_BIN_ATTR_FIXED_VADDR (1ULL << 51) // manually supplied virtual address, without load bias
+#define R_BIN_ATTR_REBASED_VADDR (1ULL << 52) // class address with the current load bias applied
+#define R_BIN_ATTR_INDIRECT (1ULL << 53) // indirect enum payload
 
 typedef enum {
 	R_BIN_FIELD_KIND_VARIABLE,
@@ -460,7 +463,9 @@ typedef struct r_bin_reloc_t {
 	ut8 type; // type have implicit size.. but its anoying
 	ut8 additive;
 	bool is_ifunc;
-	bool to_slot; // a patched site whose name belongs to the slot's own row
+	bool to_slot : 1; // a patched site whose name belongs to the slot's own row
+	bool is_slot : 1; // the GOT or PLT cell itself: it owns the flag of its symbol, the data words naming it do not
+	bool unwritten : 1; // patch_relocs left this site's bytes as in the file
 	ut32 visibility;
 	ut64 ntype; // type number coming from the bin file
 	RBinSymbol *symbol;
@@ -523,7 +528,7 @@ typedef struct r_bin_object_t {
 	RVecRBinSymbol *import_symbols;
 	void *filters; // symbol/section filter tables (HtPP/HtSU) owned by object
 	void *bin_obj; // internal pointer used by formats... TODO: RENAME TO internal object or sthg
-	bool is_reloc_patched; // used to indicate whether relocations were patched or not
+	bool is_reloc_patched; // patch_relocs ran; rows it left alone have RBinReloc.unwritten set
 	bool resources_loaded;
 	void *trycatch; // private exception metadata store
 } RBinObject;
@@ -626,13 +631,18 @@ typedef struct r_bin_create_options_t {
 	int bits;
 } RBinCreateOptions;
 
+typedef struct r_bin_link_import_t {
+	char *name;
+	char *library;
+	ut64 offset; // Offset from the start of code, including any padding before data.
+} RBinLinkImport;
+
 // R2_600 - move all the options from rbin into this struct
 typedef struct r_bin_options_t {
 	bool aslr;
 	bool demangle_usecmd;
 	bool demangle_trylib;
 	bool verbose;
-	bool show_codesign; // dump Mach-O code signature details at parse time
 	bool use_xtr; // use extract plugins when loading a file?
 	bool use_ldr; // use loader plugins when loading a file?
 	bool debase64;
@@ -641,6 +651,7 @@ typedef struct r_bin_options_t {
 	bool setflags; // set symbol/import/class flags at load time
 	bool load_unnamed; // load unnamed/synthetic symbols/classes/methods
 	bool classes_names_only; // load class names without methods/fields
+	ut8 strnoise; // string noise tolerance from 0 to 100
 	int minstrlen;
 	int maxstrlen;
 	int maxsymlen;
@@ -692,6 +703,11 @@ typedef struct r_bin_xtr_metadata_t {
 	char *machine;
 	char *type;
 	const char *xtr_type;
+	// Original universal Mach-O table values, including CPU capability bits.
+	ut32 cpu_type;
+	ut32 cpu_subtype;
+	ut32 align_exponent;
+	bool hidden;
 } RBinXtrMetadata;
 
 typedef int (*FREE_XTR)(void *xtr_obj);
@@ -852,7 +868,7 @@ typedef struct r_bin_plugin_t {
 	RList/*<RBinAddr>*/* (*guard_cf_functions)(RBinFile *bf);
 	RList/*<RBinClass>*/* (*classes)(RBinFile *bf);
 	RList/*<RBinMem>*/* (*mem)(RBinFile *bf);
-	RVecRBinReloc *(*patch_relocs)(RBinFile *bf); // NULL keeps the current relocs
+	RVecRBinReloc *(*patch_relocs)(RBinFile *bf); // replaces bo->relocs in full; a plugin may mark rows it left alone unwritten; NULL keeps the current relocs
 	RList/*<RBinMap>*/* (*maps)(RBinFile *bf); // this should be segments!
 	RList/*<RBinFileHash>*/* (*hashes)(RBinFile *bf);
 	char* (*header)(RBinFile *bf, int mode);
@@ -905,6 +921,7 @@ typedef struct r_bin_class_t {
 	char *visibility_str; // XXX R2_600 - only used by dex+java should be ut32 or bitfield.. should be usable for swift too
 	int index; // should be unsigned?
 	RBinClassOrigin origin;
+	// Loaded class addresses, including member vaddrs, include the load bias.
 	ut64 addr;
 	RBinAttr attr;
 	RVecRBinSymbol methods;
@@ -955,6 +972,8 @@ typedef bool (*RBinWriteScnPerms)(RBinFile *bf, const char *name, int perms);
 typedef bool (*RBinWriteSegPerms)(RBinFile *bf, const char *name, int perms);
 typedef bool (*RBinWriteEntry)(RBinFile *bf, ut64 addr);
 typedef int (*RBinWriteRpathDel)(RBinFile *bf);
+// returns how many checksums do not match (rewritten when fix is set), or -1 if there are none to check
+typedef int (*RBinWriteChecksum)(RBinFile *bf, RStrBuf *report, bool fix);
 typedef struct r_bin_write_t {
 	RBinWriteScnResize scn_resize;
 	RBinWriteScnPerms scn_perms;
@@ -964,6 +983,7 @@ typedef struct r_bin_write_t {
 	RBinWriteAddLib addlib;
 	RBinWriteLibWeak lib_weak;
 	RBinWriteSymbolWeak symbol_weak;
+	RBinWriteChecksum checksum;
 } RBinWrite;
 
 typedef int (*RBinGetOffset)(RBin *bin, int type, int idx);
@@ -1108,6 +1128,7 @@ R_API bool r_bin_select_bfid(RBin *bin, ut32 bf_id);
 R_API bool r_bin_use_arch(RBin *bin, const char *arch, int bits, const char *name);
 R_API R_OWNED char *r_bin_list_archs(RBin *bin, PJ *pj, RTable *t, int mode);
 R_API RBuffer *r_bin_create(RBin *bin, const char *plugin_name, const ut8 *code, int codelen, const ut8 *data, int datalen, RBinArchOptions *opt);
+R_API R_OWNED RBuffer *r_bin_create_linked(const RBinCreateOptions *opt, const RList *libraries, const RList *imports);
 R_API RBuffer *r_bin_package(RBin *bin, const char *type, const char *file, RList *files);
 
 R_API const char *r_bin_string_type(int type);
@@ -1207,6 +1228,8 @@ R_API bool r_bin_wr_seg_perms(RBin *bin, const char *name, int perms);
 R_API bool r_bin_wr_rpath_del(RBin *bin);
 R_API bool r_bin_wr_entry(RBin *bin, ut64 addr);
 R_API bool r_bin_wr_output(RBin *bin, const char *filename);
+R_API int r_bin_wr_checksum(RBin *bin, RStrBuf *report, bool fix);
+R_API bool r_bin_wr_checksum_update(RBuffer *b, RStrBuf *report, const char *name, ut64 paddr, const ut8 *computed, int len, bool fix);
 
 R_API const char *r_bin_lang_tostring(RBinLanguage type);
 R_API RBinLanguage r_bin_lang_fromstring(const char *name);

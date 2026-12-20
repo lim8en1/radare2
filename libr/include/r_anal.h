@@ -87,17 +87,17 @@ enum {
 
 // used from core/anal.c
 #define R_ANAL_ADDR_TYPE_EXEC      1
-#define R_ANAL_ADDR_TYPE_READ      1 << 1
-#define R_ANAL_ADDR_TYPE_WRITE     1 << 2
-#define R_ANAL_ADDR_TYPE_FLAG      1 << 3
-#define R_ANAL_ADDR_TYPE_FUNC      1 << 4
-#define R_ANAL_ADDR_TYPE_HEAP      1 << 5
-#define R_ANAL_ADDR_TYPE_STACK     1 << 6
-#define R_ANAL_ADDR_TYPE_REG       1 << 7
-#define R_ANAL_ADDR_TYPE_PROGRAM   1 << 8
-#define R_ANAL_ADDR_TYPE_LIBRARY   1 << 9
-#define R_ANAL_ADDR_TYPE_ASCII     1 << 10
-#define R_ANAL_ADDR_TYPE_SEQUENCE  1 << 11
+#define R_ANAL_ADDR_TYPE_READ      (1 << 1)
+#define R_ANAL_ADDR_TYPE_WRITE     (1 << 2)
+#define R_ANAL_ADDR_TYPE_FLAG      (1 << 3)
+#define R_ANAL_ADDR_TYPE_FUNC      (1 << 4)
+#define R_ANAL_ADDR_TYPE_HEAP      (1 << 5)
+#define R_ANAL_ADDR_TYPE_STACK     (1 << 6)
+#define R_ANAL_ADDR_TYPE_REG       (1 << 7)
+#define R_ANAL_ADDR_TYPE_PROGRAM   (1 << 8)
+#define R_ANAL_ADDR_TYPE_LIBRARY   (1 << 9)
+#define R_ANAL_ADDR_TYPE_ASCII     (1 << 10)
+#define R_ANAL_ADDR_TYPE_SEQUENCE  (1 << 11)
 
 /* type = (R_ANAL_VAR_TYPE_BYTE & R_ANAL_VAR_TYPE_SIZE_MASK) |
  *			( RANAL_VAR_TYPE_SIGNED & RANAL_VAR_TYPE_SIGN_MASK) |
@@ -193,6 +193,34 @@ enum {
 	R_ANAL_FCN_TYPE_ROOT = 1 << 5, /* matching flag */
 	R_ANAL_FCN_TYPE_ANY = -1       /* all the bits set */
 };
+
+// values are stored in projects, append only
+typedef enum {
+	R_ANAL_FCN_ATTR_NORETURN = 1 << 0,
+	R_ANAL_FCN_ATTR_INLINE = 1 << 1, // inlined at its call sites, user-set only
+	R_ANAL_FCN_ATTR_PURE = 1 << 2, // computed by r_anal_function_purity
+	R_ANAL_FCN_ATTR_VARIADIC = 1 << 3,
+	R_ANAL_FCN_ATTR_THUNK = 1 << 4, // only computes a target and jumps to it
+	R_ANAL_FCN_ATTR_LIBRARY = 1 << 5, // import stub or statically linked library code
+	R_ANAL_FCN_ATTR_STATIC = 1 << 6, // internal linkage, not exported
+	R_ANAL_FCN_ATTR_CONSTRUCTOR = 1 << 7, // runs before main (init_array, ctors, DT_INIT)
+	R_ANAL_FCN_ATTR_DESTRUCTOR = 1 << 8, // runs at exit (fini_array, dtors, DT_FINI)
+	R_ANAL_FCN_ATTR_NAKED = 1 << 9, // no compiler prologue or epilogue
+	R_ANAL_FCN_ATTR_INTERRUPT = 1 << 10, // interrupt handler, may not follow the calling convention
+	R_ANAL_FCN_ATTR_LINEAL = 1 << 11, // blocks are contiguous, computed by r_anal_function_islineal
+	R_ANAL_FCN_ATTR_RECURSIVE = 1 << 12, // calls itself directly
+	R_ANAL_FCN_ATTR_METHOD = 1 << 13, // calling convention defines a receiver/self role
+} RAnalFcnAttr;
+
+// derived by the analysis, afia cannot set them
+#define R_ANAL_FCN_ATTR_COMPUTED (R_ANAL_FCN_ATTR_PURE | R_ANAL_FCN_ATTR_VARIADIC | R_ANAL_FCN_ATTR_LINEAL | R_ANAL_FCN_ATTR_RECURSIVE | R_ANAL_FCN_ATTR_METHOD)
+
+typedef struct {
+	RAnalFcnAttr bit;
+	char letter;
+	const char *name;
+	const char *desc;
+} RAnalFcnAttrInfo;
 
 #define RAnalBlock struct r_anal_bb_t
 
@@ -296,13 +324,6 @@ typedef struct r_anal_diff_t {
 	double dist;
 	char *name;
 } RAnalDiff;
-typedef struct r_anal_attr_t RAnalAttr;
-struct r_anal_attr_t {
-	char *key;
-	long value;
-	RAnalAttr *next;
-};
-
 typedef struct r_anal_var_t RAnalVar;
 
 /* Stores useful function metadata */
@@ -328,6 +349,7 @@ typedef struct r_anal_function_t {
 	char *name;
 	ut64 addr;
 	RVecAnalBlockPtr bbs;
+	RFreeze *frozen_bbs; // PRIVATE, see r_anal_function_freeze_blocks
 	RVecAnalVarPtr vars;
 	char *realname; // R2_590: add realname for the mangled one
 	char *pin; // user-defined pin string (emoji or any utf-8) to mark this function; NULL if not pinned
@@ -338,22 +360,19 @@ typedef struct r_anal_function_t {
 	HtPP/*<char *, ut64 *>*/ *label_addrs;
 	HtUP/*<st64, RVecAnalVarPtr *>*/ *inst_vars; // offset of instructions => the variables they access
 	ut64 reg_save_area; // size of stack area pre-reserved for saving registers
-	ut64 dirty_epoch; // incremented when typed function metadata changes
 	st64 bp_off; // offset of bp inside owned stack frame
 	st64 stack;  // stack frame size
 	int maxstack;
 	int stack_pop; // PRIVATE, inferred callee-popped argument bytes
 	int ninstr;
 	bool folded;
-	bool is_pure;
-	bool is_variadic;
+	ut32 attrs; // RAnalFcnAttr bits
 	bool has_changed; // true if function may have changed since last anaysis TODO: set this attribute where necessary
 	bool bp_frame;
 	bool bp_from_sp; // a prologue copied SP into BP, so BP really is the frame base
-	bool is_noreturn; // true if function does not return
-	bool is_inline; // true if function is inlined at its call sites
 	bool bbs_sorted; // PRIVATE, invalidated by out-of-order additions and afbs
 	ut8 swift_roles; // R_BIN_SWIFT_ROLE_* bits the linkage name gives, UT8_MAX until asked
+	bool registered; // R2_640: PRIVATE, managed by the function registry
 	ut8 *fingerprint; // TODO: make is fuzzy and smarter
 	size_t fingerprint_size;
 	RAnalDiff *diff;
@@ -361,6 +380,7 @@ typedef struct r_anal_function_t {
 	RList *imports; // maybe bound to class?
 	struct r_anal_t *anal; // this function is associated with this instance
 	ut64 ts; // timestamp when the function was registered. useful to sort them by order or "incremental projects"). afla
+	R_REF_TYPE;
 } RAnalFunction;
 
 typedef struct r_anal_func_arg_t {
@@ -432,6 +452,7 @@ typedef struct r_anal_options_t {
 	bool jmppair; // treat inverse jcc pairs as obfuscation (x86 only)
 	bool loads;
 	bool ignbithints;
+	bool chain; // follow jump chains from call/jmp destinations (fills padding, keeps the ABI)
 	int followdatarefs;
 	int searchstringrefs;
 	int followbrokenfcnsrefs;
@@ -507,8 +528,7 @@ typedef struct r_anal_t {
 	HtUP *ht_addr_fun; // address => function
 	HtPP *ht_name_fun; // name => function
 	RReg *reg;
-	ut8 *last_disasm_reg;
-	int last_disasm_reg_size;
+	RRegArena *last_disasm_reg;
 	RSyscall *syscall;
 	bool diff_ops;
 	double diff_thbb;
@@ -545,7 +565,6 @@ typedef struct r_anal_t {
 	Sdb *sdb_cc; // calling conventions
 	Sdb *sdb_classes;
 	Sdb *sdb_classes_attrs;
-	ut64 type_dirty_epoch; // incremented when global typed metadata changes
 	RAnalCallbacks cb;
 	RAnalOptions opt;
 	RList *reflines;
@@ -703,7 +722,7 @@ typedef struct r_anal_bb_t {
 	RAnalCond *cond;
 	RAnalSwitchOp *switch_op;
 	ut8 *op_bytes;
-	ut8 *parent_reg_arena;
+	RRegArena *parent_reg_arena;
 #if R2_600
 	// for the oppos
 	USE RVec
@@ -712,7 +731,6 @@ typedef struct r_anal_bb_t {
 	int op_pos_size; // size of the op_pos array
 	int ninstr;
 #endif
-	int parent_reg_arena_size;
 	int stackptr;
 	int parent_stackptr;
 	ut32 bbhash; // calculated with xxhash
@@ -997,7 +1015,7 @@ static inline bool r_anal_block_contains(RAnalBlock *bb, ut64 addr) {
 
 // Split the block at the given address into two blocks.
 // bb will stay the first block, the second block will be returned (or NULL on failure)
-// The returned block will always be refd, i.e. it is necessary to always call r_anal_block_unref() on the return value!
+// The returned block will always be refd, i.e. it is necessary to always call r_unref() on the return value!
 R_API RAnalBlock *r_anal_block_split(RAnalBlock *bb, ut64 addr);
 
 static inline bool r_anal_block_is_contiguous(RAnalBlock *a, RAnalBlock *b) {
@@ -1082,22 +1100,29 @@ R_API bool r_anal_block_was_modified(RAnalBlock *block);
 
 /* function.c */
 
-R_API RAnalFunction *r_anal_function_new(RAnal *anal);
-R_API void r_anal_function_free(RAnalFunction *fcn);
+R_API R_OWNED RAnalFunction *r_anal_function_new(RAnal *anal);
+// Dispose of a caller-owned function outside the registry. Use r_unref for extra references.
+R_API void r_anal_function_free(R_OWNED RAnalFunction *fcn);
 
-// Add a function created with r_anal_function_new() to anal
+// Transfer ownership to anal on success. Failure (including removal by an event listener) leaves ownership with the caller.
 R_API bool r_anal_add_function(RAnal *anal, RAnalFunction *fcn);
 
-// Create a new function and add it to anal (r_anal_function_new() + set members + r_anal_add_function())
-R_API RAnalFunction *r_anal_create_function(RAnal *anal, const char *name, ut64 addr, int type, RAnalDiff *diff);
+// Create a new registered function. The returned pointer is borrowed from anal.
+R_API R_UNOWNED RAnalFunction *r_anal_create_function(RAnal *anal, const char *name, ut64 addr, int type, RAnalDiff *diff);
 
 // returns all functions that have a basic block containing the given address
 R_API RList *r_anal_get_functions_in(RAnal *anal, ut64 addr);
 
-// returns the function that has its entrypoint at addr or NULL
-R_API RAnalFunction *r_anal_get_function_at(RAnal *anal, ut64 addr);
+// Look up a borrowed function by entrypoint.
+R_API R_UNOWNED RAnalFunction *r_anal_get_function_at(RAnal *anal, ut64 addr);
 
+// Detach a registered function and release the registry's reference.
 R_API bool r_anal_function_delete(RAnal *anal, RAnalFunction *fcn);
+
+// Reports membership in the function's registry. Requires a valid function pointer.
+static inline bool r_anal_function_is_registered(const RAnalFunction *fcn) {
+	return fcn->registered;
+}
 
 // Change the entrypoint of fcn without registering a function that has not been added yet
 // This can fail (and return false) if there is already another function at the new address
@@ -1105,6 +1130,7 @@ R_API bool r_anal_function_relocate(RAnalFunction *fcn, ut64 addr);
 
 // Rename the function and notify on_fcn_rename with its old name if registered
 // This can fail (and return false) if there is another function with the name given
+// A successful rename can be followed by removal in a callback. Hold a reference to use fcn afterward.
 R_API bool r_anal_function_rename(RAnalFunction *fcn, const char *name);
 
 // R2_640: make this public; try an address suffix when the requested name is taken
@@ -1121,7 +1147,29 @@ static inline bool r_anal_function_rename_unique(RAnalFunction *fcn, const char 
 	return renamed;
 }
 
+// R2_640: make this public; a lone jmp thunk (j.*) hands the call over to its target untouched
+static inline RAnalFunction *r_anal_function_thunk_target(RAnalFunction *fcn) {
+	int depth;
+	for (depth = 0; depth < 4 && RVecAnalBlockPtr_length (&fcn->bbs) == 1; depth++) {
+		RAnalBlock *bb = *RVecAnalBlockPtr_at (&fcn->bbs, 0);
+		if (bb->ninstr != 1 || bb->jump == UT64_MAX || bb->fail != UT64_MAX) {
+			break;
+		}
+		RAnalFunction *target = r_anal_get_function_at (fcn->anal, bb->jump);
+		if (!target || target == fcn) {
+			break;
+		}
+		fcn = target;
+	}
+	return fcn;
+}
+
 R_API void r_anal_function_sort_blocks(RAnalFunction *fcn);
+// Stable view of fcn->bbs that outlives block or function removal; release with r_freeze_release.
+R_API R_OWNED RFreeze *r_anal_function_freeze_blocks(RAnalFunction *fcn);
+// Referenced snapshot of anal->fcns. Use r_anal_function_is_registered when live membership matters.
+// The snapshot can be released after anal is freed. Access to analysis state requires a live anal.
+R_API R_OWNED RFreeze *r_anal_freeze_functions(RAnal *anal);
 R_API void r_anal_function_add_block(RAnalFunction *fcn, RAnalBlock *bb);
 R_API void r_anal_function_remove_block(RAnalFunction *fcn, RAnalBlock *bb);
 
@@ -1268,8 +1316,6 @@ R_API void r_anal_function_signature_free(RAnalFunctionSignature *signature);
 R_API char *r_anal_function_get_signature_string(RAnalFunction *function);
 R_API bool r_anal_function_set_signature(RAnal *anal, RAnalFunction *fcn, const RAnalFunctionSignature *signature);
 R_API bool r_anal_function_del_signature(RAnal *a, const char *name);
-R_API ut64 r_anal_function_dirty_epoch(const RAnalFunction *fcn);
-R_API ut64 r_anal_function_bump_dirty_epoch(RAnalFunction *fcn);
 // The convention a user named; it must be one the target defines.
 R_API bool r_anal_function_set_callconv(RAnal *anal, RAnalFunction *fcn, const char *callconv);
 // The convention the analysis or a project decided on, kept as given. A bare
@@ -1282,8 +1328,13 @@ R_API RAnalBlock *r_anal_function_bbget_at(RAnal *anal, RAnalFunction *fcn, ut64
 R_API bool r_anal_function_bbadd(RAnalFunction *fcn, RAnalBlock *bb);
 R_API int r_anal_function_resize(RAnalFunction *fcn, int newsize);
 R_API bool r_anal_function_purity(RAnalFunction *fcn);
-R_API bool r_anal_function_is_inline(RAnalFunction *fcn);
-R_API bool r_anal_function_set_inline(RAnalFunction *fcn, bool is_inline);
+R_API bool r_anal_function_set_attr(RAnalFunction *fcn, RAnalFcnAttr attr, bool enable);
+// NULL once idx is past the last attribute
+R_API const RAnalFcnAttrInfo *r_anal_function_attr_info(size_t idx);
+// one letter per attribute ("NT") or comma separated names ("noreturn,thunk")
+R_API char *r_anal_function_attrs_tostring(ut32 attrs, bool verbose);
+// takes names separated by commas or spaces, or a word of uppercase letters
+R_API bool r_anal_function_attrs_fromstring(const char *str, ut32 *attrs);
 R_API int r_anal_function_instrcount(RAnalFunction *fcn);
 R_API bool r_anal_function_islineal(RAnalFunction *fcn);
 R_API const char *r_anal_pin_get(RAnal *a, const char *name);
@@ -1320,8 +1371,10 @@ R_API ut64 r_anal_function_count_xrefs(RAnalFunction *fcn, RAnalRefType type);
 R_API bool r_anal_xrefs_set(RAnal *anal, ut64 from, ut64 to, const RAnalRefType type);
 R_API bool r_anal_xrefs_setf(RAnal *anal, RAnalFunction *fcn, ut64 from, ut64 to, const RAnalRefType type);
 R_API bool r_anal_xref_del(RAnal *anal, ut64 from, ut64 to);
+// UT64_MAX matches any address on either endpoint. Returns true if an edge was removed.
+R_API bool r_anal_xrefs_del(RAnal *anal, ut64 from, ut64 to);
 
-R_API RList *r_anal_get_fcns(RAnal *anal);
+R_API R_UNOWNED RList *r_anal_get_fcns(RAnal *anal);
 
 /* type.c */
 R_API void r_anal_remove_parsed_type(RAnal *anal, const char *name);
@@ -1592,7 +1645,7 @@ R_API void r_meta_print_list_in_range(RAnal *a, int type, int rad, ut64 addr, ut
 /* hints */
 
 R_API void r_anal_hint_del(RAnal *anal, ut64 addr, ut64 size); // delete all hints that are contained within the given range, if size > 1, this operation is quite heavy!
-R_API void r_anal_hint_clear(RAnal *a);
+R_API void r_anal_hint_clear(RAnal *a, RAnalAddrHintType type); // use R_ANAL_ADDR_HINT_TYPE_ALL to clear every hint
 R_API void r_anal_hint_free(RAnalHint *h);
 R_API void r_anal_hint_set_syntax(RAnal *a, ut64 addr, const char *syn);
 R_API void r_anal_hint_set_type(RAnal *a, ut64 addr, int type);
@@ -1712,24 +1765,9 @@ R_API RList *r_anal_vtable_search(RVTableContext *context);
 R_API char *r_anal_vtables_list(RAnal *anal, int rad);
 
 /* rtti */
-R_API char *r_anal_rtti_msvc_demangle_class_name(RVTableContext *context, const char *name);
-R_API void r_anal_rtti_msvc_print_complete_object_locator(RVTableContext *context, ut64 addr, int mode);
-R_API void r_anal_rtti_msvc_print_type_descriptor(RVTableContext *context, ut64 addr, int mode);
-R_API void r_anal_rtti_msvc_print_class_hierarchy_descriptor(RVTableContext *context, ut64 addr, int mode);
-R_API void r_anal_rtti_msvc_print_base_class_descriptor(RVTableContext *context, ut64 addr, int mode);
-R_API bool r_anal_rtti_msvc_print_at_vtable(RVTableContext *context, ut64 addr, int mode, bool strict);
-R_API void r_anal_rtti_msvc_recover_all(RVTableContext *vt_context, RList *vtables);
-
-R_API char *r_anal_rtti_itanium_demangle_class_name(RVTableContext *context, const char *name);
-R_API void r_anal_rtti_itanium_print_class_type_info(RVTableContext *context, ut64 addr, int mode);
-R_API void r_anal_rtti_itanium_print_si_class_type_info(RVTableContext *context, ut64 addr, int mode);
-R_API void r_anal_rtti_itanium_print_vmi_class_type_info(RVTableContext *context, ut64 addr, int mode);
-R_API bool r_anal_rtti_itanium_print_at_vtable(RVTableContext *context, ut64 addr, int mode);
-R_API void r_anal_rtti_itanium_recover_all(RVTableContext *vt_context, RList *vtables);
-
 R_API char *r_anal_rtti_demangle_class_name(RAnal *anal, const char *name);
-R_API void r_anal_rtti_print_at_vtable(RAnal *anal, ut64 addr, int mode);
-R_API void r_anal_rtti_print_all(RAnal *anal, int mode);
+R_API R_OWNED char *r_anal_rtti_print_at_vtable(RAnal *anal, ut64 addr, int mode);
+R_API R_OWNED char *r_anal_rtti_print_all(RAnal *anal, int mode);
 R_API void r_anal_rtti_recover_all(RAnal *anal);
 
 
@@ -1840,8 +1878,6 @@ R_API bool r_anal_esil_dfg_reg_is_const(RAnalEsilDFG *dfg, const char *reg);
 R_API RList *r_anal_types_from_fcn(RAnal *anal, RAnalFunction *fcn);
 
 R_API RAnalBaseType *r_anal_get_base_type(RAnal *anal, const char *name);
-R_API ut64 r_anal_types_dirty_epoch(const RAnal *anal);
-R_API ut64 r_anal_types_bump_dirty_epoch(RAnal *anal);
 R_API bool r_anal_types_set_link(RAnal *anal, const char *type, ut64 addr);
 R_API bool r_anal_types_set_link_offset(RAnal *anal, const char *type, ut64 addr);
 R_API bool r_anal_types_unlink(RAnal *anal, ut64 addr);
@@ -1887,7 +1923,6 @@ extern RAnalPlugin r_anal_plugin_drcov;
 extern RAnalPlugin r_anal_plugin_path;
 extern RAnalPlugin r_anal_plugin_sbpf;
 extern RAnalPlugin r_anal_plugin_tcc;
-extern RAnalPlugin r_anal_plugin_gopclntab;
 extern RAnalPlugin r_anal_plugin_jni;
 extern RAnalPlugin r_anal_plugin_six;
 extern RAnalPlugin r_anal_plugin_thumb;

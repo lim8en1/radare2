@@ -115,7 +115,7 @@ struct reloc_t {
 	ut8 type;
 	ut64 ntype;
 	int ord;
-	char name[256];
+	const char *name; // borrowed from the Mach-O relocation name pool
 	bool external;
 	bool pc_relative;
 	ut8 size;
@@ -148,7 +148,6 @@ struct super_blob_t {
 // TODO generalize into RBinFileOptions
 struct MACH0_(opts_t) {
 	bool verbose;
-	bool show_codesign;
 	ut64 header_at;
 	ut64 symbols_off;
 	int maxsymlen;
@@ -156,8 +155,6 @@ struct MACH0_(opts_t) {
 	bool load_unnamed;
 	RBinFile *bf;
 };
-
-R_VEC_TYPE_WITH_FINI(RVecSegment, RBinSection, r_bin_section_fini);
 
 static inline void mach0_lib_fini (char **lib) {
 	free (*lib);
@@ -248,7 +245,6 @@ struct MACH0_(obj_t) {
 	bool parse_start_symbols;
 	bool symbols_loaded;
 	RVecRBinSymbol *symbols_vec; // pointer to &bf->bo->symbols_vec
-	RVecSegment *segments_vec;  // R2_590 pointer of &bf->bo->segments_vec
 	ut64 symbols_off;
 	void *user;
 	ut64 (*va2pa)(ut64 p, ut32 *offset, ut32 *left, RBinFile *bf);
@@ -261,6 +257,7 @@ struct MACH0_(obj_t) {
 	RVecRBinImport imports_cache;
 	bool relocs_loaded;
 	RSkipList *relocs_cache;
+	RStrConstPool reloc_names;
 	RVecRBinReloc reloc_fixups;
 	ut8 *internal_buffer;
 	int internal_buffer_size;
@@ -271,6 +268,7 @@ struct MACH0_(obj_t) {
 	RInterval lastrange;
 	ut64 lastrange_pa;
 	ut64 objc_lists_size; // bytes of all the objc lists walked so far
+	struct r_bin_read_cache_t *class_cache;
 };
 
 typedef struct {
@@ -294,9 +292,11 @@ struct MACH0_(obj_t) *MACH0_(mach0_new)(const char *file, struct MACH0_(opts_t) 
 struct MACH0_(obj_t) *MACH0_(new_buf)(RBinFile *bf, RBuffer *buf, struct MACH0_(opts_t) *options);
 void *MACH0_(mach0_free)(struct MACH0_(obj_t) *bin);
 const RVecSection *MACH0_(load_sections)(struct MACH0_(obj_t) *mo);
-RVecSegment *MACH0_(get_segments_vec)(RBinFile *bf, struct MACH0_(obj_t) *mo);
+bool MACH0_(load_sections_vec)(RBinFile *bf);
+R_OWNED char *MACH0_(section_name)(struct MACH0_(obj_t) *mo, int index, ut32 *perm);
 const bool MACH0_(load_symbols)(struct MACH0_(obj_t) *mo);
 void MACH0_(pull_symbols)(struct MACH0_(obj_t) *mo, RBinSymbolCallback cb, void *user);
+void MACH0_(fill_import)(RBin *rbin, const char *orig_name, RBinImport *imp);
 RVecRBinImport *MACH0_(load_imports)(RBinFile* bf, struct MACH0_(obj_t) *bin);
 const RSkipList *R_UNOWNED MACH0_(load_relocs)(struct MACH0_(obj_t) *bin);
 struct addr_t *MACH0_(get_entrypoint)(struct MACH0_(obj_t) *bin);
@@ -314,7 +314,7 @@ char *MACH0_(get_cpusubtype)(struct MACH0_(obj_t) *bin);
 char *MACH0_(get_cpusubtype_from_hdr)(struct MACH0_(mach_header) *hdr);
 char *MACH0_(get_filetype)(struct MACH0_(obj_t) *bin);
 char *MACH0_(get_filetype_from_hdr)(struct MACH0_(mach_header) *hdr);
-ut64 MACH0_(get_main)(struct MACH0_(obj_t) *mo);
+ut64 MACH0_(get_main)(struct MACH0_(obj_t) *mo, R_OUT ut64 * R_NULLABLE offset);
 const char *MACH0_(get_cputype_from_hdr)(struct MACH0_(mach_header) *hdr);
 int MACH0_(get_bits_from_hdr)(struct MACH0_(mach_header) *hdr);
 struct MACH0_(mach_header) *MACH0_(get_hdr)(RBuffer *buf);

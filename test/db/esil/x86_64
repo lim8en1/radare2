@@ -1,6 +1,6 @@
 NAME=linux syscall empty
 ARGS=-a x86 -b 64 -k linux
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 asl~?
 e asm.bits=32
@@ -14,7 +14,7 @@ EOF
 RUN
 
 NAME=linux syscall
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -30,7 +30,7 @@ EOF
 RUN
 
 NAME=imul 1 arg
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -44,7 +44,7 @@ EOF
 RUN
 
 NAME=imul 1 arg pos result
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -59,7 +59,7 @@ EOF
 RUN
 
 NAME=imul 1 arg neg result
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -75,7 +75,7 @@ EOF
 RUN
 
 NAME=imul 1 arg overflow result
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -91,7 +91,7 @@ EOF
 RUN
 
 NAME=mul 64 bit
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -110,7 +110,7 @@ EOF
 RUN
 
 NAME=imul 2 arg
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -124,7 +124,7 @@ EOF
 RUN
 
 NAME=imul 3 arg
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -193,7 +193,7 @@ EOF
 RUN
 
 NAME=esil x86-64 pd deinit
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -213,7 +213,7 @@ EOF
 RUN
 
 NAME=esil x86-64 pd deinit
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -233,7 +233,7 @@ EOF
 RUN
 
 NAME=esil x86-64 pd deinit
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -253,7 +253,7 @@ EOF
 RUN
 
 NAME=esil x86-64 imul
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.bits=64
 e asm.arch = x86
@@ -269,7 +269,7 @@ EOF
 RUN
 
 NAME=esil x86-64 imul emu
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.bits=64
 e asm.arch = x86
@@ -286,7 +286,7 @@ EOF
 RUN
 
 NAME=esil x86-64 two steps
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -306,27 +306,7 @@ EOF
 RUN
 
 NAME=esil x86-64 aesu
-FILE=-
-CMDS=<<EOF
-e asm.arch=x86
-e asm.bits=64
-wx 48c7c004000000
-wx 48c7c305000000 @ 7
-pi 2
-aesu 14
-ar rax
-ar rbx
-EOF
-EXPECT=<<EOF
-mov rax, 4
-mov rbx, 5
-0x00000004
-0x00000005
-EOF
-RUN
-
-NAME=esil x86-64 aesu
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -346,7 +326,7 @@ EOF
 RUN
 
 NAME=esil x86-64
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 ?e
 e asm.arch=x86
@@ -363,7 +343,7 @@ EOF
 RUN
 
 NAME=esil x86-64
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 ?e
 e asm.arch=x86
@@ -380,7 +360,7 @@ EOF
 RUN
 
 NAME=esil x86-64
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 ?e
 e asm.arch=x86
@@ -397,7 +377,7 @@ EOF
 RUN
 
 NAME=eax/rax
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -411,7 +391,7 @@ EOF
 RUN
 
 NAME=reg size bitmask
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e io.va=true
 e asm.arch=x86
@@ -434,7 +414,7 @@ EOF
 RUN
 
 NAME=mem read
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e io.va=true
 e asm.arch=x86
@@ -456,7 +436,7 @@ EOF
 RUN
 
 NAME=movsxd rax, dword [rdx + rax*4]
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -470,7 +450,7 @@ EOF
 RUN
 
 NAME=lea rax, [rdi + r13*8]
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -485,7 +465,7 @@ EOF
 RUN
 
 NAME=lea rbx, [rax + rdx]
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -500,7 +480,7 @@ EOF
 RUN
 
 NAME=ldrh instruction
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=arm
 e asm.bits=32
@@ -513,6 +493,32 @@ EXPECT=<<EOF
 EOF
 RUN
 
+
+NAME=x86-64 syscall saves the next rip in rcx and rflags in r11
+FILE=malloc://32
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 0f05
+ao~esil:
+e asm.arch=x86.zydis
+ao~esil:
+e asm.arch=x86
+aeim
+ar rflags=0x246
+ar rip=0
+aes
+ar rcx
+ar r11
+ar rip
+EOF
+EXPECT=<<EOF
+esil: rip,rcx,=,rflags,r11,=,rax,()
+esil: rip,rcx,=,rflags,r11,=,rax,()
+0x00000002
+0x00000246
+0x00000002
+EOF
+RUN
 
 NAME=x86-64 linux syscall
 FILE=bins/elf/syscall_x86
@@ -557,7 +563,7 @@ EOF
 RUN
 
 NAME=cmd.esil.intr set
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.bits=64
 e asm.arch = x86
@@ -572,7 +578,7 @@ EOF
 RUN
 
 NAME=test_sf
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86;e asm.bits=64;s 0;aei;aer rip=0;wa test eax, eax;aer eax=-1;aes
 aer 1~sf
@@ -583,7 +589,7 @@ EOF
 RUN
 
 NAME=neg
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx f6dbf6df66f7dbf7db48f7db
 e asm.arch = x86
@@ -611,7 +617,7 @@ EOF
 RUN
 
 NAME=pop mem rsp
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -626,7 +632,7 @@ EOF
 RUN
 
 NAME=push rsp,,pop rsp
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 e io.cache=true
@@ -641,7 +647,7 @@ EOF
 RUN
 
 NAME=128set and weakset
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 ae 1,xmm0,=;ar xmm0
@@ -2117,8 +2123,8 @@ esil: cl,0x1f,&,?{,1,cl,0x1f,&,-,!,?{,30,rbx,[4],>>,1,&,31,rbx,[4],>>,1,&,^,of,:
 esil: cl,0x1f,&,?{,1,cl,0x1f,&,-,!,?{,30,rbx,[4],>>,1,&,31,rbx,[4],>>,1,&,^,of,:=,},cl,0x1f,&,rbx,[4],<<,1,cl,0x1f,&,-,cf,<<,|,1,cl,0x1f,&,32,-,rbx,[4],>>,>>,|,1,cl,0x1f,&,32,-,rbx,[4],>>,&,cf,:=,rbx,=[4],}
 esil: 18446744073709551531,eax,==,$z,zf,:=,32,$b,cf,:=,$p,pf,:=,31,$s,sf,:=,18446744073709551531,0x80000000,-,!,31,$o,^,of,:=,4,$b,af,:=
 esil: 18446744073709551531,eax,==,$z,zf,:=,32,$b,cf,:=,$p,pf,:=,31,$s,sf,:=,18446744073709551531,0x80000000,-,!,31,$o,^,of,:=,4,$b,af,:=
-esil: 8,8,rsp,-,=[8],8,rsp,-=
-esil: 8,8,rsp,-,=[8],8,rsp,-=
+esil: 8,rsp,-=,rbp,rsp,=[8],rsp,rbp,=,8,rsp,-=
+esil: 8,rsp,-=,rbp,rsp,=[8],rsp,rbp,=,8,rsp,-=
 EOF
 RUN
 
@@ -2305,6 +2311,45 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=zydis sub sp grows and add sp shrinks the stack at every width
+FILE=malloc://0x40
+ARGS=-a x86 -e anal.arch=x86.zydis
+CMDS=<<EOF
+e asm.bits=64
+wx 4881ec00200000; ao 1~^stackptr
+wx 4881c410320000; ao 1~^stackptr
+wx 4883dc30; ao 1~^stackptr
+wx 4883d420; ao 1~^stackptr
+wx 4883ecf0; ao 1~^stackptr
+wx 4883c4f0; ao 1~^stackptr
+wx 4883ec00; ao 1~^stackptr
+wx 4883c400; ao 1~^stackptr
+wx 4883e810; ao 1~^stackptr
+wx 4883c010; ao 1~^stackptr
+e asm.bits=32
+wx 81ec00200000; ao 1~^stackptr
+wx 81c410320000; ao 1~^stackptr
+e asm.bits=16
+wx 81ec0020; ao 1~^stackptr
+wx 81c41032; ao 1~^stackptr
+e asm.bits=64
+wx 4883ec1048897c2408488b4424084883c410c3; af; afi~stackframe
+EOF
+EXPECT=<<EOF
+stackptr: 8192
+stackptr: -12816
+stackptr: 48
+stackptr: -32
+stackptr: -16
+stackptr: 16
+stackptr: 8192
+stackptr: -12816
+stackptr: 8192
+stackptr: -12816
+stackframe: 16
+EOF
+RUN
+
 NAME=cmpxchg equal sets zf and stores src into dst
 FILE=malloc://0x200
 ARGS=-a x86 -b 64
@@ -2432,7 +2477,7 @@ EOF
 RUN
 
 NAME=cmpxchg generated esil text
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 wx 480fb10f
@@ -2640,7 +2685,7 @@ EOF
 RUN
 
 NAME=cmpxchg8b generated esil text
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 wx 0fc70f
@@ -2753,7 +2798,7 @@ EOF
 RUN
 
 NAME=lock cmpxchg16b generated esil text
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 wx f0480fc70f
@@ -2763,6 +2808,29 @@ EXPECT=<<EOF
 opcode: lock cmpxchg16b xmmword [rdi]
 esilcost: 32
 esil: rdi,[8],rdi,8,+,[8],rdi,[8],rax,^,rdi,8,+,[8],rdx,^,|,0,==,$z,zf,:=,zf,?{,rbx,rdi,=[8],rcx,rdi,8,+,=[8],},zf,!,?{,rdx,=,rax,=,}
+EOF
+RUN
+
+NAME=x86-64 EIP-relative loads, stores and LEA wrap the next IP
+FILE=malloc://0x100
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+on malloc://0x20 0x1fffffffc
+wx 678a057d0000006788057700000067488d15eaffffff @ 0x1fffffffc
+wx 42 @ 0x80
+ao 3 @ 0x1fffffffc~^ptr:
+aei
+ar rip=0x1fffffffc
+3aes
+p8 2 @ 0x80
+ar rdx
+EOF
+EXPECT=<<EOF
+ptr: 0x00000080
+ptr: 0x00000081
+ptr: 0xfffffffc
+4242
+0xfffffffc
 EOF
 RUN
 
@@ -3647,5 +3715,29 @@ arv zmm0
 EOF
 EXPECT=<<EOF
 0x00000000ffffffff 0x0000000080000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x8000000000000000
+EOF
+RUN
+
+NAME=Far returns restore CS from dword, word and qword slots
+FILE=hex://cb66ca040048cbcc010000003412efbe05007856000000007856341234120000bc9aefbeefbeefbe
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+aei
+ar rsp=8
+aes
+ar cs
+aes
+ar cs
+aes
+ar cs
+ar rip
+ar rsp
+EOF
+EXPECT=<<EOF
+0x00001234
+0x00005678
+0x00009abc
+0x123412345678
+0x00000028
 EOF
 RUN

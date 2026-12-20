@@ -134,11 +134,15 @@ static bool anal_esil_mem_switch(void *mem, ut32 idx) {
 }
 
 static bool anal_esil_mem_read(void *mem, ut64 addr, ut8 *buf, int len) {
-	memset (buf, 0xff, len);
-	if (((addr + len) != 0ULL) && ((addr + len) < addr)) {
-		return false;
-	}
 	RAnal *anal = mem;
+	if (R_UNLIKELY (r_anal_esil_mem_wraps (anal->esil, addr, len))) {
+		if (anal->esil->addrmask == UT64_MAX) {
+			memset (buf, 0xff, len);
+			return false;
+		}
+		return r_anal_esil_mem_wrap (anal->esil, addr, buf, NULL, len);
+	}
+	memset (buf, 0xff, len);
 	RIORegion region;
 	if (!anal->iob.get_region_at (anal->iob.io, &region, addr)) {
 		return true;	//XXX: should be false
@@ -157,17 +161,12 @@ static bool anal_esil_mem_read(void *mem, ut64 addr, ut8 *buf, int len) {
 }
 
 static bool anal_esil_mem_write(void *mem, ut64 addr, const ut8 *buf, int len) {
-	if (((addr + len) != 0ULL) && ((addr + len) < addr)) {
-		//UT64_MAX is a valid addr to write to
-		return false;
-	}
 	RAnal *anal = mem;
-	RIORegion region;
-	if (!anal->iob.get_region_at (anal->iob.io, &region, addr)) {
-		return false;
+	if (R_UNLIKELY (r_anal_esil_mem_wraps (anal->esil, addr, len))) {
+		return anal->esil->addrmask != UT64_MAX && r_anal_esil_mem_wrap (anal->esil, addr, NULL, buf, len);
 	}
-	if (!((region.perm & R_PERM_W)
-		|| ((region.sperm & R_PERM_W) && r_io_cache_writable (anal->iob.io)))) {
+	RIORegion region;
+	if (!r_anal_esil_writable_region (&anal->iob, &region, addr)) {
 		return false;
 	}
 	if (!r_itv_contain (region.itv, addr + len - 1)) {
@@ -267,7 +266,7 @@ R_API RAnal *r_anal_new(void) {
 	anal->last_disasm_reg = NULL;
 	anal->stackptr = 0;
 	anal->lineswidth = 0;
-	anal->fcns = r_list_newf ((RListFree)r_anal_function_free);
+	anal->fcns = r_list_newf (r_anal_function_unregister);
 	anal->leaddrs = NULL;
 	anal->imports = r_list_newf (free);
 	r_libstore_new (&anal->libstore, anal, anal_static_plugins, (RListFree)r_anal_plugin_free, NULL, (RLibPluginAddCb)r_anal_plugin_add, NULL);
@@ -335,7 +334,7 @@ R_API void r_anal_free(RAnal *a) {
 	sdb_free (a->sdb);
 	a->esil->anal = NULL;
 	r_esil_free (a->esil);
-	free (a->last_disasm_reg);
+	r_reg_arena_free (a->last_disasm_reg);
 	r_list_free (a->imports);
 	r_str_constpool_fini (&a->constpool);
 	r_anal_backtrace_fini (a);
@@ -511,10 +510,6 @@ R_API void r_anal_trace_bb(RAnal *anal, ut64 addr) {
 
 R_API RList* r_anal_get_fcns(RAnal *anal) {
 	R_RETURN_VAL_IF_FAIL (anal, NULL);
-	if (anal->fcns) {
-		// avoid received to free this thing
-		anal->fcns->free = NULL;
-	}
 	return anal->fcns;
 }
 
@@ -541,7 +536,7 @@ R_API bool r_anal_op_is_eob(RAnalOp *op) {
 
 R_API void r_anal_purge(RAnal *anal) {
 	R_RETURN_IF_FAIL (anal);
-	r_anal_hint_clear (anal);
+	r_anal_hint_clear (anal, R_ANAL_ADDR_HINT_TYPE_ALL);
 	r_interval_tree_fini (&anal->meta);
 	r_interval_tree_init (&anal->meta, r_meta_item_free);
 	sdb_reset (anal->sdb_types);
@@ -551,8 +546,7 @@ R_API void r_anal_purge(RAnal *anal) {
 	r_anal_pin_fini (anal);
 	r_anal_pin_init (anal);
 	r_anal_cc_reset (anal);
-	r_list_free (anal->fcns);
-	anal->fcns = r_list_newf ((RListFree)r_anal_function_free);
+	r_list_purge (anal->fcns);
 	(void)r_anal_xrefs_init (anal);
 	r_anal_purge_imports (anal);
 }
@@ -585,14 +579,10 @@ static bool __nonreturn_print_commands(void *p, const char *k, const char *v) {
 
 static bool __nonreturn_print(void *p, const char *k, const char *v) {
 	NoreturnListCtx *ctx = p;
-	if (r_str_startswith (k, "func.") && strstr (k, ".noreturn")) {
-		char *s = strdup (k + 5);
-		char *d = strchr (s, '.');
-		if (d) {
-			*d = 0;
-		}
-		r_strbuf_appendf (ctx->sb, "%s\n", s);
-		free (s);
+	if (r_str_startswith (k, "func.") && r_str_endswith (k, ".noreturn") && r_str_is_true (v)) {
+		// the name may hold dots (a demangled variadic one does): strip the suffix, not at a dot
+		const int len = strlen (k) - strlen ("func.") - strlen (".noreturn");
+		r_strbuf_appendf (ctx->sb, "%.*s\n", len, k + strlen ("func."));
 	}
 	if (r_str_startswith (k, "addr.")) {
 		char *off;
@@ -638,7 +628,7 @@ R_API bool r_anal_noreturn_add(RAnal *anal, const char * R_NULLABLE name, ut64 a
 		if (sdb_bool_set (TDB, K_NORET_ADDR (addr), true, 0)) {
 			RAnalFunction *fcn = r_anal_get_function_at (anal, addr);
 			if (fcn) {
-				fcn->is_noreturn = true;
+				r_anal_function_set_attr (fcn, R_ANAL_FCN_ATTR_NORETURN, true);
 			}
 			return true;
 		}
@@ -654,10 +644,7 @@ R_API bool r_anal_noreturn_add(RAnal *anal, const char * R_NULLABLE name, ut64 a
 		}
 		tmp_name = fcn ? fcn->name: fi->name;
 		if (fcn) {
-			if (!fcn->is_noreturn) {
-				fcn->is_noreturn = true;
-				R_DIRTY_SET (anal);
-			}
+			r_anal_function_set_attr (fcn, R_ANAL_FCN_ATTR_NORETURN, true);
 		}
 	}
 	if (r_type_func_exist (TDB, tmp_name)) {
@@ -788,15 +775,27 @@ R_API bool r_anal_noreturn_at(RAnal *anal, ut64 addr) {
 	}
 	/* XXX this is very slow */
 	RAnalFunction *f = r_anal_get_function_at (anal, addr);
-	if (f) {
+	RFlagItem *fi = anal->flag_get? anal->flag_get (anal->flb.f, false, addr): NULL;
+	// A function named after its flag must use the same real name on later calls.
+	if (f && (!fi || !r_str_eq (f->name, fi->name))) {
 		if (r_anal_noreturn_at_name (anal, f->name)) {
 			return true;
 		}
 	}
-	RFlagItem *fi = anal->flag_get (anal->flb.f, false, addr);
 	if (fi) {
-		if (r_anal_noreturn_at_name (anal, fi->realname ? fi->realname : fi->name)) {
+		const char *name = fi->realname ? fi->realname : fi->name;
+		if (r_anal_noreturn_at_name (anal, name)) {
 			return true;
+		}
+		// Derive the type key from the signature because the flag may be an unrelated alias.
+		const char *args = fi->realname? strchr (name, '('): NULL;
+		if (args && args != name && r_str_endswith (args, ")")) {
+			char *key = r_name_filter_dup (name);
+			const bool is_noreturn = key && r_anal_noreturn_at_name (anal, key);
+			free (key);
+			if (is_noreturn) {
+				return true;
+			}
 		}
 	}
 	if (anal->opt.recursive_noreturn) {

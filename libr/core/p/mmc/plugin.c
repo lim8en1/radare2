@@ -146,7 +146,7 @@ static void mmc_panel_load_fs(RCore *core, MMCPanel *panel, MMCOrderMode orderin
 		start_idx = 1;
 	}
 
-	list = r_fs_dir (core->fs, panel->path);
+	list = r_fs_dir (core->fs, panel->path, UT64_MAX, r_config_get_i (core->config, "fs.view"));
 	if (list) {
 		fs_count = r_list_length (list);
 		panel->count += fs_count;
@@ -538,11 +538,11 @@ static void mmc_view_file(RCore *core, MMCState *state) {
 	if (panel->is_fs_panel) {
 		file = r_fs_open (core->fs, fullpath, false);
 		if (file) {
-			size = file->size;
+			size = file->size <= INT_MAX? file->size: 0;
 			start_addr = file->off;
 			if (size > 0) {
-				r_fs_read (core->fs, file, 0, file->size);
-				data = malloc (size);
+				int nread = r_fs_read (core->fs, file, 0, (int)size);
+				data = nread == size && file->data? malloc (size): NULL;
 				if (data) {
 					memcpy (data, file->data, size);
 				}
@@ -641,7 +641,9 @@ static void mmc_view_file(RCore *core, MMCState *state) {
 		if (has_timestamp) {
 			memset (time_str, 0, sizeof (time_str));
 			tm_info = localtime (&file_time);
-			strftime (time_str, sizeof (time_str), "%Y-%m-%d %H:%M:%S", tm_info);
+			if (tm_info) {
+				strftime (time_str, sizeof (time_str), "%Y-%m-%d %H:%M:%S", tm_info);
+			}
 			info2 = r_str_newf ("%s%s Size: %zu bytes | Start: 0x%08" PFMT64x " | End: 0x%08" PFMT64x " | Date: %s ", state->colors.bg, state->colors.fg, size, start_addr, end_addr, time_str);
 		} else {
 			info2 = r_str_newf ("%s%s Size: %zu bytes | Start: 0x%08" PFMT64x " | End: 0x%08" PFMT64x " ", state->colors.bg, state->colors.fg, size, start_addr, end_addr);
@@ -997,10 +999,10 @@ static void mmc_preview_scroll_text(RCore *core, MMCState *state, bool down, int
 	if (left_panel->is_fs_panel) {
 		file = r_fs_open (core->fs, fullpath, false);
 		if (file) {
-			size = file->size;
+			size = file->size <= INT_MAX? file->size: 0;
 			if (size > 0) {
-				r_fs_read (core->fs, file, 0, file->size);
-				data = malloc (size);
+				int nread = r_fs_read (core->fs, file, 0, (int)size);
+				data = nread == size && file->data? malloc (size): NULL;
 				if (data) {
 					memcpy (data, file->data, size);
 				}
@@ -1076,11 +1078,11 @@ static void mmc_draw_file_preview(RCore *core, RConsCanvas *canvas, MMCState *st
 	if (left_panel->is_fs_panel) {
 		file = r_fs_open (core->fs, fullpath, false);
 		if (file) {
-			size = file->size;
+			size = file->size <= INT_MAX? file->size: 0;
 			addr = file->off;
 			if (size > 0) {
-				r_fs_read (core->fs, file, 0, file->size);
-				data = malloc (size);
+				int nread = r_fs_read (core->fs, file, 0, (int)size);
+				data = nread == size && file->data? malloc (size): NULL;
 				if (data) {
 					memcpy (data, file->data, size);
 				}
@@ -1321,7 +1323,7 @@ static void mmc_show_info(RCore *core, MMCState *state, int width, int height) {
 			r_cons_canvas_write_at (canvas, line, pane_x + 2, y++);
 			free (line);
 
-			line = r_str_newf ("%s%s    Size: %d bytes", state->colors.bg, state->colors.fg, file->size);
+			line = r_str_newf ("%s%s    Size: %"PFMT64u" bytes", state->colors.bg, state->colors.fg, file->size);
 			r_cons_canvas_write_at (canvas, line, pane_x + 2, y++);
 			free (line);
 
@@ -1398,7 +1400,9 @@ static void mmc_show_info(RCore *core, MMCState *state, int width, int height) {
 
 			char time_str[64] = { 0 };
 			struct tm *tm_info = localtime (&st.st_mtime);
-			strftime (time_str, sizeof (time_str), "%Y-%m-%d %H:%M:%S", tm_info);
+			if (tm_info) {
+				strftime (time_str, sizeof (time_str), "%Y-%m-%d %H:%M:%S", tm_info);
+			}
 			line = r_str_newf ("%s%s    Modified: %s", state->colors.bg, state->colors.fg, time_str);
 			r_cons_canvas_write_at (canvas, line, pane_x + 2, y++);
 			free (line);
@@ -1551,9 +1555,9 @@ static void mmc_copy_file_confirmed(RCore *core, MMCState *state) {
 				r_cons_message (core->cons, msg);
 				free (msg);
 			} else {
-				int len = file->size > 0? r_fs_read (core->fs, file, 0, file->size): 0;
+				int len = !file->size? 0: file->size <= INT_MAX? r_fs_read (core->fs, file, 0, file->size): -1;
 				char *msg;
-				if (file->size > 0 && (len <= 0 || !file->data)) {
+				if (len < 0 || (ut64)len != file->size || (len && !file->data)) {
 					msg = r_str_newf ("Failed to read file: %s", src_path);
 				} else if (!r_file_dump (dst_path, file->data, len, false)) {
 					msg = r_str_newf ("Cannot create file: %s", dst_path);

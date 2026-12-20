@@ -11,7 +11,7 @@ RUN
 
 NAME=PDB downloader json
 REQUIRE=network
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 !!rabin2 -PPj bins/pdb/user32.dll
 EOF
@@ -31,8 +31,24 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=idpdj emits one result when both symbol servers fail
+FILE=malloc://512
+CMDS=<<EOF
+e pdb.server=https://first.invalid https://second.invalid
+idpdj
+EOF
+EXPECT=<<EOF
+{"download":false}
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Can't find debug filename
+ERROR: Can't find debug filename
+ERROR: Cannot download the pdb file
+EOF
+RUN
+
 NAME=idp 404
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 idp 404.pdb
 EOF
@@ -42,8 +58,195 @@ ERROR: Cannot open file
 EOF
 RUN
 
+NAME=idp warns when the PDB belongs to another binary
+FILE=bins/pdb/SimplePDB.exe
+CMDS=<<EOF
+idp bins/pdb/Project1.pdb
+idp bins/pdb/SimplePDB.pdb
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+WARN: bins/pdb/Project1.pdb does not belong to this binary (PDB GUID+age C6B50FBD7002442F906FEF957AF8D7811, binary 1516D2A3E6864C06BD82C50FBE6152363)
+EOF
+RUN
+
+NAME=idp accepts a PDB without a global symbol stream
+FILE=malloc://512
+CMDS=<<EOF
+idpi bins/pdb/issue_12924.pdb~not-present
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+WARN: Cannot find base address, flags will probably be misplaced
+EOF
+RUN
+
+NAME=idp imports public functions, module functions and demangled names
+FILE=bins/pdb/SimplePDB.exe
+CMDS=<<EOF
+idp bins/pdb/SimplePDB.pdb
+?e Public functions
+afl~SomeCool,_main
+?e Static module functions
+afl~pre_c,tmainCRT
+f~pre_cpp_init
+?e Demangled flag name
+s pdb.void___cdecl_SomeCoolFunction_void_
+fN
+e asm.flags.real=true
+pd 1~SomeCool
+EOF
+EXPECT=<<EOF
+Public functions
+0x00401010    1      8 pdb._main
+0x00401000    1     13 pdb.void___cdecl_SomeCoolFunction_void_
+0x00401290    1     10 pdb._mainCRTStartup
+Static module functions
+0x0040112b   24    330 pdb.__tmainCRTStartup
+0x00401027   11    185 pdb.pre_c_init
+0x004010e0    3     75 pdb.pre_cpp_init
+0x004010e0 75 pdb.pre_cpp_init
+Demangled flag name
+void __cdecl SomeCoolFunction(void)
+/ 13: void __cdecl SomeCoolFunction(void) ();
+EOF
+RUN
+
+NAME=idp applies thiscall from a demangled PDB public symbol
+FILE=bins/pdb/SimplePDB.exe
+CMDS=<<EOF
+e io.cache=true
+wx 8bc1c3 @ 0x401000
+idpi* bins/pdb/SimplePDB-thiscall.pdb~afc
+idp bins/pdb/SimplePDB-thiscall.pdb
+afc @ 0x401000
+afvr @ 0x401000
+EOF
+EXPECT=<<EOF
+'@0x401000'afc thiscall
+thiscall
+arg int32_t arg1 @ ecx
+EOF
+RUN
+NAME=idp flags the code labels of the module symbols
+FILE=bins/pdb/SimplePDB.exe
+CMDS=<<EOF
+idpi* bins/pdb/SimplePDB.pdb~0x401022
+idp bins/pdb/SimplePDB.pdb
+f~pdb.failure
+afi.@0x401022
+EOF
+EXPECT=<<EOF
+'@0x401022'f pdb.failure
+0x00401022 1 pdb.failure
+pdb.___security_check_cookie_4
+EOF
+RUN
+
+NAME=idp keeps the PDB entry point of a function starting with nops
+FILE=bins/pdb/SimplePDB.exe
+ARGS=-e io.cache=true
+CMDS=<<EOF
+wx 909033c0c3 @ 0x401010
+idp bins/pdb/SimplePDB.pdb
+afl~pdb._main$
+EOF
+EXPECT=<<EOF
+0x00401010    1      5 pdb._main
+EOF
+RUN
+
+NAME=idp analyzes the incremental linking thunks of the PDB functions
+FILE=malloc://0x20000
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx c3 @ 0x12f10
+wx e9061f0000 @ 0x11005
+idp bins/pdb/Project1.pdb
+afl~0x00011005,0x00012f10
+afia @ 0x11005~thunk
+EOF
+EXPECT=<<EOF
+0x00012f10    1      1 pdb.__setdefaultprecision
+0x00011005    1      5 j.pdb.__setdefaultprecision
+  T thunk       true
+EOF
+EXPECT_ERR=<<EOF
+WARN: Cannot find base address, flags will probably be misplaced
+EOF
+RUN
+
+NAME=idp ends a PDB function at the jmp into an incremental linking thunk
+FILE=malloc://0x20000
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx c3 @ 0x12f10
+wx e9061f0000 @ 0x11005
+wx e920fcffff @ 0x113e0
+idp bins/pdb/Project1.pdb
+afl~0x00011005,0x00012f10,0x000113e0
+EOF
+EXPECT=<<EOF
+0x00011005    1      5 j.pdb.__setdefaultprecision
+0x00012f10    1      1 pdb.__setdefaultprecision
+0x000113e0    1      5 pdb.int___cdecl_r2_test_func_int__int_
+EOF
+EXPECT_ERR=<<EOF
+WARN: Cannot find base address, flags will probably be misplaced
+EOF
+RUN
+
+NAME=idpi* flags the incremental linking thunks after their target
+FILE=--
+CMDS=<<EOF
+e bin.baddr=0
+idpi* bins/pdb/Project1.pdb~j.pdb.__setdefaultprecision,j.pdb.__setargv
+EOF
+EXPECT=<<EOF
+'@0x11005'f j.pdb.__setdefaultprecision
+'@0x1100a'f j.pdb.__setargv
+EOF
+RUN
+
+NAME=idp names a thunk jumped into from a PDB function analyzed through a tail call
+FILE=malloc://0x20000
+ARGS=-a x86 -b 32
+CMDS=<<EOF
+wx c3 @ 0x12830
+wx e921180000 @ 0x1100a
+wx e9f5e0ffff @ 0x12f10
+wx e9061f0000 @ 0x11005
+idp bins/pdb/Project1.pdb
+afl~0x00011005,0x00012f10,0x0001100a,0x00012830
+EOF
+EXPECT=<<EOF
+0x0001100a    1      5 j.pdb.__setargv
+0x00012830    1      1 pdb.__setargv
+0x00012f10    1      5 pdb.__setdefaultprecision
+0x00011005    1      5 j.pdb.__setdefaultprecision
+EOF
+EXPECT_ERR=<<EOF
+WARN: Cannot find base address, flags will probably be misplaced
+EOF
+RUN
+
+NAME=idp names the shared deleting destructor after the scalar one
+FILE=malloc://0x40000
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx c3 @ 0x18054
+idp bins/pdb/ghidra_rust_pdb_bug.pdb
+afl~&0x00018054,scalar_deleting_dtor[0]
+EOF
+EXPECT=<<EOF
+0x00018054
+EOF
+EXPECT_ERR=<<EOF
+WARN: Cannot find base address, flags will probably be misplaced
+EOF
+RUN
 NAME=idp and baddr
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e bin.baddr=0
 idp bins/pdb/Project1.pdb
@@ -58,172 +261,31 @@ EXPECT=<<EOF
 EOF
 RUN
 
-NAME=find structure R2_TEST_STRUCT
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -P ${R2_FILE} | grep -ao R2_TEST_STRUCT
+NAME=rabin2 PDB enum, union and struct layouts
+FILE=--
+CMDS=<<EOF
+rabin2 -P bins/pdb/Project1.pdb~R2_TEST_STRUCT,R2_TEST_UNION,R2_TEST_ENUM,r2_struct_var_,r2_union_var_
+EOF
 EXPECT=<<EOF
-R2_TEST_STRUCT
+enum R2_TEST_ENUM { // type: int32_t
+union R2_TEST_UNION { // size 0x8
+  int32_t r2_union_var_1;
+  double r2_union_var_2;
+struct R2_TEST_STRUCT { // size 0x8
+  int32_t r2_struct_var_1; // offset +0x0
+  int16_t r2_struct_var_2; // offset +0x4
 EOF
 RUN
 
-NAME=find union R2_TEST_UNION
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -P ${R2_FILE} | grep -ao R2_TEST_UNION
-EXPECT=<<EOF
-R2_TEST_UNION
+NAME=rabin2 PDB exports named and anonymous type formats
+FILE=--
+CMDS=<<EOF
+rabin2 -Pr bins/pdb/Project1.pdb~^pf.R2_TEST_STRUCT[0-3]
+rabin2 -Pr bins/pdb/Project1.pdb~^pf._unnamed_tag_[0]:0
 EOF
-RUN
-
-NAME=find enum R2_TEST_ENUM
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -P ${R2_FILE} | grep -ao R2_TEST_ENUM
 EXPECT=<<EOF
-R2_TEST_ENUM
-EOF
-RUN
-
-NAME=member1 offset of structure R2_TEST_STRUCT
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -P ${R2_FILE} | grep r2_struct_var_1 | grep -ao 0x0
-EXPECT=<<EOF
-0x0
-EOF
-RUN
-
-NAME=member2 offset of structure R2_TEST_STRUCT
-
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -P ${R2_FILE} | grep r2_struct_var_2 | grep -ao 0x4
-EXPECT=<<EOF
-0x4
-EOF
-RUN
-
-NAME=member1 name of structure R2_TEST_STRUCT
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -P ${R2_FILE} | grep -ao r2_struct_var_1
-EXPECT=<<EOF
-r2_struct_var_1
-EOF
-RUN
-
-NAME=member2 name of structure R2_TEST_STRUCT
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -P ${R2_FILE} | grep -ao r2_struct_var_2
-EXPECT=<<EOF
-r2_struct_var_2
-EOF
-RUN
-
-NAME=member1 type of structure R2_TEST_STRUCT
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -P ${R2_FILE} | grep r2_struct_var_1 | grep -ao int32_t
-EXPECT=<<EOF
-int32_t
-EOF
-RUN
-
-NAME=member2 type of structure R2_TEST_STRUCT
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -P ${R2_FILE} | grep r2_struct_var_2 | grep -ao uint16_t
-EXPECT=<<EOF
-uint16_t
-EOF
-RUN
-
-NAME=check size of structure R2_TEST_STRUCT
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -P ${R2_FILE} | grep R2_TEST_STRUCT | grep -ao 0x8
-EXPECT=<<EOF
-0x8
-EOF
-RUN
-
-NAME=member1 name of union R2_TEST_UNION
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -P ${R2_FILE} | grep -ao r2_union_var_1
-EXPECT=<<EOF
-r2_union_var_1
-EOF
-RUN
-
-NAME=member2 name of union R2_TEST_UNION
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -P ${R2_FILE} | grep -ao r2_union_var_2
-EXPECT=<<EOF
-r2_union_var_2
-EOF
-RUN
-
-NAME=member1 type of union R2_TEST_UNION
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -P ${R2_FILE} | grep r2_union_var_1 | grep -ao int32_t
-EXPECT=<<EOF
-int32_t
-EOF
-RUN
-
-NAME=member2 type of union R2_TEST_UNION
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -P ${R2_FILE} | grep r2_union_var_2 | grep -ao double
-EXPECT=<<EOF
-double
-EOF
-RUN
-
-NAME=check size of union R2_TEST_UNION
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -P ${R2_FILE} | grep R2_TEST_UNION | grep -ao 0x8
-EXPECT=<<EOF
-0x8
-EOF
-RUN
-
-NAME=redirection test
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -Pr ${R2_FILE} | grep -ao _unnamed_tag_ | head -n1
-EXPECT=<<EOF
-_unnamed_tag_
-EOF
-RUN
-
-NAME=struct export test
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -Pr ${R2_FILE} | grep -ao R2_TEST_STRUCT
-EXPECT=<<EOF
-R2_TEST_STRUCT
-EOF
-RUN
-
-NAME=struct export command
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -Pr ${R2_FILE} | grep R2_TEST_STRUCT | grep -ao pf
-EXPECT=<<EOF
-pf
-EOF
-RUN
-
-NAME=struct export types
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -Pr ${R2_FILE} | grep R2_TEST_STRUCT | grep -ao n4n2
-EXPECT=<<EOF
-n4n2
-EOF
-RUN
-
-NAME=struct export name1
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -Pr ${R2_FILE} | grep R2_TEST_STRUCT | grep -ao r2_struct_var_1
-EXPECT=<<EOF
-r2_struct_var_1
-EOF
-RUN
-
-NAME=struct export name2
-FILE=bins/pdb/Project1.pdb
-CMDS=!!rabin2 -Pr ${R2_FILE} | grep R2_TEST_STRUCT | grep -ao r2_struct_var_2
-EXPECT=<<EOF
-r2_struct_var_2
+pf.R2_TEST_STRUCT n4n2 r2_struct_var_1 r2_struct_var_2
+pf._unnamed_tag_
 EOF
 RUN
 
@@ -236,18 +298,18 @@ EOF
 RUN
 
 NAME=PDB set flag realname
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 idp bins/pdb/Project1.pdb
 fN @ 0x00011000
 EOF
 EXPECT=<<EOF
-pdb.__enc_textbss_end
+__enc$textbss$end
 EOF
 RUN
 
 NAME=idp union members reach sdb via union member vec
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 idp bins/pdb/Project1.pdb
 tk union.R2_TEST_UNION
@@ -268,8 +330,44 @@ union R2_TEST_UNION {
 int32_t,0,0
 struct R2_TEST_STRUCT {
   int32_t r2_struct_var_1;
-  uint16_t r2_struct_var_2;
+  int16_t r2_struct_var_2;
 };
+EOF
+RUN
+
+NAME=idp keeps the members after the vtable pointer of a class
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+idp bins/pdb/r_bp.pdb
+tsc std::exception
+tsc type_info
+EOF
+EXPECT=<<EOF
+struct std::exception {
+  void** __vfptr;
+  struct __std_exception_data _Data;
+};
+struct type_info {
+  void** __vfptr;
+  struct __std_type_info_data _Data;
+};
+EOF
+EXPECT_ERR=<<EOF
+WARN: Cannot find base address, flags will probably be misplaced
+EOF
+RUN
+
+NAME=idp formats the members of simple pointer types as pointers
+FILE=malloc://512
+CMDS=<<EOF
+idpi* bins/pdb/Project1.pdb~pf._iobuf[0-9]
+EOF
+EXPECT=<<EOF
+pf._iobuf p4n4p4n4n4n4n4p4 _ptr _cnt _base _flag _file _charbuf _bufsiz _tmpfname
+EOF
+EXPECT_ERR=<<EOF
+WARN: Cannot find base address, flags will probably be misplaced
 EOF
 RUN
 NAME=PDB rejects a zero page size before counting pages
@@ -283,7 +381,7 @@ EOF
 RUN
 
 NAME=Issue #12924 - Enum with modified underlying type in PDB
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 idp bins/pdb/issue_12924.pdb
 te~tagCOINITBASE
@@ -313,6 +411,24 @@ closed
 EOF
 RUN
 
+NAME=PDB type records without content are not kept as types
+FILE=bins/pdb/truncated-type-records.pdb
+CMDS=<<EOF
+ts- *
+iy
+idp bins/pdb/truncated-type-records.pdb
+ts
+EOF
+EXPECT=<<EOF
+struct S {
+  int32_t a;
+};
+
+
+S
+EOF
+RUN
+
 NAME=pdb S_PUB32_ST names use their length byte
 FILE=--
 CMDS=<<EOF
@@ -332,6 +448,20 @@ idpi bins/pdb/pub32-missing-names.pdb~.text
 EOF
 EXPECT=<<EOF
 0x00001010  2  .text  valid
+0x00001000  2  .text  function
+0x00001018  2  .text  main
+0x00001056  2  .text  mainCRTStartup
+EOF
+RUN
+
+NAME=idpi script skips empty and whitespace-only public names
+FILE=bins/pdb/SimplePDB.exe
+CMDS=<<EOF
+idpi* bins/pdb/SimplePDB-empty-names.pdb~f pdb.void___cdecl_SomeCoolFunction_void_,f pdb.__imp__printf,f pdb._main
+EOF
+EXPECT=<<EOF
+'@0x401010'f pdb._main
+'@0x401290'f pdb._mainCRTStartup
 EOF
 RUN
 
@@ -386,7 +516,7 @@ EOF2
 RUN
 
 NAME=pdb DBI module_size larger than the stream is rejected before allocating it
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 idpi bins/pdb/dbi-module-size.pdb
 ?e done
@@ -403,7 +533,7 @@ EOF
 RUN
 
 NAME=pdb DBI rejects negative, overflowing and wrapped section sizes
-FILE=-
+FILE=malloc://512
 ARGS=-e log.level=1
 CMDS=<<EOF
 idpi bins/pdb/dbi-section-negative.pdb
@@ -425,7 +555,7 @@ EOF
 RUN
 
 NAME=pdb DBI rejects incomplete module records, names and padding
-FILE=-
+FILE=malloc://512
 ARGS=-e log.level=1
 CMDS=<<EOF
 idpi bins/pdb/dbi-module-truncated.pdb
@@ -450,7 +580,7 @@ EOF
 RUN
 
 NAME=pdb stream directory and streams cannot use more pages than the file has
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 idpi bins/pdb/aliased-directory.pdb
 idpi bins/pdb/aliased-streams.pdb
@@ -471,7 +601,7 @@ EOF
 RUN
 
 NAME=pdb omap lookups do not walk the entry list per symbol
-FILE=-
+FILE=malloc://512
 TIMEOUT=10
 CMDS=<<EOF
 idpi bins/pdb/omap-last-entry.pdb~?
@@ -484,5 +614,101 @@ EOF
 EXPECT_ERR=<<EOF
 WARN: Cannot find base address, flags will probably be misplaced
 WARN: Cannot find base address, flags will probably be misplaced
+EOF
+RUN
+
+NAME=idpi script analyzes each aliased PDB address once
+FILE=--
+TIMEOUT=10
+CMDS=<<END
+e bin.baddr=0x400000
+idpi* bins/pdb/omap-last-entry.pdb~^af @
+END
+EXPECT=<<END
+af @ 0x406000 @e:anal.nopskip=false
+END
+RUN
+
+NAME=PDB public and module addresses skip invalid OMAP results and preserve aliases
+FILE=--
+CMDS=<<END
+e bin.baddr=0x400000
+idpi* bins/pdb/omap-symbol-addresses.pdb~f pdb.
+idpi* bins/pdb/omap-symbol-addresses.pdb~^af @
+e bin.baddr=0xfffffffffffff000
+idpi bins/pdb/omap-symbol-addresses.pdb~?
+END
+EXPECT=<<END
+'@0x402000'f pdb.valid
+'@0x402000'f pdb.alias
+'@0x80400000'f pdb.high
+'@0x403000'f pdb.module_valid 6
+'@0x80401000'f pdb.module_high 6
+af @ 0x402000 @e:anal.nopskip=false
+af @ 0x80400000 @e:anal.nopskip=false
+af @ 0x403000 @e:anal.nopskip=false
+af @ 0x80401000 @e:anal.nopskip=false
+0
+END
+RUN
+
+NAME=PDB module stream parsers are indexed by stream number
+FILE=--
+TIMEOUT=10
+CMDS=<<END
+e bin.baddr=0
+idpi bins/pdb/many-module-streams.pdb~?
+idpi bins/pdb/many-module-streams.pdb~:16383
+END
+EXPECT=<<END
+16384
+0x00040ff0  2  .text  module_16383
+END
+RUN
+
+NAME=PDB parser indices keep the first duplicate and skip out of range streams
+FILE=--
+CMDS=<<END
+e bin.baddr=0
+idpi bins/pdb/module-parser-indices.pdb
+END
+EXPECT=<<END
+0x00001000  2  .text  public
+0x00001010  2  .text  first
+END
+RUN
+
+NAME=function flags preserve normal nopskip behavior
+FILE=malloc://256
+ARGS=-a x86 -b 32 -e anal.nopskip=true
+CMDS=<<EOF
+wx ccc3 @ 0x50
+wx ccc3 @ 0x60
+fs functions
+f test.function @ 0x50
+fs symbols
+f test.symbol @ 0x60
+af @ 0x50
+af @ 0x60
+aflq
+EOF
+EXPECT=<<EOF
+0x00000051
+0x00000061
+EOF
+RUN
+
+NAME=idpi script preserves PDB entrypoints and restores nopskip
+FILE=bins/pdb/SimplePDB.exe
+ARGS=-e io.cache=true -e anal.nopskip=true
+CMDS=<<EOF
+wx 909033c0c3 @ 0x401010
+.idpi* bins/pdb/SimplePDB.pdb
+afl~pdb._main$
+e anal.nopskip
+EOF
+EXPECT=<<EOF
+0x00401010    1      5 pdb._main
+true
 EOF
 RUN

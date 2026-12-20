@@ -8,9 +8,6 @@ R_VEC_TYPE(RVecDebugTracepoint, RDebugTracepointItem);
 
 R_API RDebugTrace *r_debug_trace_new(void) {
 	RDebugTrace *t = R_NEW0 (RDebugTrace);
-	if (!t) {
-		return NULL;
-	}
 	t->tag = 1; // UT32_MAX;
 	t->addresses = NULL;
 	t->enabled = false;
@@ -65,9 +62,6 @@ R_API bool r_debug_trace_ins_before(RDebug *dbg) {
 		return false;
 	}
 	dbg->cur_op = R_NEW0 (RAnalOp);
-	if (!dbg->cur_op) {
-		return false;
-	}
 	if (!r_anal_op (dbg->anal, dbg->cur_op, pc, buf_pc, sizeof (buf_pc), R_ARCH_OP_MASK_VAL)) {
 		r_anal_op_free (dbg->cur_op);
 		dbg->cur_op = NULL;
@@ -138,6 +132,7 @@ R_API bool r_debug_trace_ins_after(RDebug *dbg) {
 				// add reg write
 				ut64 data = r_reg_get_value (dbg->reg, ri);
 				r_debug_session_add_reg_change (dbg->session, ri->arena, ri->offset, data);
+				r_unref (ri);
 			} else {
 				R_LOG_WARN ("Missing register %s", val->reg);
 			}
@@ -181,6 +176,7 @@ R_API bool r_debug_trace_pc(RDebug *dbg, ut64 pc) {
 	int res = dbg->iob.read_at (dbg->iob.io, pc, buf, sizeof (buf));
 	if (res < 1 || r_anal_op (dbg->anal, &op, pc, buf, res, R_ARCH_OP_MASK_ESIL) < 1) {
 		R_LOG_ERROR ("trace_pc: cannot get opcode size at 0x%"PFMT64x, pc);
+		r_anal_op_fini (&op);
 		return false;
 	}
 	r_debug_trace_op (dbg, &op);
@@ -371,7 +367,7 @@ R_API RDebugTracepointItem *r_debug_trace_add(RDebug *dbg, ut64 addr, int size) 
 			// avoid tracing the same instruction twice
 			return NULL;
 		}
-		last_times = last->times + 1;
+		last_times = last->times < INT_MAX? last->times + 1: INT_MAX;
 	}
 	int pos = RVecDebugTracepoint_length (dbg->trace->traces) + 1;
 	// emplacedback pointers are not constant, so we may rely on the index instead of ptr

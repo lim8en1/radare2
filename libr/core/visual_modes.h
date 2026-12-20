@@ -3,9 +3,30 @@
 #ifndef R_CORE_VISUAL_MODES_H
 #define R_CORE_VISUAL_MODES_H
 
-#include <r_core.h>
+#include <r_core_priv.h>
 
+#define VISUAL_MODE_KEYS "xadvc"
+#define VISUAL_MODE_COUNT (sizeof (VISUAL_MODE_KEYS) - 1)
 #define PRINT_HEX_FORMATS 14
+
+enum {
+	DIS_MODE_PDC = 5,
+	PRINT_DIS_FORMATS
+};
+
+static inline bool visual_is_pdc(const RCoreVisual *v) {
+	return (v->printidx == R_CORE_VISUAL_MODE_PD || v->printidx == R_CORE_VISUAL_MODE_DB)
+		&& v->disMode == DIS_MODE_PDC;
+}
+
+static inline void visual_panels_open(RCore *core) {
+	RCorePriv *priv = core->priv;
+	if (priv->panels_open) {
+		priv->panels_open (core);
+	} else {
+		R_LOG_ERROR ("The panels core plugin is not loaded");
+	}
+}
 
 static inline int visual_op_size(RCore *core, ut64 addr, int size) {
 	const int codealign = core->anal->config->codealign;

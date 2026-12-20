@@ -9,7 +9,8 @@
 #define SWITCH_SDB_NS "switches"
 
 typedef struct {
-	RIOMap *switch_map;
+	RInterval switch_range;
+	bool has_switch_map;
 	HtUP *validated_targets;
 	HtUP *analyzed_targets;
 } JmptblTargetCtx;
@@ -113,6 +114,7 @@ typedef struct {
 	int index_reg;
 	bool signed_entries;
 	bool word_load;
+	bool wide_index;
 } Arm64Dispatch;
 
 static bool arm64_resolve_dispatch(RAnal *anal, RList *leaddrs, ut64 br_addr, const char *target_reg, Arm64Dispatch *dispatch) {
@@ -153,6 +155,17 @@ static bool arm64_resolve_dispatch(RAnal *anal, RList *leaddrs, ut64 br_addr, co
 						dispatch->signed_entries = op.sign;
 						dispatch->word_load = ld->reg[0] == 'w';
 						dispatch->loadsize = op.ptrsize;
+						if (op.ptrsize == 8) {
+							// LDR Xt, [Xn, Rm, <extend> #3] followed by ADD and BR.
+							// An unscaled access does not prove an eight-byte stride.
+							if ((insn & 0xffe01c00) != 0xf8601800 || dispatch->index_reg == 31
+									|| dispatch->loadaddr + 4 != add_addr || add_addr + 4 != br_addr
+									|| shift || dispatch->extend >= 0 || R_ARCH_CONFIG_IS_BIG_ENDIAN (anal->config)) {
+								r_anal_op_fini (&op);
+								return false;
+							}
+							dispatch->wide_index = (insn >> 13) & 1;
+						}
 						stop = true;
 					}
 				}
@@ -219,7 +232,7 @@ static bool arm64_resolve_dispatch(RAnal *anal, RList *leaddrs, ut64 br_addr, co
 
 // Swift enum dispatchers select an index from small constants instead of
 // comparing that index against a bound. A nearby CMP can concern another arg.
-static ut64 arm64_index_bound(RAnal *anal, RAnalFunction *fcn, RAnalBlock *bb, const Arm64Dispatch *dispatch) {
+static ut64 arm64_index_bound(RAnal *anal, RAnalFunction *fcn, RAnalBlock *bb, const Arm64Dispatch *dispatch, ut64 *guard_default) {
 	if (dispatch->index_reg < 0) {
 		return UT64_MAX;
 	}
@@ -252,7 +265,20 @@ static ut64 arm64_index_bound(RAnal *anal, RAnalFunction *fcn, RAnalBlock *bb, c
 			const ut32 insn = r_read_ble32 (buf + i, R_ARCH_CONFIG_IS_BIG_ENDIAN (anal->config));
 			const unsigned rd = insn & 31, rn = insn >> 5 & 31, rm = insn >> 16 & 31;
 			bounds[31] = 0; // WZR / XZR in the supported instructions
-			if ((insn & 0x7f800000) == 0x52800000) { // MOVZ Wd / Xd
+			if (!pass && dispatch->loadsize == 8 && i + 8 == size
+					&& (insn & 0x7fc0001f) == 0x7100001f && rn == dispatch->index_reg
+					&& (!dispatch->wide_index || (insn >> 31))) {
+				// CMP Wm/Xm, #limit immediately before the unsigned bounds branch.
+				const ut32 branch = r_read_le32 (buf + i + 4);
+				const int cond = branch & 15;
+				const ut64 limit = (insn >> 10) & 0xfff;
+				const bool on_jump = pred->jump == bb->addr;
+				if ((branch & 0xff000010) == 0x54000000 && pred->jump != pred->fail
+						&& (on_jump? cond == 3 || cond == 9: cond == 2 || cond == 8)) {
+					bounds[rn] = limit - (cond == 2 || cond == 3);
+					*guard_default = on_jump? pred->fail: pred->jump;
+				}
+			} else if ((insn & 0x7f800000) == 0x52800000) { // MOVZ Wd / Xd
 				bounds[rd] = (ut64)(insn >> 5 & 0xffff) << ((insn >> 21 & 3) * 16);
 			} else if ((insn & 0x7fe0ffe0) == 0x2a0003e0) { // MOV register
 				bounds[rd] = bounds[rm];
@@ -300,9 +326,13 @@ static inline ut64 get_mips_gp_base(RAnal *anal, ut64 ip) {
 }
 
 static void jmptbl_target_ctx_init(JmptblTargetCtx *ctx, RAnal *anal, ut64 switch_addr) {
-	ctx->switch_map = anal->iob.map_get_at
+	const RIOMap *map = anal->iob.map_get_at
 		? anal->iob.map_get_at (anal->iob.io, switch_addr)
 		: NULL;
+	ctx->has_switch_map = map != NULL;
+	if (map) {
+		ctx->switch_range = map->itv;
+	}
 	ctx->validated_targets = ht_up_new0 ();
 	ctx->analyzed_targets = ht_up_new0 ();
 }
@@ -312,7 +342,6 @@ static void jmptbl_target_ctx_fini(JmptblTargetCtx *ctx) {
 	ht_up_free (ctx->analyzed_targets);
 	ctx->validated_targets = NULL;
 	ctx->analyzed_targets = NULL;
-	ctx->switch_map = NULL;
 }
 
 static bool check_jmptbl_case_target(RAnal *anal, JmptblTargetCtx *ctx, ut64 case_addr) {
@@ -325,7 +354,7 @@ static bool check_jmptbl_case_target(RAnal *anal, JmptblTargetCtx *ctx, ut64 cas
 			return false;
 		}
 		// Keep jump-table targets in the same map as the dispatcher, matching direct-jump behavior.
-		if (ctx->switch_map && !r_io_map_contain (ctx->switch_map, case_addr)) {
+		if (ctx->has_switch_map && !r_itv_contain (ctx->switch_range, case_addr)) {
 			return false;
 		}
 	}
@@ -803,6 +832,11 @@ static bool switch_apply_flagged(RAnal *anal, RAnalFunction *fcn, RAnalBlock *bl
 	}
 	ut32 i;
 	ut32 last_applied = 0;
+	const bool registered = fcn && r_anal_function_is_registered (fcn);
+	bool removed = false;
+	if (fcn) {
+		(void)r_ref (fcn);
+	}
 	// case scans may delete the caller's block
 	if (block) {
 		block = r_ref (block);
@@ -866,11 +900,15 @@ static bool switch_apply_flagged(RAnal *anal, RAnalFunction *fcn, RAnalBlock *bl
 		if (scan != UT64_MAX) {
 			// a command applies the switch outside any walk, so the case is scanned here
 			r_anal_function_scan_switch_case (anal, fcn, scan);
+			if (registered && !r_anal_function_is_registered (fcn)) {
+				removed = true;
+				break;
+			}
 		}
 		block = switch_block_refetch (anal, block, spec->startea);
 		last_applied = i + 1;
 	}
-	if (last_applied > 0) {
+	if (!removed && last_applied > 0) {
 		ut64 def = def_jump;
 		if (def == 0) {
 			def = UT64_MAX;
@@ -880,10 +918,11 @@ static bool switch_apply_flagged(RAnal *anal, RAnalFunction *fcn, RAnalBlock *bl
 		switch_op_apply_spec (block, spec);
 	}
 	r_unref (block);
+	r_unref (fcn);
 	free (jmptbl);
 	free (vtbl);
 	jmptbl_target_ctx_fini (&target_ctx);
-	return last_applied > 0;
+	return !removed && last_applied > 0;
 }
 
 // Predicate: returns true when the spec carries fields the legacy
@@ -998,7 +1037,29 @@ static bool jmptbl_ref_is_table(RAnal *anal, const JmptblArch *a, ut64 ref, ut64
 		return false;
 	}
 	ut64 jmpptr = switch_read_entry (buf, (ut8)sz, false);
+	if (!jmpptr || jmpptr == UT32_MAX || jmpptr == UT64_MAX) {
+		return false;
+	}
 	return jmptbl_fixup_jmpptr (anal, a, ref, sz, ref, &jmpptr);
+}
+
+static bool jmptbl_has_table_ref(RAnal *anal, const JmptblArch *a, ut64 ref, ut64 sz) {
+	if (!r_anal_xrefs_has_xrefs_at (anal, ref)) {
+		return false;
+	}
+	RVecAnalRef *refs = r_anal_xrefs_get (anal, ref);
+	RAnalRef *xref;
+	bool found = false;
+	if (refs) {
+		R_VEC_FOREACH (refs, xref) {
+			if (R_ANAL_REF_TYPE_MASK (xref->type) == R_ANAL_REF_TYPE_DATA) {
+				found = jmptbl_ref_is_table (anal, a, ref, sz);
+				break;
+			}
+		}
+	}
+	RVecAnalRef_free (refs);
+	return found;
 }
 
 static void jmptbl_update_next_ref(RAnal *anal, const JmptblArch *a, ut64 jmptbl_loc, ut64 sz, ut64 ref, ut64 *next) {
@@ -1064,7 +1125,6 @@ typedef struct {
 	Arm64Dispatch dispatch;
 	ut8 *table;
 	RBitset *seen;
-	RIOMap *map;
 	ut64 valid_cases;
 	ut64 size; // cases the bound names
 	ut64 default_case;
@@ -1078,7 +1138,8 @@ typedef struct {
 struct r_anal_switch_cursor_t {
 	SwitchCursorKind kind;
 	RAnal *anal;
-	RAnalFunction *fcn;
+	R_OWNED RAnalFunction *fcn;
+	bool registered;
 	R_OWNED RAnalBlock *block; // the dispatch block, found again when a case's scan splits or deletes it
 	ut64 ip; // the switch instruction
 	JmptblTargetCtx ctx;
@@ -1183,8 +1244,9 @@ R_API bool r_anal_jmptbl_walk(RAnal *anal, RAnalFunction *fcn, RAnalBlock *block
 	// jmptbl_size can not always be determined
 	if (jmptbl_size == 0) {
 		jmptbl_size = jmptbl_size_from_next_ref (anal, &a, jmptbl_loc, sz);
+		// The next reference is an upper bound, not a known case count.
 		jmptbl_size = jmptbl_size
-			? jmptbl_limit_cases (anal, jmptbl_size, ip)
+			? R_MIN (jmptbl_size, jmptbl_maxcases (anal))
 			: jmptbl_maxcases (anal);
 	} else {
 		jmptbl_size = jmptbl_limit_cases (anal, jmptbl_size, ip);
@@ -1328,6 +1390,19 @@ static bool backtrack_small_bound(RAnal *anal, RAnalBlock *bb, ut8 *bb_buf, int 
 	return false;
 }
 
+static bool jmptbl_guard_excludes_equal(RAnalCondType cond, bool table_on_jump) {
+	switch (cond) {
+	case R_ANAL_CONDTYPE_LO:
+	case R_ANAL_CONDTYPE_LT:
+		return table_on_jump;
+	case R_ANAL_CONDTYPE_HS:
+	case R_ANAL_CONDTYPE_GE:
+		return !table_on_jump;
+	default:
+		return false;
+	}
+}
+
 R_API bool try_get_delta_jmptbl_info(RAnal *anal, RAnalFunction *fcn, ut64 jmp_addr, ut64 lea_addr, ut64 *table_size, ut64 *default_case, st64 *start_casenum_shift) {
 	if (lea_addr > jmp_addr) {
 		return false;
@@ -1351,6 +1426,7 @@ R_API bool try_get_delta_jmptbl_info(RAnal *anal, RAnalFunction *fcn, ut64 jmp_a
 	}
 
 	bool foundCmp = false;
+	const bool is_x86 = r_str_startswith (r_str_get (R_UNWRAP3 (anal, config, arch)), "x86");
 	int len = 0;
 	ut64 cmp_val = 0;
 	ut64 i;
@@ -1365,10 +1441,17 @@ R_API bool try_get_delta_jmptbl_info(RAnal *anal, RAnalFunction *fcn, ut64 jmp_a
 				r_anal_op_fini (&tmp_aop);
 				continue;
 			}
-			// pick the fall-through edge as default when the jump targets the table dispatcher
 			const ut64 fallthrough = lea_addr + i + len;
-			*default_case = (tmp_aop.jump == fallthrough)? tmp_aop.fail: tmp_aop.jump;
-			if (tmp_aop.cond == R_ANAL_CONDTYPE_HI) {
+			*default_case = tmp_aop.jump == fallthrough? tmp_aop.fail: tmp_aop.jump;
+			if (is_x86) {
+				// The linear scan can infer a fall-through guard when the jump leaves its range.
+				const bool jumps_away = tmp_aop.jump != UT64_MAX
+					&& (tmp_aop.jump < lea_addr || tmp_aop.jump > jmp_addr);
+				if (isValid && cmp_val && jumps_away && tmp_aop.fail == fallthrough
+						&& jmptbl_guard_excludes_equal (tmp_aop.cond, false)) {
+					*table_size = cmp_val;
+				}
+			} else if (tmp_aop.cond == R_ANAL_CONDTYPE_HI) {
 				*table_size = cmp_val;
 			}
 			r_anal_op_fini (&tmp_aop);
@@ -1382,7 +1465,6 @@ R_API bool try_get_delta_jmptbl_info(RAnal *anal, RAnalFunction *fcn, ut64 jmp_a
 		}
 		isValid = jmptbl_cmp_info (&tmp_aop, true, table_size, &cmp_val, NULL);
 		r_anal_op_fini (&tmp_aop);
-		// TODO: check the jmp for whether val is included in valid range or not (ja vs jae)
 		foundCmp = true;
 	}
 	if (isValid) {
@@ -1529,7 +1611,13 @@ R_API bool try_get_jmptbl_info(RAnal *anal, RAnalFunction *fcn, ut64 addr, RAnal
 			break;
 		}
 		r_anal_op_fini (&tmp_aop);
-		// TODO: check the jmp for whether val is included in valid range or not (ja vs jae)
+		const bool table_on_jump = prev_bb->jump == my_bb->addr;
+		const bool has_default = *default_case != UT64_MAX && *default_case != my_bb->addr;
+		if (isValid && cmp_val && *table_size == cmp_val + 1 && has_default && prev_bb->cond
+				&& r_str_startswith (r_str_get (R_UNWRAP3 (anal, config, arch)), "x86")
+				&& jmptbl_guard_excludes_equal (prev_bb->cond->type, table_on_jump)) {
+			*table_size = cmp_val;
+		}
 		break;
 	}
 	if (isValid) {
@@ -1567,6 +1655,11 @@ R_API void r_anal_jmptbl_list(RAnal *anal, RAnalFunction *fcn, RAnalBlock *bb, u
 	RBitset *s = r_bitset_new ();
 	RAnalCaseOp *kase;
 	RListIter *iter;
+	const bool registered = fcn && r_anal_function_is_registered (fcn);
+	bool removed = false;
+	if (fcn) {
+		(void)r_ref (fcn);
+	}
 	// case scans may delete the caller's block
 	if (bb) {
 		bb = r_ref (bb);
@@ -1576,11 +1669,18 @@ R_API void r_anal_jmptbl_list(RAnal *anal, RAnalFunction *fcn, RAnalBlock *bb, u
 		if (scan != UT64_MAX) {
 			// listing is not a walk, so the case is scanned here as it always was
 			r_anal_function_scan_switch_case (anal, fcn, scan);
+			if (registered && !r_anal_function_is_registered (fcn)) {
+				removed = true;
+				break;
+			}
 		}
 		bb = switch_block_refetch (anal, bb, saddr);
 	}
-	apply_switch (anal, fcn, bb, saddr, saddr, jaddr, UT64_MAX,
-		r_list_length (cases), UT64_MAX, loadsz);
+	if (!removed) {
+		apply_switch (anal, fcn, bb, saddr, saddr, jaddr, UT64_MAX,
+			r_list_length (cases), UT64_MAX, loadsz);
+	}
+	r_unref (fcn);
 	r_unref (bb);
 	r_bitset_free (s);
 }
@@ -1595,7 +1695,7 @@ R_IPI bool r_anal_jmptbl_arm64_from_br(RAnal *anal, RAnalFunction *fcn, RAnalBlo
 	}
 	// A later unrelated load must not change the table's element width.
 	loadsize = dispatch.loadsize;
-	if (loadsize != 1 && loadsize != 2 && loadsize != 4) {
+	if (loadsize != 1 && loadsize != 2 && loadsize != 4 && loadsize != 8) {
 		return false;
 	}
 	// The predecessor bound is a case count; cmpval is the raw immediate
@@ -1623,10 +1723,14 @@ R_IPI bool r_anal_jmptbl_arm64_from_br(RAnal *anal, RAnalFunction *fcn, RAnalBlo
 		}
 		table_size = alt_size;
 	}
-	const ut64 index_bound = arm64_index_bound (anal, fcn, bb, &dispatch);
+	ut64 guard_default = UT64_MAX;
+	const ut64 index_bound = arm64_index_bound (anal, fcn, bb, &dispatch, &guard_default);
+	if (loadsize == 8 && (index_bound == UT64_MAX || guard_default == UT64_MAX)) {
+		return false;
+	}
 	if (index_bound != UT64_MAX) {
 		table_size = index_bound + 1;
-		alt_default = UT64_MAX;
+		alt_default = guard_default;
 		bounded = true;
 	}
 	if (table_size == 0 || table_size == UT64_MAX) {
@@ -1646,7 +1750,6 @@ R_IPI bool r_anal_jmptbl_arm64_from_br(RAnal *anal, RAnalFunction *fcn, RAnalBlo
 	c->count = max;
 	c->arm64 = (SwitchArm64State){
 		.dispatch = dispatch, .table = table, .seen = r_bitset_new (),
-		.map = anal->iob.map_get_at (anal->iob.io, op->addr),
 		.size = table_size, .default_case = alt_default, .bounded = bounded, .loadsize = loadsize,
 	};
 	return switch_cursor_run (c, sink);
@@ -1654,11 +1757,9 @@ R_IPI bool r_anal_jmptbl_arm64_from_br(RAnal *anal, RAnalFunction *fcn, RAnalBlo
 
 static RAnalSwitchCursor *switch_cursor_new(RAnal *anal, RAnalFunction *fcn, R_UNOWNED RAnalBlock *block, ut64 ip, int ret0) {
 	RAnalSwitchCursor *c = R_NEW0 (RAnalSwitchCursor);
-	if (!c) {
-		return NULL;
-	}
 	c->anal = anal;
-	c->fcn = fcn;
+	c->fcn = fcn? r_ref (fcn): NULL;
+	c->registered = fcn && r_anal_function_is_registered (fcn);
 	c->block = block? r_ref (block): NULL;
 	c->ip = ip;
 	c->ret0 = ret0;
@@ -1668,6 +1769,9 @@ static RAnalSwitchCursor *switch_cursor_new(RAnal *anal, RAnalFunction *fcn, R_U
 
 // What the walker returns, the way each one has always counted it.
 static int switch_cursor_result(const RAnalSwitchCursor *c) {
+	if (c->registered && !r_anal_function_is_registered (c->fcn)) {
+		return false;
+	}
 	switch (c->kind) {
 	case SWITCH_CURSOR_TABLE:
 		return c->ret0 || c->legacy.a.mips || c->applied;
@@ -1696,6 +1800,10 @@ static bool switch_cursor_legacy_next(RAnalSwitchCursor *c, ut64 *target) {
 			case_loc = t->loc == t->off? t->casetbl_loc + i: t->loc + entry_off;
 		} else {
 			const ut64 offs = i * t->sz;
+			// Case analysis can discover an adjacent table after this walk starts.
+			if (t->autosize && i > 0 && jmptbl_has_table_ref (anal, &t->a, t->loc + offs, t->sz)) {
+				break;
+			}
 			jmpptr = switch_read_entry (t->table + offs, (ut8)t->sz, false);
 			meta_loc = case_loc = t->loc + offs;
 			meta_sz = case_sz = t->sz;
@@ -1777,7 +1885,7 @@ static bool switch_cursor_arm64_next(RAnalSwitchCursor *c, ut64 *target) {
 		}
 		const ut64 caseaddr = d->basptr + delta * d->scale;
 		if ((caseaddr & 3) || !anal->iob.is_valid_offset (anal->iob.io, caseaddr, 0)
-				|| (t->map && !r_io_map_contain (t->map, caseaddr))) {
+				|| (c->ctx.has_switch_map && !r_itv_contain (c->ctx.switch_range, caseaddr))) {
 			continue;
 		}
 		const ut64 entry_addr = d->tblptr + i * esize;
@@ -1810,8 +1918,11 @@ static R_TRANSIENT RAnalBlock *switch_cursor_block(RAnalSwitchCursor *c) {
 
 R_IPI bool r_anal_switch_cursor_step(RAnalSwitchCursor *c, ut64 *target) {
 	R_RETURN_VAL_IF_FAIL (c && target, false);
-	(void) switch_cursor_block (c);
 	*target = UT64_MAX;
+	if (c->registered && !r_anal_function_is_registered (c->fcn)) {
+		return false;
+	}
+	(void) switch_cursor_block (c);
 	switch (c->kind) {
 	case SWITCH_CURSOR_TABLE:
 	case SWITCH_CURSOR_CASETBL:
@@ -1830,12 +1941,13 @@ R_IPI bool r_anal_switch_cursor_step(RAnalSwitchCursor *c, ut64 *target) {
 R_IPI void r_anal_switch_cursor_finish(RAnalSwitchCursor *c) {
 	R_RETURN_IF_FAIL (c);
 	RAnal *anal = c->anal;
-	RAnalBlock *block = switch_cursor_block (c);
+	const bool removed = c->registered && !r_anal_function_is_registered (c->fcn);
+	RAnalBlock *block = removed? NULL: switch_cursor_block (c);
 	switch (c->kind) {
 	case SWITCH_CURSOR_TABLE:
 	case SWITCH_CURSOR_CASETBL: {
 		SwitchLegacyState *t = &c->legacy;
-		if (c->idx > 0) {
+		if (!removed && c->idx > 0) {
 			if (t->default_case == 0) {
 				t->default_case = UT64_MAX;
 			}
@@ -1847,7 +1959,7 @@ R_IPI void r_anal_switch_cursor_finish(RAnalSwitchCursor *c) {
 		break;
 	}
 	case SWITCH_CURSOR_ARM:
-		if (c->idx > 0) {
+		if (!removed && c->idx > 0) {
 			ut64 default_case = c->arm.default_case;
 			if (default_case == 0 || default_case == UT32_MAX) {
 				default_case = UT64_MAX;
@@ -1857,7 +1969,7 @@ R_IPI void r_anal_switch_cursor_finish(RAnalSwitchCursor *c) {
 		break;
 	case SWITCH_CURSOR_ARM64: {
 		SwitchArm64State *t = &c->arm64;
-		if (t->valid_cases) {
+		if (!removed && t->valid_cases) {
 			apply_switch (anal, c->fcn, block, c->ip, c->ip, t->dispatch.tblptr, UT64_MAX,
 				t->valid_cases, t->bounded? t->default_case: UT64_MAX, t->loadsize);
 			// Do not mistake a partial or unbounded table for a complete CFG.
@@ -1873,6 +1985,7 @@ R_IPI void r_anal_switch_cursor_finish(RAnalSwitchCursor *c) {
 	}
 	jmptbl_target_ctx_fini (&c->ctx);
 	r_unref (c->block);
+	r_unref (c->fcn);
 	free (c);
 }
 

@@ -5,6 +5,7 @@
 #include <r_lib.h>
 #include <r_bin.h>
 #include "../i/private.h"
+#include "../format/go/go.h"
 #include "elf/elf.h"
 #include <sdb/ht_uu.h>
 
@@ -118,23 +119,34 @@ static bool sections_vec(RBinFile *bf) {
 	return true;
 }
 
+static inline bool reloc_uses_section_symtab(ELFOBJ *eo, const RBinElfReloc *rel) {
+	return eo->section_symbols_by_ord && rel->uses_section_symtab;
+}
+
+static inline RBinSymbol *reloc_symbol(ELFOBJ *eo, const RBinElfReloc *rel) {
+	const bool section = reloc_uses_section_symtab (eo, rel);
+	RBinSymbol **symbols = section? eo->section_symbols_by_ord: eo->symbols_by_ord;
+	const size_t size = section? eo->section_symbols_by_ord_size: eo->symbols_by_ord_size;
+	return rel->sym && rel->sym < size? symbols[rel->sym]: NULL;
+}
+
 static inline bool reloc_is_import(ELFOBJ *eo, const RBinElfReloc *rel) {
-	return rel->sym && rel->sym < eo->imports_by_ord_size && eo->imports_by_ord[rel->sym];
+	return !reloc_uses_section_symtab (eo, rel) && rel->sym && rel->sym < eo->imports_by_ord_size && eo->imports_by_ord[rel->sym];
 }
 
 // a common symbol has no address until link time, so it gets a slot too
-static inline const RBinElfSpecialSym *special_sym(ELFOBJ *eo, ut64 ord) {
-	return eo->special_by_ord? ht_up_find (eo->special_by_ord, ord, NULL): NULL;
+static inline const RBinElfSpecialSym *special_sym(ELFOBJ *eo, const RBinElfReloc *rel) {
+	HtUP *special = reloc_uses_section_symtab (eo, rel)? eo->section_special_by_ord: eo->special_by_ord;
+	return special? ht_up_find (special, rel->sym, NULL): NULL;
 }
 
-static inline bool reloc_has_slot(ELFOBJ *eo, const RBinElfReloc *rel) {
-	const RBinElfSpecialSym *ss = special_sym (eo, rel->sym);
+static inline bool reloc_has_slot(ELFOBJ *eo, const RBinElfReloc *rel, const RBinElfSpecialSym *ss) {
 	return reloc_is_import (eo, rel) || (ss && ss->common);
 }
 
 // a tls symbol's value is an offset in the thread block, not an address
 static inline bool reloc_sym_is_tls(ELFOBJ *eo, const RBinElfReloc *rel) {
-	const RBinSymbol *sym = (rel->sym < eo->symbols_by_ord_size)? eo->symbols_by_ord[rel->sym]: NULL;
+	const RBinSymbol *sym = reloc_symbol (eo, rel);
 	const char *type = sym? sym->type: reloc_is_import (eo, rel)? eo->imports_by_ord[rel->sym]->type: NULL;
 	return type && !strcmp (type, R_BIN_TYPE_TLS_STR);
 }
@@ -183,8 +195,9 @@ static char *swift_elf_slot(void *user, ut64 va, ut64 *target) {
 			if (reloc_is_import (eo, rel)) {
 				return strdup (r_bin_name_tostring2 (eo->imports_by_ord[rel->sym]->name, 'o'));
 			}
-			if (rel->sym < eo->symbols_by_ord_size && eo->symbols_by_ord[rel->sym]) {
-				return strdup (r_bin_name_tostring2 (eo->symbols_by_ord[rel->sym]->name, 'o'));
+			RBinSymbol *sym = reloc_symbol (eo, rel);
+			if (sym) {
+				return strdup (r_bin_name_tostring2 (sym->name, 'o'));
 			}
 		}
 		if (rel->laddr) {
@@ -295,6 +308,7 @@ static void process_constructors(RBinFile *bf, RList *ret, int bits) {
 	if (!secs) {
 		return;
 	}
+	const bool be = Elf_(is_big_endian) (bf->bo->bin_obj);
 	RBinSection *sec;
 	R_VEC_FOREACH (secs, sec) {
 		if (sec->size > ALLOC_SIZE_LIMIT) {
@@ -333,7 +347,7 @@ static void process_constructors(RBinFile *bf, RList *ret, int bits) {
 		const ut64 ptrmax = ptrsize == 4? UT32_MAX: UT64_MAX;
 		ut64 i;
 		for (i = 0; i + ptrsize <= len; i += ptrsize) {
-			ut64 addr = ptrsize == 4? r_read_le32 (buf + i): r_read_le64 (buf + i);
+			ut64 addr = ptrsize == 4? r_read_ble32 (buf + i, be): r_read_ble64 (buf + i, be);
 			if (addr && addr != ptrmax) {
 				r_list_append (ret, newEntry (bf, sec->paddr + i, sec->vaddr + i, addr, type, bits));
 			}
@@ -382,9 +396,6 @@ static RList* entries(RBinFile *bf) {
 		&& is_in_load_memory (eo, e_entry);
 	if (paddr != UT64_MAX || unbacked) {
 		RBinAddr *ptr = R_NEW0 (RBinAddr);
-		if (!ptr) {
-			return ret;
-		}
 
 		ptr->paddr = paddr;
 		ptr->vaddr = unbacked? e_entry: Elf_(p2v) (eo, ptr->paddr);
@@ -417,32 +428,26 @@ static RList* entries(RBinFile *bf) {
 
 	// add entrypoint for jni libraries
 	// NOTE: this is slow, we shouldnt find for java constructors here
-	if (!Elf_(load_symbols) (eo)) {
-		return ret;
-	}
-
-	RBinElfSymbol *symbol;
-	RVecRBinElfSymbol *symbols = eo->g_symbols_vec;
-	if (!symbols) {
-		return ret;
-	}
-	R_VEC_FOREACH (symbols, symbol) {
-		// why?
-		if (!r_str_startswith (symbol->name, "Java")) {
-			continue;
-		}
-		if (!r_str_endswith (symbol->name, "_init")) {
-			continue;
-		}
-		RBinAddr *ptr = R_NEW0 (RBinAddr);
-		if (ptr) {
+	// a stripped binary has no symbols, but its constructors are still entries
+	RVecRBinElfSymbol *symbols = Elf_(load_symbols) (eo)? eo->g_symbols_vec: NULL;
+	if (symbols) {
+		RBinElfSymbol *symbol;
+		R_VEC_FOREACH (symbols, symbol) {
+			// why?
+			if (!r_str_startswith (symbol->name, "Java")) {
+				continue;
+			}
+			if (!r_str_endswith (symbol->name, "_init")) {
+				continue;
+			}
+			RBinAddr *ptr = R_NEW0 (RBinAddr);
 			ptr->paddr = symbol->offset;
 			ptr->vaddr = Elf_(p2v) (eo, ptr->paddr);
 			ptr->hpaddr = UT64_MAX;
 			ptr->type = R_BIN_ENTRY_TYPE_INIT;
 			r_list_append (ret, ptr);
+			break;
 		}
-		break;
 	}
 
 	const int bin_bits = Elf_(get_bits) (eo);
@@ -465,6 +470,10 @@ static RList* entries(RBinFile *bf) {
 	return ret;
 }
 
+static ut64 go_elf_v2p(void *user, ut64 va) {
+	return Elf_(v2p) ((ELFOBJ *)user, va);
+}
+
 // fill bf->bo->symbols_vec (RBinSymbol) with the processed contents of eo->g_symbols_vec (RBinElfSymbol)
 static bool symbols_vec(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, false);
@@ -473,26 +482,36 @@ static bool symbols_vec(RBinFile *bf) {
 	}
 	ELFOBJ *eo = bf->bo->bin_obj;
 	RVecRBinSymbol *symbols = Elf_(load_symbols_vec) (bf, eo);
-	if (!symbols) {
-		return false;
-	}
-	// Transfer ownership: swap vectors and reset source
-	bf->bo->symbols_vec = eo->symbols_cache;
-	RVecRBinSymbol_init (&eo->symbols_cache);
-	eo->symbols_cached = false;
+	if (symbols) {
+		// Transfer ownership: swap vectors and reset source
+		bf->bo->symbols_vec = eo->symbols_cache;
+		RVecRBinSymbol_init (&eo->symbols_cache);
+		eo->symbols_cached = false;
 
-	// Also add PLT entries from imports
-	RVecRBinSymbol *plt_symbols = Elf_(load_plt_symbols_vec) (bf, eo);
-	if (plt_symbols && !RVecRBinSymbol_empty (plt_symbols)) {
-		RBinSymbol *sym;
-		R_VEC_FOREACH (plt_symbols, sym) {
-			RVecRBinSymbol_push_back (&bf->bo->symbols_vec, sym);
+		// Also add PLT entries from imports
+		RVecRBinSymbol *plt_symbols = Elf_(load_plt_symbols_vec) (bf, eo);
+		if (plt_symbols && !RVecRBinSymbol_empty (plt_symbols)) {
+			RBinSymbol *sym;
+			R_VEC_FOREACH (plt_symbols, sym) {
+				RVecRBinSymbol_push_back (&bf->bo->symbols_vec, sym);
+			}
+			free (eo->plt_symbols_cache._start);
+			RVecRBinSymbol_init (&eo->plt_symbols_cache);
+			eo->plt_symbols_cached = false;
 		}
-		free (eo->plt_symbols_cache._start);
-		RVecRBinSymbol_init (&eo->plt_symbols_cache);
-		eo->plt_symbols_cached = false;
 	}
-	return true;
+	const RVecRBinSection *sections = Elf_(load_sections) (bf, eo);
+	if (sections) {
+		RBinGoLoader ld = {
+			.bf = bf,
+			.sections = sections,
+			.user = eo,
+			.big_endian = eo->endian,
+			.v2p = go_elf_v2p,
+		};
+		r_bin_go_load_symbols (&ld, &bf->bo->symbols_vec);
+	}
+	return symbols != NULL || !RVecRBinSymbol_empty (&bf->bo->symbols_vec);
 }
 
 static bool imports_vec(RBinFile *bf) {
@@ -530,6 +549,34 @@ static RList* libs(RBinFile *bf) {
 	return ret;
 }
 
+// the relocations that create a GOT or PLT cell, as opposed to the data words that hold a symbol
+static bool reloc_is_slot_type(ut16 machine, ut32 type) {
+	switch (machine) {
+	case EM_386:
+		return type == R_386_GLOB_DAT || type == R_386_JMP_SLOT;
+	case EM_X86_64:
+		return type == R_X86_64_GLOB_DAT || type == R_X86_64_JUMP_SLOT;
+	case EM_ARM:
+		return type == R_ARM_GLOB_DAT || type == R_ARM_JUMP_SLOT;
+	case EM_AARCH64:
+		return type == R_AARCH64_GLOB_DAT || type == R_AARCH64_JUMP_SLOT;
+	case EM_PPC:
+	case EM_PPC64:
+		return type == R_PPC_GLOB_DAT || type == R_PPC_JMP_SLOT;
+	case EM_S390:
+		return type == R_390_GLOB_DAT || type == R_390_JMP_SLOT;
+	case EM_SPARC:
+	case EM_SPARC32PLUS:
+	case EM_SPARCV9:
+		return type == R_SPARC_GLOB_DAT || type == R_SPARC_JMP_SLOT;
+	case EM_MIPS:
+		return type == R_MIPS_GLOB_DAT || type == R_MIPS_JUMP_SLOT;
+	case EM_RISCV:
+		return type == R_RISCV_JUMP_SLOT;
+	}
+	return false;
+}
+
 // appends the converted reloc to `out` and returns it, or NULL if unsupported
 static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr, RVecRBinReloc *out) {
 	R_RETURN_VAL_IF_FAIL (eo && rel, NULL);
@@ -542,6 +589,7 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr, RV
 	r->vaddr = rel->rva;
 	r->paddr = rel->offset;
 	r->laddr = rel->laddr;
+	r->is_slot = reloc_is_slot_type (eo->ehdr.e_machine, rel->type);
 
 	// Special handling for CREL relocations
 	if (rel->mode == DT_CREL) {
@@ -556,8 +604,8 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr, RV
 	}
 	if (reloc_is_import (eo, rel)) {
 		r->import = r_bin_import_clone (eo->imports_by_ord[rel->sym]);
-	} else if (rel->sym && rel->sym < eo->symbols_by_ord_size && eo->symbols_by_ord[rel->sym]) {
-		r->symbol = eo->symbols_by_ord[rel->sym];
+	} else if (reloc_symbol (eo, rel)) {
+		r->symbol = reloc_symbol (eo, rel);
 	}
 
 	ut64 sym_vaddr = r->symbol ? r->symbol->vaddr : (rel->sym ? rel->rva : 0);
@@ -825,6 +873,7 @@ static RBinReloc *reloc_convert(ELFOBJ* eo, RBinElfReloc *rel, ut64 got_addr, RV
 		break;
 	case EM_PPC64:
 		switch (rel->type) {
+		case R_PPC64_GLOB_DAT:
 		case R_PPC64_JMP_SLOT:  // PLT slot; vaddr = r_offset
 		case R_PPC64_ADDR64:
 			SET (64);
@@ -1175,10 +1224,10 @@ static ut64 elf_io_addr(RBinFile *bf, ELFOBJ *eo, ut64 v) {
 
 // the defined symbol of the given state a reloc targets at io address L
 static const RBinSymbol *arm_reloc_sym(ELFOBJ *eo, const RBinElfReloc *rel, ut64 L, int bits) {
-	if (!L || L == UT64_MAX || !rel->sym || reloc_is_import (eo, rel) || rel->sym >= eo->symbols_by_ord_size) {
+	if (!L || L == UT64_MAX || !rel->sym || reloc_is_import (eo, rel)) {
 		return NULL;
 	}
-	const RBinSymbol *sym = eo->symbols_by_ord[rel->sym];
+	const RBinSymbol *sym = reloc_symbol (eo, rel);
 	return (sym && sym->bits == bits && sym->type)? sym: NULL;
 }
 
@@ -1556,7 +1605,15 @@ static void _patch_reloc(RBinFile *bf, ELFOBJ *bo, ut16 e_machine, RIOBind *iob,
 			r_write_ble32 (buf, insn, ie);
 			break;
 		}
-		default:
+		case R_ARM_ABS8:
+		case R_ARM_ABS16:
+		case R_ARM_ABS32_NOI:
+		case R_ARM_COPY:
+		case R_ARM_IRELATIVE:
+		case R_ARM_TLS_DESC:
+		case R_ARM_TLS_DTPMOD32:
+		case R_ARM_TLS_DTPOFF32:
+		case R_ARM_TLS_TPOFF32:
 			if (!rel->sym && rel->mode == DT_REL) {
 				r_write_ble32 (buf, word, bo->endian);
 			} else {
@@ -1564,15 +1621,21 @@ static void _patch_reloc(RBinFile *bf, ELFOBJ *bo, ut16 e_machine, RIOBind *iob,
 				r_write_ble32 (buf, V, bo->endian);
 			}
 			break;
+		case R_ARM_NONE:
+		case R_ARM_V4BX:
+			return;
+		default:
+			R_LOG_DEBUG ("Unsupported ARM relocation type %d at 0x%"PFMT64x" left unpatched", rel->type, rel->rva);
+			return;
 		}
 		iob->overlay_write_at (iob->io, P, buf, 4);
 		}
 		break;
 	case EM_AARCH64: {
 		int word = 0;
-		// only a slotted symbol has a GOT entry; S is its .got.r2 slot
+		// only a slotted symbol has a GOT entry; S is its .got.r2 slot or a common's pointer to it
 		if (aarch64_got_reloc (rel->type)) {
-			if (!reloc_has_slot (bo, rel)) {
+			if (!reloc_has_slot (bo, rel, special_sym (bo, rel))) {
 				R_LOG_DEBUG ("unpatched aarch64 got reloc %d at 0x%"PFMT64x, rel->type, rel->rva);
 				break;
 			}
@@ -1582,7 +1645,8 @@ static void _patch_reloc(RBinFile *bf, ELFOBJ *bo, ut16 e_machine, RIOBind *iob,
 		case R_AARCH64_ADR_GOT_PAGE:
 		case R_AARCH64_ADR_PREL_PG_HI21:
 		case R_AARCH64_ADR_PREL_PG_HI21_NC: {
-			const st64 imm = (((st64)(S + A) & ~(st64)0xfff) - ((st64)P & ~(st64)0xfff)) >> 12;
+			// a crafted addend or address must wrap, not overflow a signed value
+			const st64 imm = (st64)(((S + A) & ~(ut64)0xfff) - (P & ~(ut64)0xfff)) >> 12;
 			// the _NC variant is defined to wrap, so only the checked ones are refused
 			if (rel->type != R_AARCH64_ADR_PREL_PG_HI21_NC && !disp_fits (imm, 21)) {
 				R_LOG_DEBUG ("unencodable aarch64 reloc %d at 0x%"PFMT64x, rel->type, rel->rva);
@@ -1621,18 +1685,18 @@ static void _patch_reloc(RBinFile *bf, ELFOBJ *bo, ut16 e_machine, RIOBind *iob,
 		}
 		case R_AARCH64_JUMP26:
 		case R_AARCH64_CALL26:
-			aarch64_patch_branch (iob, rel, P, (st64)(S + A) - (st64)P, 26, 0);
+			aarch64_patch_branch (iob, rel, P, (st64)((S + A) - P), 26, 0);
 			break;
 		case R_AARCH64_CONDBR19:
 		case R_AARCH64_LD_PREL_LO19:
 		case R_AARCH64_GOT_LD_PREL19:
-			aarch64_patch_branch (iob, rel, P, (st64)(S + A) - (st64)P, 19, 5);
+			aarch64_patch_branch (iob, rel, P, (st64)((S + A) - P), 19, 5);
 			break;
 		case R_AARCH64_TSTBR14:
-			aarch64_patch_branch (iob, rel, P, (st64)(S + A) - (st64)P, 14, 5);
+			aarch64_patch_branch (iob, rel, P, (st64)((S + A) - P), 14, 5);
 			break;
 		case R_AARCH64_ADR_PREL_LO21: {
-			const st64 disp = (st64)(S + A) - (st64)P;
+			const st64 disp = (st64)((S + A) - P);
 			if (disp_fits (disp, 21)) {
 				aarch64_patch_adr (iob, P, disp);
 			} else {
@@ -2072,8 +2136,8 @@ static void _patch_reloc(RBinFile *bf, ELFOBJ *bo, ut16 e_machine, RIOBind *iob,
 					}
 				}
 				// Then check symbols
-				else if (rel->sym < bo->symbols_by_ord_size && bo->symbols_by_ord[rel->sym]) {
-					RBinSymbol *symbol = bo->symbols_by_ord[rel->sym];
+				else if (reloc_symbol (bo, rel)) {
+					RBinSymbol *symbol = reloc_symbol (bo, rel);
 					if (symbol && symbol->name) {
 						sym_name = r_bin_name_tostring (symbol->name);
 						sym_addr = symbol->vaddr;
@@ -2192,31 +2256,58 @@ static bool offset_addend(RBinFile *bf, ELFOBJ *eo, RIOBind *iob, const RBinElfR
 	return true;
 }
 
-enum { SLOT_CRAMPED = 1, SLOT_WARNED = 2, SLOT_LISTED = 4, SLOT_NAMED = 8 };
+enum { SLOT_CRAMPED = 1, SLOT_WARNED = 2, SLOT_LISTED = 4, SLOT_NAMED = 8, SLOT_NOSPACE = 16, SLOT_PENDING = 32, SLOT_GOTPTR = 64 };
 
-static inline bool offset_fits(st64 a) {
-	return a > -GOTR2_ADDEND_MAX && a < GOTR2_ADDEND_MAX;
+typedef struct {
+	RIOBind *iob;
+	HtUU *storage_by_sym;
+	bool be;
+	int size;
+} GotEntryWriter;
+
+// a GOT entry holds the address of the common storage it points to
+static bool write_got_entry(void *user, const ut64 sym, const ut64 entry) {
+	GotEntryWriter *w = user;
+	ut8 buf[8];
+	r_write_ble (buf, ht_uu_find (w->storage_by_sym, sym, NULL), w->be, w->size * 8);
+	w->iob->overlay_write_at (w->iob->io, entry, buf, w->size);
+	return true;
 }
 
-// slots may grow up to the next io map, after room for one slot per reloc
-static ut64 span_budget(RBin *b, ELFOBJ *eo, ut64 base, size_t cdsz) {
-	RIOBank *bank = b->iob.bank_get (b->iob.io, b->iob.io->bank);
+static inline bool common_got_reloc(ELFOBJ *eo, const RBinElfReloc *rel, const RBinElfSpecialSym *ss) {
+	return ss && ss->common && eo->ehdr.e_machine == EM_AARCH64 && aarch64_got_reloc (rel->type);
+}
+
+static inline bool offset_fits(st64 a, const RBinElfSpecialSym *ss) {
+	return (a > -GOTR2_ADDEND_MAX && a < GOTR2_ADDEND_MAX)
+		|| (ss && ss->common && a >= 0 && (ut64)a < ss->size);
+}
+
+static bool place_slot(ut64 at, ut64 size, ut64 align, ut64 lead, ut64 limit, ut64 room, ut64 *slot, ut64 *end) {
+	if (size > GOTR2_GROWTH_MAX || align > GOTR2_GROWTH_MAX
+			|| r_add_overflow (at, lead, slot) || r_add_overflow (*slot, align - 1, slot)) {
+		return false;
+	}
+	*slot -= *slot % align;
+	return !r_add_overflow (*slot, size, end) && *end <= limit && *end - at <= room;
+}
+
+// the slot area a previous load mapped, which a reload (ooi) reuses
+static bool is_got_r2(RIOMap *map) {
+	return map && map->name && !strcmp (map->name, ".got.r2");
+}
+
+static ut64 slot_limit(RBin *b, RIOBank *bank, ut64 base) {
 	ut64 limit = UT64_MAX;
-	if (bank) {
-		RListIter *iter;
-		RIOMapRef *mapref;
-		r_list_foreach (bank->maprefs, iter, mapref) {
-			RIOMap *map = b->iob.map_get (b->iob.io, mapref->id);
-			if (map && r_io_map_from (map) >= base) {
-				limit = R_MIN (limit, r_io_map_from (map));
-			}
+	RListIter *iter;
+	RIOMapRef *mapref;
+	r_list_foreach (bank->maprefs, iter, mapref) {
+		RIOMap *map = b->iob.map_get (b->iob.io, mapref->id);
+		if (map && !is_got_r2 (map) && r_io_map_from (map) >= base) {
+			limit = R_MIN (limit, r_io_map_from (map));
 		}
 	}
-	if (limit == UT64_MAX) {
-		return GOTR2_GROWTH_MAX;
-	}
-	const ut64 slots = (ut64)eo->g_reloc_num * cdsz;
-	return (limit > base && limit - base > slots)? R_MIN (limit - base - slots, GOTR2_GROWTH_MAX): 0;
+	return limit;
 }
 
 static RVecRBinReloc *patch_relocs(RBinFile *bf) {
@@ -2252,6 +2343,10 @@ static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 	ut64 offset = 0;
 	r_list_foreach (bank->maprefs, iter, mapref) {
 		RIOMap *map = b->iob.map_get (io, mapref->id);
+		// a reload (ooi) must not stack a new slot area past the old one
+		if (is_got_r2 (map)) {
+			continue;
+		}
 		if (r_io_map_from (map) > offset) {
 			offset = r_io_map_from (map);
 			g = map;
@@ -2266,11 +2361,13 @@ static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 		n_vaddr = elf_io_addr (bf, eo, eo->baddr + eo->etrel_slots);
 	}
 	// branch and lo12 relocs cannot encode a misaligned import slot address
-	if (eo->ehdr.e_type == ET_REL && (eo->ehdr.e_machine == EM_PPC64
+	const ut64 slot_align = (eo->ehdr.e_type == ET_REL && (eo->ehdr.e_machine == EM_PPC64
 			|| eo->ehdr.e_machine == EM_PPC || eo->ehdr.e_machine == EM_AARCH64
-			|| eo->ehdr.e_machine == EM_ARM || eo->ehdr.e_machine == EM_BPF)) {
-		n_vaddr = (n_vaddr + cdsz - 1) & ~(cdsz - 1);
+			|| eo->ehdr.e_machine == EM_ARM || eo->ehdr.e_machine == EM_BPF))? cdsz: 1;
+	if (r_add_overflow (n_vaddr, slot_align - 1, &n_vaddr)) {
+		return NULL;
 	}
+	n_vaddr -= n_vaddr % slot_align;
 	const RVecRBinElfReloc *relocs = Elf_(load_relocs) (eo);
 	if (!relocs) {
 		return NULL;
@@ -2285,7 +2382,9 @@ static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 	HtUU *tail_by_sym = ht_uu_new0 ();
 	HtUU *slot_flags = ht_uu_new0 ();
 	HtUU *listed_slots = ht_uu_new0 ();
-	if (!relocs_by_sym || !lead_by_sym || !tail_by_sym || !slot_flags || !listed_slots) {
+	HtUU *got_by_sym = ht_uu_new0 ();
+	if (!relocs_by_sym || !lead_by_sym || !tail_by_sym || !slot_flags || !listed_slots || !got_by_sym) {
+		ht_uu_free (got_by_sym);
 		ht_uu_free (relocs_by_sym);
 		ht_uu_free (lead_by_sym);
 		ht_uu_free (tail_by_sym);
@@ -2295,12 +2394,27 @@ static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 		return NULL;
 	}
 	RBinElfReloc *reloc;
+	ut64 pending = 0;
 	R_VEC_FOREACH (relocs, reloc) {
 		if (reloc->laddr) {
 			ht_uu_update (slot_flags, reloc->sym, ht_uu_find (slot_flags, reloc->sym, NULL) | SLOT_NAMED);
 		}
+		const RBinElfSpecialSym *ss = special_sym (eo, reloc);
+		const ut64 seen = ht_uu_find (slot_flags, reloc->sym, NULL);
+		ut64 pend = seen;
+		if (reloc->sym && !(pend & SLOT_PENDING) && reloc_has_slot (eo, reloc, ss) && !reloc_sym_is_tls (eo, reloc)) {
+			pend |= SLOT_PENDING;
+			pending++;
+		}
+		if (!(pend & SLOT_GOTPTR) && common_got_reloc (eo, reloc, ss)) {
+			pend |= SLOT_GOTPTR;
+			pending++;
+		}
+		if (pend != seen) {
+			ht_uu_update (slot_flags, reloc->sym, pend);
+		}
 		st64 a;
-		if (!reloc_has_slot (eo, reloc) || !offset_addend (bf, eo, &b->iob, reloc, &a) || !offset_fits (a)) {
+		if (!reloc_has_slot (eo, reloc, ss) || !offset_addend (bf, eo, &b->iob, reloc, &a) || !offset_fits (a, ss)) {
 			continue;
 		}
 		HtUU *side = (a < 0)? lead_by_sym: tail_by_sym;
@@ -2309,7 +2423,9 @@ static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 			ht_uu_update (side, reloc->sym, mag);
 		}
 	}
-	ut64 budget = span_budget (b, eo, n_vaddr, cdsz);
+	const ut64 limit = slot_limit (b, bank, n_vaddr);
+	// addend padding leaves room for one pointer per pending slot; all extra bytes share this budget
+	ut64 budget = GOTR2_GROWTH_MAX;
 	ut64 vaddr = n_vaddr;
 	ut64 toc_base = UT64_MAX;
 	const ut64 arm_arch = (eo->ehdr.e_machine == EM_ARM)? arm_cpu_attrs (eo).arch: 0;
@@ -2327,8 +2443,9 @@ static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 	R_VEC_FOREACH (relocs, reloc) {
 		ut64 plt_entry_addr = vaddr;
 		ut64 sym_addr = UT64_MAX;
-		const bool has_slot = reloc_has_slot (eo, reloc);
-		const RBinElfSpecialSym *ss = special_sym (eo, reloc->sym);
+		const RBinElfSpecialSym *ss = special_sym (eo, reloc);
+		const bool common = ss && ss->common;
+		const bool has_slot = reloc_has_slot (eo, reloc, ss);
 		bool is_abs = false;
 
 		if (has_slot) {
@@ -2337,9 +2454,9 @@ static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 			if (found) {
 				plt_entry_addr = sym_addr;
 			}
-		} else if (reloc->sym && reloc->sym < eo->symbols_by_ord_size && eo->symbols_by_ord[reloc->sym]) {
+		} else if (reloc_symbol (eo, reloc)) {
 			is_abs = ss && !ss->common;
-			RBinSymbol *sym = eo->symbols_by_ord[reloc->sym];
+			RBinSymbol *sym = reloc_symbol (eo, reloc);
 			sym_addr = is_abs? ss->value: sym->vaddr;
 			if (!is_abs && !reloc_sym_is_tls (eo, reloc) && sym_addr && sym_addr != UT64_MAX) {
 				sym_addr = elf_io_addr (bf, eo, sym_addr);
@@ -2348,43 +2465,82 @@ static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 		}
 		const bool resolved = is_abs || (sym_addr && sym_addr != UT64_MAX);
 		const bool addressable = !resolved && reloc->sym && !reloc_sym_is_tls (eo, reloc);
-		const bool takes_slot = addressable && eo->ehdr.e_machine != EM_SBPF;
-		// S follows the lead: S + A and a word read there stay inside
-		ut64 lead = 0, tail = 0;
 		const ut64 old_flags = ht_uu_find (slot_flags, reloc->sym, NULL);
 		ut64 flags = old_flags;
+		bool takes_slot = addressable && eo->ehdr.e_machine != EM_SBPF && !(flags & SLOT_NOSPACE);
+		const ut64 slot_size = (common && ss->size)? ss->size: cdsz;
+		ut64 slot = vaddr;
+		ut64 misaligned = 0;
 		if (takes_slot) {
-			lead = R_ROUND (ht_uu_find (lead_by_sym, reloc->sym, NULL), cdsz);
-			tail = R_ROUND (ht_uu_find (tail_by_sym, reloc->sym, NULL), cdsz);
-			if (lead + tail > budget) {
+			const ut64 align = common? R_MAX (slot_align, ss->value): slot_align;
+			const ut64 lead = R_ROUND (ht_uu_find (lead_by_sym, reloc->sym, NULL), cdsz);
+			const ut64 tail = R_ROUND (ht_uu_find (tail_by_sym, reloc->sym, NULL), cdsz);
+			const ut64 size = tail? R_MAX (slot_size, tail + cdsz): slot_size;
+			pending -= pending > 0;
+			const ut64 reserve = pending * cdsz;
+			const ut64 padded_limit = (limit > reserve)? limit - reserve: 0;
+			ut64 end;
+			if (!place_slot (vaddr, size, align, lead, padded_limit, budget + cdsz, &slot, &end)) {
 				flags |= SLOT_CRAMPED;
-				lead = tail = 0;
+				if (!place_slot (vaddr, slot_size, align, 0, limit, budget + cdsz, &slot, &end)) {
+					flags |= SLOT_NOSPACE;
+					takes_slot = false;
+					ut64 unaligned_slot, unaligned_end;
+					if (align > 1 && place_slot (vaddr, slot_size, 1, 0, limit, budget + cdsz, &unaligned_slot, &unaligned_end)) {
+						misaligned = align;
+					}
+				}
 			}
-			budget -= lead + tail;
-			plt_entry_addr = vaddr + lead;
+			if (takes_slot) {
+				budget -= (end - vaddr) - R_MIN (end - vaddr, cdsz);
+				vaddr = end;
+				ht_uu_insert (relocs_by_sym, reloc->sym, slot);
+				plt_entry_addr = slot;
+			}
 		}
-		const ut64 slot = vaddr + lead;
+		const bool common_got = common_got_reloc (eo, reloc, ss);
+		bool got_found = false;
+		ut64 got_entry = common_got? ht_uu_find (got_by_sym, reloc->sym, &got_found): 0;
+		if (common_got && !got_found && ht_uu_find (relocs_by_sym, reloc->sym, NULL)) {
+			pending -= pending > 0;
+			ut64 end;
+			got_found = place_slot (vaddr, cdsz, cdsz, 0, limit, budget + cdsz, &got_entry, &end);
+			if (got_found) {
+				budget -= (end - vaddr) - cdsz;
+				vaddr = end;
+				ht_uu_insert (got_by_sym, reloc->sym, got_entry);
+			}
+		}
 		st64 a = 0;
 		const bool offset = has_slot && offset_addend (bf, eo, &b->iob, reloc, &a) && a;
-		const bool skip = offset && (!offset_fits (a) || (flags & SLOT_CRAMPED));
+		const bool skip = (flags & SLOT_NOSPACE) || (common_got && !got_found) || (offset && (!offset_fits (a, ss)
+			|| ((flags & SLOT_CRAMPED) && (a < 0 || (ut64)a + cdsz > slot_size))));
 		if (skip && !(flags & SLOT_WARNED)) {
 			RBinImport *imp = reloc_is_import (eo, reloc)? eo->imports_by_ord[reloc->sym]: NULL;
-			RBinSymbol *sym = (!imp && reloc->sym < eo->symbols_by_ord_size)? eo->symbols_by_ord[reloc->sym]: NULL;
+			RBinSymbol *sym = !imp? reloc_symbol (eo, reloc): NULL;
 			RBinName *name = imp? imp->name: sym? sym->name: NULL;
-			R_LOG_WARN ("No .got.r2 room for %s%+"PFMT64d" at 0x%"PFMT64x", reloc left unpatched",
-				name? r_bin_name_tostring (name): "?", a, reloc->rva);
+			if (misaligned) {
+				R_LOG_WARN ("No .got.r2 room for %s (align 0x%"PFMT64x"), relocs left unpatched",
+					name? r_bin_name_tostring (name): "?", misaligned);
+			} else if (flags & SLOT_NOSPACE) {
+				R_LOG_WARN ("No .got.r2 room for %s (%"PFMT64u" bytes), relocs left unpatched",
+					name? r_bin_name_tostring (name): "?", slot_size);
+			} else {
+				R_LOG_WARN ("No .got.r2 room for %s%+"PFMT64d" at 0x%"PFMT64x", reloc left unpatched",
+					name? r_bin_name_tostring (name): "?", a, reloc->rva);
+			}
 			flags |= SLOT_WARNED;
 		}
 		if (flags != old_flags) {
 			ht_uu_update (slot_flags, reloc->sym, flags);
 		}
 		// symbol-less relocs have S = 0 (gABI); a tls value is no address
-		const ut64 raddr = resolved? sym_addr: addressable? slot: 0;
+		const ut64 raddr = common_got? got_entry: resolved? sym_addr: addressable? slot: 0;
 		if (!skip) {
 			_patch_reloc (bf, eo, eo->ehdr.e_machine, &b->iob, reloc,
-				elf_io_addr (bf, eo, reloc->rva), raddr, bias, plt_entry_addr, toc_base, arm_arch);
+				elf_io_addr (bf, eo, reloc->rva), raddr, bias, common_got? got_entry: plt_entry_addr, toc_base, arm_arch);
 		}
-		RBinSymbol *csym = (takes_slot && ss && ss->common)? eo->symbols_by_ord[reloc->sym]: NULL;
+		RBinSymbol *csym = (takes_slot && common)? reloc_symbol (eo, reloc): NULL;
 		if (csym) {
 			csym->vaddr = slot - shift;
 			csym->paddr = Elf_(v2p) (eo, csym->vaddr);
@@ -2402,17 +2558,13 @@ static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 			ptr->to_slot = true;
 			if (!(flags & SLOT_LISTED)) {
 				ht_uu_update (slot_flags, reloc->sym, flags | SLOT_LISTED);
-				r_bin_reloc_slot_row (ret, ptr, slot_addr - shift);
+				r_bin_reloc_slot_row (ret, ptr, slot_addr - shift, true);
 				ht_uu_insert (listed_slots, slot_addr, 1);
 			}
 		} else if (redirects && reloc_is_import (eo, reloc) && !(flags & SLOT_NAMED)) {
 			// the core names laddr rsym.<import>, as for arm32 plt
 			ptr->laddr = slot_addr;
 			ht_uu_update (slot_flags, reloc->sym, flags | SLOT_NAMED);
-		}
-		if (takes_slot) {
-			ht_uu_insert (relocs_by_sym, reloc->sym, slot);
-			vaddr += lead + cdsz + tail;
 		}
 	}
 	// a slot row already names its slot, even one listed after a data site
@@ -2423,20 +2575,25 @@ static RVecRBinReloc *patch_relocs(RBinFile *bf) {
 		}
 	}
 	ht_uu_free (listed_slots);
-	ht_uu_free (relocs_by_sym);
 	ht_uu_free (lead_by_sym);
 	ht_uu_free (tail_by_sym);
 	ht_uu_free (slot_flags);
 	if (vaddr > n_vaddr) {
-		char *muri = r_str_newf ("malloc://%" PFMT64u, vaddr - n_vaddr);
-		if (muri && b->iob.open_at (io, muri, R_PERM_R, 0664, n_vaddr)) {
-			RIOMap *gotr2map = b->iob.map_get_at (io, n_vaddr);
+		RIOMap *old = b->iob.map_get_at (io, n_vaddr);
+		const bool reuse = is_got_r2 (old) && r_io_map_from (old) == n_vaddr && r_io_map_size (old) == vaddr - n_vaddr;
+		char *muri = reuse? NULL: r_str_newf ("malloc://%" PFMT64u, vaddr - n_vaddr);
+		if (reuse || (muri && b->iob.open_at (io, muri, R_PERM_R, 0664, n_vaddr))) {
+			RIOMap *gotr2map = reuse? NULL: b->iob.map_get_at (io, n_vaddr);
 			if (gotr2map) {
 				gotr2map->name = strdup (".got.r2");
 			}
+			GotEntryWriter w = { &b->iob, relocs_by_sym, eo->endian, (int)cdsz };
+			ht_uu_foreach (got_by_sym, write_got_entry, &w);
 		}
 		free (muri);
 	}
+	ht_uu_free (relocs_by_sym);
+	ht_uu_free (got_by_sym);
 	return ret;
 }
 
@@ -2489,6 +2646,7 @@ static void lookup_sections(RBinFile *bf, RBinInfo *ret) {
 		}
 		if (strstr (section->name, "note.go.buildid") ||
 		    strstr (section->name, ".gopclntab") ||
+		    strstr (section->name, ".go.buildinfo") ||
 		    strstr (section->name, ".go_export")) {
 			ret->lang = "go";
 			is_go = true;
@@ -2508,9 +2666,15 @@ static void lookup_sections(RBinFile *bf, RBinInfo *ret) {
 		if (!strcmp (section->name, ".openbsd.randomdata")) {
 			// The retguard cookie adds 8 per return function inst.
 			ret->has_retguard = (section->size >= R_BIN_RANDOMDATA_RETGUARD_SZ);
-			break;
 		}
 	}
+	RBinGoLoader ld = {
+		.bf = bf,
+		.sections = sections,
+		.user = bf->bo->bin_obj,
+		.v2p = go_elf_v2p,
+	};
+	r_bin_go_load_buildinfo (&ld, ret);
 }
 
 static bool has_sanitizers(RBinFile *bf) {
@@ -2646,6 +2810,9 @@ static RBinInfo* info(RBinFile *bf) {
 	if (Elf_(is_static) (obj)) {
 		ret->dbg_info |= R_BIN_DBG_STATIC;
 		ret->has_libinjprot = true;
+	} else if (!((ELFOBJ *)obj)->phdr) {
+		// without program headers nothing is linked at load time
+		ret->dbg_info |= R_BIN_DBG_STATIC;
 	}
 	lookup_sections (bf, ret);
 	lookup_symbols (bf, ret);

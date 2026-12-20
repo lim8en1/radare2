@@ -50,6 +50,7 @@ static bool function_check_invariants(RAnal *anal) {
 	RListIter *it;
 	RAnalFunction *fcn;
 	r_list_foreach (anal->fcns, it, fcn) {
+		mu_assert_true (r_anal_function_is_registered (fcn), "listed function is registered");
 		mu_assert_ptreq (ht_up_find (anal->ht_addr_fun, fcn->addr, NULL), fcn, "function in addr ht");
 		mu_assert_ptreq (ht_pp_find (anal->ht_name_fun, fcn->name, NULL), fcn, "function in name ht");
 	}
@@ -86,22 +87,15 @@ bool test_r_anal_function_relocate(void) {
 	assert_invariants (anal);
 	mu_assert_false (success, "failed relocate");
 	mu_assert_eq (fa->addr, 0x1337, "failed relocate addr");
-	ut64 revision_epoch = r_anal_function_dirty_epoch (fa);
 
 	success = r_anal_function_relocate (fa, 0x1234);
 	assert_invariants (anal);
 	mu_assert_true (success, "successful relocate");
 	mu_assert_eq (fa->addr, 0x1234, "successful relocate addr");
-	mu_assert_neq (r_anal_function_dirty_epoch (fa), revision_epoch,
-		"relocation bumps the function revision epoch");
-	revision_epoch = r_anal_function_dirty_epoch (fa);
-	mu_assert_true (r_anal_function_rename (fa, "relocated_function"),
-		"rename relocated function");
-	mu_assert_neq (r_anal_function_dirty_epoch (fa), revision_epoch,
-		"rename bumps the function revision epoch");
 
 	RAnalFunction *pending = r_anal_function_new (anal);
 	pending->addr = fa->addr;
+	mu_assert_false (r_anal_function_is_registered (pending), "pending function sharing an address is unregistered");
 	mu_assert_false (r_anal_function_relocate (pending, fb->addr), "pending relocation rejects occupied address");
 	mu_assert_true (r_anal_function_relocate (pending, 0x5678), "relocate pending function");
 	mu_assert_null (r_anal_get_function_at (anal, pending->addr), "relocating does not register a pending function");
@@ -144,6 +138,120 @@ static int function_renamed_cb(RAnal *anal, void *user, RAnalFunction *fcn, cons
 	mu_assert_ptreq (r_anal_get_function_byname (anal, fcn->name), fcn, "new name indexed before callback");
 	(*count)++;
 	return 0;
+}
+
+bool test_r_anal_freeze_functions(void) {
+	RAnal *anal = r_anal_new ();
+	RAnalFunction *kept = r_anal_create_function (anal, "kept", 0x100, 0, NULL);
+	RAnalFunction *gone = r_anal_create_function (anal, "gone", 0x200, 0, NULL);
+	RFreeze *fcns = r_anal_freeze_functions (anal);
+	mu_assert_eq (fcns->count, 2, "frozen view has every function");
+	r_anal_function_delete (anal, gone);
+	mu_assert_null (r_anal_get_function_at (anal, 0x200), "deleted function is unregistered");
+	mu_assert_null (r_anal_get_function_byname (anal, "gone"), "deleted function name is unregistered");
+	RAnalFunction *fcn;
+	size_t i, registered = 0;
+	r_freeze_foreach (fcns, i, fcn) {
+		if (r_anal_function_is_registered (fcn)) {
+			registered++;
+		} else {
+			mu_assert_streq (fcn->name, "gone", "deleted function stays readable");
+		}
+	}
+	mu_assert_eq (registered, 1, "only the kept function is registered");
+	mu_assert_true (r_anal_function_rename (gone, "renamed"), "renaming a deleted function is harmless");
+	mu_assert_null (r_anal_get_function_byname (anal, "renamed"), "deleted function is not registered again");
+	r_freeze_release (fcns);
+	mu_assert_ptreq (r_anal_get_function_at (anal, 0x100), kept, "kept function survives release");
+	assert_invariants (anal);
+	mu_assert_notnull (r_anal_function_set_var (kept, -8, R_ANAL_VAR_KIND_BPV,
+		"int", 4, false, "local"), "function owns a variable");
+	fcns = r_anal_freeze_functions (anal);
+	mu_assert_notnull (fcns, "snapshot can retain a function");
+	r_anal_purge (anal);
+	mu_assert_false (r_anal_function_is_registered (kept), "purge detaches the frozen function");
+	RAnalFunction *replacement = r_anal_create_function (anal, "replacement", 0x100, 0, NULL);
+	mu_assert_notnull (replacement, "purged entrypoint is available");
+	mu_assert_false (r_anal_function_is_registered (kept), "reused address does not revive the old function");
+	assert_invariants (anal);
+	(void)r_ref (replacement);
+	r_anal_free (anal);
+	mu_assert_false (r_anal_function_is_registered (replacement), "teardown detaches the retained function");
+	r_anal_function_free (replacement);
+	mu_assert_streq (kept->name, "kept", "snapshot keeps function storage after owner teardown");
+	r_freeze_release (fcns);
+	mu_end;
+}
+
+static int add_nested_function_cb(RAnal *anal, void *user, RAnalFunction *fcn) {
+	RAnalFunction **nested = user;
+	if (!strcmp (fcn->name, "outer")) {
+		*nested = r_anal_create_function (anal, "nested", fcn->addr, R_ANAL_FCN_TYPE_FCN, NULL);
+	}
+	return 0;
+}
+
+bool test_r_anal_function_nested_add(void) {
+	RAnal *anal = r_anal_new ();
+	RAnalFunction *nested = NULL;
+	anal->user = &nested;
+	anal->cb.on_fcn_new = add_nested_function_cb;
+	RAnalFunction *outer = r_anal_create_function (anal, "outer", 0x100, R_ANAL_FCN_TYPE_FCN, NULL);
+	mu_assert_null (outer, "address claimed by nested registration");
+	mu_assert_notnull (nested, "nested registration succeeds");
+	mu_assert_null (r_anal_get_function_byname (anal, "outer"), "failed registration rolls back the name index");
+	mu_assert_ptreq (r_anal_get_function_at (anal, 0x100), nested, "nested function is indexed");
+	assert_invariants (anal);
+	r_anal_free (anal);
+	mu_end;
+}
+
+typedef struct {
+	RAnal *anal;
+	const char *name;
+	bool removed;
+	bool observed;
+} FunctionEventTest;
+
+static void remove_event_function(REvent *ev, int type, void *user, void *data) {
+	FunctionEventTest *test = user;
+	REventFunction *event = data;
+	r_event_unhook (ev, type, remove_event_function);
+	test->removed = r_anal_function_delete (test->anal, event->fcn);
+}
+
+static void observe_event_function(REvent *ev, int type, void *user, void *data) {
+	FunctionEventTest *test = user;
+	REventFunction *event = data;
+	RAnalFunction *fcn = event->fcn;
+	test->observed = !strcmp (fcn->name, test->name)
+		&& !r_anal_function_is_registered (fcn);
+}
+
+bool test_r_anal_function_event_lifetime(void) {
+	RAnal *anal = r_anal_new ();
+	anal->ev = r_event_new (NULL);
+	RAnalFunction *rename = r_anal_create_function (anal, "original", 0x200, 0, NULL);
+	FunctionEventTest added = { .anal = anal, .name = "pending" };
+	FunctionEventTest renamed = { .anal = anal, .name = "renamed" };
+	r_event_hook (anal->ev, R_EVENT_FUNCTION_ADDED, remove_event_function, &added);
+	r_event_hook (anal->ev, R_EVENT_FUNCTION_ADDED, observe_event_function, &added);
+	r_event_hook (anal->ev, R_EVENT_FUNCTION_RENAMED, remove_event_function, &renamed);
+	r_event_hook (anal->ev, R_EVENT_FUNCTION_RENAMED, observe_event_function, &renamed);
+	RAnalFunction *pending = r_anal_function_new (anal);
+	pending->addr = 0x100;
+	pending->name = strdup (added.name);
+	mu_assert_false (r_anal_add_function (anal, pending), "removed registration reports failure");
+	mu_assert_true (added.removed && added.observed, "add listeners retain the detached function");
+	mu_assert_false (r_anal_function_is_registered (pending), "listener removal clears registration");
+	mu_assert_eq (r_ref_count (pending), 1, "caller owns failed add");
+	r_anal_function_free (pending);
+	mu_assert_true (r_anal_function_rename (rename, renamed.name), "rename applied before notification");
+	mu_assert_true (renamed.removed && renamed.observed, "rename listeners retain the detached function");
+	assert_invariants (anal);
+	r_event_free (anal->ev);
+	r_anal_free (anal);
+	mu_end;
 }
 
 bool test_r_anal_function_rename(void) {
@@ -436,7 +544,7 @@ bool test_r_core_anal_fcn_variadic_marker_requires_unclobbered_al(void) {
 	RAnalFunction *clobbered = r_anal_get_function_at (core->anal, addr);
 	mu_assert_notnull (clobbered, "analysis creates clobbered marker function");
 	mu_assert_streq (clobbered->callconv, "amd64", "clobbered marker uses amd64 calling convention");
-	mu_assert_false (clobbered->is_variadic,
+	mu_assert_false (clobbered->attrs & R_ANAL_FCN_ATTR_VARIADIC,
 		"writing eax invalidates the incoming al variadic marker");
 
 	const ut64 preserved_addr = addr + 6;
@@ -445,7 +553,7 @@ bool test_r_core_anal_fcn_variadic_marker_requires_unclobbered_al(void) {
 	RAnalFunction *preserved = r_anal_get_function_at (core->anal, preserved_addr);
 	mu_assert_notnull (preserved, "analysis creates preserved marker function");
 	mu_assert_streq (preserved->callconv, "amd64", "preserved marker uses amd64 calling convention");
-	mu_assert_true (preserved->is_variadic,
+	mu_assert_true (preserved->attrs & R_ANAL_FCN_ATTR_VARIADIC,
 		"an unclobbered test of al remains a variadic marker");
 
 	r_core_free (core);
@@ -615,7 +723,7 @@ bool test_r_anal_function_set_signature_uses_canonical_type_name(void) {
 	mu_assert_notnull (signature, "typed overwrite signature read");
 	mu_assert_streq (signature->ret_type, "void", "typed overwrite return type");
 	mu_assert_streq (signature->callconv, "cdecl", "typed overwrite callconv");
-	mu_assert_true (f->is_noreturn, "typed overwrite noreturn");
+	mu_assert_true (f->attrs & R_ANAL_FCN_ATTR_NORETURN, "typed overwrite noreturn");
 	mu_assert_eq ((int)r_list_length (signature->params), 0, "typed overwrite clears params");
 	r_anal_function_signature_free (signature);
 
@@ -626,6 +734,28 @@ bool test_r_anal_function_set_signature_uses_canonical_type_name(void) {
 	mu_assert_streq (signature->ret_type, "void", "alias return type must refresh after overwrite");
 	mu_assert_streq (signature->callconv, "cdecl", "alias callconv must refresh after overwrite");
 	mu_assert_eq ((int)r_list_length (signature->params), 0, "alias params must refresh after overwrite");
+	r_anal_function_signature_free (signature);
+	r_anal_function_set_attr (alias, R_ANAL_FCN_ATTR_NORETURN, true);
+	input.noreturn = false;
+	mu_assert_true (r_anal_function_set_signature (anal, f, &input), "clear a previous noreturn signature");
+	mu_assert_false (f->attrs & R_ANAL_FCN_ATTR_NORETURN, "returning signature clears the live attribute");
+	signature = r_anal_function_get_signature (alias);
+	mu_assert_notnull (signature, "read the returning signature");
+	mu_assert_false (signature->noreturn, "explicit false overrides the previous noreturn attribute");
+	r_anal_function_signature_free (signature);
+	mu_assert_true (r_anal_noreturn_add (anal, NULL, f->addr), "mark the function noreturn by address");
+	signature = r_anal_function_get_signature (f);
+	mu_assert_notnull (signature, "read the address-marked signature");
+	mu_assert_true (signature->noreturn, "address override takes precedence over an explicit false prototype");
+	r_anal_function_signature_free (signature);
+	signature = r_anal_function_get_signature (alias);
+	mu_assert_notnull (signature, "read the unmarked alias signature");
+	mu_assert_false (signature->noreturn, "address override does not affect an alias sharing the prototype");
+	r_anal_function_signature_free (signature);
+	r_anal_noreturn_drop (anal, "0x3000");
+	signature = r_anal_function_get_signature (f);
+	mu_assert_notnull (signature, "read the signature after dropping the address override");
+	mu_assert_false (signature->noreturn, "dropping the address override restores the explicit false prototype");
 	r_anal_function_signature_free (signature);
 	free (typed_name);
 
@@ -762,9 +892,7 @@ bool test_r_anal_function_callconv_resolves_when_assigned(void) {
 	mu_assert_notnull (known, "Couldn't create function with a per-function convention");
 	mu_assert_streq (r_anal_function_cc (known), "amd64",
 		"a dyncc default resolves when the function is created");
-	ut64 epoch = r_anal_function_dirty_epoch (known);
 	mu_assert_streq (r_anal_function_cc (known), "amd64", "reading the convention again returns the same");
-	mu_assert_eq (r_anal_function_dirty_epoch (known), epoch, "reading the convention changes nothing");
 
 	RAnalFunction *unknown = r_anal_create_function (anal, "unknown", 0x3000, 0, NULL);
 	mu_assert_notnull (unknown, "Couldn't create function without a per-function convention");
@@ -795,8 +923,8 @@ bool test_r_anal_function_get_signature_reports_origin_and_only_reads(void) {
 	r_anal_function_signature_free (signature);
 
 	mu_assert_true (r_type_set_link (anal->sdb_types, "by_link", f->addr), "link a prototype to the address");
-	ut64 function_epoch = r_anal_function_dirty_epoch (f);
-	ut64 types_epoch = r_anal_types_dirty_epoch (anal);
+	ut32 attrs = f->attrs;
+	const char *callconv = f->callconv;
 	signature = r_anal_function_get_signature (f);
 	mu_assert_notnull (signature, "address-linked signature must be readable");
 	mu_assert_eq (signature->origin, R_ANAL_FUNCTION_SIGNATURE_ORIGIN_ADDRESS, "a prototype linked to the address");
@@ -805,8 +933,8 @@ bool test_r_anal_function_get_signature_reports_origin_and_only_reads(void) {
 	signature = r_anal_function_get_signature (f);
 	mu_assert_notnull (signature, "the signature reads again");
 	r_anal_function_signature_free (signature);
-	mu_assert_eq (r_anal_function_dirty_epoch (f), function_epoch, "reading a signature leaves the function epoch alone");
-	mu_assert_eq (r_anal_types_dirty_epoch (anal), types_epoch, "reading a signature leaves the type epoch alone");
+	mu_assert_eq (f->attrs, attrs, "reading a signature leaves function attributes alone");
+	mu_assert_ptreq (f->callconv, callconv, "reading a signature leaves the convention alone");
 
 	RAnalFunction *vars = r_anal_create_function (anal, "from_vars", 0x4000, 0, NULL);
 	mu_assert_notnull (vars, "Couldn't create function for variable origin");
@@ -881,7 +1009,7 @@ static bool switch_ownership_probe(RAnalFunction *fcn, RAnalBlock *block,
 }
 
 // the walk reaches the indirect jump twice; the second arrival must not publish the switch on the start block
-bool test_r_anal_function_overlapped_walk_keeps_one_switch_owner(void) {
+bool test_switch_owner(void) {
 	const ut64 addr = 0x1000;
 	const char *hex =
 		"554889e54883fe040f82990000004889f148c1e9024883f901750431c0eb644883e1fe31c066662e0f1f8400000000004469"
@@ -950,10 +1078,57 @@ bool test_r_anal_function_switches_foreach(void) {
 	mu_end;
 }
 
+static bool test_r_anal_function_attrs_string(void) {
+	const ut32 nt = R_ANAL_FCN_ATTR_NORETURN | R_ANAL_FCN_ATTR_THUNK;
+	mu_assert_streq_free (r_anal_function_attrs_tostring (nt, false), "NT", "letters follow bit order");
+	mu_assert_streq_free (r_anal_function_attrs_tostring (nt, true), "noreturn,thunk", "verbose names");
+	mu_assert_streq_free (r_anal_function_attrs_tostring (0, false), "", "no attributes");
+	ut32 attrs = 0;
+	mu_assert_true (r_anal_function_attrs_fromstring ("TN", &attrs), "letters parse");
+	mu_assert_eq (attrs, nt, "letters map to bits");
+	mu_assert_true (r_anal_function_attrs_fromstring ("thunk, noreturn", &attrs), "names parse");
+	mu_assert_eq (attrs, nt, "names map to bits");
+	mu_assert_true (r_anal_function_attrs_fromstring ("inline L", &attrs), "names and letters mix");
+	mu_assert_eq (attrs, R_ANAL_FCN_ATTR_INLINE | R_ANAL_FCN_ATTR_LIBRARY, "mixed input maps to bits");
+	mu_assert_false (r_anal_function_attrs_fromstring ("thunk,bogus", &attrs), "unknown name fails");
+	mu_assert_eq (attrs, R_ANAL_FCN_ATTR_THUNK, "known names still parse");
+	mu_assert_false (r_anal_function_attrs_fromstring ("NZ", &attrs), "unknown letter fails");
+	const ut32 rm = R_ANAL_FCN_ATTR_RECURSIVE | R_ANAL_FCN_ATTR_METHOD;
+	mu_assert_true (r_anal_function_attrs_fromstring ("method,recursive", &attrs), "recursive and method names parse");
+	mu_assert_eq (attrs, rm, "recursive and method map to bits");
+	mu_assert_streq_free (r_anal_function_attrs_tostring (rm, false), "RM", "new letters follow bit order");
+	mu_assert_streq_free (r_anal_function_attrs_tostring (rm, true), "recursive,method", "new verbose names");
+	mu_end;
+}
+
+static bool test_r_anal_function_method_attr(void) {
+	RAnal *anal = r_anal_new ();
+	RAnalFunction *fcn = r_anal_create_function (anal, "method", 0x1000, R_ANAL_FCN_TYPE_FCN, NULL);
+	const char *conventions[] = { "dyncc:rdi:rax!T0", "dyncc:rdi,rsi:rax!T1", "dyncc::rax!Tx20" };
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (conventions); i++) {
+		mu_assert_true (r_anal_function_set_callconv (anal, fcn, conventions[i]), "set receiver convention");
+		mu_assert_true (fcn->attrs & R_ANAL_FCN_ATTR_METHOD, "receiver role marks method regardless of position");
+	}
+	mu_assert_true (r_anal_function_set_callconv (anal, fcn, "dyncc:rdi:rax"), "set convention without receiver");
+	mu_assert_false (fcn->attrs & R_ANAL_FCN_ATTR_METHOD, "removing receiver clears method");
+	r_anal_cc_set (anal, "rax member (rdi);");
+	r_anal_cc_set_self (anal, "member", "rdi");
+	mu_assert_true (r_anal_function_set_callconv (anal, fcn, "member"), "set static receiver convention");
+	mu_assert_true (fcn->attrs & R_ANAL_FCN_ATTR_METHOD, "static self role marks method");
+	mu_assert_true (r_anal_function_store_callconv (anal, fcn, NULL), "clear convention");
+	mu_assert_false (fcn->attrs & R_ANAL_FCN_ATTR_METHOD, "clearing convention clears method");
+	r_anal_free (anal);
+	mu_end;
+}
+
 int all_tests(void) {
 	mu_run_test (test_r_anal_function_relocate);
 	mu_run_test (test_r_anal_function_filtered_name_collision);
 	mu_run_test (test_r_anal_function_rename);
+	mu_run_test (test_r_anal_freeze_functions);
+	mu_run_test (test_r_anal_function_nested_add);
+	mu_run_test (test_r_anal_function_event_lifetime);
 	mu_run_test (test_r_core_function_rename);
 	mu_run_test (test_r_anal_function_labels);
 	mu_run_test (test_r_anal_function_block_order);
@@ -973,7 +1148,9 @@ int all_tests(void) {
 	mu_run_test (test_r_anal_function_get_signature_origin_of_a_zero_argument_prototype);
 	mu_run_test (test_r_anal_function_callconv_store_keeps_an_undefined_name);
 	mu_run_test (test_r_anal_function_switches_foreach);
-	mu_run_test (test_r_anal_function_overlapped_walk_keeps_one_switch_owner);
+	mu_run_test (test_switch_owner);
+	mu_run_test (test_r_anal_function_attrs_string);
+	mu_run_test (test_r_anal_function_method_attr);
 	return tests_passed != tests_run;
 }
 

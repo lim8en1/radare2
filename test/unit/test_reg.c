@@ -50,6 +50,34 @@ bool test_r_reg_set_profile_string(void) {
 	mu_end;
 }
 
+bool test_r_reg_profile_names(void) {
+	const char *invalid[] = { "x;!id;", "x`!id`", "x$(!id)", "x|id", "x>y", "x@y", "x~y", "x\"y", "x=y", "x,y" };
+	const char *valid[] = { "rax", "_r0", "st.0", "a:b", "$c0", "m[0]" };
+	int i;
+	for (i = 0; i < R_ARRAY_SIZE (invalid); i++) {
+		RReg *reg = r_reg_new ();
+		char *profile = r_str_newf ("=PC\tpc\ngpr\tpc\t.32\t0\t0\ngpr\t%s\t.32\t4\t0\n", invalid[i]);
+		mu_assert_false (r_reg_set_profile_string (reg, profile), "invalid register name is rejected");
+		mu_assert_null (r_reg_get (reg, invalid[i], -1), "invalid register name is not defined");
+		free (profile);
+		profile = r_str_newf ("=PC\t%s\ngpr\tpc\t.32\t0\t0\n", invalid[i]);
+		mu_assert_false (r_reg_set_profile_string (reg, profile), "invalid alias name is rejected");
+		free (profile);
+		r_reg_free (reg);
+	}
+	for (i = 0; i < R_ARRAY_SIZE (valid); i++) {
+		RReg *reg = r_reg_new ();
+		char *profile = r_str_newf ("=PC\tpc\ngpr\tpc\t.32\t0\t0\ngpr\t%s\t.32\t4\t0\n", valid[i]);
+		mu_assert_true (r_reg_set_profile_string (reg, profile), "valid register name is accepted");
+		RRegItem *item = r_reg_get (reg, valid[i], -1);
+		mu_assert_notnull (item, "valid register name is defined");
+		mu_assert_streq (item->name, valid[i], "valid register name is kept");
+		free (profile);
+		r_reg_free (reg);
+	}
+	mu_end;
+}
+
 bool test_r_reg_nibbles(void) {
 	RReg *reg = r_reg_new ();
 	reg->endian = R_SYS_ENDIAN_LITTLE;
@@ -225,6 +253,45 @@ bool test_r_reg_get(void) {
 	mu_assert_streq (r->name, "xmm0", "found xmm0");
 	mu_assert_eq (r->type, R_REG_TYPE_VEC128, "xmm0 type is R_REG_TYPE_VEC128");
 
+	r_reg_free (reg);
+	mu_end;
+}
+
+bool test_r_reg_get_profile_reload(void) {
+	RReg *reg = r_reg_new ();
+	mu_assert_notnull (reg, "r_reg_new () failed");
+	mu_assert_true (r_reg_set_profile_string (reg, "gpr x0 .64 0 0\nfpu v[2] .128 8 0\n"), "first profile");
+	RReg *clone = r_reg_clone (reg);
+	mu_assert_notnull (clone, "r_reg_clone () failed");
+	RRegItem *x0 = r_reg_get (reg, "x0", -1);
+	RRegItem *v1 = r_reg_get (reg, "v1", -1);
+	RRegItem *cx0 = r_reg_get (clone, "x0", -1);
+	mu_assert_notnull (x0, "x0 in the first profile");
+	mu_assert_notnull (v1, "v1 in the first profile");
+	mu_assert_notnull (cx0, "x0 in the clone");
+
+	// a reload drops the references of the profile, not the ones r_reg_get () handed out
+	mu_assert_true (r_reg_set_profile_string (reg, "gpr r0 .32 0 0\n"), "second profile");
+	mu_assert_true (r_reg_set_profile_string (clone, "gpr r0 .32 0 0\n"), "second profile in the clone");
+	mu_assert_null (r_reg_get (reg, "x0", -1), "x0 left the profile");
+	mu_assert_streq (x0->name, "x0", "held register outlives the reload");
+	mu_assert_eq (x0->size, 64, "held register keeps its size");
+	mu_assert_streq (v1->name, "v1", "held vbank register outlives the reload");
+	mu_assert_streq (cx0->name, "x0", "held cloned register outlives the reload");
+	mu_assert_eq (r_ref_count (x0), 1, "only the caller owns x0");
+	mu_assert_eq (r_ref_count (v1), 1, "only the caller owns v1");
+	mu_assert_eq (r_ref_count (cx0), 1, "only the caller owns the cloned x0");
+	r_unref (x0);
+	r_unref (v1);
+	r_unref (cx0);
+
+	RRegItem *r0 = r_reg_get (reg, "r0", -1);
+	mu_assert_notnull (r0, "r0 in the second profile");
+	mu_assert_eq (r0->size, 32, "r0 size");
+	mu_assert_eq (r_ref_count (r0), 2, "profile and caller own r0");
+	r_unref (r0);
+
+	r_reg_free (clone);
 	r_reg_free (reg);
 	mu_end;
 }
@@ -865,6 +932,43 @@ bool test_r_reg_clone(void) {
 	mu_end;
 }
 
+bool test_r_reg_clone_arena(void) {
+	RReg *reg = r_reg_new ();
+	mu_assert_notnull (reg, "r_reg_new () failed");
+	r_reg_set_profile_string (reg, "=PC eip\n"
+		"gpr eax .32 0 0\n"
+		"gpr eip .32 4 0\n");
+	mu_assert_eq (r_reg_setv (reg, "eax", 0x1234), true, "setv eax");
+
+	RReg *clone = r_reg_clone (reg);
+	mu_assert_notnull (clone, "r_reg_clone () failed");
+	int i;
+	for (i = 0; i < R_REG_TYPE_LAST; i++) {
+		RRegSet *rs = &clone->regset[i];
+		mu_assert_eq (r_list_length (rs->pool), r_list_length (reg->regset[i].pool), "cloned pool depth");
+		mu_assert_ptreq (rs->cur, r_list_tail (rs->pool), "cur is a node of the cloned pool");
+		mu_assert_ptreq (rs->arena, rs->cur->data, "arena is owned by the cloned pool");
+	}
+	mu_assert_eq (r_reg_getv (clone, "eax"), 0x1234, "clone keeps register values");
+
+	// swapping the clone and popping the source must not affect each other
+	r_reg_arena_swap (clone, false);
+	r_reg_arena_pop (reg);
+	for (i = 0; i < R_REG_TYPE_LAST; i++) {
+		RRegSet *rs = &clone->regset[i];
+		mu_assert_eq (r_list_length (rs->pool), 2, "cloned pool keeps its arenas");
+		mu_assert_ptreq (rs->arena, rs->cur->data, "arena is owned by the cloned pool after swap");
+	}
+	mu_assert_eq (r_reg_setv (clone, "eax", 0x5678), true, "setv eax in clone");
+	mu_assert_eq (r_reg_getv (clone, "eax"), 0x5678, "clone is writable after source pop");
+	r_reg_arena_swap (clone, false);
+	mu_assert_eq (r_reg_getv (clone, "eax"), 0x1234, "clone swaps back to its own arena");
+
+	r_reg_free (reg);
+	r_reg_free (clone);
+	mu_end;
+}
+
 bool test_r_reg_profile_to_cc(void) {
 	RReg *reg = r_reg_new ();
 	mu_assert_null (r_reg_profile_to_cc (reg), "missing result register");
@@ -1121,6 +1225,19 @@ bool test_r_reg_next_diff_bounds(void) {
 	mu_end;
 }
 
+bool test_r_reg_get_bytes_empty_gpr(void) {
+	RReg *reg = r_reg_new ();
+	r_reg_set_profile_string (reg, "fpu st0 .80 0 0\n");
+	// drop the placeholder pushed by the profile so the empty gpr arena is current
+	r_reg_arena_pop (reg);
+	int size = 0;
+	ut8 *buf = r_reg_get_bytes (reg, R_REG_TYPE_ALL, &size);
+	mu_assert_eq (size, 10, "only the 10-byte fpu arena");
+	free (buf);
+	r_reg_free (reg);
+	mu_end;
+}
+
 int all_tests(void) {
 	mu_run_test (test_r_reg_value_hex);
 	mu_run_test (test_r_reg_next_diff_bounds);
@@ -1128,12 +1245,15 @@ int all_tests(void) {
 	mu_run_test (test_r_reg_checked_lanes);
 	mu_run_test (test_r_reg_profile_to_cc);
 	mu_run_test (test_r_reg_x87_multi_offset);
+	mu_run_test (test_r_reg_get_bytes_empty_gpr);
 	mu_run_test (test_r_reg_vbank);
 	mu_run_test (test_r_reg_vector_bank);
 	mu_run_test (test_r_reg_vector_alias_endian);
 	mu_run_test (test_r_reg_clone);
+	mu_run_test (test_r_reg_clone_arena);
 	mu_run_test (test_r_reg_set_name);
 	mu_run_test (test_r_reg_set_profile_string);
+	mu_run_test (test_r_reg_profile_names);
 	mu_run_test (test_r_reg_cfloat_scalar);
 	mu_run_test (test_r_reg_cfloat_x87);
 	mu_run_test (test_r_reg_cfloat_x87_real);
@@ -1147,6 +1267,7 @@ int all_tests(void) {
 	mu_run_test (test_r_reg_get_value_flag);
 	mu_run_test (test_r_reg_set_endian);
 	mu_run_test (test_r_reg_get);
+	mu_run_test (test_r_reg_get_profile_reload);
 	mu_run_test (test_r_reg_get_list);
 	mu_run_test (test_r_reg_get_pack);
 	return tests_passed != tests_run;

@@ -18,7 +18,7 @@ grub_disk_t grubfs_disk (void *data);
 void grubfs_disk_free (struct grub_disk *gd);
 
 extern struct grub_fs grub_ext2_fs;
-extern struct grub_fs grub_fat_fs;
+grub_err_t grub_ext2_open_inode(struct grub_file *file, grub_uint32_t ino, const void *inode);
 extern struct grub_fs grub_ntfs_fs;
 extern struct grub_fs grub_ntfscomp_fs;
 extern struct grub_fs grub_reiserfs_fs;
@@ -30,7 +30,6 @@ extern struct grub_fs grub_udf_fs;
 extern struct grub_fs grub_iso9660_fs;
 extern struct grub_fs grub_jfs_fs;
 extern struct grub_fs grub_sfs_fs;
-extern struct grub_fs grub_btrfs_fs;
 extern struct grub_fs grub_xfs_fs;
 extern struct grub_fs grub_tar_fs;
 extern struct grub_fs grub_cpio_fs;

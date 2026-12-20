@@ -4,7 +4,7 @@
 
 static bool chip8_anop(RArchSession *s, RAnalOp *op, RArchDecodeMask mask) {
 	char fmtstr[128];
-#define fmt(x,...) fmtstr,snprintf (fmtstr, sizeof (fmtstr), x, __VA_ARGS__)
+#define fmt(x,...) (snprintf (fmtstr, sizeof (fmtstr), (x), __VA_ARGS__), fmtstr)
 	const ut64 addr = op->addr;
 	if (op->size < 2) {
 		return -1;
@@ -52,22 +52,24 @@ static bool chip8_anop(RArchSession *s, RAnalOp *op, RArchDecodeMask mask) {
 		op->fail = addr + op->size;
 		break;
 	case 0x3000:
-		op->type = R_ANAL_OP_TYPE_RJMP;
+		op->type = R_ANAL_OP_TYPE_CJMP;
 		op->jump = addr + (op->size * 2);
 		op->fail = addr + op->size;
 		buf_asm = fmt ("se v%1x, 0x%02x", x, kk);
 		break;
 	case 0x4000:
-		op->type = R_ANAL_OP_TYPE_RJMP;
+		op->type = R_ANAL_OP_TYPE_CJMP;
 		op->jump = addr + (op->size * 2);
 		op->fail = addr + op->size;
 		buf_asm = fmt ("sne v%1x, 0x%02x", x, kk);
 		break;
 	case 0x5000:
-		op->type = R_ANAL_OP_TYPE_RJMP;
-		op->jump = addr + op->size * 2;
-		op->fail = addr + op->size;
 		buf_asm = fmt ("se v%1x, v%1x", x, y);
+		if (nibble == 0) {
+			op->type = R_ANAL_OP_TYPE_CJMP;
+			op->jump = addr + (op->size * 2);
+			op->fail = addr + op->size;
+		}
 		break;
 	case 0x6000:
 		op->type = R_ANAL_OP_TYPE_MOV;
@@ -120,7 +122,7 @@ static bool chip8_anop(RArchSession *s, RAnalOp *op, RArchDecodeMask mask) {
 	case 0x9000:
 		buf_asm = fmt ("sne v%1x, v%1x", x, y);
 		if (nibble == 0) {
-			op->type = R_ANAL_OP_TYPE_RJMP;
+			op->type = R_ANAL_OP_TYPE_CJMP;
 			op->jump = addr + (op->size * 2);
 			op->fail = addr + op->size;
 		}

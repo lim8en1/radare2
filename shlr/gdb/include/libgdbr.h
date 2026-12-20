@@ -11,6 +11,7 @@ typedef unsigned int ssize_t;
 #include "r_types_base.h"
 #include "r_socket.h"
 #include "r_th.h"
+#include <sdb/ht_uu.h>
 
 #define MSG_OK 0
 #define MSG_NOT_SUPPORTED -1
@@ -126,9 +127,11 @@ typedef struct libgdbr_fstat_t {
  */
 typedef struct libgdbr_stop_reason {
 	unsigned signum;
+	ut32 exit_code;
 	int core;
 	int reason;
-	bool syscall;
+	bool exited_normally;
+	ut32 syscall_number;
 	bool library;
 	bool swbreak;
 	bool hwbreak;
@@ -189,7 +192,7 @@ typedef struct libgdbr_t {
 	// is already handled (i.e. already send or ...)
 	RSocket *sock;
 	int connected;
-	int acks;
+	int ack_retries; // -1 when no outgoing frame is awaiting acknowledgment
 	char *data;
 	ssize_t data_len;
 	ssize_t data_max;
@@ -202,6 +205,13 @@ typedef struct libgdbr_t {
 	libgdbr_stub_features_t stub_features;
 	libgdbr_caps_t caps;
 	libgdbr_regs_t regs;
+	ut64 library_generation;
+	ut64 thread_stop_generation;
+	RList *stop_events;
+	HtUU *stopped_threads;
+	char *stop_notification;
+	bool non_stop;
+	bool draining_stops;
 
 	int remote_file_fd; // For remote file I/O
 	int num_retries; // number of retries for packet reading
@@ -218,6 +228,7 @@ typedef struct libgdbr_t {
 	// parsed from target
 	struct {
 		char *regprofile;
+		char *osabi;
 		int arch, bits;
 		bool valid;
 	} target;
@@ -254,6 +265,7 @@ int gdbr_set_reg_profile(libgdbr_t *g, const char *str);
 
 void gdbr_stop_reason_fini(libgdbr_stop_reason_t *reason);
 void gdbr_stop_reason_reset(libgdbr_stop_reason_t *reason);
+void gdbr_nonstop_reset(libgdbr_t *g);
 
 /*!
  * \brief frees all buffers and cleans the libgdbr instance stuff

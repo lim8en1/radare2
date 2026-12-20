@@ -567,6 +567,7 @@ static void set_default_value_dynamic_info(ELFOBJ *eo) {
 	di->dt_mips_symtabno = 0;
 	di->dt_ppc64_glink = R_BIN_ELF_ADDR_MAX;
 	di->dt_aarch64_pac_plt = false;
+	di->dt_soname = false;
 	di->dt_crel = R_BIN_ELF_ADDR_MAX;
 	di->dt_android_rel = R_BIN_ELF_ADDR_MAX;
 	di->dt_android_relsz = 0;
@@ -740,6 +741,9 @@ static void fill_dynamic_entries(ELFOBJ *eo, ut64 loaded_offset, ut64 dyn_size) 
 		case DT_BIND_NOW:
 			di->dt_bind_now = true;
 			break;
+		case DT_SONAME:
+			di->dt_soname = true;
+			break;
 		case DT_FLAGS:
 			di->dt_flags = d.d_un.d_val;
 			break;
@@ -768,7 +772,6 @@ static void fill_dynamic_entries(ELFOBJ *eo, ut64 loaded_offset, ut64 dyn_size) 
 		case DT_FINI_ARRAYSZ:
 		case DT_PREINIT_ARRAY:
 		case DT_PREINIT_ARRAYSZ:
-		case DT_SONAME:
 			// common dynamic entries in ELF, but we don't need to
 			// do anything with them.
 			break;
@@ -1902,6 +1905,9 @@ static bool elf_init(ELFOBJ *eo) {
 	eo->imports_by_ord = NULL;
 	eo->symbols_by_ord_size = 0;
 	eo->symbols_by_ord = NULL;
+	eo->section_symbols_by_ord_size = 0;
+	eo->section_symbols_by_ord = NULL;
+	eo->section_special_by_ord = NULL;
 	(void) _load_elf_sections (eo);
 	eo->boffset = Elf_(get_boffset) (eo);
 	eo->rel_cache = ht_uu_new0 ();
@@ -2472,7 +2478,7 @@ static bool is_suspicious_library_export(const char *name) {
 static bool has_public_visibility_leaks(ELFOBJ *eo) {
 	R_RETURN_VAL_IF_FAIL (eo, false);
 	const bool executable_like = eo->ehdr.e_type == ET_EXEC ||
-		(eo->ehdr.e_type == ET_DYN && !Elf_(is_static) (eo) && has_interp_program_header (eo));
+		(eo->ehdr.e_type == ET_DYN && has_interp_program_header (eo));
 	const bool library_like = eo->ehdr.e_type == ET_DYN && !has_interp_program_header (eo);
 	if (!executable_like && !library_like) {
 		return false;
@@ -2567,18 +2573,31 @@ char *Elf_(intrp)(ELFOBJ *eo) {
 	return NULL;
 }
 
+static bool has_dynamic_exports(ELFOBJ *eo);
+
 bool Elf_(is_static)(ELFOBJ *eo) {
 	if (!eo->phdr) {
 		return false;
 	}
+	bool dynamic = false;
 	size_t i;
 	for (i = 0; i < eo->phnum; i++) {
 		const Elf_(Word) pt = eo->phdr[i].p_type;
-		if (pt == PT_INTERP || pt == PT_DYNAMIC) {
+		if (pt == PT_INTERP) {
 			return false;
 		}
+		dynamic |= pt == PT_DYNAMIC;
 	}
-	return true;
+	const RBinElfDynamicInfo *di = &eo->dyn_info;
+	if (!dynamic) {
+		return true;
+	}
+	if (!RVecElfOff_empty (&di->dt_needed)) {
+		return false;
+	}
+	// a static PIE keeps PT_DYNAMIC to relocate itself and may lack DF_1_PIE: then a soname or an export says shared
+	const bool pie = di->dt_flags_1 != R_BIN_ELF_XWORD_MAX && (di->dt_flags_1 & DF_1_PIE);
+	return pie || (!di->dt_soname && !has_dynamic_exports (eo));
 }
 
 char* Elf_(get_data_encoding)(ELFOBJ *eo) {
@@ -4313,6 +4332,7 @@ static size_t populate_relocs_record_from_section(ELFOBJ *eo, RVecElfOff *starts
 					RVecRBinElfReloc_pop_back (&eo->g_relocs);
 					break;
 				}
+				reloc->uses_section_symtab = eo->shdr && section->link < eo->shnum && eo->shdr[section->link].sh_type == SHT_SYMTAB;
 
 				rel_cache_add (eo, reloc);
 				if (is_bin_etrel (eo)) {
@@ -4338,17 +4358,19 @@ static size_t populate_relocs_record_from_section(ELFOBJ *eo, RVecElfOff *starts
 				continue;
 			}
 			RBuffer *section_bytes = r_buf_new_slice (eo->b, section->offset, ssize);
+			const bool is_alloc = section->flags & SHF_ALLOC;
 			ut64 j;
 			for (j = get_next_not_analysed_offset (eo, section->rva, 0);
 				section_bytes && has_entry (j, size, ssize) && pos < num_relocs;
 				j = get_next_not_analysed_offset (eo, section->rva, j + size)) {
 
 				RBinElfReloc *reloc = RVecRBinElfReloc_emplace_back (&eo->g_relocs);
-				// an entry at an address no segment maps stays unread
-				if (Elf_(v2p) (eo, section->rva + j) == UT64_MAX || !read_reloc_at (eo, section_bytes, reloc, rel_mode, j)) {
+				// an allocated entry at an address no segment maps stays unread
+				if ((is_alloc && Elf_(v2p) (eo, section->rva + j) == UT64_MAX) || !read_reloc_at (eo, section_bytes, reloc, rel_mode, j)) {
 					RVecRBinElfReloc_pop_back (&eo->g_relocs);
 					break;
 				}
+				reloc->uses_section_symtab = eo->shdr && section->link < eo->shnum && eo->shdr[section->link].sh_type == SHT_SYMTAB;
 
 				rel_cache_add (eo, reloc);
 				fix_rva_and_offset (eo, reloc, i);
@@ -4785,6 +4807,10 @@ static const char *elf_section_type_tostring(int shtype) {
 	case SHT_NUM: return "NUM";
 	case SHT_INIT_ARRAY: return "INIT_ARRAY";
 	case SHT_FINI_ARRAY: return "FINI_ARRAY";
+	case SHT_RELR: return "RELR";
+	case SHT_ANDROID_REL: return "ANDROID_REL";
+	case SHT_ANDROID_RELA: return "ANDROID_RELA";
+	case SHT_ANDROID_RELR: return "ANDROID_RELR";
 	}
 	return "";
 }
@@ -4990,7 +5016,7 @@ static void _add_ehdr_section(RBinFile *bf, ELFOBJ *eo) {
 
 static void add_core_sections(ELFOBJ *eo) {
 	const reginfo_t *regs = core_reginfo (eo);
-	if (eo->ehdr.e_type != ET_CORE || !eo->phdr || !regs) {
+	if (eo->ehdr.e_type != ET_CORE || !eo->phdr) {
 		return;
 	}
 	ut32 first_tid = 0, tid = 0;
@@ -5005,10 +5031,19 @@ static void add_core_sections(ELFOBJ *eo) {
 		while (read_core_note (eo, p, &offset, &note, &desc)) {
 			const char *name;
 			ut64 size = note.n_descsz;
+			// A signal descriptor can be present without any thread notes.
+			// Do not attribute it to the most recently seen PRSTATUS.
+			const bool signal_info = note.n_type == NT_SIGINFO;
 			switch (note.n_type) {
+			case NT_SIGINFO:
+				if (size < 12) { // signo, errno and code
+					continue;
+				}
+				name = ".note.siginfo";
+				break;
 			case NT_PRSTATUS:
 				tid = 0;
-				if (size < regs->regoffset + regs->regsize) {
+				if (!regs || size < regs->regoffset + regs->regsize) {
 					continue;
 				}
 				tid = r_buf_read_ble32_at (eo->b, desc + (regs->regoffset == 112? 32: 24), eo->endian);
@@ -5031,16 +5066,16 @@ static void add_core_sections(ELFOBJ *eo) {
 			default:
 				continue;
 			}
-			if (!tid || !size) {
+			if ((!signal_info && !tid) || !size) {
 				continue;
 			}
 			int alias;
-			for (alias = 0; alias < (tid == first_tid? 2: 1); alias++) {
+			for (alias = 0; alias < (!signal_info && tid == first_tid? 2: 1); alias++) {
 				RBinSection *section = RVecRBinSection_emplace_back (&eo->cached_sections);
 				if (!section) {
 					return;
 				}
-				section->name = alias? strdup (name): r_str_newf ("%s/%u", name, tid);
+				section->name = (signal_info || alias)? strdup (name): r_str_newf ("%s/%u", name, tid);
 				section->paddr = desc;
 				section->vaddr = desc;
 				section->size = section->vsize = size;
@@ -5166,6 +5201,44 @@ static void fill_symbol_bind_and_type(ELFOBJ *eo, struct r_bin_elf_symbol_t *ret
 	ret->type = type2str (eo, ret, sym);
 }
 
+// a symtab without an exact size ends at the first entry with an unknown bind or type
+static bool is_invalid_dynsym(Elf_(Sym) *sym) {
+	return !strcmp (bind2str (sym), R_BIN_BIND_UNKNOWN_STR) ||
+		!strcmp (type2str (NULL, NULL, sym), R_BIN_TYPE_UNKNOWN_STR);
+}
+
+// a defined global or weak dynamic symbol, which a dynamic linker can bind to
+static bool is_dynamic_export(const Elf_(Sym) *sym) {
+	const int bind = ELF_ST_BIND (sym->st_info);
+	const int type = ELF_ST_TYPE (sym->st_info);
+	const bool global = bind == STB_GLOBAL || bind == STB_WEAK || bind == STB_GNU_UNIQUE;
+	return global && sym->st_shndx != SHN_UNDEF && type != STT_SECTION && type != STT_FILE;
+}
+
+static bool read_dynsym(ELFOBJ *eo, ut64 at, Elf_(Sym) *sym) {
+	ut8 s[sizeof (Elf_(Sym))] = {0};
+	if (r_buf_read_at (eo->b, at, s, sizeof (Elf_(Sym))) < 1) {
+		return false;
+	}
+	int j = 0;
+#if R_BIN_ELF64
+	sym->st_name = READ32 (s, j);
+	sym->st_info = READ8 (s, j);
+	sym->st_other = READ8 (s, j);
+	sym->st_shndx = READ16 (s, j);
+	sym->st_value = READ64 (s, j);
+	sym->st_size = READ64 (s, j);
+#else
+	sym->st_name = READ32 (s, j);
+	sym->st_value = READ32 (s, j);
+	sym->st_size = READ32 (s, j);
+	sym->st_info = READ8 (s, j);
+	sym->st_other = READ8 (s, j);
+	sym->st_shndx = READ16 (s, j);
+#endif
+	return true;
+}
+
 typedef struct {
 	int type;
 	int nsym;
@@ -5173,6 +5246,7 @@ typedef struct {
 	RVecRBinElfSymbol *ret;
 	ut64 addr_sym_table;
 	ut64 max_ordinal; // highest retained dynsym ordinal, 0 when none
+	bool truncated; // nsym was cut by eo->limit
 } ReadPhdrSymbolState;
 
 static bool _read_symbols_from_phdr(ELFOBJ *eo, ReadPhdrSymbolState *state) {
@@ -5180,34 +5254,17 @@ static bool _read_symbols_from_phdr(ELFOBJ *eo, ReadPhdrSymbolState *state) {
 	RVecRBinElfSymbol *ret = state->ret; // TODO: rename to elf_symbols_vec
 	ut64 addr_sym_table = state->addr_sym_table;
 	int i;
+	// the all-symbols walk records the export flag, and records none only when it saw the whole table
+	const bool harvest = type == R_BIN_ELF_ALL_SYMBOLS;
+	bool whole_table = !state->truncated;
 	for (i = 1; i < state->nsym; i++) {
-		// Read in one entry
-		ut8 s[sizeof (Elf_(Sym))] = {0};
-		int r = r_buf_read_at (eo->b, addr_sym_table + i * sizeof (Elf_(Sym)), s, sizeof (Elf_(Sym)));
-		if (r < 1) {
+		Elf_(Sym) new_symbol = {0};
+		if (!read_dynsym (eo, addr_sym_table + i * sizeof (Elf_(Sym)), &new_symbol)) {
 			return false;
 		}
-
-		int j = 0;
-		Elf_(Sym) new_symbol = {0};
-#if R_BIN_ELF64
-		new_symbol.st_name = READ32 (s, j);
-		new_symbol.st_info = READ8 (s, j);
-		new_symbol.st_other = READ8 (s, j);
-		new_symbol.st_shndx = READ16 (s, j);
-		new_symbol.st_value = READ64 (s, j);
-		new_symbol.st_size = READ64 (s, j);
-#else
-		new_symbol.st_name = READ32 (s, j);
-		new_symbol.st_value = READ32 (s, j);
-		new_symbol.st_size = READ32 (s, j);
-		new_symbol.st_info = READ8 (s, j);
-		new_symbol.st_other = READ8 (s, j);
-		new_symbol.st_shndx = READ16 (s, j);
-#endif
 		bool is_vaddr = false;
 		bool is_imported = new_symbol.st_shndx == STN_UNDEF;
-		int tsize = 0;
+		ut64 tsize = 0;
 		ut64 toffset = 0;
 		// Zero symbol is always empty
 		// Examine entry and maybe store
@@ -5234,11 +5291,11 @@ static bool _read_symbols_from_phdr(ELFOBJ *eo, ReadPhdrSymbolState *state) {
 			continue;
 		}
 
-		// Since we don't know the size of the sym table in this case,
-		// let's stop at the first invalid entry
-		if (!strcmp (bind2str (&new_symbol), R_BIN_BIND_UNKNOWN_STR) ||
-			!strcmp (type2str (NULL, NULL, &new_symbol), R_BIN_TYPE_UNKNOWN_STR)) {
+		if (is_invalid_dynsym (&new_symbol)) {
 			break;
+		}
+		if (harvest && is_dynamic_export (&new_symbol)) {
+			eo->dyn_exports = R_BIN_ELF_EXPORTS_SOME;
 		}
 
 		ut64 tmp_offset = Elf_(v2p) (eo, toffset);
@@ -5253,6 +5310,7 @@ static bool _read_symbols_from_phdr(ELFOBJ *eo, ReadPhdrSymbolState *state) {
 			// an entry dereferencing the strtab beyond its capacity
 			// can't be a symbol, so this is the end of the table
 			R_LOG_DEBUG ("Symbol name outside the strtab section");
+			whole_table = false;
 			break;
 		}
 		if (!*symname) {
@@ -5287,6 +5345,9 @@ static bool _read_symbols_from_phdr(ELFOBJ *eo, ReadPhdrSymbolState *state) {
 				break;
 			}
 		}
+	}
+	if (harvest && whole_table && eo->dyn_exports == R_BIN_ELF_EXPORTS_UNKNOWN) {
+		eo->dyn_exports = R_BIN_ELF_EXPORTS_NONE;
 	}
 	return true;
 }
@@ -5338,38 +5399,63 @@ static ut64 get_phdr_symtab_upper_bound(ELFOBJ *eo, ut64 addr_sym_table) {
 	return bound;
 }
 
+// DT_SYMTAB entry count up to the next table, so no adjacent metadata decodes as symbols; 0 when unreadable
+static ut64 get_phdr_symtab_nsym(ELFOBJ *eo, ut64 *addr_sym_table) {
+	const RBinElfDynamicInfo *di = &eo->dyn_info;
+	if (di->dt_symtab == R_BIN_ELF_ADDR_MAX) {
+		return 0;
+	}
+	const ut64 start = Elf_(v2p) (eo, di->dt_symtab);
+	if (start == UT64_MAX || start >= eo->size) {
+		return 0;
+	}
+	const ut64 end = get_phdr_symtab_upper_bound (eo, start);
+	if (end <= start) {
+		return 0;
+	}
+	// the class fixes the entry size, a DT_SYMENT that differs is malformed
+	ut64 nsym = (end - start) / sizeof (Elf_(Sym));
+	const ut64 nexact = get_phdr_symtab_count (eo);
+	if (nexact && nexact < nsym) {
+		nsym = nexact;
+	}
+	*addr_sym_table = start;
+	return nsym;
+}
+
+// the dynsym walk of load_symbols usually records the flag, this scan covers files it skipped
+static bool has_dynamic_exports(ELFOBJ *eo) {
+	if (eo->dyn_exports == R_BIN_ELF_EXPORTS_UNKNOWN) {
+		ut64 start = 0;
+		const ut64 nsym = get_phdr_symtab_nsym (eo, &start);
+		eo->dyn_exports = R_BIN_ELF_EXPORTS_NONE;
+		ut64 i;
+		for (i = 1; i < nsym; i++) {
+			Elf_(Sym) sym = {0};
+			if (!read_dynsym (eo, start + i * sizeof (Elf_(Sym)), &sym) || is_invalid_dynsym (&sym)) {
+				break;
+			}
+			if (is_dynamic_export (&sym)) {
+				eo->dyn_exports = R_BIN_ELF_EXPORTS_SOME;
+				break;
+			}
+		}
+	}
+	return eo->dyn_exports == R_BIN_ELF_EXPORTS_SOME;
+}
+
 static RVecRBinElfSymbol* load_symbols_from_phdr(ELFOBJ *eo, int type) {
 	R_RETURN_VAL_IF_FAIL (eo, NULL);
 
 	if (!eo->phdr || !eo->phnum) {
 		return NULL;
 	}
-	const RBinElfDynamicInfo *di = &eo->dyn_info;
-	if (di->dt_symtab == R_BIN_ELF_ADDR_MAX) {
+	ut64 addr_sym_table = 0;
+	const ut64 nsym_table = get_phdr_symtab_nsym (eo, &addr_sym_table);
+	if (nsym_table < 1 || nsym_table > ST32_MAX) {
 		return NULL;
 	}
-
-	ut64 addr_sym_table = Elf_(v2p) (eo, di->dt_symtab);
-	if (addr_sym_table == UT64_MAX) {
-		return NULL;
-	}
-
-	ut64 symtab_end = get_phdr_symtab_upper_bound (eo, addr_sym_table);
-	if (symtab_end <= addr_sym_table) {
-		return NULL;
-	}
-
-	// Stop at the next table boundary so the phdr fallback does not decode
-	// adjacent dynamic metadata as synthetic dynsym entries.
-	// the class fixes the entry size, a DT_SYMENT that differs is malformed
-	int nsym = (symtab_end - addr_sym_table) / sizeof (Elf_(Sym));
-	const ut64 nexact = get_phdr_symtab_count (eo);
-	if (nexact && nexact < (ut64)nsym) {
-		nsym = (int)nexact;
-	}
-	if (nsym < 1) {
-		return NULL;
-	}
+	int nsym = (int)nsym_table;
 	ut32 size = 0;
 	if (!UT32_MUL (&size, nsym, sizeof (Elf_ (Sym)))) {
 		return NULL;
@@ -5387,11 +5473,13 @@ static RVecRBinElfSymbol* load_symbols_from_phdr(ELFOBJ *eo, int type) {
 	}
 
 	const int limit = eo->limit;
+	bool truncated = false;
 	if (type != R_BIN_ELF_IMPORT_SYMBOLS && limit > 0 && nsym > limit) {
 		R_LOG_WARN ("eo.limit reached for phdr symbols");
 		nsym = limit;
+		truncated = true;
 	}
-	ReadPhdrSymbolState state = { .type = type, .ret = ret, .nsym = nsym, .addr_sym_table = addr_sym_table, .max_ordinal = 0, };
+	ReadPhdrSymbolState state = { .type = type, .ret = ret, .nsym = nsym, .addr_sym_table = addr_sym_table, .max_ordinal = 0, .truncated = truncated, };
 	if (!_read_symbols_from_phdr (eo, &state)) {
 		RVecRBinElfSymbol_free (ret);
 		return NULL;
@@ -5558,6 +5646,7 @@ static void set_special_by_ord(ELFOBJ *eo, const RBinElfSymbol *symbol) {
 	}
 	RBinElfSpecialSym *ss = R_NEW (RBinElfSpecialSym);
 	ss->value = symbol->st_value;
+	ss->size = symbol->size;
 	ss->common = common;
 	if (!eo->special_by_ord || !ht_up_update (eo->special_by_ord, symbol->ordinal, ss)) {
 		free (ss);
@@ -5578,16 +5667,20 @@ static void fill_symbol(ELFOBJ *eo, RBinElfSymbol *symbol, RBinSymbol *sym) {
 		vaddr = UT64_MAX;
 		paddr = UT64_MAX;
 	} else if (symbol->st_shndx == SHN_ABS) {
-		// gABI: no relocation moves an absolute value; only a typed one aliasing the file keeps an offset
+		// gABI: no relocation moves an absolute value; only a typed one in a loaded image keeps an offset
 		vaddr = symbol->st_value;
 		paddr = UT64_MAX;
 		const char *type = symbol->type;
-		if (type && (!strcmp (type, R_BIN_TYPE_FUNC_STR) || !strcmp (type, R_BIN_TYPE_OBJECT_STR))) {
+		if (!is_bin_etrel (eo) && type && (!strcmp (type, R_BIN_TYPE_FUNC_STR) || !strcmp (type, R_BIN_TYPE_OBJECT_STR))) {
 			const ut64 offset = Elf_(v2p) (eo, vaddr);
 			if (offset < eo->size) {
 				paddr = offset;
 			}
 		}
+	} else if (symbol->st_shndx != SHN_UNDEF && symbol->type && !strcmp (symbol->type, R_BIN_TYPE_TLS_STR) && !is_bin_etrel (eo)) {
+		// gABI: an STT_TLS value is an offset in the TLS block, so no file offset holds it
+		vaddr = symbol->st_value;
+		paddr = UT64_MAX;
 	} else if (symbol->is_vaddr) {
 		paddr = UT64_MAX;
 		vaddr = symbol->offset;
@@ -5595,6 +5688,10 @@ static void fill_symbol(ELFOBJ *eo, RBinElfSymbol *symbol, RBinSymbol *sym) {
 		paddr = symbol->offset;
 		ut64 va = Elf_(p2v) (eo, paddr);
 		vaddr = (va != UT64_MAX) ? va : paddr;
+	}
+	if (is_bin_etrel (eo) && eo->shdr && is_shidx_valid (eo, symbol->st_shndx)
+			&& eo->shdr[symbol->st_shndx].sh_type == SHT_NOBITS) {
+		paddr = UT64_MAX;
 	}
 	memset (sym, 0, sizeof (RBinSymbol));
 	sym->name = r_bin_name_new (symbol->name);
@@ -5917,7 +6014,7 @@ static bool _process_symbols_and_imports_in_section(ELFOBJ *eo, int type, Proces
 		ut8 s[sizeof (Elf_(Sym))] = {0};
 		Elf_(Sym) sym = {0};
 		ut64 toffset;
-		int tsize;
+		ut64 tsize;
 		ut64 sym_addr = sh->sh_offset + (k * sizeof (Elf_(Sym)));
 		int r = r_buf_read_at (eo->b, sym_addr, s, sizeof (Elf_(Sym)));
 		if (r < 1) {
@@ -5944,7 +6041,7 @@ static bool _process_symbols_and_imports_in_section(ELFOBJ *eo, int type, Proces
 		bool is_imported = sym.st_shndx == STN_UNDEF;
 		ut64 offset = 0;
 
-		if (type == R_BIN_ELF_IMPORT_SYMBOLS) {
+		if (type == R_BIN_ELF_IMPORT_SYMBOLS && is_imported) {
 			if (sym.st_value) {
 				toffset = sym.st_value;
 			} else if ((toffset = Elf_(plt_get_import_addr) (eo, k)) == UT64_MAX) {
@@ -6040,6 +6137,71 @@ static RVecRBinElfSymbol *load_primary_symbols_from_phdr(ELFOBJ *eo, int type) {
 	return ret;
 }
 
+static void load_section_symbols_by_ord(ELFOBJ *eo, RVecRBinElfSymbol *symbols, size_t start, size_t end) {
+	if (start == end) {
+		return;
+	}
+	size_t ord_size = 1;
+	size_t i;
+	for (i = start; i < end; i++) {
+		RBinElfSymbol *symbol = RVecRBinElfSymbol_at (symbols, i);
+		ord_size = R_MAX (ord_size, (size_t)symbol->ordinal + 1);
+	}
+	RBinSymbol **sbo = calloc (ord_size, sizeof (RBinSymbol *));
+	if (!sbo) {
+		return;
+	}
+	for (i = start; i < end; i++) {
+		RBinElfSymbol *symbol = RVecRBinElfSymbol_at (symbols, i);
+		if (sbo[symbol->ordinal]) {
+			continue;
+		}
+		RBinSymbol *sym = R_NEW0 (RBinSymbol);
+		fill_symbol (eo, symbol, sym);
+		sbo[symbol->ordinal] = sym;
+		set_special_by_ord (eo, symbol);
+	}
+	eo->section_symbols_by_ord = sbo;
+	eo->section_symbols_by_ord_size = ord_size;
+	eo->section_special_by_ord = eo->special_by_ord;
+	eo->special_by_ord = NULL;
+}
+
+// reloc->sym indexes DT_SYMTAB, so a section-less dynsym takes its ordinals from the phdrs
+static void load_symbols_by_ord_from_phdr(ELFOBJ *eo, RVecRBinElfSymbol *symbols, size_t symtab_start, size_t symtab_end) {
+	RVecRBinElfSymbol *dynsyms = load_symbols_from_phdr (eo, R_BIN_ELF_ALL_SYMBOLS);
+	if (!dynsyms) {
+		return;
+	}
+	const size_t ord_size = (size_t)_find_max_symbol_ordinal (dynsyms) + 1;
+	RBinSymbol **sbo = calloc (ord_size, sizeof (RBinSymbol *));
+	if (!sbo) {
+		RVecRBinElfSymbol_free (dynsyms);
+		return;
+	}
+	load_section_symbols_by_ord (eo, symbols, symtab_start, symtab_end);
+	size_t i;
+	for (i = 0; i < eo->symbols_by_ord_size; i++) {
+		r_bin_symbol_free (eo->symbols_by_ord[i]);
+	}
+	free (eo->symbols_by_ord);
+	ht_up_free (eo->special_by_ord);
+	eo->special_by_ord = NULL;
+	eo->symbols_by_ord = sbo;
+	eo->symbols_by_ord_size = ord_size;
+	RBinElfSymbol *symbol;
+	R_VEC_FOREACH (dynsyms, symbol) {
+		if (symbol->st_shndx == SHN_UNDEF || symbol->ordinal >= ord_size || sbo[symbol->ordinal]) {
+			continue;
+		}
+		RBinSymbol *sym = R_NEW0 (RBinSymbol);
+		fill_symbol (eo, symbol, sym);
+		sbo[symbol->ordinal] = sym;
+		set_special_by_ord (eo, symbol);
+	}
+	RVecRBinElfSymbol_free (dynsyms);
+}
+
 // TODO: return RList<RBinSymbol*> .. or run a callback with that symbol constructed, so we don't have to do it twice
 static RVecRBinElfSymbol *Elf_(load_symbols_from)(ELFOBJ *eo, int type) {
 	R_RETURN_VAL_IF_FAIL (eo, NULL);
@@ -6065,12 +6227,18 @@ static RVecRBinElfSymbol *Elf_(load_symbols_from)(ELFOBJ *eo, int type) {
 	int i;
 	size_t shnum = eo->shnum;
 	ut64 symtabs_size = 0;
+	bool has_dynsym_section = false;
+	size_t symtab_start = 0;
+	size_t symtab_end = 0;
 	for (i = 0; i < shnum; i++) {
 		if (!section_matters (eo, i, type, shdr_size)) {
 			continue;
 		}
-		// sections do not overlap in the file, so all the symbol tables fit in it
 		const Elf_(Shdr) *sh = &eo->shdr[i];
+		if (sh->sh_type == SHT_DYNSYM) {
+			has_dynsym_section = true;
+		}
+		// sections do not overlap in the file, so all the symbol tables fit in it
 		if (sh->sh_offset < eo->size) {
 			symtabs_size += R_MIN (sh->sh_size, eo->size - sh->sh_offset);
 		}
@@ -6084,10 +6252,15 @@ static RVecRBinElfSymbol *Elf_(load_symbols_from)(ELFOBJ *eo, int type) {
 			.ret_ctr = &ret_ctr,
 			.import_ret_ctr = &import_ret_ctr,
 		};
+		const size_t section_start = ret? RVecRBinElfSymbol_length (ret): 0;
 		if (!_process_symbols_and_imports_in_section (eo, type, &state)) {
 			R_LOG_ERROR ("failed parsing imports in section");
 			RVecRBinElfSymbol_free (ret);
 			return NULL;
+		}
+		if (sh->sh_type == SHT_SYMTAB && symtab_start == symtab_end) {
+			symtab_start = section_start;
+			symtab_end = RVecRBinElfSymbol_length (ret);
 		}
 
 		if (type == R_BIN_ELF_IMPORT_SYMBOLS) {
@@ -6115,7 +6288,9 @@ static RVecRBinElfSymbol *Elf_(load_symbols_from)(ELFOBJ *eo, int type) {
 		RVecRBinElfSymbol_free (ret);
 		return res;
 	}
-
+	if (type == R_BIN_ELF_ALL_SYMBOLS && !has_dynsym_section) {
+		load_symbols_by_ord_from_phdr (eo, ret, symtab_start, symtab_end);
+	}
 	return ret;
 }
 
@@ -6300,6 +6475,14 @@ void Elf_(free)(ELFOBJ* eo) {
 		}
 		free (eo->symbols_by_ord);
 	}
+	if (eo->section_symbols_by_ord) {
+		size_t i;
+		for (i = 0; i < eo->section_symbols_by_ord_size; i++) {
+			r_bin_symbol_free (eo->section_symbols_by_ord[i]);
+		}
+		free (eo->section_symbols_by_ord);
+	}
+	ht_up_free (eo->section_special_by_ord);
 	free (eo->osabi);
 	free (eo->phdr);
 	free (eo->shdr);
@@ -6443,7 +6626,7 @@ ut64 Elf_(v2p)(ELFOBJ *eo, ut64 vaddr) {
 	return UT64_MAX;
 }
 
-static bool get_nt_file_maps(ELFOBJ *eo, RList *core_maps) {
+static bool get_nt_file_maps(ELFOBJ *eo, HtUP *maps_by_addr) {
 	size_t ph;
 	for (ph = 0; ph < eo->phnum; ph++) {
 		Elf_(Phdr) *p = &eo->phdr[ph];
@@ -6502,23 +6685,23 @@ static bool get_nt_file_maps(ELFOBJ *eo, RList *core_maps) {
 		int len_str = 0;
 		while (n_maps > 0) {
 			ut64 addr = R_BIN_ELF_BREADWORD (eo->b, i);
-			if (addr == UT64_MAX) {
+			if (addr == R_BIN_ELF_ADDR_MAX) {
 				break;
 			}
 			char str[512] = {0};
 			(void)r_buf_read_at (eo->b, jump + len_str, (ut8*)str, sizeof (str) - 1);
 			str[sizeof (str) - 1] = 0; // null terminate string
-			RListIter *iter;
-			RBinMap *p;
-			r_list_foreach (core_maps, iter, p) {
-				if (p->addr == addr) {
-					p->file = strdup (str);
-				}
+			RBinMap *map = ht_up_find (maps_by_addr, addr, NULL);
+			if (map) {
+				free (map->file);
+				map->file = strdup (str);
 			}
 			len_str += strlen (str) + 1;
 			n_maps--;
 			i += (size_of * 2);
 		}
+		// a core has a single NT_FILE note
+		break;
 	}
 
 	return true;
@@ -6537,6 +6720,7 @@ RList *Elf_(get_maps)(ELFOBJ *eo) {
 	}
 
 	RList *maps = r_list_newf ((RListFree)r_bin_elf_map_free);
+	HtUP *maps_by_addr = ht_up_new0 ();
 	size_t ph_num = eo->phnum; //Skip PT_NOTE
 	size_t ph;
 	for (ph = 0; ph < ph_num; ph++) {
@@ -6552,13 +6736,15 @@ RList *Elf_(get_maps)(ELFOBJ *eo) {
 		map->offset = p->p_offset;
 		map->file = NULL;
 		r_list_append (maps, map);
+		ht_up_insert (maps_by_addr, map->addr, map);
 	}
 
 	if (!r_list_empty (maps)) {
-		if (!get_nt_file_maps (eo, maps)) {
+		if (!get_nt_file_maps (eo, maps_by_addr)) {
 			R_LOG_ERROR ("Could not retrieve the names of all maps from NT_FILE");
 		}
 	}
+	ht_up_free (maps_by_addr);
 
 	return maps;
 }

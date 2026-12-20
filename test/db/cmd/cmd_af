@@ -440,8 +440,9 @@ arg double arg2 @ d1
 arg double arg1 @ d0
 arg uint8_t[16] arg1 @ v0
 arg uint8_t[16] arg2 @ v1
-arg int64_t arg1 @ x1
-arg float arg2 @ s0
+arg int64_t arg1 @ x0
+arg int64_t arg2 @ x1
+arg float arg3 @ s0
 arg int64_t arg1 @ x1
 arg double arg2 @ d0
 arg float arg1 @ s0
@@ -451,10 +452,13 @@ arg float arg1 @ s0
 arg double arg1 @ d0
 arg float arg1 @ s0
 arg double arg1 @ d0
+arg int64_t arg1 @ x0
+arg float arg2 @ s0
 arg float arg1 @ s0
-arg float arg1 @ s0
-arg uint8_t[16] arg1 @ v0
-arg double arg1 @ d0
+arg int64_t arg1 @ x1
+arg uint8_t[16] arg2 @ v0
+arg int64_t arg1 @ x1
+arg double arg2 @ d0
 arg double arg1 @ d0
 EOF
 RUN
@@ -724,7 +728,7 @@ EOF
 RUN
 
 NAME=afbt help
-FILE=-
+FILE=malloc://512
 CMDS=afbt?
 EXPECT=<<EOF
 | afbt [tableaddr] [elem_sz] [count] [seg]  analyze function jumptable
@@ -732,7 +736,7 @@ EOF
 RUN
 
 NAME=afbt invalid suffix
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 afbtx
 s 0
@@ -743,7 +747,7 @@ EOF
 RUN
 
 NAME=afbt display modes reject args
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 afbtj tbl=0x10
 afbt* tbl=0x10
@@ -756,7 +760,7 @@ EOF
 RUN
 
 NAME=duplicate af+
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 af+ 0x1337 func
 af+ 0x1337 func
@@ -773,7 +777,7 @@ EOF
 RUN
 
 NAME=function naming
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -888,7 +892,7 @@ EOF
 RUN
 
 NAME=af warns on non-executable map
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -897,6 +901,7 @@ o malloc://512 0x10000
 e scr.null=false
 s 0x10000
 wx 554889e5c3
+e log.hints=true
 af
 afl~?
 ompg +x
@@ -907,11 +912,14 @@ EXPECT=<<EOF
 0
 1
 EOF
-EXPECT_ERR=
+EXPECT_ERR=<<EOF
+HINT: Analysis skipped on non-executable map at 0x00010000
+HINT: Fix perms with 'ompg +x' or ignore them with 'e anal.in=io.maps'
+EOF
 RUN
 
 NAME=af analyzes non-executable map with anal.in=io.maps
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -947,6 +955,52 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=Function hooks run at the function address and restore the seek
+FILE=malloc://256
+CMDS=<<EOF
+s 0x10
+'e cmd.fcn.new=s;s 0x30
+af+ 0x10 foo
+s
+s 0x20
+'e cmd.fcn.rename=s;s 0x30
+afn bar 0x10
+s
+EOF
+EXPECT=<<EOF
+0x10
+0x10
+0x10
+0x20
+EOF
+RUN
+
+NAME=af respects functions removed by cmd.fcn.new and cmd.fcn.rename
+FILE=malloc://256
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+wx e803000000c3 @ 0
+wx c3 @ 8
+e cmd.fcn.new=af-*
+af @ 0
+e cmd.fcn.new=
+afl
+wx c3 @ 0x10
+f rax @ 0x10
+e cmd.fcn.rename=af-*
+af @ 0x10
+e cmd.fcn.rename=
+afl
+af-*
+aflq~?
+EOF
+EXPECT=<<EOF
+0x00000008    1      1 fcn.00000008
+0
+EOF
+RUN
+
 NAME=afia set, unset and query function attributes
 FILE=malloc://256
 CMDS=<<EOF
@@ -965,17 +1019,158 @@ afia- noreturn
 afia~noreturn
 EOF
 EXPECT=<<EOF
-  noreturn  false
-  inline    false
-  noreturn  true
-  inline    true
-{"noreturn":true,"inline":true,"pure":true,"variadic":false}
-  inline    false
-  noreturn  false
+  N noreturn    false
+  I inline      false
+  N noreturn    true
+  I inline      true
+{"attrs":"NIPE"}
+  I inline      false
+  N noreturn    false
 EOF
 RUN
 
-NAME=aflj reports inline per function after setting and clearing
+NAME=af detects naked functions from the tracked stack frame
+FILE=malloc://256
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx b801000000c3 @ 0
+wx 5058c3 @ 0x10
+wx 4883ec204883c420c3 @ 0x20
+wx 554889e5c9c3 @ 0x30
+wx 48894424f8c3 @ 0x40
+wx e80b000000c3 @ 0x50
+wx c3 @ 0x60
+af @ 0
+af @ 0x10
+af @ 0x20
+af @ 0x30
+af @ 0x40
+af @ 0x50
+afia @ 0~naked
+afia @ 0x10~naked
+afia @ 0x20~naked
+afia @ 0x30~naked
+afia @ 0x40~naked
+afia @ 0x50~naked
+afiaj @ 0
+afia- naked @ 0
+afia @ 0~naked
+afia+ naked @ 0x20
+afia @ 0x20~naked
+EOF
+EXPECT=<<EOF
+  K naked       true
+  K naked       false
+  K naked       false
+  K naked       false
+  K naked       true
+  K naked       true
+{"attrs":"PKE"}
+  K naked       false
+  K naked       true
+EOF
+RUN
+
+NAME=af detects MIPS naked functions from the tracked stack frame
+FILE=malloc://64
+ARGS=-a mips -b 32
+CMDS=<<EOF
+wx 0800e00300000000 @ 0
+wx f0ffbd271000bd270800e00300000000 @ 0x20
+af @ 0
+af @ 0x20
+afia @ 0~naked
+afia @ 0x20~naked
+afi @ 0x20~stackframe
+EOF
+EXPECT=<<EOF
+  K naked       true
+  K naked       false
+stackframe: 16
+EOF
+RUN
+
+NAME=af detects ARM naked functions without variable analysis
+FILE=malloc://96
+ARGS=-a arm -b 32 -e anal.vars=false
+CMDS=<<EOF
+wx 1eff2fe1 @ 0
+wx 10d04de210d08de21eff2fe1 @ 0x20
+wx 0db0a0e11eff2fe1 @ 0x40
+af @ 0
+af @ 0x20
+af @ 0x40
+afia @ 0~naked
+afia @ 0x20~naked
+afia @ 0x40~naked
+afi @ 0x20~stackframe
+EOF
+EXPECT=<<EOF
+  K naked       true
+  K naked       false
+  K naked       false
+stackframe: 16
+EOF
+RUN
+
+NAME=af detects ARM64 naked functions without variable analysis
+FILE=malloc://96
+ARGS=-a arm -b 64 -e anal.vars=false
+CMDS=<<EOF
+wx c0035fd6 @ 0
+wx ff4300d1ff430091c0035fd6 @ 0x20
+wx fd030091c0035fd6 @ 0x40
+af @ 0
+af @ 0x20
+af @ 0x40
+afia @ 0~naked
+afia @ 0x20~naked
+afia @ 0x40~naked
+afi @ 0x20~stackframe
+EOF
+EXPECT=<<EOF
+  K naked       true
+  K naked       false
+  K naked       false
+stackframe: 16
+EOF
+RUN
+
+NAME=af detects RISC-V naked functions from the tracked stack frame
+FILE=malloc://64
+ARGS=-a riscv -b 64
+CMDS=<<EOF
+wx 67800000 @ 0
+wx 130101ff1301010167800000 @ 0x20
+af @ 0
+af @ 0x20
+afia @ 0~naked
+afia @ 0x20~naked
+afi @ 0x20~stackframe
+EOF
+EXPECT=<<EOF
+  K naked       true
+  K naked       false
+stackframe: 16
+EOF
+RUN
+
+NAME=naked detection discounts the preset calling convention save area
+FILE=malloc://16
+ARGS=-a x86 -b 64 -e anal.cc=ms
+CMDS=<<EOF
+wx c3
+af
+afia~naked
+afi~stackframe
+EOF
+EXPECT=<<EOF
+  K naked       true
+stackframe: 40
+EOF
+RUN
+
+NAME=aflj reports inline in attrs per function after setting and clearing
 FILE=malloc://256
 ARGS=-a arm -b 64
 CMDS=<<EOF
@@ -984,20 +1179,20 @@ afb+ 0x10 0x10 8
 af+ 0x20 fcn.two
 afb+ 0x20 0x20 8
 s 0x20
-aflj~{[0].inline}
-aflj~{[1].inline}
+aflj~{[0].attrs}
+aflj~{[1].attrs}
 afia+ inline @ 0x10
-aflj~{[0].inline}
-aflj~{[1].inline}
+aflj~{[0].attrs}
+aflj~{[1].attrs}
 afia- inline @ 0x10
-aflj~{[0].inline}
+aflj~{[0].attrs}
 EOF
 EXPECT=<<EOF
-false
-false
-true
-false
-false
+PE
+PE
+IPE
+PE
+PE
 EOF
 RUN
 
@@ -1010,13 +1205,57 @@ af+ 0x10 fcn.attr
 afb+ 0x10 0x10 8
 s 0x10
 "afia+ pure"
+"afia+ recursive,method"
 "afia+ bogus"
 EOF
 EXPECT=<<EOF
 EOF
 EXPECT_ERR=<<EOF
 ERROR: Attribute 'pure' is read-only: the function does not read or write outside state (computed)
+ERROR: Attribute 'recursive' is read-only: the function calls itself directly (computed)
+ERROR: Attribute 'method' is read-only: the calling convention defines a receiver/self role (computed)
 ERROR: Unknown function attribute 'bogus'
+EOF
+RUN
+
+NAME=function attrs encode recursion and dyncc receiver roles
+FILE=malloc://64
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+e anal.nopskip=false
+wx 90e8faffffffc3 @ 0x10
+af @ 0x10
+s 0x10
+afij~{[0].attrs}
+aflj~{[0].attrs}
+afiaj~{attrs}
+afc dyncc:rdi:rax!T0
+afij~{[0].attrs}
+afc dyncc:rdi,rsi:rax!T1
+aflj~{[0].attrs}
+afch~T:
+afc dyncc::rax!Tx20
+afiaq
+afc dyncc:rdi:rax
+afij~{[0].attrs}
+axd 0x10 0x11
+afij~{[0].attrs}
+aflj~{[0].attrs}
+axC 0x10 0x11
+aflj~{[0].attrs}
+EOF
+EXPECT=<<EOF
+PKER
+PKER
+PKER
+PKERM
+PKERM
+T: rsi
+PKERM
+PKER
+KE
+KE
+PKER
 EOF
 RUN
 
@@ -1039,7 +1278,114 @@ afia @ 0x20~inline
 rm .tmp/afia-legacy.r2
 EOF
 EXPECT=<<EOF
-  inline    true
-  inline    false
+  I inline      true
+  I inline      false
+EOF
+RUN
+
+NAME=af does not create again the function at a tail call target
+FILE=bins/pdb/SimplePDB.exe
+ARGS=-e io.cache=true
+CMDS=<<EOF
+wx e90b000000 @ 0x401000
+f pdb.target @ 0x401010
+af @ 0x401010
+af @ 0x401000
+afl~401010
+EOF
+EXPECT=<<EOF
+0x00401010    1      8 pdb.target
+EOF
+EXPECT_ERR=<<EOF
+EOF
+RUN
+
+NAME=a PDB data flag is not a function prelude
+FILE=bins/pdb/SimplePDB.exe
+ARGS=-e io.cache=true
+CMDS=<<EOF
+wx e90b000000 @ 0x401000
+wx 0000000000 @ 0x401010
+f pdb.data @ 0x401010
+af @ 0x401000
+afl~401010
+EOF
+EXPECT=
+RUN
+
+NAME=af names a lone jmp after its target
+FILE=bins/pdb/SimplePDB.exe
+ARGS=-e io.cache=true
+CMDS=<<EOF
+wx e90b000000 @ 0x401000
+f sym.target @ 0x401010
+af @ 0x401000
+afl~401000
+EOF
+EXPECT=<<EOF
+0x00401000    1      5 j.sym.target
+EOF
+RUN
+
+NAME=afb+ keeps the entry of a function starting with nops
+FILE=malloc://0x100
+ARGS=-a x86 -b 32 -e anal.nopskip=true
+CMDS=<<EOF
+wx 909031c0c3
+af+ 0 foo f n
+afb+ 0 0 5
+afl
+afb
+EOF
+EXPECT=<<EOF
+0x00000000    1      5 foo
+0x00000000 0x00000005 00:0000 5
+EOF
+RUN
+
+NAME=afC takes the function address or name
+FILE=malloc://128
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx 9090c3
+s 0
+af
+s 0x40
+afC 2
+afC fcn.00000002
+afC
+?e done
+EOF
+EXPECT=<<EOF
+3
+3
+done
+EOF
+EXPECT_ERR=<<EOF
+ERROR: afCc: Cannot find function
+EOF
+RUN
+
+NAME=amd64 variadic detection ignores AL returned by calls and joined paths
+FILE=hex://84c0c300000000000000000000000000e80300000084c0c3c300000000000000ffd184c0c300000000000000000000004885ff7405e80400000084c0c3c3c3
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+af
+afiaj~{attrs}
+s 0x10
+af
+afiaj~{attrs}
+s 0x20
+af
+afiaj~{attrs}
+s 0x30
+af
+afiaj~{attrs}
+EOF
+EXPECT=<<EOF
+PVKE
+PKE
+PKE
+PKE
 EOF
 RUN

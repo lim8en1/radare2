@@ -144,7 +144,7 @@ endif
 platform_deps = []
 platform_socket_deps = []
 if host_machine.system() == 'windows'
-  platform_deps = [cc.find_library('psapi')]
+  platform_deps = [cc.find_library('psapi'), cc.find_library('bcrypt')]
   platform_socket_deps = [cc.find_library('ws2_32'), cc.find_library('wininet')]
 endif
 platform_inc = include_directories(['.', 'libr/include'])
@@ -264,7 +264,7 @@ conf_data.set('plugins_bp', '&r_bp_plugin_' + ', &r_bp_plugin_'.join(bp_plugins)
 conf_data.set('plugins_bin', '&r_bin_plugin_' + ', &r_bin_plugin_'.join(bin_plugins) + ', 0')
 conf_data.set('plugins_bin_demangle', bin_demangle_plugins.length() > 0 ? '&r_bin_demangle_plugin_' + ', &r_bin_demangle_plugin_'.join(bin_demangle_plugins) + ', 0' : '0')
 conf_data.set('plugins_bin_ldr', '&r_bin_ldr_plugin_' + ', &r_bin_ldr_plugin_'.join(bin_ldr_plugins) + ', 0')
-conf_data.set('plugins_bin_xtr', '&r_bin_xtr_plugin_' + ', &r_bin_xtr_plugin_'.join(bin_xtr_plugins) + ', 0')
+conf_data.set('plugins_bin_xtr', bin_xtr_plugins.length() > 0 ? '&r_bin_xtr_plugin_' + ', &r_bin_xtr_plugin_'.join(bin_xtr_plugins) + ', 0' : '0')
 conf_data.set('plugins_muta', '&r_muta_plugin_' + ', &r_muta_plugin_'.join(muta_plugins) + ', 0')
 conf_data.set('plugins_io', '&r_io_plugin_' + ', &r_io_plugin_'.join(io_plugins) + ', 0')
 conf_data.set('plugins_fs', '&r_fs_plugin_' + ', &r_fs_plugin_'.join(fs_plugins) + ', 0')
@@ -498,6 +498,13 @@ foreach item : [
     ['arc4random_uniform', '#include <stdlib.h>', []],
     ['explicit_bzero', '#include <string.h>', []],
     ['explicit_memset', '#include <string.h>', []],
+    ['getentropy', '''
+      #if defined(__APPLE__) || defined(__ANDROID__)
+      #include <sys/random.h>
+      #else
+      #include <unistd.h>
+      #endif
+    ''', []],
     ['memmem', '#define _GNU_SOURCE\n#include <string.h>', []],
     ['poll', '#include <poll.h>', []],
     ['clock_nanosleep', '#include <time.h>', []],
@@ -561,6 +568,7 @@ script_files = [
   'scripts/symbols.r2.js',
   'scripts/unzip.r2.js',
   'scripts/vsmap.r2.js',
+  'scripts/workbench.r2.js',
 ]
 install_data(script_files, install_dir: r2_scripts)
 

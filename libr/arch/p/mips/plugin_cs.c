@@ -6,7 +6,7 @@
 #include <capstone/capstone.h>
 #include <capstone/mips.h>
 
-R_IPI int mips_assemble(const char *str, ut64 pc, ut8 *out);
+R_IPI bool mips_assemble(const char *str, ut64 pc, ut32 *word, int bits);
 
 // https://www.mrc.uidaho.edu/mrc/people/jff/digital/MIPSir.html
 
@@ -228,29 +228,22 @@ static inline void es_add_ck(RAnalOp *op, const char *a1, const char *a2, const 
 		mask, a1, a1, a2, a2, a1, a2, op->addr, a1, a2, re);
 }
 
-#define PROTECT_ZERO() \
-	if (REG(0)[0] == 'z') {\
-		r_strbuf_append (&op->esil, ",");\
-	} else /**/
-
 #define ESIL_LOAD(size) \
-	PROTECT_ZERO () {\
-		r_strbuf_appendf (&op->esil, "%s,["size"],%s,=",\
-			ARG(1), REG(0));\
-	}
+	r_strbuf_appendf (&op->esil, "%s,["size"],%s,=",\
+		ARG(1), REG(0))
 
 #define ESIL_LOAD_SIGNED(size, sbits) \
-	PROTECT_ZERO () {\
-		r_strbuf_appendf (&op->esil, sbits",%s,["size"],~,%s,=",\
-			ARG(1), REG(0));\
-	}
+	r_strbuf_appendf (&op->esil, sbits",%s,["size"],~,%s,=",\
+		ARG(1), REG(0))
+
+// dsp indexed loads: rd, index(base)
+#define ESIL_LOAD_INDEXED(size, sbits) \
+	r_strbuf_appendf (&op->esil, sbits"%s,%s,+,["size"],%s%s,=",\
+		REG(1), REG(2), *sbits? "~,": "", REG(0))
 
 static void opex(RStrBuf *buf, csh handle, cs_insn *insn) {
 	int i;
 	PJ *pj = pj_new ();
-	if (!pj) {
-		return;
-	}
 	pj_o (pj);
 	pj_ka (pj, "operands");
 	cs_mips *x = &insn->detail->mips;
@@ -326,7 +319,7 @@ static const char *arg(csh *handle, cs_insn *insn, char *buf, size_t buf_sz, int
 	return buf;
 }
 
-#define ARG(x) (*str[x] != 0)?str[x]:arg(handle, insn, str[x], sizeof (str[x]), x)
+#define ARG(x) (*str[(x)]? str[(x)]: arg (handle, insn, str[(x)], sizeof (str[(x)]), (x)))
 
 static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn) {
 	char str[8][32] = {{0}};
@@ -551,40 +544,32 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 		case MIPS_INS_SHRA:
 		case MIPS_INS_SHRA_R:
 		case MIPS_INS_SRA:
-			PROTECT_ZERO () {
-				r_strbuf_appendf (&op->esil,
-					"0xffffffff,%s,%s,>>,&,31,%s,>>,?{,%s,32,-,0xffffffff,<<,0xffffffff,&,}{,0,},|,%s,=",
-					ARG (2), ARG (1), ARG (1), ARG (2), ARG (0));
-				ES_SIGN32_64 (ARG (0));
-			}
+			r_strbuf_appendf (&op->esil,
+				"0xffffffff,%s,%s,>>,&,31,%s,>>,?{,%s,32,-,0xffffffff,<<,0xffffffff,&,}{,0,},|,%s,=",
+				ARG (2), ARG (1), ARG (1), ARG (2), ARG (0));
+			ES_SIGN32_64 (ARG (0));
 			break;
 		case MIPS_INS_SRAV:
 			// like SRA but the shift amount is rs & 0x1f
-			PROTECT_ZERO () {
-				r_strbuf_appendf (&op->esil,
-					"0xffffffff,%s,0x1f,&,%s,>>,&,31,%s,>>,?{,%s,0x1f,&,32,-,0xffffffff,<<,0xffffffff,&,}{,0,},|,%s,=",
-					ARG (2), ARG (1), ARG (1), ARG (2), ARG (0));
-				ES_SIGN32_64 (ARG (0));
-			}
+			r_strbuf_appendf (&op->esil,
+				"0xffffffff,%s,0x1f,&,%s,>>,&,31,%s,>>,?{,%s,0x1f,&,32,-,0xffffffff,<<,0xffffffff,&,}{,0,},|,%s,=",
+				ARG (2), ARG (1), ARG (1), ARG (2), ARG (0));
+			ES_SIGN32_64 (ARG (0));
 			break;
 		case MIPS_INS_SHRL:
 			// suffix 'S' forces conditional flag to be updated
 		case MIPS_INS_SRLV:
 		case MIPS_INS_SRL:
 			// srl shifts the zero-extended low word, not the whole register
-			PROTECT_ZERO () {
-				r_strbuf_appendf (&op->esil, "0x1f,%s,&," ES_W ("%s") ",>>,%s,=",
-					ARG (2), ARG (1), ARG (0));
-				ES_SIGN32_64 (ARG (0));
-			}
+			r_strbuf_appendf (&op->esil, "0x1f,%s,&," ES_W ("%s") ",>>,%s,=",
+				ARG (2), ARG (1), ARG (0));
+			ES_SIGN32_64 (ARG (0));
 			break;
 		case MIPS_INS_SLLV:
 		case MIPS_INS_SLL:
-			PROTECT_ZERO () {
-				r_strbuf_appendf (&op->esil, "0x1f,%s,&,%s,<<,%s,=",
-					ARG (2), ARG (1), ARG (0));
-				ES_SIGN32_64 (ARG (0));
-			}
+			r_strbuf_appendf (&op->esil, "0x1f,%s,&,%s,<<,%s,=",
+				ARG (2), ARG (1), ARG (0));
+			ES_SIGN32_64 (ARG (0));
 			break;
 		case MIPS_INS_BALC:
 			// BALC address
@@ -601,18 +586,14 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 			if (OPCOUNT () < 2) {
 				r_strbuf_appendf (&op->esil, ES_TRAP_DS ("0x%"PFMT64x) "" ES_CALL_D ("%s"), addr, ARG (0));
 			} else {
-				PROTECT_ZERO () {
-					r_strbuf_appendf (&op->esil, ES_TRAP_DS ("0x%"PFMT64x) "" ES_CALL_DR ("%s", "%s"), addr, ARG (0), ARG (1));
-				}
+				r_strbuf_appendf (&op->esil, ES_TRAP_DS ("0x%"PFMT64x) "" ES_CALL_DR ("%s", "%s"), addr, ARG (0), ARG (1));
 			}
 			break;
 		case MIPS_INS_JALRC: // no delay
 			if (OPCOUNT () < 2) {
 				r_strbuf_appendf (&op->esil, ES_TRAP_DS ("0x%"PFMT64x) "" ES_CALL_ND ("%s"), addr, ARG (0));
 			} else {
-				PROTECT_ZERO () {
-					r_strbuf_appendf (&op->esil, ES_TRAP_DS ("0x%"PFMT64x) "" ES_CALL_NDR ("%s", "%s"), addr, ARG (0), ARG (1));
-				}
+				r_strbuf_appendf (&op->esil, ES_TRAP_DS ("0x%"PFMT64x) "" ES_CALL_NDR ("%s", "%s"), addr, ARG (0), ARG (1));
 			}
 			break;
 		case MIPS_INS_JRADDIUSP:
@@ -781,40 +762,30 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 				break;
 			case MIPS_INS_MOV:
 			case MIPS_INS_MOVE:
-				PROTECT_ZERO () {
-					r_strbuf_appendf (&op->esil, "%s,%s,=", ARG (1), REG (0));
-				}
+				r_strbuf_appendf (&op->esil, "%s,%s,=", ARG (1), REG (0));
 				break;
 			case MIPS_INS_MOVZ:
 			case MIPS_INS_MOVF:
-				PROTECT_ZERO () {
-					r_strbuf_appendf (&op->esil, "0,%s,==,$z,?{,%s,%s,=,}",
-						ARG (2), ARG (1), REG (0));
-				}
+				r_strbuf_appendf (&op->esil, "0,%s,==,$z,?{,%s,%s,=,}",
+					ARG (2), ARG (1), REG (0));
 				break;
 			case MIPS_INS_MOVN:
-				PROTECT_ZERO () {
-					r_strbuf_appendf (&op->esil, "0,%s,==,$z,!,?{,%s,%s,=,}",
-						ARG (2), ARG (1), REG (0));
-				}
+				r_strbuf_appendf (&op->esil, "0,%s,==,$z,!,?{,%s,%s,=,}",
+					ARG (2), ARG (1), REG (0));
 				break;
 			case MIPS_INS_MOVT:
-				PROTECT_ZERO () {
-					r_strbuf_appendf (&op->esil, "1,%s,==,$z,?{,%s,%s,=,}",
-						ARG (2), ARG (1), REG (0));
-				}
+				r_strbuf_appendf (&op->esil, "1,%s,==,$z,?{,%s,%s,=,}",
+					ARG (2), ARG (1), REG (0));
 				break;
 			case MIPS_INS_FSUB:
 			case MIPS_INS_SUB:
 			case MIPS_INS_SUBU:
 			case MIPS_INS_DSUB:
 			case MIPS_INS_DSUBU:
-				PROTECT_ZERO () {
-					r_strbuf_appendf (&op->esil, "%s,%s,-,%s,=",
-						ARG (2), ARG (1), ARG (0));
-					if (insn->id == MIPS_INS_SUB || insn->id == MIPS_INS_SUBU) {
-						ES_SIGN32_64 (ARG (0));
-					}
+				r_strbuf_appendf (&op->esil, "%s,%s,-,%s,=",
+					ARG (2), ARG (1), ARG (0));
+				if (insn->id == MIPS_INS_SUB || insn->id == MIPS_INS_SUBU) {
+					ES_SIGN32_64 (ARG (0));
 				}
 				break;
 			case MIPS_INS_NEG:
@@ -826,16 +797,8 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 
 			/** signed -- sets overflow flag */
 			case MIPS_INS_ADD:
-				{
-					PROTECT_ZERO () {
-						ES_ADD_CK32_OVERF (ARG(1), ARG(2), ARG(0));
-					}
-				}
-				break;
 			case MIPS_INS_ADDI:
-				PROTECT_ZERO () {
-					ES_ADD_CK32_OVERF (ARG(1), ARG(2), ARG(0));
-				}
+				ES_ADD_CK32_OVERF (ARG(1), ARG(2), ARG(0));
 				break;
 			case MIPS_INS_DADD:
 			case MIPS_INS_DADDI:
@@ -850,17 +813,15 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 					const char *arg0 = ARG(0);
 					const char *arg1 = ARG(1);
 					const char *arg2 = ARG(2);
-					PROTECT_ZERO () {
-						if (*arg2 == '-') {
-							r_strbuf_appendf (&op->esil, "%s,%s,-,%s,=",
-								arg2+1, arg1, arg0);
-						} else {
-							r_strbuf_appendf (&op->esil, "%s,%s,+,%s,=",
-								arg2, arg1, arg0);
-						}
-						if (insn->id == MIPS_INS_ADDU || insn->id == MIPS_INS_ADDIU) {
-							ES_SIGN32_64 (arg0);
-						}
+					if (*arg2 == '-') {
+						r_strbuf_appendf (&op->esil, "%s,%s,-,%s,=",
+							arg2+1, arg1, arg0);
+					} else {
+						r_strbuf_appendf (&op->esil, "%s,%s,+,%s,=",
+							arg2, arg1, arg0);
+					}
+					if (insn->id == MIPS_INS_ADDU || insn->id == MIPS_INS_ADDIU) {
+						ES_SIGN32_64 (arg0);
 					}
 				}
 				break;
@@ -897,7 +858,7 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 			case MIPS_INS_LWR:
 			case MIPS_INS_LDL:
 			case MIPS_INS_LDR:
-				PROTECT_ZERO () {
+				{
 					const bool wide = insn->id == MIPS_INS_LDL || insn->id == MIPS_INS_LDR;
 					const bool left = insn->id == MIPS_INS_LWL || insn->id == MIPS_INS_LDL;
 					mips_esil_unaligned (&op->esil, as->config, ARG (1), REG (0), wide? 8: 4, left, false);
@@ -911,11 +872,19 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 				break;
 
 			case MIPS_INS_LH:
-			case MIPS_INS_LHX:
 				op->sign = true;
 				ESIL_LOAD_SIGNED ("2", "16");
 				break;
+			case MIPS_INS_LBUX:
+				ESIL_LOAD_INDEXED ("1", "");
+				break;
+			case MIPS_INS_LHX:
+				op->sign = true;
+				ESIL_LOAD_INDEXED ("2", "16,");
+				break;
 			case MIPS_INS_LWX:
+				ESIL_LOAD_INDEXED ("4", "");
+				break;
 			case MIPS_INS_LHU:
 				ESIL_LOAD ("2");
 				break;
@@ -939,10 +908,8 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 				const char *arg0 = ARG(0);
 				const char *arg1 = ARG(1);
 				const char *arg2 = ARG(2);
-				PROTECT_ZERO () {
-					r_strbuf_appendf (&op->esil, "%s,%s,|,%s,=",
-						arg2, arg1, arg0);
-					}
+				r_strbuf_appendf (&op->esil, "%s,%s,|,%s,=",
+					arg2, arg1, arg0);
 				}
 				break;
 			case MIPS_INS_XOR:
@@ -951,10 +918,8 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 					const char *arg0 = ARG(0);
 					const char *arg1 = ARG(1);
 					const char *arg2 = ARG(2);
-					PROTECT_ZERO () {
-						r_strbuf_appendf (&op->esil, "%s,%s,^,%s,=",
-							arg2, arg1, arg0);
-					}
+					r_strbuf_appendf (&op->esil, "%s,%s,^,%s,=",
+						arg2, arg1, arg0);
 				}
 				break;
 			case MIPS_INS_NOR:
@@ -962,10 +927,8 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 					const char *arg0 = ARG(0);
 					const char *arg1 = ARG(1);
 					const char *arg2 = ARG(2);
-					PROTECT_ZERO () {
-						r_strbuf_appendf (&op->esil, "%s,%s,|,0xffffffffffffffff,^,%s,=",
-							arg2, arg1, arg0);
-					}
+					r_strbuf_appendf (&op->esil, "%s,%s,|,0xffffffffffffffff,^,%s,=",
+						arg2, arg1, arg0);
 				}
 				break;
 			case MIPS_INS_SLT:
@@ -978,9 +941,14 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 					const char *rt = two? ARG (1): ARG (2);
 					const char *rs = two? ARG (0): ARG (1);
 					const char *rd = two? "t": ARG (0);
-					r_strbuf_appendf (&op->esil, sign? "%s,%s,<,%s,=":
-						(as->config->bits == 64)? ES_U("%s")","ES_U("%s")",<,%s,=":
-						ES_W("%s")","ES_W("%s")",<,%s,=", rt, rs, rd);
+					if (sign && as->config->bits != 64) {
+						// sign extend both operands so an immediate such as -1 equals a 32 bit register holding 0xffffffff
+						r_strbuf_appendf (&op->esil, "32,%s,~,32,%s,~,<,%s,=", rt, rs, rd);
+					} else {
+						r_strbuf_appendf (&op->esil, sign? "%s,%s,<,%s,=":
+							(as->config->bits == 64)? ES_U("%s")","ES_U("%s")",<,%s,=":
+							ES_W("%s")","ES_W("%s")",<,%s,=", rt, rs, rd);
+					}
 				}
 				break;
 			case MIPS_INS_MUL:
@@ -1004,14 +972,10 @@ static int analop_esil(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 				ES_SIGN32_64 ("hi");
 				break;
 			case MIPS_INS_MFLO:
-				PROTECT_ZERO () {
-					r_strbuf_appendf (&op->esil, "lo,%s,=", REG (0));
-				}
+				r_strbuf_appendf (&op->esil, "lo,%s,=", REG (0));
 				break;
 			case MIPS_INS_MFHI:
-				PROTECT_ZERO () {
-					r_strbuf_appendf (&op->esil, "hi,%s,=", REG (0));
-				}
+				r_strbuf_appendf (&op->esil, "hi,%s,=", REG (0));
 				break;
 			case MIPS_INS_MTLO:
 				r_strbuf_appendf (&op->esil, "%s,lo,=", REG (0));
@@ -1083,7 +1047,7 @@ static void op_fillval(RArchSession *as, RAnalOp *op, csh *handle, cs_insn *insn
 #if 0
 capstone bug
 ------------
-	$ r2 -a mips -e cfg.bigendian=1 -c "wx 0083001b" -
+	$ r2 -a mips -e cfg.bigendian=1 -c "wx 0083001b" malloc://512
 	// should be 3 regs, right?
 	[0x00000000]> aoj~{}
 	[
@@ -1173,12 +1137,8 @@ static int get_capstone_mode(RArchSession *as) {
 typedef struct plugin_data_t {
 	CapstonePluginData cpd;
 	RRegItem reg;
-	char *cpu;
-	int bits;
 	ut64 t9_pre;
 	ut64 t9_adj;
-	bool bigendian;
-	int last_syntax;
 } PluginData;
 
 
@@ -1193,24 +1153,18 @@ static bool init(RArchSession *as) {
 	PluginData *pd = R_NEW0 (PluginData);
 	pd->t9_pre = UT64_MAX;
 	pd->t9_adj = UT64_MAX;
-	pd->bigendian = R_ARCH_CONFIG_IS_BIG_ENDIAN (as->config);
-	pd->cpu = as->config->cpu? strdup (as->config->cpu): NULL;
-	pd->bits = as->config->bits;
-	if (!r_arch_cs_init (as, &pd->cpd.cs_handle)) {
-		R_LOG_ERROR ("Cannot initialize capstone");
+	as->data = pd;
+	if (!r2cs_handle (as, &pd->cpd)) {
 		R_FREE (as->data);
 		return false;
 	}
-
-	as->data = pd;
 	return true;
 }
 
 static bool fini(RArchSession *as) {
 	R_RETURN_VAL_IF_FAIL (as, false);
 	PluginData *pd = as->data;
-	R_FREE (pd->cpu);
-	cs_close (&pd->cpd.cs_handle);
+	r2cs_fini (pd? &pd->cpd: NULL);
 	R_FREE (as->data);
 	return true;
 }
@@ -1225,22 +1179,13 @@ static bool reset(RArchSession *as) {
 
 static csh cs_handle_for_session(RArchSession *as) {
 	R_RETURN_VAL_IF_FAIL (as && as->data, 0);
-	CapstonePluginData *pd = as->data;
-	return pd->cs_handle;
-}
-
-static bool plugin_changed(RArchSession *as) {
-	PluginData *cpd = as->data;
-	if (!cpd) {
-		return true;
+	PluginData *pd = as->data;
+	bool config_changed;
+	csh handle = r2cs_update_handle (as, &pd->cpd, &config_changed);
+	if (handle && config_changed) {
+		reset (as);
 	}
-	if (R_ARCH_CONFIG_IS_BIG_ENDIAN (as->config) != cpd->bigendian) {
-		return true;
-	}
-	if (as->config->bits != cpd->bits) {
-		return true;
-	}
-	return strcmp (r_str_get (cpd->cpu), r_str_get (as->config->cpu)) != 0;
+	return handle;
 }
 
 // t9_pre only survives writes the decoder models (gp-load set, addiu lo-adjust); any other write to t9 stales it
@@ -1343,39 +1288,54 @@ static bool mips_alias_omits_zero(unsigned int alias_id) {
 }
 #endif
 
+#if CS_API_MAJOR < 6
+// Capstone 5 only decodes c.cond.s/d with fcc0.
+static bool decode_fp_compare(const CapstonePluginData *cpd, const RAnalOp *op, RArchCSInsn *csi) {
+	if (op->size < 4 || (cpd->cs_mode & (CS_MODE_MICRO | CS_MODE_MIPS32R6 | CS_MODE_MIPS2 | CS_MODE_MIPS3))) {
+		return false;
+	}
+	const ut32 word = r_read_ble32 (op->bytes, cpd->bigendian);
+	const unsigned cc = (word >> 8) & 7;
+	if (!cc || (word & 0xffc000f0) != 0x46000030) {
+		return false;
+	}
+	ut8 buf[4];
+	r_write_ble32 (buf, word & ~0x700, cpd->bigendian);
+	cs_insn *insn = &csi->insn;
+	if (!r2cs_disasm_iter (cpd->cs_handle, buf, sizeof (buf), op->addr, csi) || insn->id != MIPS_INS_C || OPCOUNT () != 2) {
+		return false;
+	}
+	OPERAND (2) = OPERAND (1);
+	OPERAND (1) = OPERAND (0);
+	REGID (0) = MIPS_REG_FCC0 + cc;
+	OPCOUNT () = 3;
+	snprintf (insn->op_str, sizeof (insn->op_str), "fcc%u, f%u, f%u", cc, (word >> 11) & 31, (word >> 16) & 31);
+	return true;
+}
+#endif
+
 static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	ut64 addr = op->addr;
 	const ut8 *buf = op->bytes;
 	const int len = op->size;
 	const bool stateful = mask & R_ARCH_OP_MASK_STATEFUL;
 	csh handle = cs_handle_for_session (as);
-	PluginData *pd;
-	if (plugin_changed (as)) {
-		fini (as);
-		init (as);
-		handle = cs_handle_for_session (as);
-	}
-	pd = as->data;
-	if (pd && as->config->syntax != pd->last_syntax) {
-		pd->last_syntax = as->config->syntax;
-		if (as->config->syntax == R_ARCH_SYNTAX_REGNUM) {
-			cs_option (handle, CS_OPT_SYNTAX, CS_OPT_SYNTAX_NOREGNAME);
-		} else {
-			cs_option (handle, CS_OPT_SYNTAX, CS_OPT_SYNTAX_DEFAULT);
-		}
-	}
-	if (!pd || handle == 0) {
+	if (!handle) {
 		return false;
 	}
+	PluginData *pd = as->data;
 
 // XXX no arch->cpu ?!?! CS_MODE_MICRO, N64
-	op->addr = addr;
-	op->size = 4;
 	if (op->mnemonic) {
 		*op->mnemonic = 0;
 	}
 	RArchCSInsn csi;
-	bool ok = r_arch_cs_disasm_iter (handle, buf, len, addr, &csi);
+	bool ok = r2cs_disasm_iter (handle, buf, len, addr, &csi);
+#if CS_API_MAJOR < 6
+	if (!ok) {
+		ok = decode_fp_compare (&pd->cpd, op, &csi);
+	}
+#endif
 	cs_insn *insn = &csi.insn;
 	if (!ok || insn->size < 1) {
 		op->size = mips_archinfo (as, R_ARCH_INFO_INVOP_SIZE);
@@ -1518,6 +1478,10 @@ static bool decode(RArchSession *as, RAnalOp *op, RArchDecodeMask mask) {
 	case MIPS_INS_JIC:
 		op->type = R_ANAL_OP_TYPE_CALL;
 		set_jump_target (op, insn);
+		if (insn->id == MIPS_INS_JRADDIUSP && OPCOUNT () > 0 && OPERAND (0).type == MIPS_OP_IMM) {
+			op->stackop = R_ANAL_STACK_INC;
+			op->stackptr = -IMM (0);
+		}
 
 		switch (insn->id) {
 		case MIPS_INS_JIALC:
@@ -1896,9 +1860,7 @@ static char *get_reg_profile(RArchSession * as) {
 }
 
 static char *mnemonics(RArchSession *as, int id, bool json) {
-	R_RETURN_VAL_IF_FAIL (as && as->data, NULL);
-	CapstonePluginData *cpd = as->data;
-	return r_arch_cs_mnemonics (as, cpd->cs_handle, id, json);
+	return r2cs_mnemonics (as, cs_handle_for_session (as), id, json);
 }
 
 static RList *preludes(RArchSession *as) {
@@ -1908,28 +1870,17 @@ static RList *preludes(RArchSession *as) {
 }
 
 static bool encode(RArchSession *as, RAnalOp *op, RArchEncodeMask mask) {
-	ut8 buf[4] = {0};
-	int ret = mips_assemble (op->mnemonic, op->addr, buf);
-	if (ret < 1) {
-		if (!(mask & R_ARCH_ENCODE_MASK_SIZING)) {
-			return false;
-		}
-		// a label defined further down is not known yet while labels are
-		// sized, and every instruction takes 4 bytes
-		ret = 4;
+	if (mask & R_ARCH_ENCODE_MASK_SIZING) {
+		op->size = 4;
+		return true;
 	}
-	if (R_ARCH_CONFIG_IS_BIG_ENDIAN (as->config)) {
-		ut8 tmp = buf[0];
-		buf[0] = buf[3];
-		buf[3] = tmp;
-		tmp = buf[1];
-		buf[1] = buf[2];
-		buf[2] = tmp;
+	ut32 word;
+	if (!mips_assemble (op->mnemonic, op->addr, &word, as->config->bits)) {
+		return false;
 	}
-	free (op->bytes);
-	op->bytes = r_mem_dup (buf, 4);
-	op->size = 4;
-	return true;
+	ut8 buf[4];
+	r_write_ble32 (buf, word, R_ARCH_CONFIG_IS_BIG_ENDIAN (as->config));
+	return r_anal_op_set_bytes (op, op->addr, buf, sizeof (buf));
 }
 
 const RArchPlugin r_arch_plugin_mips_cs = {

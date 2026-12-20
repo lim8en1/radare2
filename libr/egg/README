@@ -14,6 +14,9 @@ The compiler generates assembly code for x86-{32,64} and arm. But it aims
 to support more platforms. This code is the compiled with r_asm and
 injected into a tiny binary with r_bin.
 
+The llvm backend emits LLVM IR for an external Clang toolchain. See
+t/README.md for a portable RCC program that links against the C runtime.
+
 You may like to use r_egg to create standalone binaries, position-
 independent raw eggs to be injected on running processes or to patch
 on-disk binaries.
@@ -23,10 +26,11 @@ at any place in the code.
 
 Preprocessor
 ------------
-There's no standard preprocessor integrated with it. But if you feel
-the need to use one you may use cpp or spp*.
-
-  * hg clone http://hg.youterm.com/spp
+RCC supports `#if`, `#elif`, `#else`, `#endif`, and `#error` on their own
+lines. Conditions use the predefined targets `LLVM`, `DARWIN`, `LINUX`,
+`ARM64`, and `X86_64`. Join targets with `&&`, as in `#if DARWIN && ARM64`.
+The architecture conditions refer to the selected native backend. Each file
+must close its own conditionals.
 
 Aliases
 -------
@@ -39,15 +43,10 @@ language. This is just an assembler-level keyword redefinition.
 
 Includes
 --------
-Use cat(1) or the preprocessor to concatenate multiple files to be compiled.
-It's not a task of a compiler to look for external sources, so it's a
-delegated task right now.. but we will probably add native support for
-spp (merge into)
-
-TODO: this is not yet implemented
-
-  INCDIR@alias("/usr/include/ragg2");
-  sys-osx.r@include(INCDIR);
+Use `io.r@include("headers");` to load `headers/io.r` relative to the file
+containing the directive. If the header is absent there, ragg2 checks the
+include search path and the working directory. Use `ragg2 -I DIR` to add a
+search directory and use an empty prefix to look for `io.r` directly.
 
 Hashbang
 --------
@@ -96,6 +95,11 @@ Function types
 
 Syscalls
 --------
+Native backends accept syscall names as well as numbers. For example,
+`write@syscall(write);` looks up `write` for the selected target OS,
+architecture and bit width. See `t/io/libc64/io.r` for a header that selects
+typed libc imports with LLVM and named syscalls with native backends.
+
 r_egg offers a syntax sugar for defining syscalls. The syntax is like this:
 
   exit@syscall(1);

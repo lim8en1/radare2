@@ -120,6 +120,11 @@ typedef enum {
 	R_DEBUG_REASON_SEGFAULT,
 	R_DEBUG_REASON_STOPPED,
 	R_DEBUG_REASON_TERMINATED,
+	R_DEBUG_REASON_WATCHPOINT_WRITE,
+	R_DEBUG_REASON_WATCHPOINT_READ,
+	R_DEBUG_REASON_WATCHPOINT_ACCESS,
+	R_DEBUG_REASON_SYSCALL_ENTRY,
+	R_DEBUG_REASON_SYSCALL_RETURN,
 } RDebugReasonType;
 
 /* TODO: move to r_anal */
@@ -137,7 +142,14 @@ typedef struct r_debug_reason_t {
 	ut64 bp_addr;
 	ut64 timestamp;
 	ut64 addr;
-	ut64 ptr;
+	union {
+		ut64 ptr;
+		ut32 syscall_number;
+		struct {
+			ut32 exit_code;
+			bool exited_normally;
+		};
+	};
 } RDebugReason;
 
 typedef struct r_debug_map_t {
@@ -256,7 +268,7 @@ R_VEC_FORWARD_DECLARE (RVecDebugTracepoint);
 typedef struct r_debug_trace_t {
 	RVecDebugTracepoint *traces;
 	int count;
-	int enabled; // R2_600 bool?
+	bool enabled;
 	int tag;
 	int dup;
 	char *addresses;
@@ -667,7 +679,9 @@ R_API bool r_debug_trace_ins_after(RDebug *dbg);
 R_API RDebugSession *r_debug_session_new(void);
 R_API void r_debug_session_free(RDebugSession *session);
 
-R_API RDebugSnap *r_debug_snap_map(RDebug *dbg, RDebugMap *map);
+R_IPI R_OWNED RDebugSnap *r_debug_snap_new(RDebug *dbg, RDebugMap *map);
+// Borrowed from dbg->snaps until the snapshot is deleted or the debugger is freed.
+R_API R_UNOWNED R_TRANSIENT RDebugSnap *r_debug_snap_map(RDebug *dbg, RDebugMap *map);
 R_API bool r_debug_snap_contains(RDebugSnap *snap, ut64 addr);
 R_API ut8 *r_debug_snap_get_hash(RDebug *dbg, RDebugSnap *snap, int *size);
 R_API bool r_debug_snap_is_equal(RDebug *dbg, RDebugSnap *a, RDebugSnap *b);

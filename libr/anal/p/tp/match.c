@@ -49,7 +49,6 @@ static void type_match(TPState *tps, char *fcn_name, ut64 addr, ut64 baddr, cons
 	}
 	int i, j, pos = 0, max;
 	const bool stack_rev = r_anal_cc_stack_rev (anal, cc);
-	r_cons_break_push (r_cons_singleton (), NULL, NULL);
 
 	// asked of the convention, not of an argument, so the arg count is not known yet
 	const char *first = r_anal_cc_argloc (anal, cc, 0, 0, -1);
@@ -58,7 +57,9 @@ static void type_match(TPState *tps, char *fcn_name, ut64 addr, ut64 baddr, cons
 		R_LOG_WARN ("Missing function definition for '%s'", fcn_name + 8);
 	}
 	if (!r_type_func_args_count (TDB, fcn_name, &max)) {
-		max = stack_cc? DEFAULT_MAX: r_anal_cc_max_arg (anal, cc);
+		// a user function declares no prototype, but its args were recovered
+		const int recovered = userfnc? (int)sdb_num_getf (TDB, NULL, "func.%s.args", fcn_name): 0;
+		max = (recovered > 0)? recovered: stack_cc? DEFAULT_MAX: r_anal_cc_max_arg (anal, cc);
 	}
 	// TODO: if function takes more than 7 args is usually bad analysis
 	if (max > 7) {
@@ -274,7 +275,6 @@ static void type_match(TPState *tps, char *fcn_name, ut64 addr, ut64 baddr, cons
 		free (owned_type);
 	}
 	RVecString_fini (&types);
-	r_cons_break_pop (r_cons_singleton ());
 }
 
 typedef struct {
@@ -286,11 +286,167 @@ typedef struct {
 	bool be;
 } TypeMatchCtx;
 
+static bool tp_tailcall_reg_overlaps(RAnal *anal, const RRegItem *reg, const char *loc) {
+	if (R_STR_ISEMPTY (loc) || *loc == '^') {
+		return false;
+	}
+	if (*loc == '{') {
+		return true;
+	}
+	RRegItem *other = r_reg_get (anal->reg, loc, -1);
+	const bool overlaps = other && other->arena == reg->arena
+		&& reg->offset < other->offset + other->size && other->offset < reg->offset + reg->size;
+	r_unref (other);
+	return overlaps;
+}
+
+static bool tp_tailcall_scratch_reg(RAnal *anal, const char *cc, const char *name) {
+	RRegItem *reg = r_reg_get (anal->reg, name, -1);
+	if (!reg) {
+		return false;
+	}
+	bool scratch = reg->type == R_REG_TYPE_GPR;
+	int i;
+	for (i = 0; scratch && i < R_ANAL_CC_MAXARG * 2; i++) {
+		scratch = !tp_tailcall_reg_overlaps (anal, reg, r_anal_cc_argloc (anal, cc, i, 0, -1));
+	}
+	const char *protected[] = {
+		r_reg_alias_getname (anal->reg, R_REG_ALIAS_SP),
+		r_reg_alias_getname (anal->reg, R_REG_ALIAS_BP),
+		r_reg_alias_getname (anal->reg, R_REG_ALIAS_PC),
+		r_anal_cc_roleloc (anal, cc, "self"),
+		r_anal_cc_roleloc (anal, cc, "error"),
+	};
+	for (i = 0; scratch && i < R_ARRAY_SIZE (protected); i++) {
+		scratch = !tp_tailcall_reg_overlaps (anal, reg, protected[i]);
+	}
+	r_unref (reg);
+	return scratch;
+}
+
+// Only a straight x86 stub with unchanged argument homes and a balanced BP save forwards its frame.
+static RAnalFunction *tp_tailcall_target(TPState *tps, RAnalFunction *fcn) {
+	RAnal *anal = tps->anal;
+	if (strcmp (anal->config->arch, "x86") || !fcn->callconv || RVecAnalBlockPtr_length (&fcn->bbs) != 1) {
+		return NULL;
+	}
+	RAnalBlock *bb = *RVecAnalBlockPtr_at (&fcn->bbs, 0);
+	if (bb->addr != fcn->addr || bb->jump == UT64_MAX || bb->fail != UT64_MAX
+			|| r_anal_function_contains (fcn, bb->jump) || bb->ninstr > TYPE_MATCH_MAX_BACKTRACE) {
+		return NULL;
+	}
+	const char *bp = r_reg_alias_getname (anal->reg, R_REG_ALIAS_BP);
+	const char *sp = r_reg_alias_getname (anal->reg, R_REG_ALIAS_SP);
+	if (!bp || !sp) {
+		return NULL;
+	}
+	const int word = anal->config->bits / 8;
+	int frame = 0;
+	ut64 offset = 0;
+	int n;
+	for (n = 0; offset < bb->size && n < TYPE_MATCH_MAX_BACKTRACE; n++) {
+		RAnalOp *op = tp_op_at (tps, bb->addr + offset, R_ARCH_OP_MASK_BASIC | R_ARCH_OP_MASK_VAL);
+		if (!op || op->size <= 0 || op->size > bb->size - offset) {
+			return NULL;
+		}
+		const RArchValue *dst = RVecRArchValue_at (&op->dsts, 0);
+		const RArchValue *src = RVecRArchValue_at (&op->srcs, 0);
+		switch (op->type) {
+		case R_ANAL_OP_TYPE_NOP:
+			break;
+		case R_ANAL_OP_TYPE_RPUSH:
+			if (frame || !src || src->memref || !src->reg || strcmp (src->reg, bp) || op->stackptr != word) {
+				return NULL;
+			}
+			frame = 1;
+			break;
+		case R_ANAL_OP_TYPE_MOV:
+			if (!dst || dst->memref || !dst->reg) {
+				return NULL;
+			}
+			if (frame == 1 && !strcmp (dst->reg, bp) && src && !src->memref && src->reg && !strcmp (src->reg, sp)) {
+				frame = 2;
+			} else if (!tp_tailcall_scratch_reg (anal, fcn->callconv, dst->reg)) {
+				return NULL;
+			}
+			break;
+		case R_ANAL_OP_TYPE_POP:
+			if ((frame != 1 && frame != 2) || !dst || dst->memref || !dst->reg || strcmp (dst->reg, bp) || op->stackptr != -word) {
+				return NULL;
+			}
+			frame = 3;
+			break;
+		case R_ANAL_OP_TYPE_JMP:
+			if ((frame && frame != 3) || offset + op->size != bb->size || op->jump != bb->jump) {
+				return NULL;
+			}
+			return r_anal_get_function_at (anal, bb->jump);
+		default:
+			return NULL;
+		}
+		offset += op->size;
+	}
+	return NULL;
+}
+
+static void tp_tailcall_args(TPState *tps, RAnalFunction *fcn) {
+	RAnal *anal = tps->anal;
+	RAnalFunction *target = tp_tailcall_target (tps, fcn);
+	target = target? r_anal_function_thunk_target (target): NULL;
+	if (!target || target == fcn || !target->callconv || strcmp (fcn->callconv, target->callconv)) {
+		return;
+	}
+	Sdb *TDB = anal->sdb_types;
+	char *key = r_type_func_key (TDB, target->name);
+	const char *tname = key? key: target->name;
+	int argc = 0;
+	if (!r_type_func_args_count (TDB, tname, &argc)) {
+		argc = (int)sdb_num_getf (TDB, NULL, "func.%s.args", tname);
+	}
+	const char *cc = fcn->callconv;
+	const bool reverse = r_anal_cc_stack_rev (anal, cc);
+	TPArgSeq seq;
+	tp_argseq_init (anal, cc, r_type_func_ret (TDB, tname), &seq);
+	seq.leading_fp = tp_fparg_prefix (anal, cc, tname, argc);
+	st64 stack_offset = 0;
+	int i;
+	for (i = 0; i < argc; i++) {
+		const int n = reverse? argc - i - 1: i;
+		char *type = r_type_func_args_type (TDB, tname, n);
+		const char *name = r_type_func_args_name (TDB, tname, n);
+		const int argno = tp_argseq_next (anal, cc, &seq, type, n);
+		RAnalCCArgSlot slot;
+		if (!type || !r_anal_cc_argslot (anal, cc, argno, argc, true, &slot)) {
+			free (type);
+			break;
+		}
+		if (!slot.reg) {
+			stack_offset = slot.fixed? slot.off: R_MAX (stack_offset, slot.off);
+			const st64 delta = stack_offset - fcn->reg_save_area;
+			// Retyping an aggregate deletes interior vars, so look up each ABI location afresh.
+			const char kinds[] = { R_ANAL_VAR_KIND_BPV, R_ANAL_VAR_KIND_SPV };
+			size_t k;
+			for (k = 0; k < R_ARRAY_SIZE (kinds); k++) {
+				RAnalVar *var = delta >= ST32_MIN && delta <= ST32_MAX
+					? r_anal_function_get_var (fcn, kinds[k], (int)delta): NULL;
+				if (var && var->isarg && r_str_startswith (var->name, "arg_") && name && r_anal_var_rename (anal, var, name)) {
+					r_anal_var_set_type (anal, var, type);
+				}
+			}
+			const ut64 bits = r_anal_type_bitsize (anal, type);
+			stack_offset += R_ROUND (R_MAX ((bits + 7) / 8, slot.size), slot.size);
+		}
+		free (type);
+	}
+	free (key);
+}
+
 // the called function/import name for a call op, plus its RAnalFunction when direct
 const char *tp_call_target_name(RAnal *anal, RAnalOp *aop, ut32 type, RAnalFunction **fcn_call) {
 	*fcn_call = NULL;
 	if (type == R_ANAL_OP_TYPE_CALL) {
-		*fcn_call = r_anal_get_fcn_in (anal, aop->jump, -1);
+		RAnalFunction *callee = r_anal_get_fcn_in (anal, aop->jump, -1);
+		*fcn_call = callee? r_anal_function_thunk_target (callee): NULL;
 		return *fcn_call? (*fcn_call)->name: NULL;
 	}
 	if (aop->ptr != UT64_MAX && anal->flb.f) {
@@ -610,18 +766,30 @@ static void type_match_op_cb(void *user, RAnalOp *aop, RAnalOp *next_op, ut64 ad
 	}
 	// Type propagation using instruction access pattern
 	if (var) {
-		bool sign = false;
-		if ((type == R_ANAL_OP_TYPE_CMP) && next_op) {
-			if (next_op->sign) {
-				sign = true;
-			} else {
-				// cmp [local_ch], rax ; jb
-				tp_var_retype (tps, bb_addr, var, NULL, "unsigned", false, true);
+		// x86 switch recovery uses CMP for bit-test guards too.
+		const bool cmp_branch = type == R_ANAL_OP_TYPE_CMP && next_op && next_op->type == R_ANAL_OP_TYPE_CJMP
+			&& (aop->type2 != R_ANAL_OP_TYPE_ACMP || !r_str_startswith (r_str_get (anal->config->arch), "x86"));
+		const char *sign = aop->sign? "signed": NULL;
+		if (!sign && cmp_branch) {
+			switch (next_op->cond) {
+			case R_ANAL_CONDTYPE_GE:
+			case R_ANAL_CONDTYPE_GT:
+			case R_ANAL_CONDTYPE_LE:
+			case R_ANAL_CONDTYPE_LT:
+				sign = "signed";
+				break;
+			case R_ANAL_CONDTYPE_HS:
+			case R_ANAL_CONDTYPE_LO:
+			case R_ANAL_CONDTYPE_HI:
+			case R_ANAL_CONDTYPE_LS:
+				sign = "unsigned";
+				break;
+			default:
+				break;
 			}
 		}
-		// cmp [local_ch], rax ; jge
-		if (sign || aop->sign) {
-			tp_var_retype (tps, bb_addr, var, NULL, "signed", false, true);
+		if (sign) {
+			tp_var_retype (tps, bb_addr, var, NULL, sign, false, true);
 		}
 		// lea rax , str.hello  ; mov [local_ch], rax;
 		// mov rdx , [local_4h] ; mov [local_8h], rdx;
@@ -636,7 +804,7 @@ static void type_match_op_cb(void *user, RAnalOp *aop, RAnalOp *next_op, ut64 ad
 				tp_var_retype (tps, bb_addr, var, NULL, c->tp.prev_type, false, false);
 			}
 		}
-		if (tps->cfg_chk_constraint && var && (type == R_ANAL_OP_TYPE_CMP && aop->disp != UT64_MAX) && next_op && next_op->type == R_ANAL_OP_TYPE_CJMP) {
+		if (tps->cfg_chk_constraint && cmp_branch && aop->disp != UT64_MAX) {
 			bool jmp = false;
 			RAnalOp *jmp_op = NULL;
 			ut64 jmp_addr = next_op->jump;
@@ -710,6 +878,14 @@ static void type_match_op_cb(void *user, RAnalOp *aop, RAnalOp *next_op, ut64 ad
 	}
 }
 
+// a pass works the constraints out again, the ones of an earlier pass (aaft revisits, retries) would repeat
+static void tp_constraints_clear(RAnalFunction *fcn) {
+	RAnalVar **it;
+	R_VEC_FOREACH (&fcn->vars, it) {
+		RVecAnalVarConstraint_clear (&(*it)->constraints);
+	}
+}
+
 R_API void r_anal_type_match(RAnal *anal, RAnalFunction *fcn) {
 	R_RETURN_IF_FAIL (anal && fcn);
 	TPState *tps = tps_init (anal);
@@ -725,6 +901,9 @@ R_API void r_anal_type_match(RAnal *anal, RAnalFunction *fcn) {
 	};
 	int retries = 2;
 	for (;;) {
+		if (tps->cfg_chk_constraint) {
+			tp_constraints_clear (fcn);
+		}
 		const TPEmuResult res = tp_emulate_linear (tps, fcn, 0, type_match_op_cb, &ctx, true, true);
 		if (res == TP_EMU_DONE || res == TP_EMU_BUDGET) {
 			break;
@@ -758,6 +937,7 @@ R_API void r_anal_type_match(RAnal *anal, RAnalFunction *fcn) {
 		}
 	}
 	RVecAnalVarPtr_free (rvars);
+	tp_tailcall_args (tps, fcn);
 beach:
 	tp_state_fini (&ctx.tp);
 	tps_fini (tps);

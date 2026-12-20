@@ -11,6 +11,7 @@ Search symbols and paths first; read only relevant sections:
 - APIs: `libr/include/` declarations, corresponding `libr/` implementations and callers. Verify signatures and ownership against current code.
 - Layout: libraries in `libr/`, CLI tools in `binr/`, plugins in `libr/*/p/`.
 - Style/build details: `DEVELOPERS.md` and `doc/indent-example.c`; public API/ABI changes: `doc/abi.md`.
+- Consult the reviewer guidelines in [MUST.md](doc/rules/MUST.md) and [DONT.md](doc/rules/DONT.md).
 - Commands: `man/`, `r2 -h` and `<command>?`; test formats: `test/README.md` and nearby `test/db/` cases.
 
 ## Style
@@ -55,8 +56,9 @@ Search symbols and paths first; read only relevant sections:
 ## Commits
 
 Commit only when requested or needed for a requested PR; otherwise suggest a one-line message.
-Write a one-line subject starting with a capital letter. If a body is needed,
-separate it with a blank line and use only short bullet points.
+Write a one-line subject starting with a capital letter. Keep it within 60
+columns, including any issue prefix and `##tag`. If a body is needed, separate
+it with a blank line and wrap short bullet points at 72 columns.
 For user-visible changes, append one existing `##tag` as the final word of the
 subject; security fixes use `##crash`. See [Commit messages](DEVELOPERS.md#commit-messages)
 for details, issue references and the tag list.

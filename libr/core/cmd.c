@@ -64,10 +64,21 @@ static RCons *core_cmd_cons(void *data);
 static bool core_fs_tree(RCore *core, RFSRoot *root, const char *path, int depth);
 
 static void cmd_debug_reg(RCore *core, const char *str);
+static int cmd_iosys(void *data, const char *input);
 
 static void print_owned(RCore *core, R_OWNED char *s) {
 	r_cons_print (core->cons, r_str_get (s));
 	free (s);
+}
+
+// hints are plain text, never run them as commands
+static bool print_fallbackcmd(RCore *core, const char *name) {
+	const char *hint = sdb_const_getf (core->sdb, NULL, "fallbackcmd.%s", name);
+	if (hint && r_str_startswith (hint, "?e ")) {
+		r_cons_println (core->cons, hint + 3);
+		return true;
+	}
+	return false;
 }
 
 R_API ut8 *r_core_readblock(RCore *core, ut64 size) {
@@ -87,7 +98,6 @@ R_API ut8 *r_core_readblock(RCore *core, ut64 size) {
 #include "cmd_debug.inc.c"
 #include "cmd_task.inc.c"
 #include "cmd_log.inc.c"
-#include "cmd_yank.inc.c"
 #include "cmd_flag.inc.c"
 #include "cmd_zign.inc.c"
 #include "cmd_project.inc.c"
@@ -111,6 +121,7 @@ R_API ut8 *r_core_readblock(RCore *core, ut64 size) {
 #include "r/block.inc.c"
 #include "r/echo.inc.c"
 #include "r/pdc.inc.c"
+#include "r/yank.inc.c"
 #include "cmd_help.inc.c"
 
 #undef R_INCLUDE_BEGIN
@@ -122,6 +133,7 @@ static RCoreHelpMessage help_msg_equal_l = {
 	"=l", "", "list all available sessions",
 	"=l", " [name]", "give a name to the current session",
 	"=l", "-", "stop listening in background",
+	"=l", "c", "connect to the last local r2 webserver listed by =l",
 	"=l", "l", "start a new session: listening for commands in background",
 	NULL
 };
@@ -305,6 +317,7 @@ static RCoreHelpMessage help_msg_equalh = {
 	"=h&", " port", "start http server on 'port' in background",
 	"=H", " port", "start http server on 'port' (launch browser)",
 	"=H&", " port", "start http server on 'port' in background (launch browser)",
+	"e http.port", "", "use 0 or -1 for automatic, or min..max for an inclusive range",
 	NULL
 };
 
@@ -950,12 +963,16 @@ static int cmd_alias(void *data, const char *input) {
 					r_cons_newline (core->cons);
 					free (v_str);
 				}
-			} else if (q) {
-				char *out = r_str_newf ("%s %s", (char *)v->data, q + 1);
-				r_core_cmd0 (core, out);
-				free (out);
 			} else {
-				r_core_cmd0 (core, (char *)v->data);
+				// Executing the command can replace or delete the alias.
+				char *command = q? r_str_newf ("%s %s", (char *)v->data, q + 1): r_cmd_alias_val_strdup (v);
+				if (!command) {
+					r_core_return_value (core, 1);
+					free (buf);
+					return 0;
+				}
+				r_core_cmd0 (core, command);
+				free (command);
 			}
 			r_core_return_value (core, 0);
 		} else {
@@ -1073,27 +1090,37 @@ static void session_listen(RCore *core) {
 		R_LOG_ERROR ("Daemon already running");
 		return;
 	}
-	const int minport = r_config_get_i (core->config, "http.port");
-	const int maxport = r_config_get_i (core->config, "http.maxport");
-	if (minport >= maxport) {
-		R_LOG_ERROR ("minport >= maxport");
-		return;
+	const char *port = r_config_get (core->config, "http.port");
+	char *legacy_range = NULL;
+	if (strcmp (port, "0") && strcmp (port, "-1") && !strstr (port, "..")) {
+		const ut64 minport = r_config_get_i (core->config, "http.port");
+		const ut64 maxport = r_config_get_i (core->config, "http.maxport");
+		if (!minport || minport >= maxport || maxport > UT16_MAX + 1) {
+			R_LOG_ERROR ("Invalid session port range");
+			return;
+		}
+		legacy_range = r_str_newf ("%d..%d", (int)minport, (int)maxport - 1);
 	}
-	int port = minport + r_num_rand (maxport - minport);
-	r_strf_var (sport, 80, "%d", port);
-	r_config_set (core->config, "http.port", sport);
 	r_config_set_b (core->config, "http.sandbox", false);
-	if (r_core_session_register (core, "r2web", port)) {
-		r_core_cmd0 (core, "=h&");
-	} else {
-		R_LOG_ERROR ("Cannot create session file");
-	}
+	r_core_cmdf (core, "=h& %s", r_str_get (legacy_range));
+	free (legacy_range);
 }
 
-static void session_list(RCore *core, int mode) {
+static int session_web_port(const char *uri) {
+	const char *port = r_str_startswith (uri, "r2web://")? strrchr (uri, ':'): NULL;
+	if (!port || !isdigit ((ut8)port[1])) {
+		return 0;
+	}
+	char *end;
+	const ut64 value = strtoul (port + 1, &end, 10);
+	return value && value <= UT16_MAX && (!strcmp (end, "/cmd") || !strcmp (end, "/cmd/"))? (int)value: 0;
+}
+
+static int session_list(RCore *core, int mode) {
 	char *tmpdir = r_file_tmpdir ();
 	char *tmpdir_r2 = r_str_newf ("%s/r2", tmpdir);
 	char *file;
+	int last_web_port = 0;
 	PJ *pj = NULL;
 	if (mode == 'j') {
 		pj = r_core_pj_new (core);
@@ -1117,29 +1144,32 @@ static void session_list(RCore *core, int mode) {
 #endif
 				if (show) {
 					/* Parse URI and filename from data (format: uri#filename) */
-					char *uri = strdup (data);
-					char *filename = "";
-					char *hash = strchr (uri, '#');
+					const char *filename = "";
+					char *hash = strchr (data, '#');
 					if (hash) {
 						*hash = '\0';
 						filename = hash + 1;
 					}
 
-					if (pj) {
+					if (mode == 'c') {
+						// r2agent publishes its control listener without a file separator.
+						const int port = hash? session_web_port (data): 0;
+						if (port) {
+							last_web_port = port;
+						}
+					} else if (pj) {
 						pj_o (pj);
-						pj_ks (pj, "uri", uri);
+						pj_ks (pj, "uri", data);
 						pj_kn (pj, "pid", fpid);
 						pj_ks (pj, "file", filename);
 						pj_end (pj);
+					} else if (*filename) {
+						r_cons_printf (core->cons, "r2 %s # pid %d (%s)\n", data, fpid, filename);
 					} else {
-						if (*filename) {
-							r_cons_printf (core->cons, "r2 %s # pid %d (%s)\n", uri, fpid, filename);
-						} else {
-							r_cons_printf (core->cons, "r2 %s # pid %d\n", uri, fpid);
-						}
+						r_cons_printf (core->cons, "r2 %s # pid %d\n", data, fpid);
 					}
-					free (uri);
 				}
+				free (data);
 			}
 			free (ffn);
 		}
@@ -1153,30 +1183,41 @@ static void session_list(RCore *core, int mode) {
 	r_list_free (files);
 	free (tmpdir_r2);
 	free (tmpdir);
+	return last_web_port;
 }
 
-static RCmdResult cmd_http(RCmdContext *ctx) {
-	RCore *core = ctx->user;
-	const char *mode = ctx->handler_user;
-	const char *input = ctx->subcmd.a;
-	if (*input == '?') {
-		r_cons_cmd_help (ctx->cons, help_msg_equalh);
-	} else {
-		const char *path = *mode == 'H'? r_str_trim_head_ro (input): input;
-		r_core_rtr_http (core, getArg (*input, *mode), *mode, path);
+static int session_connect_last(RCore *core) {
+	const int port = session_list (core, 'c');
+	if (!port) {
+		R_LOG_ERROR ("No local r2 webserver found. Start one with =h&");
+		return R_CMD_RC_FAILURE;
 	}
-	return (RCmdResult) { 0 };
+	const RSocket *previous = core->rtr_host[core->rtr_n].fd;
+	char *uri = r_str_newf ("http://127.0.0.1:%d/cmd/", port);
+	r_core_rtr_add (core, uri);
+	free (uri);
+	if (core->rtr_host[core->rtr_n].fd == previous) {
+		return R_CMD_RC_FAILURE;
+	}
+	return r_core_callf (core, "=!=%d", core->rtr_n);
+}
+
+static bool cmd_http(RCmdContext *ctx) {
+	const RCmdRow *row = ctx->handler_user;
+	const char mode = row->name[1];
+	const char *input = ctx->subcmd.b;
+	const char *path = mode == 'H'? r_str_trim_head_ro (input): input;
+	r_core_rtr_http (ctx->user, getArg (*input, mode), mode, path);
+	return true;
 }
 
 static bool r_core_cmd_http_init(RCmd *cmd) {
-	if (!r_cmd_register_args (cmd, "=h", cmd_http, "h", R_CMD_ARGS_VERBATIM)) {
-		return false;
-	}
-	if (!r_cmd_register_args (cmd, "=H", cmd_http, "H", R_CMD_ARGS_VERBATIM)) {
-		r_cmd_unregister (cmd, "=h");
-		return false;
-	}
-	return true;
+	static const RCmdRow rows[] = {
+		{ "=H", cmd_http, "[&] [port]", help_msg_equalh, 0, 0, R_CMD_ARGS_ATTACHED | R_CMD_ARGS_VERBATIM },
+		{ "=h", cmd_http, "[-*&] [port]", help_msg_equalh, 0, 0, R_CMD_ARGS_ATTACHED | R_CMD_ARGS_VERBATIM },
+	};
+	static const RCmdTable table = { help_msg_equalh, rows, R_ARRAY_SIZE (rows) };
+	return r_cmd_register_table (cmd, "=H", &table) && r_cmd_register_table (cmd, "=h", &table);
 }
 
 static int cmd_rap(void *data, const char *input) {
@@ -1207,6 +1248,8 @@ static int cmd_rap(void *data, const char *input) {
 		case 'j': // "=lj"
 			session_list (core, 'j');
 			break;
+		case 'c': // "=lc"
+			return session_connect_last (core);
 		case 'l': // "=ll"
 			session_listen (core);
 			break;
@@ -1802,11 +1845,11 @@ static int cmd_j(void *data, const char *input) { // "j"
 		pj_o (pj);
 		pj_ks (pj, "command", input + 1);
 		pj_ks (pj, "output", s);
-		pj_ki (pj, "offset", core->addr);
+		pj_kn (pj, "offset", core->addr);
 		pj_ki (pj, "blocksize", core->blocksize);
 		pj_ks (pj, "log", ""); // TODO: use r_log api here
-		pj_ki (pj, "rc", core->rc); // XXX always 0?
-		pj_ki (pj, "value", core->num->value);
+		pj_kn (pj, "rc", core->rc); // XXX always 0?
+		pj_kn (pj, "value", core->num->value);
 		pj_end (pj);
 		free (s);
 		s = pj_drain (pj);
@@ -2484,10 +2527,6 @@ static int cmd_kuery(void *data, const char *input) {
 			break;
 		}
 		PJ *pj = r_core_pj_new (core);
-		if (!pj) {
-  			free (out);
-  			break;
-		}
 		pj_o (pj);
 		pj_ko (pj, "anal");
 		pj_ka (pj, "cur_cmd");
@@ -2694,8 +2733,12 @@ static int __runMain(RCons *cons, RMainCallback cb, const char *arg) {
 	char *a = r_str_trim_dup (arg);
 	int argc = 0;
 	char **args = r_str_argv (a, &argc);
+	// tools may store into their argv; pass a copy of the vector so edits
+	// cannot reach the caller-owned strings that r_str_argv_free releases
+	const char **tool_argv = args? (const char **)r_mem_dup (args, (argc + 1) * sizeof (char *)): NULL;
 	r_sys_setenv_asut64 ("R2CONS", (ut64)(size_t)cons);
-	int res = cb? cb (argc, (const char **)args): -1;
+	int res = (cb && tool_argv)? cb (argc, tool_argv): -1;
+	free (tool_argv);
 	r_str_argv_free (args);
 	free (a);
 	return res;
@@ -3318,14 +3361,6 @@ static int cmd_system(void *data, const char *input) {
 			}
 		}
 		break;
-	case '.': // "!."
-		{
-			char *history_file = r_xdg_cachedir ("history");
-			R_LOG_INFO ("History saved to %s", history_file);
-			r_line_hist_save (core->cons->line, history_file);
-			free (history_file);
-		}
-		break;
 	case '!': // "!!"
 		if (input[1] == '!') { // !!! & !!!-
 			cmd_autocomplete (core, input + 2);
@@ -3380,6 +3415,15 @@ static int cmd_system(void *data, const char *input) {
 			free (cmd);
 		}
 		break;
+	case '.': // "!."
+		if (!input[1]) {
+			char *history_file = r_xdg_cachedir ("history");
+			R_LOG_INFO ("History saved to %s", history_file);
+			r_line_hist_save (core->cons->line, history_file);
+			free (history_file);
+			break;
+		}
+		// fallthrough
 	default:
 		n = atoi (input);
 		if (*input == '0' || n > 0) {
@@ -3670,15 +3714,12 @@ R_API int r_core_cmd_pipe(RCore *core, char *radare_cmd, char *shell_cmd) {
 	return ret;
 }
 
-static char *parse_tmp_evals(RCore *core, const char *str) {
+static void set_tmp_evals(RCore *core, const char *str, RConfigHold *hold) {
 	char *s = strdup (str);
-	int i, argc = r_str_split (s, ',');
-	char *res = strdup ("");
-	if (!s || !res) {
-		free (s);
-		free (res);
-		return NULL;
+	if (!s) {
+		return;
 	}
+	int i, argc = r_str_split (s, ',');
 	for (i = 0; i < argc; i++) {
 		char *eq, *kv = (char *)r_str_word_get0 (s, i);
 		if (!kv) {
@@ -3687,26 +3728,44 @@ static char *parse_tmp_evals(RCore *core, const char *str) {
 		eq = strchr (kv, '=');
 		if (eq) {
 			*eq = 0;
-			const char *ov = r_config_get (core->config, kv);
-			if (!ov) {
-				continue;
+			if (r_config_get (core->config, kv)) {
+				if (!strcmp (kv, "asm.arch")) {
+					r_config_hold (hold, "asm.bits", NULL);
+				}
+				r_config_hold (hold, kv, NULL);
+				r_config_set (core->config, kv, eq + 1);
 			}
-			char *cmd = r_str_newf ("e %s=%s;", kv, ov);
-			if (!cmd) {
-				free (s);
-				free (res);
-				return NULL;
-			}
-			res = r_str_prepend (res, cmd);
-			free (cmd);
-			r_config_set (core->config, kv, eq + 1);
 			*eq = '=';
 		} else {
 			R_LOG_ERROR ("Missing '=' in e: expression (%s)", kv);
 		}
 	}
 	free (s);
-	return res;
+}
+
+static bool set_tmp_fs_cwd(RCore *core, const char *arg, RConfigHold *hold) {
+	char *path = r_str_trim_dup (arg);
+	if (!path) {
+		return false;
+	}
+	r_str_unquote (path);
+	if (!*path) {
+		free (path);
+		return false;
+	}
+	if (*path != '/') {
+		const char *cwd = r_config_get (core->config, "fs.cwd");
+		char *absolute = r_str_newf ("%s/%s", r_str_get (cwd), path);
+		free (path);
+		path = absolute;
+		if (!path) {
+			return false;
+		}
+	}
+	r_str_trim_path (path);
+	bool ok = r_config_hold (hold, "fs.cwd", NULL) && r_config_set (core->config, "fs.cwd", path);
+	free (path);
+	return ok;
 }
 
 static bool is_macro_command(const char *ptr) {
@@ -4157,22 +4216,32 @@ static void tmpenvs_free(void *item) {
 	}
 }
 
-static bool set_tmp_arch(RCore *core, char *arch, char **tmparch) {
-	R_RETURN_VAL_IF_FAIL (tmparch, false);
-	*tmparch = strdup (r_config_get (core->config, "asm.arch"));
-	r_config_set (core->config, "asm.arch", arch);
-	core->fixedarch = true;
-	return true;
-}
-
-static bool set_tmp_bits(RCore *core, int bits, char **tmpbits, int *cmd_ignbithints) {
-	R_RETURN_VAL_IF_FAIL (tmpbits, false);
-	*tmpbits = strdup (r_config_get (core->config, "asm.bits"));
+static void set_tmp_bits(RCore *core, int bits) {
 	r_config_set_i (core->config, "asm.bits", bits);
 	core->fixedbits = true;
-	// XXX: why?
-	*cmd_ignbithints = r_config_get_i (core->config, "anal.ignbithints");
 	r_config_set_b (core->config, "anal.ignbithints", true);
+}
+
+static bool set_tmp_buffer(RCore *core, RBuffer *buf, RBuffer **tmpbuf, RIODesc **tmpdesc, bool enable_va) {
+	if (!buf) {
+		return false;
+	}
+	RIODesc *desc = r_io_open_buffer (core->io, buf, R_PERM_RWX, 0);
+	if (!desc) {
+		r_unref (buf);
+		return false;
+	}
+	if (*tmpdesc) {
+		r_io_desc_close (*tmpdesc);
+		r_unref (*tmpbuf);
+	}
+	// The rbuf descriptor borrows its buffer.
+	*tmpbuf = buf;
+	*tmpdesc = desc;
+	if (enable_va) {
+		r_config_set_b (core->config, "io.va", true);
+	}
+	r_io_map_add (core->io, desc->fd, desc->perm, 0, core->addr, r_buf_size (buf));
 	return true;
 }
 
@@ -4477,6 +4546,19 @@ static bool cmd_subst_parse_dot_grep(const char *cmd) {
 	}
 }
 
+static void remove_command_temp_file(const char *path) {
+	// Clean up even if the command enabled the sandbox.
+#if R2__WINDOWS__
+	wchar_t *wpath = r_utf8_to_utf16 (path);
+	if (wpath) {
+		_wremove (wpath);
+	}
+	free (wpath);
+#else
+	remove (path);
+#endif
+}
+
 static int r_core_cmd_subst_i(RCore *core, RCmdContext *context, char *cmd, char *colon, bool *tmpseek) {
 	RCons *cons = context->cons;
 	R_CRITICAL_ENTER (core);
@@ -4490,6 +4572,7 @@ static int r_core_cmd_subst_i(RCore *core, RCmdContext *context, char *cmd, char
 	char *grep = NULL;
 	bool grep_noflush = false;
 	RIODesc *tmpdesc = NULL;
+	RBuffer *tmpbuf = NULL;
 	bool old_iova = r_config_get_b (core->config, "io.va");
 	bool pamode = (core->io? !core->io->va: false);
 	int i, ret = 0, pipefd, rc = 0;
@@ -4500,12 +4583,18 @@ static int r_core_cmd_subst_i(RCore *core, RCmdContext *context, char *cmd, char
 	bool haveQuote = false;
 	bool oldfixedarch = core->fixedarch;
 	bool oldfixedbits = core->fixedbits;
+	bool oldfixedblock = core->fixedblock;
 	bool cmd_tmpseek = false;
 	int old_pid = -1;
 	int old_tid = -1;
 	bool pid_changed = false;
 	ut64 tmpbsz = core->blocksize;
-	int cmd_ignbithints = -1;
+	char *blocksize_sep = NULL;
+	RConfigHold *cholder = NULL;
+	bool tmp_arch_set = false;
+	bool tmp_bits_set = false;
+	bool flgspc_changed = false;
+	int tmpfd = -1;
 	if (!cmd) {
 		r_list_free (tmpenvs);
 		return 0;
@@ -4936,7 +5025,7 @@ repeat:;
 		}
 		fdn = 1;
 		// note that 'x>a' is not working .. but 'x > a' or 'x >a' is valid
-		bool redirect_check = (ptr > cmd && (!ptr[-1] || !ptr[-2] || IS_WHITECHAR (ptr[-2])));
+		bool redirect_check = (ptr > cmd && (!ptr[-1] || (ptr > cmd + 1 && (!ptr[-2] || IS_WHITECHAR (ptr[-2])))));
 		if (redirect_check) { // R2R db/cmd/cmd_macros
 			R_LOG_DEBUG ("FD FROM (%s)", ptr - 1);
 			char *fdnum = ptr - 1;
@@ -4953,6 +5042,12 @@ repeat:;
 			}
 		}
 		R_LOG_DEBUG ("FD %d", fdn);
+		if (fdn < 1) {
+			R_LOG_WARN ("Invalid output file descriptor %d", fdn);
+			ret = R_CMD_RC_FAILURE;
+			r_core_return_code (core, ret);
+			goto redirect_done;
+		}
 		const char *pipe_file = str;
 		if (!strcmp (str, "-")) {
 			if (!editor_file) {
@@ -4988,32 +5083,59 @@ repeat:;
 		} else {
 			next_redirect = NULL;
 		}
+		if (*str == '&' && r_str_isnumber (str + 1)) {
+			R_LOG_WARN ("File descriptor duplication is unsupported");
+			ret = R_CMD_RC_FAILURE;
+			r_core_return_code (core, ret);
+			goto redirect_done;
+		}
 		// eprintf ("next (%s)\n", next_redirect);
 		const bool appendResult = (ptr[1] == '>');
 		if (*str == '$' && !str[1]) {
 			R_LOG_ERROR ("No alias name given");
 		} else if (*str == '$') {
-			// pipe to alias variable
-			// register output of command as an alias
 			r_config_set_i (core->config, "scr.color", COLOR_MODE_DISABLED);
-			RBuffer *cmd_out = r_core_cmd_tobuf (core, cmd);
-			if (cmd_out) {
-				int alias_len;
-				ut8 *alias_data = r_buf_read_all (cmd_out, &alias_len);
-				const char *arg = r_str_trim_head_ro (str + 1);
-				if (!r_cmd_alias_set_raw (core->rcmd, arg, alias_data, alias_len, appendResult)) {
+			const char *arg = r_str_trim_head_ro (str + 1);
+			RBuffer *out = NULL;
+			if (fdn == 1) {
+				out = r_core_cmd_tobuf (core, cmd);
+			} else {
+				char *path = NULL;
+				int fd = r_file_mkstemp ("cmdfd", &path);
+				if (fd == -1) {
+					R_LOG_ERROR ("Cannot create temporary file for alias '$%s'", arg);
+					ret = R_CMD_RC_FAILURE;
+				} else {
+					close (fd);
+					if (r_cons_pipe_open (cons, path, fdn, false) == -1) {
+						ret = R_CMD_RC_FAILURE;
+					} else {
+						r_core_cmd_subst (core, context, cmd);
+						r_cons_flush (cons);
+						r_cons_pipe_close_all (cons);
+						out = r_buf_new_from_file (path);
+						if (!out) {
+							R_LOG_INFO ("Cannot read output for alias '$%s'", arg);
+						}
+					}
+					remove_command_temp_file (path);
+					free (path);
+				}
+			}
+			if (out) {
+				ut64 size = 0;
+				const ut8 *bytes = r_buf_data (out, &size);
+				if (size > ST32_MAX || !r_cmd_alias_set_raw (core->rcmd, arg, bytes, (int)size, appendResult)) {
 					R_LOG_INFO ("Cannot write to alias '$%s'", arg);
 				}
-				ret = 0;
-				r_unref (cmd_out);
-				free (alias_data);
+				r_unref (out);
 			}
-		} else if (fdn > 0) {
+		} else {
 			// pipe to file (or append)
 			pipefd = r_cons_pipe_open (cons, pipe_file, fdn, appendResult);
 			if (pipefd == -1) {
-				// R_LOG_ERROR ("Cannot open pipe with fd %d", fdn);
-				// goto errorout;
+				ret = R_CMD_RC_FAILURE;
+				goto redirect_done;
 			}
 			*str = 0;
 			if (next_redirect) {
@@ -5028,6 +5150,7 @@ repeat:;
 			ret = r_core_cmd_subst (core, context, cmd);
 			r_cons_flush (cons);
 		}
+redirect_done:
 		if (!pipecolor) {
 			r_config_set_i (core->config, "scr.color", ocolor);
 		}
@@ -5189,25 +5312,24 @@ escape_backtick:
 	// keep core->tmpseek set when the caller applied a "@addr@cmd" prefix seek
 	core->tmpseek = cmd_tmpseek || (tmpseek && *tmpseek);
 	if (ptr) {
-		char *f, *ptr2 = strchr (ptr + 1, '!');
+		cholder = r_config_hold_new (core->config);
+		char *ptr2 = strchr (ptr + 1, '!');
 		ut64 addr = core->addr;
 		bool addr_is_set = false;
-		char *tmpbits = NULL;
 		const char *offstr = NULL;
-		bool is_bits_set = false;
-		bool is_arch_set = false;
-		char *tmpeval = NULL;
-		char *tmpasm = NULL;
-		bool flgspc_changed = false;
-		int tmpfd = -1;
-		size_t sz;
+		bool fs_directory;
 		int len;
 		ut8 *buf;
 
 		*ptr++ = '\0';
 		r_str_trim_tail (cmd);
 repeat_arroba:
-		arroba = (ptr[0] && ptr[1] && ptr[2])?  strchr (ptr + 2, '@'): NULL;
+		fs_directory = r_str_startswith (r_str_trim_head_ro (ptr), "m:");
+		if (fs_directory) {
+			arroba = (char *)r_str_firstbut_escape (ptr, '@', quotestr);
+		} else {
+			arroba = (ptr[0] && ptr[1] && ptr[2])? strchr (ptr + 2, '@'): NULL;
+		}
 		if (r_str_startswith (ptr, "@@@")) { // "@@@@"
 			R_LOG_ERROR ("Cannot iterate that much");
 			goto fuji;
@@ -5241,13 +5363,16 @@ repeat_arroba:
 						r_str_trim (k);
 					}
 					r_sys_setenv (k, v);
-					r_list_append (tmpenvs, k);
+					if (r_list_append (tmpenvs, k)) {
+						k = NULL;
+					}
 				}
 			} else {
 				char *n = r_sys_getenv (ptr + 2);
 				if (R_STR_ISNOTEMPTY (n)) {
 					ut64 v = r_num_math (core->num, n);
 					if (core->num->nc.errors == 0) {
+						free (n);
 						free (k);
 						r_core_seek (core, v, true);
 						cmd_tmpseek = core->tmpseek = true;
@@ -5275,7 +5400,7 @@ repeat_arroba:
 				// WAT DU
 				R_LOG_TODO ("what do you expect for @. import offset from file maybe?");
 			}
-		} else if (ptr[1] && ptr[2]) {
+		} else if ((ptr[1] && ptr[2]) || fs_directory) {
 			// hack2
 			if (!ptr[0] && ptr[1] == 'x' && ptr[2] && ptr[3] == ':') {
 				ptr++;
@@ -5309,22 +5434,13 @@ repeat_arroba:
 				}
 				break;
 			case 'f': // "@f:" // slurp file in block
-				f = r_file_slurp (ptr + 2, &sz);
-				if (f) {
-					RBuffer *b = r_buf_new_with_bytes ((const ut8*)f, (ut64)sz);
-					RIODesc *d = r_io_open_buffer (core->io, b, R_PERM_RWX, 0);
-					if (d) {
-						if (tmpdesc) {
-							r_io_desc_close (tmpdesc);
-						}
-						tmpdesc = d;
-						if (pamode) {
-							r_config_set_b (core->config, "io.va", true);
-						}
-						r_io_map_add (core->io, d->fd, d->perm, 0, core->addr, r_buf_size (b));
+				{
+					RBuffer *b = r_buf_new_from_file (ptr + 2);
+					if (b) {
+						set_tmp_buffer (core, b, &tmpbuf, &tmpdesc, pamode);
+					} else {
+						R_LOG_ERROR ("Cannot open at-f '%s'", ptr + 2);
 					}
-				} else {
-					R_LOG_ERROR ("Cannot open at-f '%s'", ptr + 3);
 				}
 				break;
 			case 'd': // "@dr:" "@dp:"
@@ -5351,8 +5467,11 @@ repeat_arroba:
 					char *arg = getarg (ptr + 1);
 					if (arg) {
 						ut64 v = r_num_math (core->num, arg);
+						free (arg);
 						if (core->num->nc.errors == 0) {
-							is_bits_set = set_tmp_bits (core, v, &tmpbits, &cmd_ignbithints);
+							r_config_hold (cholder, "anal.ignbithints", "asm.bits", NULL);
+							set_tmp_bits (core, v);
+							tmp_bits_set = true;
 						}
 					} else {
 						R_LOG_ERROR ("Invalid block size @b");
@@ -5383,14 +5502,19 @@ repeat_arroba:
 				}
 				break;
 			case 'e': // "@e:"
-				{
-					char *cmd = parse_tmp_evals (core, ptr + 2);
-					if (tmpeval) {
-						tmpeval = r_str_prepend (tmpeval, cmd);
-						free (cmd);
-					} else {
-						tmpeval = cmd;
-					}
+				set_tmp_evals (core, ptr + 2, cholder);
+				break;
+			case 'm': // "@m:"
+				if (ptr[1] != ':') {
+					goto ignore;
+				}
+				if (!set_tmp_fs_cwd (core, ptr + 2, cholder)) {
+					R_LOG_ERROR ("Usage: @m:<filesystem path>");
+					goto fail;
+				}
+				// A '!' in the directory is part of the path.
+				if (ptr2 && arroba && ptr2 < arroba) {
+					ptr2 = strchr (arroba + 1, '!');
 				}
 				break;
 			case 'v': // "@v:" // value (honors asm.bits and cfg.bigendian)
@@ -5409,16 +5533,7 @@ repeat_arroba:
 					tmpfd = r_io_fd_get_current(core->io);
 					r_core_block_size (core, R_ABS (len));
 					RBuffer *b = r_buf_new_with_bytes (buf, len);
-					RIODesc *d = r_io_open_buffer (core->io, b, R_PERM_RWX, 0);
-					if (d) {
-						if (tmpdesc) {
-							r_io_desc_close (tmpdesc);
-						}
-						tmpdesc = d;
-						if (pamode) {
-							r_config_set_b (core->config, "io.va", true);
-						}
-						r_io_map_add (core->io, d->fd, d->perm, 0, core->addr, r_buf_size (b));
+					if (set_tmp_buffer (core, b, &tmpbuf, &tmpdesc, pamode)) {
 						r_core_block_size (core, len);
 						r_core_block_read (core);
 					}
@@ -5464,16 +5579,7 @@ repeat_arroba:
 				if (len > 0) {
 					r_core_block_size (core, len);
 					RBuffer *b = r_buf_new_with_bytes (buf, len);
-					RIODesc *d = r_io_open_buffer (core->io, b, R_PERM_RWX, 0);
-					if (d) {
-						if (tmpdesc) {
-							r_io_desc_close (tmpdesc);
-						}
-						tmpdesc = d;
-						if (pamode) {
-							r_config_set_b (core->config, "io.va", true);
-						}
-						r_io_map_add (core->io, d->fd, d->perm, 0, core->addr, r_buf_size (b));
+					if (set_tmp_buffer (core, b, &tmpbuf, &tmpdesc, pamode)) {
 						r_core_block_size (core, len);
 						r_core_block_read (core);
 					}
@@ -5501,13 +5607,18 @@ repeat_arroba:
 				break;
 			case 'a': // "@a:"
 				if (ptr[1] == ':') {
+					// Restore asm.arch before asm.bits because its setter can change the width.
+				r_config_hold (cholder, "anal.ignbithints", "asm.bits", "asm.arch", NULL);
 					char *q = strchr (ptr + 2, ':');
 					if (q) {
 						*q++ = 0;
 						const int bits = r_num_math (core->num, q);
-						is_bits_set = set_tmp_bits (core, bits, &tmpbits, &cmd_ignbithints);
+						set_tmp_bits (core, bits);
 					}
-					is_arch_set = set_tmp_arch (core, ptr + 2, &tmpasm);
+					r_config_set (core->config, "asm.arch", ptr + 2);
+					core->fixedarch = true;
+					tmp_arch_set = true;
+					tmp_bits_set = true;
 				} else {
 					r_cons_cmd_help_match (cons, help_msg_at, "@a:", 0, true);
 				}
@@ -5520,19 +5631,7 @@ repeat_arroba:
 
 					if (len > 0) {
 						RBuffer *b = r_buf_new_with_bytes (buf, len);
-						RIODesc *d = r_io_open_buffer (core->io, b, R_PERM_RWX, 0);
-						if (!core->io->va) {
-							r_config_set_b (core->config, "io.va", true);
-						}
-						if (d) {
-							if (tmpdesc) {
-								r_io_desc_close (tmpdesc);
-							}
-							tmpdesc = d;
-							if (pamode) {
-								r_config_set_b (core->config, "io.va", true);
-							}
-							r_io_map_add (core->io, d->fd, d->perm, 0, core->addr, r_buf_size (b));
+						if (set_tmp_buffer (core, b, &tmpbuf, &tmpdesc, pamode || !core->io->va)) {
 							r_core_block_size (core, len);
 							// r_core_block_read (core);
 						}
@@ -5566,7 +5665,8 @@ ignore:
 			} else if (strlen (ptr + 1) == 9 && strlen (ptr2 + 1) == 4) {
 				/* XXXX:YYYY */
 			} else {
-				*ptr2 = '\0';
+				blocksize_sep = ptr2;
+				*blocksize_sep = '\0';
 				if (!ptr2[1]) {
 					goto fail;
 				}
@@ -5618,6 +5718,10 @@ ignore:
 		}
 next_arroba:
 		if (arroba) {
+			// A nested command can replace the config before the first snapshot.
+			if (r_config_hold_isempty (cholder)) {
+				cholder->cfg = core->config;
+			}
 			ptr = arroba + 1;
 			*arroba = '@';
 			arroba = NULL;
@@ -5646,9 +5750,6 @@ next_arroba:
 				char *p = strchr (range, ' ');
 				if (!p) {
 					r_cons_cmd_help_match (cons, help_msg_at, "@{", 0, true);
-					free (tmpeval);
-					free (tmpasm);
-					free (tmpbits);
 					goto fail;
 				}
 				char *arg = p + 1;
@@ -5699,44 +5800,8 @@ next_arroba:
 				}
 			}
 		}
-		if (ptr2) {
-			*ptr2 = '!';
-			r_core_block_size (core, tmpbsz);
-		}
-		if (is_arch_set) {
-			core->fixedarch = oldfixedarch;
-			r_config_set (core->config, "asm.arch", tmpasm);
-			R_FREE (tmpasm);
-		}
-		if (tmpdesc) {
-			if (pamode) {
-				r_config_set_b (core->config, "io.va", old_iova);
-			}
-			r_io_desc_close (tmpdesc);
-			tmpdesc = NULL;
-		}
-		if (tmpfd != -1) {
-			// TODO: reuse tmpfd instead of
-			r_io_use_fd (core->io, tmpfd);
-			tmpfd = -1;
-		}
-		if (is_bits_set) {
-			r_config_set (core->config, "asm.bits", tmpbits);
-			core->fixedbits = oldfixedbits;
-		}
-		if (tmpbsz != core->blocksize) {
-			r_core_block_size (core, tmpbsz);
-		}
-		if (tmpeval) {
-			r_core_cmd0 (core, tmpeval);
-			R_FREE (tmpeval);
-		}
-		if (flgspc_changed) {
-			r_flag_space_pop (core->flags);
-		}
 		*ptr = '@';
 		rc = ret;
-		free (tmpbits);
 		goto beach;
 	}
 fuji:
@@ -5750,6 +5815,39 @@ fuji:
 		r_core_return_value (core, rc);
 	}
 beach:
+	if (blocksize_sep) {
+		*blocksize_sep = '!';
+	}
+	if (tmpdesc) {
+		if (pamode) {
+			r_config_set_b (core->config, "io.va", old_iova);
+		}
+		r_io_desc_close (tmpdesc);
+		r_unref (tmpbuf);
+	}
+	if (tmpfd != -1) {
+		r_io_use_fd (core->io, tmpfd);
+	}
+	if (cmd_tmpseek) {
+		core->fixedblock = oldfixedblock;
+		if (tmpbsz != core->blocksize) {
+			r_core_block_size (core, tmpbsz);
+		}
+	}
+	if (tmp_arch_set) {
+		core->fixedarch = oldfixedarch;
+	}
+	if (tmp_bits_set) {
+		core->fixedbits = oldfixedbits;
+	}
+	if (!r_config_hold_isempty (cholder)) {
+		r_list_reverse (cholder->list);
+		r_config_hold_restore (cholder);
+	}
+	r_config_hold_free (cholder);
+	if (flgspc_changed) {
+		r_flag_space_pop (core->flags);
+	}
 	if (pid_changed) {
 		r_debug_select (core->dbg, old_pid, old_tid);
 		pid_changed = false;
@@ -5770,30 +5868,13 @@ beach:
 		r_config_set_i (core->config, "scr.color", scr_color);
 	}
 	r_list_free (tmpenvs);
-	if (tmpdesc) {
-		if (pamode) {
-			r_config_set_b (core->config, "io.va", old_iova);
-		}
-		r_io_desc_close (tmpdesc);
-		tmpdesc = NULL;
-	}
 	if (tmpseek) {
 		// OR to preserve a seek applied by the @addr@cmd prefix in the caller
 		*tmpseek |= cmd_tmpseek;
 	}
-	if (cmd_ignbithints != -1) {
-		r_config_set_i (core->config, "anal.ignbithints", cmd_ignbithints);
-	}
 	return rc;
 fail:
 	rc = -1;
-	if (tmpdesc) {
-		if (pamode) {
-			r_config_set_b (core->config, "io.va", old_iova);
-		}
-		r_io_desc_close (tmpdesc);
-		tmpdesc = NULL;
-	}
 	goto beach;
 }
 
@@ -5808,10 +5889,10 @@ typedef struct {
 	ut64 size;
 } ForeachListItem;
 
-static void foreach3list_free(void* u) {
-	ForeachListItem *fli = (ForeachListItem*)u;
-	free (fli->name);
-	free (fli);
+static void foreach_list_item_free(void *data) {
+	ForeachListItem *item = data;
+	free (item->name);
+	free (item);
 }
 
 static void append_item(RList *list, const char *name, ut64 addr, ut64 size) {
@@ -5857,7 +5938,7 @@ static void foreach_pairs(RCore *core, const char *cmd, const char *each) {
 
 static RList *foreach3list(RCore *core, char type, const char *glob) {
 	bool va = r_config_get_b (core->config, "io.va");
-	RList *list = r_list_newf (foreach3list_free);
+	RList *list = r_list_newf (foreach_list_item_free);
 	RListIter *iter;
 	int i;
 	switch (type) {
@@ -5969,6 +6050,9 @@ static RList *foreach3list(RCore *core, char type, const char *glob) {
 		{
 			RBinSymbol *sym;
 			RVecRBinSymbol *symbols = r_bin_get_symbols_vec (core->bin);
+			if (!symbols) {
+				break;
+			}
 			const bool va = r_config_get_b (core->config, "io.va");
 			R_VEC_FOREACH (symbols, sym) {
 				if (!isAnExport (sym)) {
@@ -5983,6 +6067,9 @@ static RList *foreach3list(RCore *core, char type, const char *glob) {
 		{
 			RBinSymbol *sym;
 			RVecRBinSymbol *symbols = r_bin_get_symbols_vec (core->bin);
+			if (!symbols) {
+				break;
+			}
 			R_VEC_FOREACH (symbols, sym) {
 				ut64 addr = va? sym->vaddr: sym->paddr;
 				append_item (list, NULL, addr, sym->attr.size);
@@ -6245,30 +6332,105 @@ static void cmd_foreach_word(RCore *core, const char *cmd, const char *each, boo
 	r_list_free (lines);
 }
 
-static void atat_i(RCore *core, const char *cmd) {
-	RAnalBlock **iter;
-	RAnalBlock *bb;
-	int i;
+typedef struct {
+	ut64 addr;
+	ut64 size;
+} ForeachTarget;
+
+R_VEC_TYPE (RVecForeachTarget, ForeachTarget);
+
+static bool append_foreach_target(RVecForeachTarget *targets, ut64 addr, ut64 size) {
+	ForeachTarget *target = RVecForeachTarget_emplace_back (targets);
+	if (!target) {
+		return false;
+	}
+	*target = (ForeachTarget){ addr, size };
+	return true;
+}
+
+static bool collect_foreach_targets(RCore *core, char kind, const char *filter, RVecForeachTarget *targets) {
+	if (!core->anal || (filter && !*filter)) {
+		return true;
+	}
+	if (kind == 'f') {
+		RAnalFunction *fcn;
+		RListIter *iter;
+		r_list_foreach (core->anal->fcns, iter, fcn) {
+			if ((!filter || strstr (fcn->name, filter)) && !append_foreach_target (targets, fcn->addr, 0)) {
+				return false;
+			}
+		}
+		return true;
+	}
 	RAnalFunction *fcn = r_anal_get_function_at (core->anal, core->addr);
-	RBitset *seen = r_bitset_new ();
-	if (fcn) {
-		r_anal_function_sort_blocks (fcn);
+	if (!fcn) {
+		return true;
+	}
+	r_anal_function_sort_blocks (fcn);
+	RAnalBlock **iter;
+	if (kind == 'b') {
 		R_VEC_FOREACH (&fcn->bbs, iter) {
-			bb = *iter;
-			for (i = 0; i < bb->ninstr; i++) {
-				ut64 addr = r_anal_block_ninstr (bb, i);
-				if (!r_bitset_set (seen, addr)) {
-					continue;
-				}
-				r_core_seek (core, addr, true);
-				r_core_cmd (core, cmd, 0);
-				if (!foreach_newline (core)) {
-					break;
-				}
+			if (!append_foreach_target (targets, (*iter)->addr, (*iter)->size)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	RBitset *seen = r_bitset_new ();
+	bool success = true;
+	R_VEC_FOREACH (&fcn->bbs, iter) {
+		RAnalBlock *bb = *iter;
+		int i;
+		for (i = 0; i < bb->ninstr; i++) {
+			ut64 addr = r_anal_block_ninstr (bb, i);
+			if (r_bitset_set (seen, addr) && !append_foreach_target (targets, addr, 0)) {
+				success = false;
+				goto done;
 			}
 		}
 	}
+done:
 	r_bitset_free (seen);
+	return success;
+}
+
+static void cmd_foreach_anal(RCore *core, const char *cmd, char kind, const char *filter) {
+	RVecForeachTarget targets = {0};
+	RCons *cons = r_core_get_cons (core);
+	if (!collect_foreach_targets (core, kind, filter, &targets) || r_cons_is_breaked (cons)) {
+		RVecForeachTarget_fini (&targets);
+		return;
+	}
+	const bool capture = kind == 'f' && !filter;
+	const int blocksize = core->blocksize;
+	RStrBuf output = {0};
+	ForeachTarget *target;
+	R_VEC_FOREACH (&targets, target) {
+		if (kind == 'b') {
+			r_core_block_size (core, target->size);
+		}
+		r_core_seek (core, target->addr, true);
+		if (capture) {
+			char *text = core_cmd_str_nohtml (core, NULL, cmd);
+			if (text) {
+				r_strbuf_append (&output, text);
+				free (text);
+			}
+		} else {
+			r_core_cmd (core, cmd, 0);
+		}
+		if (!foreach_newline (core)) {
+			break;
+		}
+	}
+	if (capture) {
+		r_cons_print (cons, r_strbuf_get (&output));
+		r_strbuf_fini (&output);
+	}
+	if (kind == 'b') {
+		r_core_block_size (core, blocksize);
+	}
+	RVecForeachTarget_fini (&targets);
 }
 
 R_API int r_core_cmd_foreach(RCore *core, const char *cmd, char *each) {
@@ -6303,27 +6465,8 @@ R_API int r_core_cmd_foreach(RCore *core, const char *cmd, char *each) {
 		r_cons_cmd_help (cons, help_msg_at_at);
 		break;
 	case 'b': // "@@b" - function basic blocks
-		{
-			RAnalBlock **iter;
-			RAnalBlock *bb;
-			RAnalFunction *fcn = r_anal_get_function_at (core->anal, core->addr);
-			int bs = core->blocksize;
-			if (fcn) {
-				r_anal_function_sort_blocks (fcn);
-				R_VEC_FOREACH (&fcn->bbs, iter) {
-					bb = *iter;
-					r_core_block_size (core, bb->size);
-					r_core_seek (core, bb->addr, true);
-					r_core_cmd (core, cmd, 0);
-					if (!foreach_newline (core)) {
-						break;
-					}
-				}
-			}
-			r_core_block_size (core, bs);
-			goto out_finish;
-		}
-		break;
+		cmd_foreach_anal (core, cmd, 'b', NULL);
+		goto out_finish;
 	case 's': // "@@s:" - sequence
 		{
 			char *str = each + 1;
@@ -6361,57 +6504,18 @@ R_API int r_core_cmd_foreach(RCore *core, const char *cmd, char *each) {
 		}
 		break;
 	case 'i': // "@@i" - function instructions
-		atat_i (core, cmd);
-		//goto out_finish;
+		cmd_foreach_anal (core, cmd, 'i', NULL);
 		break;
 	case 'F': // "@@F" - alias for "@@c:afla"
 		if (each[1] == 'i') { // "@@Fi" as an alias for "@@i"
-			atat_i (core, cmd);
+			cmd_foreach_anal (core, cmd, 'i', NULL);
 		} else {
 			r_core_cmdf (core, "%s @@c:afla", cmd);
 		}
 		break;
 	case 'f': // "@@f"
-		if (each[1] == ':') {
-			RAnalFunction *fcn;
-			RListIter *iter;
-			if (core->anal) {
-				r_list_foreach (core->anal->fcns, iter, fcn) {
-					if (each[2] && strstr (fcn->name, each + 2)) {
-						r_core_seek (core, fcn->addr, true);
-						r_core_cmd (core, cmd, 0);
-						if (!foreach_newline (core)) {
-							break;
-						}
-					}
-				}
-			}
-			goto out_finish;
-		} else {
-			RAnalFunction *fcn;
-			RListIter *iter;
-			if (core->anal) {
-				RConsGrep grep = cons->context->grep;
-				RStrBuf *sb = r_strbuf_new ("");
-				r_list_foreach (core->anal->fcns, iter, fcn) {
-					r_core_seek (core, fcn->addr, true);
-					char *buf = core_cmd_str_nohtml (core, NULL, cmd);
-					r_strbuf_appendf (sb, "%s", buf);
-					free (buf);
-					if (!foreach_newline (core)) {
-						break;
-					}
-				}
-				char *s = r_strbuf_drain (sb);
-				if (s) {
-					r_cons_print (cons, s);
-					free (s);
-				}
-				cons->context->grep = grep;
-			}
-			goto out_finish;
-		}
-		break;
+		cmd_foreach_anal (core, cmd, 'f', each[1] == ':'? each + 2: NULL);
+		goto out_finish;
 	case 't': // "@@t"
 		{
 			if (!r_sandbox_check (R_SANDBOX_GRAIN_EXEC)) {
@@ -6648,14 +6752,7 @@ static int run_cmd_context(RCore *core, RCmdContext *context, char *cmd) {
 		}
 		ret = r_core_cmd_subst (core, context, rcmd);
 		if (R_UNLIKELY (ret == -1)) {
-			// Check for fallback command in SDB (fallbackcmd.* namespace)
-			const char *fallback_cmd = sdb_const_getf (core->sdb, NULL, "fallbackcmd.%s", rcmd);
-			if (fallback_cmd) {
-				if (r_str_startswith (fallback_cmd, "?e ")) {
-					// Execute safe ?e (echo) command only
-					core_cmd_context (core, context, fallback_cmd, false);
-				}
-			} else {
+			if (!print_fallbackcmd (core, rcmd)) {
 				R_LOG_ERROR ("Invalid command '%s' (0x%02x)", rcmd, *rcmd);
 			}
 			break;
@@ -6745,8 +6842,9 @@ static int core_cmd_context(RCore *core, RCmdContext *parent, const char *cstr, 
 			goto beach;
 		}
 	}
-	ret = handle_command_call (core, &context, cstr);
-	if (ret != -1) {
+	const int call_ret = handle_command_call (core, &context, cstr);
+	if (call_ret != -1) {
+		ret = call_ret;
 		if (log) {
 			r_line_hist_add (cons->line, cstr);
 		}
@@ -6985,17 +7083,20 @@ R_API int r_core_cmdf_at(RCore *core, ut64 addr, const char *fmt, ...) {
 	R_RETURN_VAL_IF_FAIL (core && fmt, -1);
 	va_list ap;
 	va_start (ap, fmt);
-	ut64 oaddr = core->addr;
-	if (oaddr != addr) {
-		r_core_seek (core, addr, 1);
-	}
 	char *cmd = r_str_newvf (fmt, ap);
+	va_end (ap);
+	if (!cmd) {
+		return -1;
+	}
+	const ut64 oaddr = core->addr;
+	if (oaddr != addr) {
+		r_core_seek (core, addr, true);
+	}
 	int ret = r_core_cmd (core, cmd, 0);
 	free (cmd);
-	if (oaddr != addr) {
-		r_core_seek (core, oaddr, 1);
+	if (oaddr != core->addr) {
+		r_core_seek (core, oaddr, true);
 	}
-	va_end (ap);
 	return ret;
 }
 
@@ -7004,9 +7105,12 @@ R_API int r_core_cmdf(RCore *core, const char *fmt, ...) {
 	va_list ap;
 	va_start (ap, fmt);
 	char *cmd = r_str_newvf (fmt, ap);
+	va_end (ap);
+	if (!cmd) {
+		return -1;
+	}
 	int ret = r_core_cmd (core, cmd, 0);
 	free (cmd);
-	va_end (ap);
 	return ret;
 }
 
@@ -7043,16 +7147,7 @@ R_API char *r_core_cmd_str_pipe(RCore *core, const char *cmd) {
 	if (!out) {
 		R_LOG_ERROR ("Cannot capture command output from %s", tmp);
 	}
-	// Clean up our temporary file even if the command enabled the sandbox.
-#if R2__WINDOWS__
-	wchar_t *wtmp = r_utf8_to_utf16 (tmp);
-	if (wtmp) {
-		_wremove (wtmp);
-	}
-	free (wtmp);
-#else
-	remove (tmp);
-#endif
+	remove_command_temp_file (tmp);
 	free (tmp);
 	return out;
 }
@@ -7293,7 +7388,7 @@ R_API void r_core_cmd_init(RCore *core) {
 		{ "V", "enter visual mode", cmd_visual },
 		{ "w", "write bytes", cmd_write },
 		{ "x", "alias for px", cmd_hexdump },
-		{ "y", "yank bytes", cmd_yank },
+		{ "y", "missing YARA plugin", yank_missing_plugin },
 		{ "z", "zignatures", cmd_zign },
 	};
 
@@ -7321,6 +7416,9 @@ R_API void r_core_cmd_init(RCore *core) {
 		}
 		if (!r_core_cmd_pdc_init (core->rcmd)) {
 			R_LOG_ERROR ("Cannot register the pdc router");
+		}
+		if (!r_core_cmd_yank_init (core->rcmd)) {
+			R_LOG_ERROR ("Cannot register yank commands");
 		}
 		if (!r_core_cmd_http_init (core->rcmd)) {
 			R_LOG_ERROR ("Cannot register HTTP commands");

@@ -3,11 +3,16 @@
 #define R_LOG_ORIGIN "disasm"
 
 #include <r_core.h>
+#include <r_core_priv.h>
 #include <r_vec.h>
+#include "../util/print_priv.h"
+#include "switch.h"
 
 #define HASRETRY 1
 #define HAVE_LOCALS 1
 #define DEFAULT_NARGS 4
+// max bytes of referenced text shown as a comment, as pd shows with the default block size
+#define DS_PTR_STRLEN 512
 #define FLAG_PREFIX ";-- "
 
 #define COLOR(ds, field)       ((ds)->show_color? (ds)->field: "")
@@ -86,6 +91,7 @@ typedef struct r_disasm_state_t {
 	bool show_color_bytes;
 	bool show_color_args;
 	bool colorop;
+	bool color_mnemonics;
 	int acase;
 	bool capitalize;
 	bool show_flgoff;
@@ -112,6 +118,8 @@ typedef struct r_disasm_state_t {
 	bool show_lines_ret;
 	bool show_lines_call;
 	bool show_lines_fcn;
+	bool function_line;
+	bool show_switch;
 	RList *trycatches;
 	bool in_try;
 	bool linesright;
@@ -279,7 +287,9 @@ typedef struct r_disasm_state_t {
 	const char *font_asm;
 	const char *font_cmt;
 	const char *font_flag;
-	bool pal_batch_save; // saved pal_batch to restore on ds_free
+	bool pal_batch_save;
+	bool pal_dirty_save;
+	RPrintImmColors immediate_colors;
 
 	RFlagItem *lastflag;
 	RFlagItem *colorflag;
@@ -344,7 +354,7 @@ typedef struct r_disasm_state_t {
 	ut64 min_ref_addr;
 
 	PJ *pj; // not null if printing json
-	int buf_line_begin;
+	size_t buf_line_begin;
 	const char *strip;
 	int maxflags;
 	int asm_types;
@@ -726,7 +736,7 @@ static void ds_print_esil_anal_fini(RDisasmState *ds) {
 	RCore *core = ds->core;
 	if (ds->show_emu && ds->esil_regstate) {
 		RCore* core = ds->core;
-		core->anal->last_disasm_reg = r_reg_arena_peek (core->anal->reg, &core->anal->last_disasm_reg_size);
+		core->anal->last_disasm_reg = r_reg_arena_save (core->anal->reg);
 		RRegSet *regset = r_reg_regset_get (ds->core->anal->reg, R_REG_TYPE_GPR);
 		if (ds->esil_regstate_size == regset->arena->size) {
 			r_reg_arena_poke (core->anal->reg, ds->esil_regstate, ds->esil_regstate_size);
@@ -786,45 +796,44 @@ static RDisasmState *ds_init(RCore *core, bool for_json) {
 	ds_refresh_refs (ds);
 	ds->pal_hint = core->cons->context->pal.jmp;
 	ds->pal_comment = core->cons->context->pal.comment;
-	#define P(x) (core->cons && core->cons->context->pal.x)? core->cons->context->pal.x
-	ds->color_comment = P(comment): Color_CYAN;
-	ds->color_usrcmt = P(usercomment): Color_CYAN;
-	ds->color_fname = P(fname): Color_RED;
-	ds->color_floc = P(floc): Color_MAGENTA;
-	ds->color_fline = P(fline): Color_CYAN;
-	ds->color_flow = P(flow): Color_CYAN;
-	ds->color_flow2 = P(flow2): Color_BLUE;
-	ds->color_flag = P(flag): Color_CYAN;
-	ds->color_label = P(label): Color_CYAN;
-	ds->color_offset = P(addr): Color_GREEN;
-	ds->color_other = P(other): Color_WHITE;
-	ds->color_nop = P(nop): Color_BLUE;
-	ds->color_bin = P(bin): Color_YELLOW;
-	ds->color_math = P(math): Color_YELLOW;
-	ds->color_btext = P(btext): Color_YELLOW;
-	ds->color_jmp = P(jmp): Color_GREEN;
-	ds->color_cjmp = P(cjmp): Color_GREEN;
-	ds->color_call = P(call): Color_BGREEN;
-	ds->color_cmp = P(cmp): Color_MAGENTA;
-	ds->color_swi = P(swi): Color_MAGENTA;
-	ds->color_trap = P(trap): Color_BRED;
-	ds->color_ret = P(ret): Color_RED;
-	ds->color_push = P(push): Color_YELLOW;
-	ds->color_pop = P(pop): Color_BYELLOW;
-	ds->color_reg = P(reg): Color_YELLOW;
-	ds->color_num = P(num): Color_CYAN;
-	ds->color_mov = P(mov): Color_WHITE;
-	ds->color_invalid = P(invalid): Color_BRED;
-	ds->color_gui_cflow = P(gui_cflow): Color_YELLOW;
-	ds->color_gui_dataoffset = P(gui_dataoffset): Color_YELLOW;
-	ds->color_gui_background = P(gui_background): Color_BLACK;
-	ds->color_gui_background2 = P(gui_background2): Color_GRAY;
-	ds->color_gui_border = P(gui_border): Color_BGGRAY;
-	ds->color_linehl = P(linehl): Color_BGBLUE;
-	ds->color_var = P(var): Color_WHITE;
-	ds->color_var_type = P(var_type): Color_BLUE;
-	ds->color_var_addr = P(var_addr): Color_CYAN;
-	ds->color_var_name = P(var_name): Color_RED;
+	ds->color_comment = R_CONS_COLOR_DEF (comment, Color_CYAN);
+	ds->color_usrcmt = R_CONS_COLOR_DEF (usercomment, Color_CYAN);
+	ds->color_fname = R_CONS_COLOR_DEF (fname, Color_RED);
+	ds->color_floc = R_CONS_COLOR_DEF (floc, Color_MAGENTA);
+	ds->color_fline = R_CONS_COLOR_DEF (fline, Color_CYAN);
+	ds->color_flow = R_CONS_COLOR_DEF (flow, Color_CYAN);
+	ds->color_flow2 = R_CONS_COLOR_DEF (flow2, Color_BLUE);
+	ds->color_flag = R_CONS_COLOR_DEF (flag, Color_CYAN);
+	ds->color_label = R_CONS_COLOR_DEF (label, Color_CYAN);
+	ds->color_offset = R_CONS_COLOR_DEF (addr, Color_GREEN);
+	ds->color_other = R_CONS_COLOR_DEF (other, Color_WHITE);
+	ds->color_nop = R_CONS_COLOR_DEF (nop, Color_BLUE);
+	ds->color_bin = R_CONS_COLOR_DEF (bin, Color_YELLOW);
+	ds->color_math = R_CONS_COLOR_DEF (math, Color_YELLOW);
+	ds->color_btext = R_CONS_COLOR_DEF (btext, Color_YELLOW);
+	ds->color_jmp = R_CONS_COLOR_DEF (jmp, Color_GREEN);
+	ds->color_cjmp = R_CONS_COLOR_DEF (cjmp, Color_GREEN);
+	ds->color_call = R_CONS_COLOR_DEF (call, Color_BGREEN);
+	ds->color_cmp = R_CONS_COLOR_DEF (cmp, Color_MAGENTA);
+	ds->color_swi = R_CONS_COLOR_DEF (swi, Color_MAGENTA);
+	ds->color_trap = R_CONS_COLOR_DEF (trap, Color_BRED);
+	ds->color_ret = R_CONS_COLOR_DEF (ret, Color_RED);
+	ds->color_push = R_CONS_COLOR_DEF (push, Color_YELLOW);
+	ds->color_pop = R_CONS_COLOR_DEF (pop, Color_BYELLOW);
+	ds->color_reg = R_CONS_COLOR_DEF (reg, Color_YELLOW);
+	ds->color_num = R_CONS_COLOR_DEF (num, Color_CYAN);
+	ds->color_mov = R_CONS_COLOR_DEF (mov, Color_WHITE);
+	ds->color_invalid = R_CONS_COLOR_DEF (invalid, Color_BRED);
+	ds->color_gui_cflow = R_CONS_COLOR_DEF (gui_cflow, Color_YELLOW);
+	ds->color_gui_dataoffset = R_CONS_COLOR_DEF (gui_dataoffset, Color_YELLOW);
+	ds->color_gui_background = R_CONS_COLOR_DEF (gui_background, Color_BLACK);
+	ds->color_gui_background2 = R_CONS_COLOR_DEF (gui_background2, Color_GRAY);
+	ds->color_gui_border = R_CONS_COLOR_DEF (gui_border, Color_BGGRAY);
+	ds->color_linehl = R_CONS_COLOR_DEF (linehl, Color_BGBLUE);
+	ds->color_var = R_CONS_COLOR_DEF (var, Color_WHITE);
+	ds->color_var_type = R_CONS_COLOR_DEF (var_type, Color_BLUE);
+	ds->color_var_addr = R_CONS_COLOR_DEF (var_addr, Color_CYAN);
+	ds->color_var_name = R_CONS_COLOR_DEF (var_name, Color_RED);
 
 	ds->immstr = r_config_get_i (core->config, "asm.imm.str");
 	ds->immtrim = r_config_get_i (core->config, "asm.imm.trim");
@@ -839,6 +848,7 @@ static RDisasmState *ds_init(RCore *core, bool for_json) {
 	ds->show_color_bytes = r_config_get_i (core->config, "scr.color.bytes");
 	ds->show_color_args = r_config_get_i (core->config, "scr.color.args");
 	ds->colorop = r_config_get_b (core->config, "scr.color.ops");
+	ds->color_mnemonics = ds->colorop && r_config_get_b (core->config, "scr.color.mnemonics");
 	ds->show_utf8 = r_config_get_i (core->config, "scr.utf8");
 	ds->acase = r_config_get_b (core->config, "asm.ucase");
 	ds->capitalize = r_config_get_b (core->config, "asm.capitalize");
@@ -904,6 +914,7 @@ static RDisasmState *ds_init(RCore *core, bool for_json) {
 	ds->show_symbols = r_config_get_i (core->config, "asm.symbol");
 	ds->show_symbols_col = r_config_get_i (core->config, "asm.symbol.col");
 	ds->asm_instr = r_config_get_i (core->config, "asm.instr");
+	ds->show_switch = r_config_get_b (core->config, "asm.switch");
 	ds->show_emu = r_config_get_b (core->config, "asm.emu");
 	ds->show_emu_bb = r_config_get_b (core->config, "emu.bb");
 	ds->show_emu_str = r_config_get_b (core->config, "emu.str");
@@ -1068,10 +1079,16 @@ static RDisasmState *ds_init(RCore *core, bool for_json) {
 		}
 	}
 	// Prevent palette reload during disassembly to avoid UAF of cached color pointers
-	ds->pal_batch_save = core->cons->context->pal_batch;
-	core->cons->context->pal_batch = true;
+	RConsContext *ctx = core->cons->context;
+	ds->pal_batch_save = ctx->pal_batch;
+	ds->pal_dirty_save = ctx->pal_dirty;
+	ctx->pal_batch = true;
+	ctx->pal_dirty = false;
 	// Compute the decode mask once based on display settings to avoid unnecessary work.
 	ds->decode_mask = R_ARCH_OP_MASK_BASIC | R_ARCH_OP_MASK_HINT | R_ARCH_OP_MASK_VAL | R_ARCH_OP_MASK_DISASM;
+	if (for_json) {
+		ds->decode_mask |= R_ARCH_OP_MASK_PACKET;
+	}
 	if (for_json || ds->use_esil || ds->show_emu || ds->show_cmt_esil || ds->show_emu_bb || (ds->asm_hints && ds->asm_hint_cdiv)) {
 		ds->decode_mask |= R_ARCH_OP_MASK_ESIL;
 	}
@@ -1150,8 +1167,14 @@ static void ds_free(RDisasmState *ds) {
 	free (ds->sl);
 	free (ds->_tabsbuf);
 	free (ds->flagcolor);
-	// Restore pal_batch and reload palette if needed
-	ds->core->cons->context->pal_batch = ds->pal_batch_save;
+	ht_uu_free (ds->immediate_colors.assignments);
+	RCons *cons = ds->core->cons;
+	RConsContext *ctx = cons->context;
+	ctx->pal_batch = ds->pal_batch_save;
+	if (ctx->pal_dirty && !ctx->pal_batch) {
+		r_cons_pal_reload (cons);
+	}
+	ctx->pal_dirty |= ds->pal_dirty_save;
 	if (ds->saved_block) {
 		RCore *core = ds->core;
 		free (core->block);
@@ -1174,13 +1197,13 @@ static char *colorize_asm_string(RCore *core, RDisasmState *ds, bool print_color
 	if (!ds->show_color) {
 		return strdup (source);
 	}
-	// When scr.color.ops is false, only colorize if scr.color.regs is enabled
+	// When scr.color.ops is false, only colorize if scr.color.regs or scr.color.args is enabled
 	bool colorize_regs = r_config_get_b (core->config, "scr.color.regs");
-	if (!ds->colorop && !colorize_regs) {
+	if (!ds->colorop && !colorize_regs && !ds->show_color_args) {
 		return strdup (source);
 	}
 
-	if (print_color && ds->colorop) {
+	if (print_color && ds->color_mnemonics) {
 		r_cons_print (core->cons, r_print_color_op_type (core->print, ds->analop.type));
 	}
 	// When scr.color.ops is false, use input color for ops but still allow register rainbow coloring
@@ -1192,9 +1215,9 @@ static char *colorize_asm_string(RCore *core, RDisasmState *ds, bool print_color
 		char *scol1, *s1 = r_str_ndup (source, spacer - source);
 		char *scol2, *s2 = strdup (spacer + 2);
 
-		scol1 = r_print_colorize_opcode (ds->core->print, s1, color_reg, color_num, partial_reset, f ? f->addr : 0);
+		scol1 = r_print_colorize_opcode_scoped (core->print, s1, color_reg, color_num, partial_reset, f? f->addr: 0, &ds->immediate_colors);
 		free (s1);
-		scol2 = r_print_colorize_opcode (ds->core->print, s2, color_reg, color_num, partial_reset, f ? f->addr : 0);
+		scol2 = r_print_colorize_opcode_scoped (core->print, s2, color_reg, color_num, partial_reset, f? f->addr: 0, &ds->immediate_colors);
 		free (s2);
 		if (!scol1) {
 			scol1 = strdup ("");
@@ -1207,7 +1230,7 @@ static char *colorize_asm_string(RCore *core, RDisasmState *ds, bool print_color
 		free (scol2);
 		return source;
 	}
-	return r_print_colorize_opcode (ds->core->print, source, color_reg, color_num, partial_reset, f ? f->addr : 0);
+	return r_print_colorize_opcode_scoped (core->print, source, color_reg, color_num, partial_reset, f? f->addr: 0, &ds->immediate_colors);
 }
 
 static bool ds_must_strip(RDisasmState *ds) {
@@ -1224,7 +1247,12 @@ static void ds_highlight_word(RDisasmState *ds, char *word, char *color) {
 	char *source = ds->opstr? ds->opstr: ds->asmop.mnemonic;
 	const char *color_reset = line_highlighted (ds) ? ds->color_linehl : Color_RESET_BG;
 	char *asm_str = r_str_highlight (source, word, color, color_reset);
-	ds->opstr = asm_str? asm_str: source;
+	if (asm_str) {
+		if (source == ds->opstr) {
+			free (ds->opstr);
+		}
+		ds->opstr = asm_str;
+	}
 }
 
 static void __replaceImports(RDisasmState *ds) {
@@ -1460,6 +1488,12 @@ static void ds_build_op_str(RDisasmState *ds, bool print_color) {
 				char *pox = ox - 1;
 				if (*pox == '.') {
 					ox = NULL;
+				} else if (!strcmp (core->rasm->config->arch, "m68k")) {
+					// Leave displacement operands to the m68k filter.
+					const char *digits = ox + 2;
+					if (digits[strspn (digits, "0123456789abcdefABCDEF")] == '(') {
+						ox = NULL;
+					}
 				}
 			}
 			if (ox) {
@@ -1511,17 +1545,18 @@ static void ds_build_op_str(RDisasmState *ds, bool print_color) {
 	}
 	r_str_trim (ds->opstr);
 	if (ds->show_color) {
-		int i = 0;
-		char *word = NULL;
-		char *bgcolor = NULL;
 		const char *wcdata = r_meta_get_string (ds->core->anal, R_META_TYPE_HIGHLIGHT, ds->at);
-		int argc = 0;
+		int i, argc = 0;
 		char **wc_array = r_str_argv (wcdata, &argc);
 		for (i = 0; i < argc; i++) {
-			bgcolor = strchr (wc_array[i], '\x1b');
-			word = R_STR_NDUP (wc_array[i], bgcolor - wc_array[i]);
-			ds_highlight_word (ds, word, bgcolor);
+			char *bgcolor = strchr (wc_array[i], '\x1b');
+			if (bgcolor) {
+				char *word = r_str_ndup (wc_array[i], bgcolor - wc_array[i]);
+				ds_highlight_word (ds, word, bgcolor);
+				free (word);
+			}
 		}
+		r_str_argv_free (wc_array);
 	}
 }
 
@@ -1574,25 +1609,33 @@ static void ds_pre_line(RDisasmState *ds) {
 	ds->line_col = tmp_col;
 }
 
-static void ds_begin_line(RDisasmState *ds) {
+static void ds_begin_line_with_arrow(RDisasmState *ds, ut64 arrow) {
 	if (ds->pj) {
 		pj_o (ds->pj);
 		pj_kn (ds->pj, "addr", ds->vat);
-		if (ds->core->anal->reflines) {
-			RAnalRefline *ref;
-			RListIter *iter;
-			// XXX Probably expensive
-			r_list_foreach (ds->core->anal->reflines, iter, ref) {
-				if (ref->from == ds->vat) {
-					pj_kn (ds->pj, "arrow", ref->to);
-					break;
-				}
-			}
+		if (arrow != UT64_MAX) {
+			pj_kn (ds->pj, "arrow", arrow);
 		}
 	}
 	size_t buflen;
 	r_cons_get_buffer (ds->core->cons, &buflen);
 	ds->buf_line_begin = buflen;
+	ds->function_line = false;
+}
+
+static void ds_begin_line(RDisasmState *ds) {
+	ut64 arrow = UT64_MAX;
+	if (ds->pj) {
+		RAnalRefline *ref;
+		RListIter *iter;
+		r_list_foreach (ds->core->anal->reflines, iter, ref) {
+			if (ref->from == ds->vat) {
+				arrow = ref->to;
+				break;
+			}
+		}
+	}
+	ds_begin_line_with_arrow (ds, arrow);
 	if (!ds->pj && ds->asm_hint_pos == -1) {
 		if (!ds_print_core_vmode (ds, ds->asm_hint_pos)) {
 			r_cons_printf (ds->core->cons, "    ");
@@ -1600,8 +1643,42 @@ static void ds_begin_line(RDisasmState *ds) {
 	}
 }
 
+static void ds_begin_function_line(RDisasmState *ds) {
+	ds_begin_line (ds);
+	ds->function_line = true;
+}
+
+static void ds_color_function_line(RDisasmState *ds) {
+	RCons *cons = ds->core->cons;
+	const char *bg = cons->context->pal.fcn_bg;
+	if (!ds->show_color || cons->context->cpal.fcn_bg.a == ALPHA_RESET || R_STR_ISEMPTY (bg)) {
+		return;
+	}
+	size_t len;
+	const char *buf = r_cons_get_buffer (cons, &len);
+	if (!buf || ds->buf_line_begin >= len || len - ds->buf_line_begin > ST32_MAX) {
+		return;
+	}
+	char *line = r_str_ansi_resetbg (buf + ds->buf_line_begin, bg);
+	if (line) {
+		r_cons_drop (cons, len - ds->buf_line_begin);
+		r_cons_printf (cons, "%s%s%s", bg, line, Color_RESET);
+		if (ds->pj) {
+			const RColor color = cons->context->cpal.fcn_bg;
+			char *rgb = r_str_newf ("#%02x%02x%02x", color.r, color.g, color.b);
+			pj_ks (ds->pj, "background", rgb);
+			free (rgb);
+		}
+		free (line);
+	}
+}
+
 static void ds_newline(RDisasmState *ds) {
 	RCons *cons = ds->core->cons;
+	if (ds->function_line) {
+		ds->function_line = false;
+		ds_color_function_line (ds);
+	}
 	if (ds->pj) {
 		const bool is_html = r_config_get_b (ds->core->config, "scr.html");
 		if (is_html) {
@@ -1638,12 +1715,9 @@ static void ds_begin_comment(RDisasmState *ds) {
 	}
 }
 
-// Embedded commands may invalidate every borrowed analysis or configuration pointer.
-static char *ds_run_command(RDisasmState *ds, const char *str, bool capture) {
+// Commands may invalidate every borrowed analysis or configuration pointer.
+static char *ds_run_core_command(RDisasmState *ds, const char *str, bool capture) {
 	RCore *core = ds->core;
-	if (!r_sandbox_check (R_SANDBOX_GRAIN_EXEC)) {
-		return NULL;
-	}
 	char *cmd = strdup (r_str_get (str));
 	if (!cmd) {
 		return NULL;
@@ -1686,6 +1760,14 @@ static char *ds_run_command(RDisasmState *ds, const char *str, bool capture) {
 	ds->mid_oplen = -1;
 	ds_refresh_refs (ds);
 	return output;
+}
+
+// Embedded commands come from metadata and must not run inside the sandbox.
+static char *ds_run_command(RDisasmState *ds, const char *str, bool capture) {
+	if (!r_sandbox_check (R_SANDBOX_GRAIN_EXEC)) {
+		return NULL;
+	}
+	return ds_run_core_command (ds, str, capture);
 }
 
 static void ds_print_pins(RDisasmState *ds) {
@@ -1733,7 +1815,7 @@ static void ds_show_refs(RDisasmState *ds) {
 			ds_begin_comment (ds);
 			ds_comment (ds, true, "%s (%s)", ds->cmtoken, cmt);
 		}
-		if (ref->type & R_ANAL_REF_TYPE_CALL) {
+		if (R_ANAL_REF_TYPE_MASK (ref->type) == R_ANAL_REF_TYPE_CALL) {
 			RAnalOp aop;
 			ut8 buf[12];
 			r_io_read_at (ds->core->io, ref->at, buf, sizeof (buf));
@@ -1769,12 +1851,27 @@ static RFlagItem *closest_named_flag(RCore *core, ut64 addr) {
 	return f;
 }
 
+static void ds_begin_xref_line(RDisasmState *ds, bool at_entry) {
+	ds_begin_line (ds);
+	ds->function_line = at_entry;
+	ds_pre_xrefs (ds, at_entry);
+}
+
+typedef struct {
+	ut64 addr;
+	char perm;
+} RDisasmXref;
+
+R_VEC_TYPE (RVecDisasmXref, RDisasmXref);
+
+static void ds_xref_group_append(RVecDisasmXref *group, RAnalRef *ref, ut64 addr) {
+	const RDisasmXref xref = { .addr = addr, .perm = r_anal_ref_perm_tochar (ref) };
+	RVecDisasmXref_push_back (group, &xref);
+}
+
 static void ds_show_xrefs(RDisasmState *ds) {
-	char xrefs_char[32] = {0}; // no more than 32 xrefs meh
-	int xci = 0;
 	RCore *core = ds->core;
 	char *name, *realname;
-	int count = 0;
 	if (!ds->show_xrefs || !ds->show_comments) {
 		return;
 	}
@@ -1791,14 +1888,31 @@ static void ds_show_xrefs(RDisasmState *ds) {
 	if (!xrefs) {
 		return;
 	}
+	RAnalRef *refi;
+	if (!ds->asm_xrefs_code) {
+		RAnalRef *visible = R_VEC_START_ITER (xrefs);
+		R_VEC_FOREACH (xrefs, refi) {
+			if (R_ANAL_REF_TYPE_MASK (refi->type) == R_ANAL_REF_TYPE_CODE) {
+				continue;
+			}
+			if (visible != refi) {
+				*visible = *refi;
+			}
+			visible++;
+		}
+		RVecAnalRef_erase_back (xrefs, visible);
+	}
+	const size_t length = RVecAnalRef_length (xrefs);
+	if (!length) {
+		RVecAnalRef_free (xrefs);
+		return;
+	}
 	// only show fcnline in xrefs when addr is not the beginning of a function
-	bool fcnlines = (ds->fcn && ds->fcn->addr == ds->at);
-	if (RVecAnalRef_length (xrefs) > ds->maxrefs) {
-		ds_begin_line (ds);
-		ds_pre_xrefs (ds, fcnlines);
-		ds_comment (ds, false, "%s;%sXREFS(%lu)",
-			ds->show_color? ds->pal_comment: "",
-			keyhint, RVecAnalRef_length (xrefs));
+	const bool at_entry = ds->fcn && ds->fcn->addr == ds->at;
+	if (length > ds->maxrefs) {
+		ds_begin_xref_line (ds, at_entry);
+		ds_comment (ds, false, "%s;%sXREFS(%zu)",
+			ds->show_color? ds->pal_comment: "", keyhint, length);
 		if (ds->show_color) {
 			ds_print_color_reset (ds);
 		}
@@ -1806,19 +1920,16 @@ static void ds_show_xrefs(RDisasmState *ds) {
 		RVecAnalRef_free (xrefs);
 		return;
 	}
-	if (RVecAnalRef_length (xrefs) > ds->foldxrefs) {
+	const RAnalRef *end = R_VEC_END_ITER (xrefs);
+	if (length > ds->foldxrefs) {
 		int cols = r_cons_get_size (ds->core->cons, NULL);
 		cols -= 15;
 		cols /= 23;
 		cols = cols > 5 ? 5 : cols;
-		ds_begin_line (ds);
-		ds_pre_xrefs (ds, fcnlines);
+		ds_begin_xref_line (ds, at_entry);
 		ds_comment (ds, false, "%s;%sXREFS: ", ds->show_color? ds->pal_comment: "", keyhint);
-		const ut64 length = RVecAnalRef_length (xrefs);
-		ut64 i = 0;
-		RAnalRef *refi;
+		int count = 0;
 		R_VEC_FOREACH (xrefs, refi) {
-			const bool is_at_second_last = (i + 1 == length);
 			const char *t = r_anal_ref_type_tostring (refi->type);
 			if (t && strcmp (t, "NULL")) {
 				ds_comment (ds, false, "%s 0x%08"PFMT64x"  ", t, refi->addr);
@@ -1826,18 +1937,16 @@ static void ds_show_xrefs(RDisasmState *ds) {
 				ds_comment (ds, false, "0x%08"PFMT64x"  ", refi->addr);
 			}
 			if (count == cols) {
-				if (!is_at_second_last) {
+				if (refi + 1 != end) {
 					ds_print_color_reset (ds);
 					ds_newline (ds);
-					ds_begin_line (ds);
-					ds_pre_xrefs (ds, fcnlines);
+					ds_begin_xref_line (ds, at_entry);
 					ds_comment (ds, false, "%s; XREFS: ", ds->show_color? ds->pal_comment: "");
 				}
 				count = 0;
 			} else {
 				count++;
 			}
-			i++;
 		}
 		ds_print_color_reset (ds);
 		ds_newline (ds);
@@ -1845,62 +1954,38 @@ static void ds_show_xrefs(RDisasmState *ds) {
 		return;
 	}
 
-	RList *addrs = r_list_newf (free);
-	RAnalFunction *fun, *next_fun;
-	ut64 i = 0;
-	const ut64 length = RVecAnalRef_length (xrefs);
-	RFlagItem *f, *next_f;
-	RAnalRef *refi;
+	RVecDisasmXref group = {0};
+	if (!RVecDisasmXref_reserve (&group, length)) {
+		RVecAnalRef_free (xrefs);
+		return;
+	}
+	RAnalFunction *next_fun = fcnIn (ds, R_VEC_START_ITER (xrefs)->addr, -1);
 	R_VEC_FOREACH (xrefs, refi) {
-		int rt = R_ANAL_REF_TYPE_MASK (refi->type);
-		if (!ds->asm_xrefs_code && rt == R_ANAL_REF_TYPE_CODE) {
-			i++;
-			continue;
-		}
+		RAnalFunction *fun = next_fun;
+		const RAnalRef *next = refi + 1;
+		const bool has_next = next != end && next->at == ds->at;
+		next_fun = has_next ? fcnIn (ds, next->addr, -1) : NULL;
 		if (refi->at == ds->at) {
 			realname = NULL;
-			fun = fcnIn (ds, refi->addr, -1);
-			const bool is_at_second_last = (i + 1 == length);
 			if (fun) {
-				if (!is_at_second_last) {
-					const RAnalRef *next = RVecAnalRef_at (xrefs, i + 1);
-					ut64 next_addr = next->addr;
-					next_fun = r_anal_get_fcn_in (core->anal, next_addr, -1);
-					if (next_fun && next_fun->addr == fun->addr) {
-						if (xci < 32) {
-							xrefs_char[xci++] = r_anal_ref_perm_tochar (refi);
-						}
-						r_list_append (addrs, r_num_dup (refi->addr));
-						i++;
-						continue;
-					}
+				ds_xref_group_append (&group, refi, refi->addr);
+				if (next_fun && next_fun->addr == fun->addr) {
+					continue;
 				}
 				if (ds->asm_demangle) {
-					f = r_flag_get_by_spaces (core->flags, false, fun->addr, R_FLAGS_FS_SYMBOLS, R_FLAGS_FS_IMPORTS, NULL);
+					RFlagItem *f = r_flag_get_by_spaces (core->flags, false, fun->addr, R_FLAGS_FS_SYMBOLS, R_FLAGS_FS_IMPORTS, NULL);
 					if (f && f->demangled && f->realname) {
 						realname = strdup (f->realname);
 					}
 				}
 				name = strdup (fun->name);
-				if (xci < 32) {
-					xrefs_char[xci++] = r_anal_ref_perm_tochar (refi);
-				}
-				r_list_append (addrs, r_num_dup (refi->addr));
 			} else {
-				f = closest_named_flag (core, refi->addr);
+				RFlagItem *f = closest_named_flag (core, refi->addr);
 				if (f) {
-					if (!is_at_second_last) {
-						const RAnalRef *next = RVecAnalRef_at (xrefs, i + 1);
-						ut64 next_addr = next->addr;
-						next_f = closest_named_flag (core, next_addr);
-						if (next_f && f->addr == next_f->addr) {
-							if (xci < 32) {
-								xrefs_char[xci++] = r_anal_ref_perm_tochar (refi);
-							}
-							r_list_append (addrs, r_num_dup (refi->addr - f->addr));
-							i++;
-							continue;
-						}
+					ds_xref_group_append (&group, refi, refi->addr - f->addr);
+					const RFlagItem *next_f = has_next && !next_fun ? closest_named_flag (core, next->addr) : NULL;
+					if (next_f && f->addr == next_f->addr) {
+						continue;
 					}
 					if (ds->asm_demangle) {
 						RFlagItem *f_sym = f;
@@ -1914,53 +1999,39 @@ static void ds_show_xrefs(RDisasmState *ds) {
 						}
 					}
 					name = strdup (f->name);
-					if (xci < 32) {
-						xrefs_char[xci++] = r_anal_ref_perm_tochar (refi);
-					}
-					r_list_append (addrs, r_num_dup (refi->addr - f->addr));
 				} else {
 					name = strdup ("unk");
 				}
 			}
-			ds_begin_line (ds);
-			ds_pre_xrefs (ds, fcnlines);
-			const char* plural = r_list_length (addrs) > 1 ? "S" : "";
+			ds_begin_xref_line (ds, at_entry);
+			const char *plural = RVecDisasmXref_length (&group) > 1 ? "S" : "";
 			const char* plus = fun ? "" : "+";
 			ds_comment (ds, false, "%s%s%s%s XREF%s from %s%s",
 				COLOR (ds, pal_comment), ds->cmtoken, keyhint, r_anal_ref_type_tostring (refi->type), plural,
-				realname ? realname : name, r_list_empty (addrs)? "": " @ ");
-			ut64 *addrptr;
-
-			int i = 0;
-			RListIter *it;
-			r_list_foreach (addrs, it, addrptr) {
-				if (addrptr) {
-					char ch = xrefs_char [i++];
-					ds_comment (ds, false, "%s%s0x%"PFMT64x"(%c)",
-						it == addrs->head ? "" : ", ", plus, *addrptr, ch);
-				}
+				realname ? realname : name, RVecDisasmXref_empty (&group)? "": " @ ");
+			const RDisasmXref *xref;
+			R_VEC_FOREACH (&group, xref) {
+				ds_comment (ds, false, "%s%s0x%"PFMT64x"(%c)",
+					xref == R_VEC_START_ITER (&group)? "": ", ", plus, xref->addr, xref->perm);
 			}
 			if (realname && (!fun || r_anal_get_function_at (core->anal, ds->at))) {
 				const char *pad = ds->show_cmt_right ? "" : " ";
 				if (!ds->show_cmt_right) {
 					ds_newline (ds);
-					ds_begin_line (ds);
-					ds_pre_xrefs (ds, fcnlines);
+					ds_begin_xref_line (ds, at_entry);
 				}
 				ds_comment (ds, false, " %s%s %s", pad, ds->cmtoken, name);
 			}
 			ds_comment (ds, false, "%s", COLOR_RESET (ds));
 			ds_newline (ds);
-			r_list_purge (addrs);
-			xci = 0;
+			RVecDisasmXref_clear (&group);
 			R_FREE (name);
 			free (realname);
 		} else {
 			R_LOG_ERROR ("Corrupted database?");
 		}
-		i++;
 	}
-	r_list_free (addrs);
+	RVecDisasmXref_fini (&group);
 	RVecAnalRef_free (xrefs);
 }
 
@@ -2036,7 +2107,15 @@ static int handleMidFlags(RCore *core, RDisasmState *ds, bool print) {
 		return 0;
 	}
 
-	for (i = 1; i < ds->oplen; i++) {
+	i = 1;
+	if (ds->oplen > 2 && !core->flags->mask && ds->at <= UT64_MAX - ds->oplen) {
+		const RFlagsAtOffset *next = r_skiplist_get_geq_key (core->flags->by_addr, ds->at + 1);
+		if (!next || next->addr - ds->at >= (ut64)ds->oplen) {
+			return 0;
+		}
+		i = next->addr - ds->at;
+	}
+	for (; i < ds->oplen; i++) {
 		RFlagItem *fi = r_flag_get_in (core->flags, ds->at + i);
 		if (fi && fi->name) {
 			const char *finame = fi->name;
@@ -2275,7 +2354,7 @@ static void print_var_summary(RDisasmState *ds, RAnalFcnVarsCache *cache) {
 		int total_args = bp_args + sp_args + rg_args;
 		int total_vars = bp_vars + sp_vars + rg_vars;
 		if (total_args > 0 || total_vars > 0) {
-			ds_begin_line (ds);
+			ds_begin_function_line (ds);
 			ds_print_pre (ds, true);
 		}
 		if (total_args > 0) {
@@ -2345,7 +2424,7 @@ static void print_var_summary(RDisasmState *ds, RAnalFcnVarsCache *cache) {
 		return;
 	}
 	if (ds->show_varsum == 3) {
-		ds_begin_line (ds);
+		ds_begin_function_line (ds);
 		ds_print_pre (ds, true);
 		int total_args = bp_args + sp_args + rg_args;
 		if (total_args > 0) {
@@ -2385,14 +2464,14 @@ static void print_var_summary(RDisasmState *ds, RAnalFcnVarsCache *cache) {
 		return;
 	}
 	if (ds->show_varsum == 2) {
-		ds_begin_line (ds);
+		ds_begin_function_line (ds);
 		ds_print_pre (ds, true);
 		r_cons_printf (cons, "args: %s%d%s %s%d%s %s%d%s",
 				bp_args_color, bp_args, COLOR_RESET (ds),
 				sp_args_color, sp_args, COLOR_RESET (ds),
 				rg_args_color, rg_args, COLOR_RESET (ds));
 		ds_newline (ds);
-		ds_begin_line (ds);
+		ds_begin_function_line (ds);
 		ds_print_pre (ds, true);
 		r_cons_printf (cons, "vars: %s%d%s %s%d%s %s%d%s",
 				bp_vars_color, bp_vars, COLOR_RESET (ds),
@@ -2401,21 +2480,21 @@ static void print_var_summary(RDisasmState *ds, RAnalFcnVarsCache *cache) {
 		ds_newline (ds);
 		return;
 	}
-	ds_begin_line (ds);
+	ds_begin_function_line (ds);
 	ds_print_pre (ds, true);
 	r_cons_printf (cons, "rg: %s%d%s (vars %s%d%s, args %s%d%s)",
 			rg_args || rg_vars ? numColor : COLOR_RESET (ds), rg_args+rg_vars, COLOR_RESET (ds),
 			rg_vars_color, rg_vars, COLOR_RESET (ds),
 			rg_args_color, rg_args, COLOR_RESET (ds));
 	ds_newline (ds);
-	ds_begin_line (ds);
+	ds_begin_function_line (ds);
 	ds_print_pre (ds, true);
 	r_cons_printf (cons, "bp: %s%d%s (vars %s%d%s, args %s%d%s)",
 			bp_args || bp_vars ? numColor : COLOR_RESET (ds), bp_args + bp_vars, COLOR_RESET (ds),
 			bp_vars_color, bp_vars, COLOR_RESET (ds),
 			bp_args_color, bp_args, COLOR_RESET (ds));
 	ds_newline (ds);
-	ds_begin_line (ds);
+	ds_begin_function_line (ds);
 	ds_print_pre (ds, true);
 	r_cons_printf (cons, "sp: %s%d%s (vars %s%d%s, args %s%d%s)",
 			sp_args || sp_vars ? numColor : COLOR_RESET (ds), sp_args+sp_vars, COLOR_RESET (ds),
@@ -2456,7 +2535,7 @@ static void ds_show_functions(RDisasmState *ds) {
 		fcn_name = f->name;
 	}
 	RCons *cons = ds->core->cons;
-	ds_begin_line (ds);
+	ds_begin_function_line (ds);
 	char *sign = r_anal_function_get_signature_string (f);
 	if (empty_signature (sign)) {
 		R_FREE (sign);
@@ -2504,7 +2583,7 @@ static void ds_show_functions(RDisasmState *ds) {
 	}
 	if (!showSig) {
 		if (sign) {
-			ds_begin_line (ds);
+			ds_begin_function_line (ds);
 			r_cons_printf (cons, "// %s", sign);
 			ds_newline (ds);
 		}
@@ -2532,7 +2611,7 @@ static void ds_show_functions(RDisasmState *ds) {
 
 	if (call) {
 		if (!showSig) {
-			ds_begin_line (ds);
+			ds_begin_function_line (ds);
 			r_cons_print (cons, COLOR (ds, color_fline));
 			ds_print_pre (ds, true);
 			r_cons_printf (cons, "%s  ", COLOR_RESET (ds));
@@ -2553,9 +2632,11 @@ static void ds_show_functions(RDisasmState *ds) {
 				r_cons_printf (cons, "%s ", f->pin);
 			}
 			r_cons_print (cons, sig);
-			if (f->is_noreturn || f->is_inline) {
-				r_cons_printf (cons, " // %s%s%s", f->is_noreturn? "noreturn": "",
-					f->is_noreturn && f->is_inline? " ": "", f->is_inline? "inline": "");
+			const bool noreturn = f->attrs & R_ANAL_FCN_ATTR_NORETURN;
+			const bool inlined = f->attrs & R_ANAL_FCN_ATTR_INLINE;
+			if (noreturn || inlined) {
+				r_cons_printf (cons, " // %s%s%s", noreturn? "noreturn": "",
+					noreturn && inlined? " ": "", inlined? "inline": "");
 			}
 			free (sig);
 		}
@@ -2579,7 +2660,7 @@ static void ds_show_functions(RDisasmState *ds) {
 					skipped--;
 					continue;
 				}
-				ds_begin_line (ds);
+				ds_begin_function_line (ds);
 				int idx;
 				RAnal *anal = ds->core->anal;
 				memset (spaces, ' ', sizeof (spaces));
@@ -2885,21 +2966,6 @@ static void ds_show_comments_right(RDisasmState *ds) {
 	ds->show_cmt_right = scr;
 }
 
-static ut64 flagVal(const RFlagItem *fa) {
-	return r_str_hash64 (fa->realname? fa->realname: fa->name);
-}
-
-#if 0
-static int flagCmp(const void *a, const void *b) {
-	const RFlagItem *fa = a;
-	const RFlagItem *fb = b;
-	if (fa->realname && fb->realname) {
-		return strcmp (fa->realname, fb->realname);
-	}
-	return strcmp (fa->name, fb->name);
-}
-#endif
-
 static void __preline_flag(RDisasmState *ds, RFlagItem *fi) {
 	R_RETURN_IF_FAIL (ds && fi);
 	ds_newline (ds);
@@ -2908,7 +2974,7 @@ static void __preline_flag(RDisasmState *ds, RFlagItem *fi) {
 	RCons *cons = ds->core->cons;
 	if (ds->show_color) {
 		bool hasColor = false;
-		RFlagItemMeta *fim = r_flag_get_meta (ds->core->flags, fi->id);
+		const RFlagItemMeta *fim = r_flag_get_meta (ds->core->flags, fi->id);
 		if (fim && fim->color) {
 			char *color = r_cons_pal_parse (cons, fim->color, NULL);
 			if (color) {
@@ -2928,51 +2994,29 @@ static void __preline_flag(RDisasmState *ds, RFlagItem *fi) {
 }
 
 static bool is_first(const char *fs) {
-	if (fs) {
-		if (strstr (fs, "segment")) {
-			return true;
-		}
-		if (strstr (fs, "section")) {
-			return true;
-		}
-		if (strstr (fs, "format")) {
-			return true;
-		}
-		if (strstr (fs, "class")) {
-			return true;
-		}
-	}
-	return false;
+	return fs && (strstr (fs, "segment") || strstr (fs, "section") || strstr (fs, "format") || strstr (fs, "class"));
 }
 
-static bool flag_vec_has_name(const RVecFlagItemPtr *list, const RFlagItem *flag) {
-	const ut64 hash = flagVal (flag);
+static bool flag_vec_has_name(const RVecFlagItemPtr *list, const char *name) {
 	RFlagItem **iter;
-	RFlagItem *fi;
-	r_flag_item_vec_foreach (list, iter, fi) {
-		if (hash == flagVal (fi)) {
+	R_VEC_FOREACH (list, iter) {
+		const RFlagItem *fi = *iter;
+		if (!strcmp (name, fi->realname? fi->realname: fi->name)) {
 			return true;
 		}
 	}
 	return false;
 }
 
-static RVecFlagItemPtr *custom_sorted_flags(const RVecFlagItemPtr *flaglist) {
-	if (!flaglist) {
-		return NULL;
-	}
-	RVecFlagItemPtr *res = RVecFlagItemPtr_new ();
-	if (!res) {
-		return NULL;
-	}
-	RVecFlagItemPtr rest;
-	RVecFlagItemPtr tail;
-	RVecFlagItemPtr_init (&rest);
-	RVecFlagItemPtr_init (&tail);
+static void custom_sorted_flags(RVecFlagItemPtr *res, const RVecFlagItemPtr *flaglist) {
+	RVecFlagItemPtr rest = {0};
+	RVecFlagItemPtr tail = {0};
+	RVecFlagItemPtr_reserve (res, RVecFlagItemPtr_length (flaglist));
 	RFlagItem **iter;
 	RFlagItem *fi;
 	r_flag_item_vec_foreach (flaglist, iter, fi) {
-		if (flag_vec_has_name (res, fi) || flag_vec_has_name (&rest, fi)) {
+		const char *name = fi->realname? fi->realname: fi->name;
+		if (flag_vec_has_name (res, name) || flag_vec_has_name (&rest, name)) {
 			continue;
 		}
 		const char *fs = fi->space? fi->space->name: NULL;
@@ -2994,7 +3038,6 @@ static RVecFlagItemPtr *custom_sorted_flags(const RVecFlagItemPtr *flaglist) {
 	RVecFlagItemPtr_append (res, &tail, NULL);
 	RVecFlagItemPtr_fini (&tail);
 	RVecFlagItemPtr_fini (&rest);
-	return res;
 }
 
 #define printPre (outline || !*comma)
@@ -3006,12 +3049,19 @@ static bool ds_show_flags(RDisasmState *ds, bool overlapped) {
 		return false;
 	}
 	RCore *core = ds->core;
+	const RVecFlagItemPtr *flaglist = r_flag_get_vec (core->flags, ds->at);
+	if (!flaglist) {
+		return false;
+	}
+	RVecFlagItemPtr sorted = {0};
+	if (RVecFlagItemPtr_length (flaglist) > 1) {
+		custom_sorted_flags (&sorted, flaglist);
+		flaglist = &sorted;
+	}
 	char addr[64] = {0};
 	ut64 switch_addr = UT64_MAX;
 	int case_start = -1, case_prev = 0, case_current = 0;
 	RAnalFunction *f = r_anal_get_function_at (ds->core->anal, ds->at);
-	const RVecFlagItemPtr *flaglist = r_flag_get_vec (core->flags, ds->at);
-	RVecFlagItemPtr *uniqlist = custom_sorted_flags (flaglist);
 	const char *ellipsis = r_print_ellipsis (core->print, NULL, NULL);
 	int count = 0;
 	bool outline = !ds->flags_inline;
@@ -3021,9 +3071,9 @@ static bool ds_show_flags(RDisasmState *ds, bool overlapped) {
 	int nth = 0;
 	bool any = false;
 	size_t i;
-	for (i = 0; i < r_flag_item_vec_length (uniqlist); i++) {
-		flag = *RVecFlagItemPtr_at (uniqlist, i);
-		bool last = i + 1 == r_flag_item_vec_length (uniqlist);
+	for (i = 0; i < r_flag_item_vec_length (flaglist); i++) {
+		flag = *RVecFlagItemPtr_at (flaglist, i);
+		bool last = i + 1 == r_flag_item_vec_length (flaglist);
 		if (!overlapped && f && f->addr == flag->addr && !strcmp (flag->name, f->name)) {
 			// do not show non-overlapped flags that have the same name as the function
 			// do not show flags that have the same name as the function
@@ -3121,15 +3171,22 @@ static bool ds_show_flags(RDisasmState *ds, bool overlapped) {
 					ds_print_font (ds, "default:", ds->font_flag); // %s:", flag->name);
 					r_str_ncpy (addr, flag->name + 5 + strlen ("default."), sizeof (addr));
 					nth = 0;
-				} else if (case_prev != case_start) {
-					ds_printf_font (ds, ds->font_flag, "case %d...%d:", case_start, case_prev);
-					if (i > 0 && !last) {
-						i--;
-					}
-					case_start = case_current;
 				} else {
-					ds_printf_font (ds, ds->font_flag, "case %d:", case_prev);
-					case_start = -1;
+					const int base = core_switch_case_base (core, switch_addr);
+					char *end = core_switch_case_format (case_prev, base);
+					if (case_prev != case_start) {
+						char *start = core_switch_case_format (case_start, base);
+						ds_printf_font (ds, ds->font_flag, "case %s...%s:", start, end);
+						free (start);
+						if (i > 0 && !last) {
+							i--;
+						}
+						case_start = case_current;
+					} else {
+						ds_printf_font (ds, ds->font_flag, "case %s:", end);
+						case_start = -1;
+					}
+					free (end);
 				}
 				case_prev = case_current;
 				ds_align_comment (ds);
@@ -3190,7 +3247,7 @@ static bool ds_show_flags(RDisasmState *ds, bool overlapped) {
 		}
 		ds_newline (ds);
 	}
-	RVecFlagItemPtr_free (uniqlist);
+	RVecFlagItemPtr_fini (&sorted);
 	return any;
 }
 
@@ -3454,7 +3511,11 @@ static void ds_control_flow_comments(RDisasmState *ds) {
 		if (ds->asm_anal) {
 			switch (ds->analop.type) {
 			case R_ANAL_OP_TYPE_CALL:
-				r_core_cmdf (ds->core, "af @ 0x%"PFMT64x, ds->analop.jump);
+				{
+					// af runs the cmd.fcn.new hook
+					r_strf_var (cmd, 64, "af @ 0x%"PFMT64x, ds->analop.jump);
+					ds_run_core_command (ds, cmd, false);
+				}
 				break;
 			}
 		}
@@ -3486,7 +3547,7 @@ static void ds_control_flow_comments(RDisasmState *ds) {
 }
 
 static void ds_print_lines_split(RDisasmState *ds) {
-	if (ds->show_lines_split) {
+	if (ds->show_lines_split && ds->lineup) {
 		ds_print_ref_lines (ds, ds->lineup, ds->lineup_col, true);
 	}
 }
@@ -3504,17 +3565,9 @@ static void ds_print_lines_right(RDisasmState *ds) {
 }
 
 static void printCol(RDisasmState *ds, char *sect, int cols, const char *color) {
-	int pre;
 	if (cols < 8) {
 		cols = 8;
 	}
-	int outsz = cols + 32;
-	char *out = malloc (outsz);
-	if (!out) {
-		return;
-	}
-	memset (out, ' ', outsz);
-	out[outsz - 1] = 0;
 	int sect_len = strlen (sect);
 
 	if (sect_len > cols) {
@@ -3523,15 +3576,10 @@ static void printCol(RDisasmState *ds, char *sect, int cols, const char *color) 
 		sect[cols] = 0;
 	}
 	if (ds->show_color) {
-		pre = strlen (color) + 1;
-		snprintf (out, outsz - pre, "%s %s"Color_RESET, color, sect);
-		out[outsz - 1] = 0;
+		r_cons_printf (ds->core->cons, "%s %s"Color_RESET" ", color, sect);
 	} else {
-		r_str_ncpy (out + 1, sect, outsz - 2);
+		r_cons_printf (ds->core->cons, " %s ", sect);
 	}
-	strcat (out, " ");
-	r_cons_print (ds->core->cons, out);
-	free (out);
 }
 
 static void ds_print_lines_left(RDisasmState *ds) {
@@ -3741,6 +3789,9 @@ static char *get_reloff(RDisasmState *ds, ut64 at, st64 *delta) {
 
 static const char *ds_flag_color(RDisasmState *ds, ut64 at, bool instruction) {
 	RFlag *flags = ds->core->flags;
+	if (RVecFlagItemPtr_empty (&flags->colored)) {
+		return NULL;
+	}
 	if (at < ds->flagcolor_from || at >= ds->flagcolor_next) {
 		RFlagItem *flag = r_flag_get_at (flags, at, true);
 		RFlagsAtOffset *next = at == UT64_MAX? NULL: r_skiplist_get_geq_key (flags->by_addr, at + 1);
@@ -3772,7 +3823,8 @@ static void ds_print_offset(RDisasmState *ds) {
 	ut64 at = ds->vat;
 
 	bool hasCustomColor = false;
-	RFlagItem *f = ds->show_flag_in_offset? r_flag_get_at (core->flags, at, true): NULL;
+	// Match the indexed address before evaluating flag aliases.
+	RFlagItem *f = ds->show_flag_in_offset? r_flag_get_at (core->flags, at, false): NULL;
 	const char *fcolor = NULL;
 	if (f && ds->show_flag_in_offset && f->addr == at) {
 		ds_newline (ds);
@@ -4357,7 +4409,7 @@ static void ds_print_bytes(RDisasmState *ds) {
 		} else if (ds->show_bytes_ascii) {
 			int i;
 			const int bb = nb / 2;
-			const int chrlen = R_MIN (ds->oplen, bb);
+			const int chrlen = R_MAX (R_MIN (ds->oplen, bb), 0);
 			const int padlen = bb - chrlen;
 			for (i = 0; i < padlen; i++) {
 				pad[i] = ' ';
@@ -4366,7 +4418,7 @@ static void ds_print_bytes(RDisasmState *ds) {
 			str = malloc (chrlen + 1);
 			const ut8 *bytes = ds->analop.bytes;
 			for (i = 0; i < chrlen; i++) {
-				if (IS_PRINTABLE (bytes[i])) {
+				if (bytes && IS_PRINTABLE (bytes[i])) {
 					str[i] = bytes[i];
 				} else {
 					str[i] = '.';
@@ -4481,7 +4533,7 @@ static void ds_print_bytes(RDisasmState *ds) {
 			}
 			free (str);
 			if (ds->show_color && ds->show_color_bytes && !ds->show_bytes_ascmt) {
-				if (ds->colorop) {
+				if (ds->color_mnemonics) {
 					str = nstr;
 				} else {
 					str = r_str_newf ("%s"Color_RESET, nstr);
@@ -4746,7 +4798,7 @@ static void ds_print_fcn_name(RDisasmState *ds) {
 		RFlagItem *flag = r_flag_get_by_spaces (ds->core->flags, false, ds->analop.jump,
 				R_FLAGS_FS_CLASSES, R_FLAGS_FS_SYMBOLS, R_FLAGS_FS_IMPORTS, NULL);
 		if (flag && flag->name
-				&& ds->opstr && !strstr (ds->opstr, flag->name)
+				&& ds->opstr && !r_strstr_ansi (ds->opstr, flag->name)
 				&& (r_str_startswith (flag->name, "sym.")
 					|| r_str_startswith (flag->name, "method."))
 				&& (arch = r_config_get (ds->core->config, "asm.arch"))
@@ -4784,7 +4836,7 @@ static void ds_print_fcn_name(RDisasmState *ds) {
 			unsigned int udelta = (unsigned int) -delta;
 			ds_comment (ds, true, "%s %s-0x%x", ds->cmtoken, f->name, udelta);
 		} else if ((!ds->core->vmode || (!ds->subjmp && !ds->subnames))
-			   && (!ds->opstr || !strstr (ds->opstr, f->name))) {
+			   && (!ds->opstr || !r_strstr_ansi (ds->opstr, f->name))) {
 			RFlagItem *flag_sym;
 			if (ds->core->vmode
 					&& ds->asm_demangle
@@ -5293,7 +5345,8 @@ static void ds_print_str(RDisasmState *ds, const char *str, int len, ut64 refadd
 	if (flag_len == len && ds->strenc == R_STRING_ENC_GUESS) {
 		const char *meta_str = r_meta_get_string (ds->core->anal, R_META_TYPE_STRING, refaddr);
 		if (R_STR_ISNOTEMPTY (meta_str)) {
-			escstr = strdup (meta_str);
+			// a raw \n in the meta string would split the line; the bin strings come escaped already
+			escstr = r_str_escape_utf8_keep_printable (meta_str, ds->show_asciidot, false);
 		}
 	}
 	if (!escstr) {
@@ -5447,6 +5500,8 @@ static void ds_print_ptr(RDisasmState *ds, int len, int idx) {
 		/* do nothing */
 	} else if (((st64)p) > 0 || ((st64)refaddr) > 0) {
 		const char *kind;
+		// len is the size of the disassembled range, not of the referenced string
+		len = R_MIN (len, DS_PTR_STRLEN);
 		char *msg = calloc (sizeof (char), len);
 		ut64 last_flag_addr = UT64_MAX;
 		if (((st64)p) > 0) {
@@ -5712,7 +5767,7 @@ static void ds_print_demangled(RDisasmState *ds) {
 	case R_ANAL_OP_TYPE_UJMP:
 	case R_ANAL_OP_TYPE_CALL:
 		f = r_flag_get_by_spaces (core->flags, false, ds->analop.jump, R_FLAGS_FS_SYMBOLS, R_FLAGS_FS_IMPORTS, NULL);
-		if (f && f->demangled && f->realname && ds->opstr && !strstr (ds->opstr, f->realname)) {
+		if (f && f->demangled && f->realname && ds->opstr && !r_strstr_ansi (ds->opstr, f->realname)) {
 			ds_begin_nl_comment (ds);
 			ds_comment (ds, true, "%s %s", ds->cmtoken, f->realname);
 		}
@@ -5761,7 +5816,9 @@ static void ds_print_relocs(RDisasmState *ds) {
 		} else if (rel->symbol) {
 			RBinSymbol *sym = rel->symbol;
 			const char *rel_sym_name = r_bin_name_tostring2 (sym->name, pref);
-			const ut64 sym_addr = sym->paddr == UT64_MAX? sym->vaddr
+			// a symbol without a file offset (NOBITS) is relocated by the file helper, the rest keep the thumb realignment
+			const ut64 sym_addr = sym->paddr == UT64_MAX
+				? r_bin_file_get_symbol_vaddr (core->bin->cur, sym)
 				: r_bin_get_vaddr (core->bin, sym->paddr, sym->vaddr);
 			r_cons_printf (cons, "%s RELOC %d %s", ds->cmtoken, rel->type, rel_sym_name);
 			// an unplaced symbol (a common one before the link) has no address to show
@@ -5848,7 +5905,7 @@ static bool myregread(REsil *esil, const char *name, ut64 *res, int *size) {
 static char *ds_getstring(RDisasmState *ds, const char *str, int len, const char **prefix) {
 	char *escstr = NULL;
 	*prefix = "";
-	const char *strconv = r_config_get (ds->core->config, "scr.strconv");
+	const char *strconv = r_config_get (ds->core->config, "scr.str.conv");
 	if (R_STR_ISNOTEMPTY (strconv)) {
 		if (strstr (strconv, "esc")) {
 			escstr = ds_esc_str (ds, str, (int)len, prefix, false);
@@ -6098,7 +6155,8 @@ static void ds_print_esil_anal_init(RDisasmState *ds) {
 	}
 	core->anal->esil->user = ds;
 	free (ds->esil_regstate);
-	R_FREE (core->anal->last_disasm_reg);
+	r_reg_arena_free (core->anal->last_disasm_reg);
+	core->anal->last_disasm_reg = NULL;
 	if (core->anal->gp) {
 		r_reg_setv (core->anal->reg, "gp", core->anal->gp);
 	}
@@ -6215,7 +6273,7 @@ static void print_fcn_arg(RCore *core, int nth, const RAnalFuncArg *arg, int asm
 		char *res = NULL;
 		char *safe_name = r_str_sanitize_r2 (arg->name);
 		const bool is_z = !strcmp (fmt, "z");
-		const char *strconv = is_z ? r_config_get (core->config, "scr.strconv") : NULL;
+		const char *strconv = is_z ? r_config_get (core->config, "scr.str.conv") : NULL;
 		if (is_z && strconv && strstr (strconv, "raw")) { // TODO. raw or none?
 			// dupe from ds_getstring
 			char *s = r_core_cmd_strf (core, "prz@0x%08"PFMT64x, addr);
@@ -6321,6 +6379,9 @@ static void ds_comment_call(RDisasmState *ds) {
 	if (pcv == UT64_MAX) {
 		pcv = ds->analop.ptr; // call [reloc-addr] // windows style
 		if (pcv == UT64_MAX || !pcv) {
+			if (R_STR_ISEMPTY (r_strbuf_get (&ds->analop.esil))) {
+				return;
+			}
 			r_esil_reg_read (esil, "$jt", &pcv, NULL);
 			if (pcv == UT64_MAX || !pcv) {
 				pcv = r_reg_getv (core->anal->reg, "PC");
@@ -6436,9 +6497,6 @@ static void ds_print_esil_anal(RDisasmState *ds) {
 		return;
 	}
 	RConfigHold *hc = r_config_hold_new (core->config);
-	if (!hc) {
-		return;
-	}
 	if (!esil) {
 		ds_print_esil_anal_init (ds);
 		esil = core->anal->esil;
@@ -6817,6 +6875,24 @@ return true;
 }
 #endif
 
+// encoded destination of a branch whose jump was replaced by a hint (see anal.chain)
+static ut64 ds_unhinted_jump(RDisasmState *ds, ut64 addr) {
+	const RAnalHint *hint = ds->hint;
+	if (!hint || hint->addr != ds->analop.addr || hint->jump != addr || addr == UT64_MAX) {
+		return UT64_MAX;
+	}
+	ut8 buf[32];
+	if (!r_io_read_at (ds->core->io, hint->addr, buf, sizeof (buf))) {
+		return UT64_MAX;
+	}
+	RAnalOp op;
+	r_anal_op_init (&op);
+	const int len = r_anal_op (ds->core->anal, &op, hint->addr, buf, sizeof (buf), R_ARCH_OP_MASK_BASIC);
+	const ut64 jump = (len > 0 && op.jump != addr)? op.jump: UT64_MAX;
+	r_anal_op_fini (&op);
+	return jump;
+}
+
 // R2_600 - TODO: this should be moved into r_parse
 static char *ds_sub_jumps(RDisasmState *ds, const char *str) {
 	RAnal *anal = ds->core->anal;
@@ -6862,8 +6938,11 @@ static char *ds_sub_jumps(RDisasmState *ds, const char *str) {
 #endif
 	RBinReloc *rel = NULL;
 	RBinObject *bo = r_bin_cur_object (ds->core->bin);
-	if (bo && !bo->is_reloc_patched) {
+	if (bo) {
 		rel = r_core_getreloc (ds->core, ds->analop.addr, ds->analop.size);
+		if (rel && bo->is_reloc_patched && !rel->unwritten) {
+			rel = NULL;
+		}
 	}
 	if (!rel) {
 		rel = r_core_getreloc (ds->core, addr, ds->analop.size);
@@ -6924,6 +7003,7 @@ static char *ds_sub_jumps(RDisasmState *ds, const char *str) {
 	if (name) {
 		char *nptr;
 		ut64 numval;
+		const ut64 encoded = (optype == R_ANAL_OP_TYPE_CALL || optype == R_ANAL_OP_TYPE_JMP)? ds_unhinted_jump (ds, addr): UT64_MAX;
 		char *hstr = strdup (str);
 		char *ptr = hstr;
 		const int bits = ds->core->rasm->config->bits;
@@ -6961,7 +7041,7 @@ static char *ds_sub_jumps(RDisasmState *ds, const char *str) {
 			} else {
 				numval = r_num_get (NULL, ptr);
 			}
-			if (numval == addr) {
+			if (numval == addr || numval == encoded) {
 				if (size_suffix && suffix_end) {
 					nptr = suffix_end;
 				} else {
@@ -7091,6 +7171,212 @@ static RAnalSwitchOp *switch_op_for_cursor(RCore *core, ut64 cursor_addr, RAnalO
 	return NULL;
 }
 
+static bool switch_has_many_targets(const RAnalSwitchOp *sw) {
+	ut64 first = sw->def_val? sw->def_val: UT64_MAX;
+	ut64 second = UT64_MAX;
+	RListIter *iter;
+	RAnalCaseOp *caseop;
+	r_list_foreach (sw->cases, iter, caseop) {
+		const ut64 target = caseop->jump;
+		if (target == UT64_MAX || target == first || target == second) {
+			continue;
+		}
+		if (first == UT64_MAX) {
+			first = target;
+		} else if (second == UT64_MAX) {
+			second = target;
+		} else {
+			return true;
+		}
+	}
+	return false;
+}
+
+typedef struct {
+	ut64 addr;
+	RVecUT64 values;
+	char *text;
+	size_t width;
+} RDisasmSwitchTarget;
+
+static void ds_switch_target_free(void *ptr) {
+	RDisasmSwitchTarget *target = ptr;
+	RVecUT64_fini (&target->values);
+	free (target->text);
+	free (target);
+}
+
+static int cmp_signed_case(const ut64 *a, const ut64 *b) {
+	const st64 left = *a;
+	const st64 right = *b;
+	return (left > right) - (left < right);
+}
+
+static bool ds_switch_append_range(RStrBuf *ranges, ut64 first, ut64 last, int base) {
+	char *start = core_switch_case_format (first, base);
+	char *end = first == last? NULL: core_switch_case_format (last, base);
+	const bool ok = start && (first == last || end)
+		&& r_strbuf_appendf (ranges, "%s%s%s%s", r_strbuf_is_empty (ranges)? "": ",",
+			start, end? "..": "", r_str_get (end));
+	free (start);
+	free (end);
+	return ok;
+}
+
+static bool ds_format_switch_target(RDisasmState *ds, RDisasmSwitchTarget *target, int base, bool is_default) {
+	RStrBuf ranges;
+	r_strbuf_init (&ranges);
+	const bool has_cases = !RVecUT64_empty (&target->values);
+	const char *label = "";
+	if (has_cases) {
+		const bool unsigned_values = base == 8 || base == 11 || base == 16;
+		const ut64 max_value = unsigned_values? UT64_MAX: (ut64)ST64_MAX;
+		RVecUT64_sort (&target->values, unsigned_values? cmp_ut64: cmp_signed_case);
+		const ut64 *value = R_VEC_START_ITER (&target->values);
+		ut64 first = *value;
+		ut64 last = first;
+		for (value++; value != R_VEC_END_ITER (&target->values); value++) {
+			if (*value == last) {
+				continue;
+			}
+			if (last == max_value || *value != last + 1) {
+				if (!ds_switch_append_range (&ranges, first, last, base)) {
+					goto cleanup;
+				}
+				first = *value;
+			}
+			last = *value;
+		}
+		label = first != last || !r_strbuf_is_empty (&ranges)? " cases ": " case ";
+		if (!ds_switch_append_range (&ranges, first, last, base)) {
+			goto cleanup;
+		}
+	}
+	const char *suffix = is_default? (has_cases? ", default": " default"): "";
+	target->text = r_str_newf ("%s0x%08" PFMT64x "%s%s%s%s",
+		COLOR (ds, color_offset), target->addr, COLOR (ds, pal_comment),
+		label, r_strbuf_get (&ranges), suffix);
+	if (target->text) {
+		target->width = r_str_len_utf8_ansi (target->text);
+	}
+cleanup:
+	r_strbuf_fini (&ranges);
+	return target->text != NULL;
+}
+
+static void ds_print_switch_prefix(RDisasmState *ds) {
+	RCons *cons = ds->core->cons;
+	if (ds->pre == DS_PRE_FCN_MIDDLE) {
+		r_cons_printf (cons, "%s%s%s ", COLOR (ds, color_fline), cons->vline[LINE_VERT], COLOR_RESET (ds));
+	} else if (ds->pre != DS_PRE_NONE) {
+		r_cons_print (cons, "  ");
+	}
+	if (!ds->linesright && ds->show_lines_jmp && ds->refline2) {
+		ds_print_ref_lines (ds, ds->refline2, ds->prev_line_col, false);
+	}
+	r_cons_printf (cons, "    %s%s ", COLOR (ds, pal_comment), ds->cmtoken);
+}
+
+static void ds_print_switch_rows(RDisasmState *ds, RList *targets) {
+	RCons *cons = ds->core->cons;
+	const size_t width = ds->interactive || ds->pj || cons->force_columns > 0 || r_cons_isatty (1)
+		? r_cons_get_size (cons, NULL): 0;
+	const char gap[] = "   ";
+	const size_t gap_width = sizeof (gap) - 1;
+	RListIter *iter = targets->head;
+	while (iter && !r_cons_is_breaked (cons)) {
+		const RDisasmSwitchTarget *first = iter->data;
+		ds_begin_line_with_arrow (ds, first->addr);
+		ds_print_switch_prefix (ds);
+		const char *buffer = width? r_cons_get_buffer (cons, NULL): NULL;
+		const size_t prefix_width = buffer? r_str_len_utf8_ansi (buffer + ds->buf_line_begin): 0;
+		const size_t used = prefix_width + first->width;
+		size_t remaining = width > used? width - used: 0;
+		r_cons_print (cons, first->text);
+		bool packed = false;
+		for (iter = iter->n; iter && remaining >= gap_width; iter = iter->n) {
+			const RDisasmSwitchTarget *target = iter->data;
+			if (target->width > remaining - gap_width) {
+				break;
+			}
+			if (ds->pj) {
+				if (!packed) {
+					pj_ka (ds->pj, "arrows");
+					pj_n (ds->pj, first->addr);
+					packed = true;
+				}
+				pj_n (ds->pj, target->addr);
+			}
+			r_cons_print (cons, gap);
+			r_cons_print (cons, target->text);
+			remaining -= target->width + gap_width;
+		}
+		if (packed) {
+			pj_end (ds->pj);
+		}
+		ds_print_color_reset (ds);
+		ds_newline (ds);
+	}
+}
+
+static void ds_print_switch(RDisasmState *ds) {
+	RAnalBlock *bb = ds->fcn? ds_bbat (ds, ds->fcn, ds->at): r_anal_bb_from_offset (ds->core->anal, ds->at);
+	const RAnalSwitchOp *sw = bb? bb->switch_op: NULL;
+	if (!sw || core_switch_dispatch_addr (sw) != ds->at) {
+		sw = ds->analop.switch_op;
+	}
+	if (!sw || !switch_has_many_targets (sw)) {
+		return;
+	}
+	const int base = core_switch_case_base (ds->core, ds->at);
+	HtUP *by_addr = ht_up_new0 ();
+	if (!by_addr) {
+		return;
+	}
+	RList *targets = r_list_newf (ds_switch_target_free);
+	RListIter *iter;
+	RAnalCaseOp *caseop;
+	r_list_foreach (sw->cases, iter, caseop) {
+		if (r_cons_is_breaked (ds->core->cons)) {
+			goto cleanup;
+		}
+		if (caseop->jump == UT64_MAX) {
+			continue;
+		}
+		RDisasmSwitchTarget *target = ht_up_find (by_addr, caseop->jump, NULL);
+		if (!target) {
+			target = R_NEW0 (RDisasmSwitchTarget);
+			target->addr = caseop->jump;
+			r_list_append (targets, target);
+			if (!ht_up_insert (by_addr, target->addr, target)) {
+				goto cleanup;
+			}
+		}
+		ut64 *slot = RVecUT64_emplace_back (&target->values);
+		if (!slot) {
+			goto cleanup;
+		}
+		*slot = caseop->value;
+	}
+	const bool has_default = sw->def_val && sw->def_val != UT64_MAX;
+	if (has_default && !ht_up_find (by_addr, sw->def_val, NULL)) {
+		RDisasmSwitchTarget *target = R_NEW0 (RDisasmSwitchTarget);
+		target->addr = sw->def_val;
+		r_list_append (targets, target);
+	}
+	RDisasmSwitchTarget *target;
+	r_list_foreach (targets, iter, target) {
+		if (r_cons_is_breaked (ds->core->cons)
+				|| !ds_format_switch_target (ds, target, base, has_default && target->addr == sw->def_val)) {
+			goto cleanup;
+		}
+	}
+	ds_print_switch_rows (ds, targets);
+cleanup:
+	ht_up_free (by_addr);
+	r_list_free (targets);
+}
+
 static void ds_start_line_highlight(RDisasmState *ds) {
 	if (ds->show_color && line_highlighted (ds)) {
 		r_cons_print (ds->core->cons, ds->color_linehl);
@@ -7103,11 +7389,88 @@ static void ds_end_line_highlight(RDisasmState *ds) {
 	}
 }
 
+static void ds_instruction_text(RDisasmState *ds, bool decoded) {
+	RCore *core = ds->core;
+	char *text;
+	if (ds->hint && ds->hint->opcode) {
+		text = strdup (ds->hint->opcode);
+	} else if (ds->immtrim) {
+		text = r_asm_parse_immtrim (core->rasm, ds->analop.mnemonic);
+	} else if (ds->decode) {
+		char *opstr = r_anal_op_tostring (core->anal, &ds->analop);
+		text = opstr? opstr: strdup (ds->asmop.mnemonic);
+	} else if (ds->use_esil) {
+		const char *esil = r_strbuf_get (&ds->analop.esil);
+		if (!*esil) {
+			return;
+		}
+		text = strdup (esil);
+	} else if (ds->subnames) {
+		RParse *parse = core->rasm->parse;
+		RSpace *ofs = parse->flagspace;
+		RSpace *fs = ds->flagspace_ports;
+		parse->notin_flagspace = ds->analop.type == R_ANAL_OP_TYPE_IO? NULL: fs;
+		parse->flagspace = fs;
+		ds_build_op_str (ds, true);
+		if (!decoded) {
+			free (ds->opstr);
+			ds->opstr = strdup (ds->analop.mnemonic);
+		}
+		text = colorize_asm_string (core, ds, true);
+		if (!text) {
+			return;
+		}
+		parse->flagspace = ofs;
+	} else {
+		text = strdup (r_str_get (ds->analop.mnemonic));
+	}
+	free (ds->opstr);
+	ds->opstr = text;
+}
+
+static void ds_capture_op(RDisasmState *ds, RVecDisasmOp *ops, bool assembly) {
+	RArchSession *session = ds->core->anal->arch->session;
+	const bool stateful = (ds->decode_mask & R_ARCH_OP_MASK_STATEFUL) && R_UNWRAP3 (session, plugin, reset);
+	if (ds->hint || stateful) {
+		return;
+	}
+	RAnalOp *op = &ds->analop;
+	RAnalOp *entry = RVecDisasmOp_emplace_back (ops);
+	if (!entry) {
+		return;
+	}
+	*entry = (RAnalOp) {
+		.addr = op->addr, .type = op->type, .stackop = op->stackop,
+		.size = op->size, .delay = op->delay, .vliw = op->vliw,
+	};
+	// A referenced value can change during the emulation pass.
+	if (assembly && ds->asm_instr && op->mnemonic && !op->refptr) {
+		RAsm *rasm = ds->core->rasm;
+		const RParse parse = *rasm->parse;
+		const bool pseudo = rasm->pseudo;
+		RDisasmState plain = *ds;
+		plain.fcn = NULL;
+		plain.pseudo = false;
+		plain.opstr = strdup (op->mnemonic);
+		rasm->pseudo = false;
+		ds_instruction_text (&plain, true);
+		rasm->pseudo = pseudo;
+		*rasm->parse = parse;
+		entry->mnemonic = plain.opstr;
+		if (entry->mnemonic) {
+			r_str_trim (entry->mnemonic);
+		}
+	}
+	if (!r_strbuf_copy (&entry->esil, &op->esil)) {
+		RVecDisasmOp_pop_back (ops);
+	}
+}
+
 /* Disassemble `count` instructions, or bytes if `count_bytes` is enabled
  *
  * pdu_condition_type is only used if pdu_condition is not NULL
  */
-R_API int r_core_print_disasm(RCore *core, ut64 addr, ut8 *buf, int len, int count, enum r_pdu_condition_t pdu_condition_type, const void *pdu_condition, bool count_bytes, bool json, PJ *pj, RAnalFunction *pdf) {
+R_IPI int r_core_print_disasm_with_ops(RCore *core, ut64 addr, ut8 *buf, int len, int count, enum r_pdu_condition_t pdu_condition_type, const void *pdu_condition, bool count_bytes, bool json, PJ *pj, RAnalFunction *pdf, RVecDisasmOp *ops, bool assembly) {
 	RPrint *p = core->print;
 	RCons *cons = core->cons;
 	RAnalFunction *of = NULL;
@@ -7322,7 +7685,8 @@ toro:
 		ds_update_ref_lines (ds);
 		r_anal_op_fini (&ds->analop);
 		ret = r_anal_op (core->anal, &ds->analop, ds->at, ds_bufat (ds), ds_left (ds), ds->decode_mask);
-		if (ret < 1) {
+		const bool decoded = ret > 0;
+		if (!decoded) {
 			ret = ds->analop.size;
 			inc = minopsz;
 		}
@@ -7331,6 +7695,9 @@ toro:
 			inc = ds->analop.size;
 			// inc = ds->asmop.payload + (ds->asmop.payload % ds->core->rasm->dataalign);
 			continue;
+		}
+		if (ops && decoded) {
+			ds_capture_op (ds, ops, assembly);
 		}
 		if (!ds->show_cmt_right) {
 			if (ds->show_cmt_pseudo) {
@@ -7711,6 +8078,9 @@ toro:
 		}
 		core->print->resetbg = true;
 		ds_newline (ds);
+		if (ds->show_switch && ds->asm_instr && !mi_found) {
+			ds_print_switch (ds);
+		}
 		if (ds->line) {
 			if (ds->show_lines_ret && ds->analop.type == R_ANAL_OP_TYPE_RET) {
 				if (strchr (ds->line, '>')) {
@@ -7826,6 +8196,10 @@ toro:
 	return res;
 }
 
+R_API int r_core_print_disasm(RCore *core, ut64 addr, ut8 *buf, int len, int count, enum r_pdu_condition_t pdu_condition_type, const void *pdu_condition, bool count_bytes, bool json, PJ *pj, RAnalFunction *pdf) {
+	return r_core_print_disasm_with_ops (core, addr, buf, len, count, pdu_condition_type, pdu_condition, count_bytes, json, pj, pdf, NULL, false);
+}
+
 static inline bool check_end(int nb_opcodes, int nb_bytes, int i, int j) {
 	if (nb_opcodes > 0) {
 		if (nb_bytes > 0) {
@@ -7879,6 +8253,7 @@ toro:
 		ds->at = address + i;
 		ds->vat = r_core_pava (core, ds->at);
 		r_core_seek_arch_bits (core, ds->at);
+		r_asm_set_pc (core->rasm, ds->at);
 		if (r_cons_is_breaked (core->cons)) {
 			break;
 		}
@@ -7934,67 +8309,7 @@ toro:
 		if (unaligned) {
 			ds->analop.type = R_ANAL_OP_TYPE_ILL;
 		}
-		if (ds->hint && ds->hint->opcode) {
-			free (ds->opstr);
-			ds->opstr = strdup (ds->hint->opcode);
-		} else {
-			if (ds->decode && !ds->immtrim) {
-				R_FREE (ds->opstr);
-				char *tmpopstr = r_anal_op_tostring (core->anal, &ds->analop);
-#if 0
-				ds->opstr = tmpopstr? tmpopstr: strdup (ds->analop.mnemonic);
-#else
-				ds->opstr = (tmpopstr)? tmpopstr: strdup (ds->asmop.mnemonic);
-#endif
-
-			} else if (ds->immtrim) {
-				free (ds->opstr);
-				ds->opstr = strdup (ds->analop.mnemonic ? ds->analop.mnemonic : "");
-				char *res = r_asm_parse_immtrim (core->rasm, ds->opstr);
-				if (res) {
-					free (ds->opstr);
-					ds->opstr = res;
-				}
-			} else if (ds->use_esil) {
-				if (*R_STRBUF_SAFEGET (&ds->analop.esil)) {
-					free (ds->opstr);
-					ds->opstr = strdup (R_STRBUF_SAFEGET (&ds->analop.esil));
-				}
-			} else if (ds->subnames) {
-				char *asm_str;
-				RSpace *ofs = core->rasm->parse->flagspace;
-				RSpace *fs = ds->flagspace_ports;
-				if (ds->analop.type == R_ANAL_OP_TYPE_IO) {
-					core->rasm->parse->notin_flagspace = NULL;
-					core->rasm->parse->flagspace = fs;
-				} else {
-					if (fs) {
-						core->rasm->parse->notin_flagspace = fs;
-						core->rasm->parse->flagspace = fs;
-					} else {
-						core->rasm->parse->notin_flagspace = NULL;
-						core->rasm->parse->flagspace = NULL;
-					}
-				}
-				ds_build_op_str (ds, true);
-				if (oret < 1) {
-					free (ds->opstr);
-					ds->opstr = strdup (ds->analop.mnemonic);
-				}
-				asm_str = colorize_asm_string (core, ds, true);
-				if (asm_str) {
-					core->rasm->parse->flagspace = ofs;
-					free (ds->opstr);
-					ds->opstr = asm_str;
-				}
-			} else {
-				ds->opstr = strdup (ds->analop.mnemonic ? ds->analop.mnemonic : "");
-			}
-			if (ds->immtrim) {
-				free (ds->opstr);
-				ds->opstr = r_asm_parse_immtrim (core->rasm, ds->analop.mnemonic);
-			}
-		}
+		ds_instruction_text (ds, oret > 0);
 		if (ds->asm_instr) {
 			const char *opcolor = NULL;
 			if (R_STR_ISEMPTY (ds->opstr)) {
@@ -8002,7 +8317,7 @@ toro:
 				ds->opstr = strdup (unaligned? "unaligned": "invalid");
 			}
 			if (ds->show_color) {
-				opcolor = r_print_color_op_type (core->print, ds->analop.type);
+				opcolor = ds->color_mnemonics? r_print_color_op_type (core->print, ds->analop.type): Color_RESET;
 				r_cons_printf (core->cons, "%s%s" Color_RESET "\n", opcolor, ds->opstr);
 			} else {
 				r_cons_println (core->cons, ds->opstr);
@@ -8397,6 +8712,10 @@ R_IPI int r_core_print_disasm_json_ipi(RCore *core, ut64 addr, ut8 *buf, int nb_
 		if (ds->analop.val != UT64_MAX) {
 			pj_kn (pj, "val", ds->analop.val);
 		}
+		if (ds->analop.vliw < 0 && r_strbuf_length (&ds->analop.opex)) {
+			pj_k (pj, "opex");
+			pj_j (pj, r_strbuf_get (&ds->analop.opex));
+		}
 		pj_k (pj, "esil"); // split key and value to allow empty strings
 		pj_s (pj, R_STRBUF_SAFEGET (&ds->analop.esil));
 		pj_ki (pj, "refptr", ds->analop.refptr);
@@ -8507,10 +8826,6 @@ R_API int r_core_print_disasm_all(RCore *core, ut64 addr, int l, int len, int mo
 	PJ *pj = NULL;
 	if (mode == 'j') {
 		pj = r_core_pj_new (core);
-		if (!pj) {
-			ds_free (ds);
-			return 0;
-		}
 		pj_a (pj);
 	}
 	int minopsz = r_arch_info (core->anal->arch, R_ARCH_INFO_MINOP_SIZE);
@@ -8533,7 +8848,7 @@ R_API int r_core_print_disasm_all(RCore *core, ut64 addr, int l, int len, int mo
 		}
 		ret = r_asm_disassemble (core->rasm, &asmop, buf + i, l - i);
 		if (ret < 1) {
-			const char *invcolor = r_print_color_op_type (core->print, R_ANAL_OP_TYPE_ILL);
+			const char *invcolor = ds->color_mnemonics? r_print_color_op_type (core->print, R_ANAL_OP_TYPE_ILL): Color_RESET;
 			ret = asmop.size;
 			switch (mode) {
 			case 'j':
@@ -8567,10 +8882,11 @@ R_API int r_core_print_disasm_all(RCore *core, ut64 addr, int l, int len, int mo
 						RAnalFunction *f = fcnIn (ds, ds->vat, R_ANAL_FCN_TYPE_NULL);
 						r_anal_op_init (&aop);
 						r_anal_op (core->anal, &aop, addr, buf + i, l - i, R_ARCH_OP_MASK_BASIC);
-						char *buf_asm = r_print_colorize_opcode (core->print, res? res: asmop.mnemonic,
-								core->cons->context->pal.reg, core->cons->context->pal.num, false, f ? f->addr : 0);
+						char *buf_asm = r_print_colorize_opcode_scoped (core->print, res? res: asmop.mnemonic,
+							core->cons->context->pal.reg, core->cons->context->pal.num, false, f? f->addr: 0, &ds->immediate_colors);
 						if (buf_asm) {
-							r_cons_printf (core->cons, "%s%s\n", r_print_color_op_type (core->print, aop.type), buf_asm);
+							const char *opcolor = ds->color_mnemonics? r_print_color_op_type (core->print, aop.type): Color_RESET;
+							r_cons_printf (core->cons, "%s%s\n", opcolor, buf_asm);
 							free (buf_asm);
 						}
 						r_anal_op_fini (&aop);
@@ -8643,6 +8959,7 @@ R_API int r_core_disasm_pdi_with_buf(RCore *core, ut64 address, ut8 *buf, ut32 n
 	bool decode = r_config_get_b (core->config, "asm.decode");
 	bool subnames = r_config_get_b (core->config, "asm.sub.names");
 	bool show_color = r_config_get_i (core->config, "scr.color") > 0;
+	bool color_mnemonics = r_config_get_b (core->config, "scr.color.mnemonics");
 	bool asm_ucase = r_config_get_b (core->config, "asm.ucase");
 	bool asm_instr = r_config_get_i (core->config, "asm.instr");
 	bool esil = r_config_get_b (core->config, "asm.esil");
@@ -8683,6 +9000,7 @@ R_API int r_core_disasm_pdi_with_buf(RCore *core, ut64 address, ut8 *buf, ut32 n
 	j = 0;
 	RAnalMetaItem *meta = NULL;
 	RAnalOp asmop = {0};
+	RPrintImmColors immediate_colors = {0};
 toro:
 	if (!check_end (nb_opcodes, nb_bytes, addrbytes * i, j)) {
 		// fix infinite loop
@@ -8865,11 +9183,11 @@ toro:
 					r_anal_op_init (&aop);
 					r_anal_op (core->anal, &aop, addr + i,
 						buf + addrbytes * i, nb_bytes - addrbytes * i, R_ARCH_OP_MASK_BASIC);
-					asm_str = r_print_colorize_opcode (core->print, asm_str, color_reg, color_num, false, f ? f->addr : 0);
-					r_cons_printf (core->cons, "%s%s"Color_RESET "\n",
-						r_print_color_op_type (core->print, aop.type),
-						asm_str);
+					char *colored = r_print_colorize_opcode_scoped (core->print, asm_str, color_reg, color_num, false, f? f->addr: 0, &immediate_colors);
+					const char *opcolor = color_mnemonics? r_print_color_op_type (core->print, aop.type): Color_RESET;
+					r_cons_printf (core->cons, "%s%s"Color_RESET "\n", opcolor, colored? colored: asm_str);
 					r_anal_op_fini (&aop);
+					free (colored);
 					free (asm_str);
 				} else {
 					r_cons_println (core->cons, asm_str);
@@ -8890,6 +9208,7 @@ toro:
 	if (mybuf) {
 		free (buf);
 	}
+	ht_uu_free (immediate_colors.assignments);
 	r_config_set_b (core->config, "asm.marks", asmmarks);
 	r_cons_break_pop (core->cons);
 	return err;
@@ -8906,8 +9225,15 @@ R_API int r_core_disasm_pdi(RCore *core, int nb_opcodes, int nb_bytes, int fmt) 
 }
 
 static bool read_ahead(RIO *io, ut8 **buf, size_t *buf_sz, ut64 address, size_t offset_into_buf, size_t bytes_to_read) {
-	if (offset_into_buf + bytes_to_read > *buf_sz) {
-		const size_t new_sz = *buf_sz * 2;
+	size_t needed_sz;
+	// the block is handed to the disassembler with an int length
+	if (r_add_overflow (offset_into_buf, bytes_to_read, &needed_sz) || needed_sz > ST32_MAX) {
+		R_LOG_ERROR ("Cannot read that much!");
+		return false;
+	}
+	if (needed_sz > *buf_sz) {
+		// a single read can be larger than the whole buffer
+		const size_t new_sz = R_MAX (*buf_sz * 2, needed_sz);
 		ut8 *tmp = realloc (*buf, new_sz);
 		if (!tmp) {
 			return false;
@@ -8918,7 +9244,8 @@ static bool read_ahead(RIO *io, ut8 **buf, size_t *buf_sz, ut64 address, size_t 
 	return r_io_read_at (io, address, *buf + offset_into_buf, bytes_to_read);
 }
 
-static RRegItem *pde_refresh_pc(RCore *core, RReg **reg) {
+static RRegItem *pde_refresh_pc(RCore *core, RReg **reg, RRegItem *pc) {
+	r_unref (pc);
 	*reg = core->anal->reg;
 	return r_reg_get (*reg, "PC", R_REG_TYPE_ALL);
 }
@@ -8929,16 +9256,13 @@ R_API int r_core_disasm_pde(RCore *core, int nb_opcodes, int mode) {
 		return 0;
 	}
 	RReg *reg;
-	RRegItem *pc = pde_refresh_pc (core, &reg);
+	RRegItem *pc = pde_refresh_pc (core, &reg, NULL);
 	if (!pc) {
 		return -1;
 	}
 	PJ *pj = NULL;
 	if (mode == R_MODE_JSON) {
 		pj = r_core_pj_new (core);
-		if (!pj) {
-			return -1;
-		}
 		pj_a (pj);
 	}
 	REsil *esil = core->anal->esil;
@@ -8962,7 +9286,7 @@ R_API int r_core_disasm_pde(RCore *core, int nb_opcodes, int mode) {
 		if (entries && !r_list_empty (entries)) {
 			RBinAddr *entry = (RBinAddr *)r_list_get_n (entries, 0);
 			RBinInfo *info = r_bin_get_info (core->bin);
-			block_start = info->has_va? entry->vaddr: entry->paddr;
+			block_start = (info && info->has_va)? entry->vaddr: entry->paddr;
 			pcv = block_start;
 			r_reg_set_value (reg, pc, pcv);
 			r_core_cmd0 (core, ".dr*");
@@ -8980,6 +9304,11 @@ R_API int r_core_disasm_pde(RCore *core, int nb_opcodes, int mode) {
 		RAnalOp op;
 		int ret = r_anal_op (core->anal, &op, op_addr, buf + block_sz, read_len, R_ARCH_OP_MASK_ESIL);
 		const bool invalid_instr = ret < 1 || op.size < 1 || op.type == R_ANAL_OP_TYPE_ILL;
+		// the block must hold every byte of the instructions it counts
+		if (!invalid_instr && op.size > read_len && !read_ahead (core->io, &buf, &buf_sz, op_addr, block_sz, op.size)) {
+			r_anal_op_fini (&op);
+			break;
+		}
 		bool end_of_block = false;
 		switch (op.type & R_ANAL_OP_TYPE_MASK & ~R_ANAL_OP_HINT_MASK) {
 		case R_ANAL_OP_TYPE_JMP:
@@ -9023,7 +9352,7 @@ R_API int r_core_disasm_pde(RCore *core, int nb_opcodes, int mode) {
 		if (invalid_instr) {
 			break;
 		}
-		pc = pde_refresh_pc (core, &reg);
+		pc = pde_refresh_pc (core, &reg, pc);
 		if (!pc) {
 			r_anal_op_fini (&op);
 			break;
@@ -9034,7 +9363,7 @@ R_API int r_core_disasm_pde(RCore *core, int nb_opcodes, int mode) {
 		const char *e = r_strbuf_get (&op.esil);
 		if (R_STR_ISNOTEMPTY (e)) {
 			r_esil_parse (esil, e);
-			pc = pde_refresh_pc (core, &reg);
+			pc = pde_refresh_pc (core, &reg, pc);
 			if (!pc) {
 				r_anal_op_fini (&op);
 				break;
@@ -9046,7 +9375,7 @@ R_API int r_core_disasm_pde(RCore *core, int nb_opcodes, int mode) {
 		if (end_of_block) {
 			block_start = pcv;
 			r_core_seek_arch_bits (core, block_start);
-			pc = pde_refresh_pc (core, &reg);
+			pc = pde_refresh_pc (core, &reg, pc);
 			if (!pc) {
 				break;
 			}
@@ -9060,6 +9389,7 @@ R_API int r_core_disasm_pde(RCore *core, int nb_opcodes, int mode) {
 	}
 leave:
 	free (buf);
+	r_unref (pc);
 	r_reg_arena_pop (reg);
 	r_io_cache_pop (core->io);
 	r_config_hold_restore (chold);

@@ -55,6 +55,7 @@ static RCoreHelpMessage help_msg_at = {
 	"@F:", "flagspace", "temporary change flag space",
 	"@i:", "nth.op", "temporary seek to the Nth relative instruction",
 	"@k:", "k", "temporary seek at value of sdb key `k`",
+	"@m:", "path", "temporarily change the filesystem directory (fs.cwd)",
 	"@o:", "fd", "temporary switch to another fd",
 	"@p:", "pid", "temporary select a pid for the command (f.ex dr@p:123)",
 	"@dp:", "pid", "alias for @p:pid",
@@ -355,7 +356,7 @@ static RCoreHelpMessage help_msg_question_v = {
 	"$$", "", "here (current virtual seek)",
 	"$$c", "", "cursor position relative to current offset (previously $O)",
 	"$$$", "", "current non-temporary virtual seek",
-	"$$$c", "", "cursor + current non-temporary virtual seek",
+	"$$$c", "", "active cursor address in visual panels, otherwise cursor + non-temporary seek",
 	"$?", "", "last comparison value",
 	"$b", "", "block size (see b command and the @! operator)",
 	"$k", "{kv}", "get value of an sdb query value",
@@ -446,6 +447,7 @@ static RCoreHelpMessage help_msg_greater_sign = {
 	"[cmd] > $alias", "", "save the output of the command as an alias (see $?)",
 	"[cmd] H> [file]", "", "redirect html output of 'cmd' to 'file'",
 	"[cmd] 2> [file]", "", "redirect STDERR of 'cmd' to 'file'",
+	"[cmd] 2> $alias", "", "save STDERR of 'cmd' as an alias (see $?)",
 	"[cmd] 2> "R_SYS_DEVNULL, "", "omit the STDERR output of 'cmd'",
 	NULL
 };
@@ -482,6 +484,13 @@ static void cmd_help_exclamation(RCore *core) {
 static void cmd_help_percent(RCore *core) {
 	r_cons_cmd_help (core->cons, help_msg_percent);
 	r_cons_cmd_help (core->cons, help_msg_env);
+}
+
+// Yanks str including its NUL terminator and frees it
+static bool question_yank_string(RCore *core, R_OWNED char *str) {
+	const bool ok = str && r_core_yank_set (core, R_CORE_FOREIGN_ADDR, (const ut8 *)str, strlen (str) + 1);
+	free (str);
+	return ok;
 }
 
 static void cmd_help_em(RCore *core, const char *input) {
@@ -1192,7 +1201,7 @@ static int cmd_help(void *data, const char *input) {
 		return true;
 	case 'g':
 		if (input[1] == 'e') { // "?ge"
-			const char *cmd = r_str_trim_head_ro (input + 3);
+			const char *cmd = r_str_trim_head_ro (input + 2);
 			if (*cmd && (st64)core->num->value > 0) {
 				r_core_cmd (core, cmd, 0);
 			}
@@ -1202,7 +1211,7 @@ static int cmd_help(void *data, const char *input) {
 		break;
 	case 'n':
 		if (input[1] == 'e') { // "?ne"
-			const char *cmd = r_str_trim_head_ro (input + 3);
+			const char *cmd = r_str_trim_head_ro (input + 2);
 			if (*cmd && core->num->value) {
 				r_core_cmd (core, cmd, 0);
 			}
@@ -1270,7 +1279,7 @@ static int cmd_help(void *data, const char *input) {
 		break;
 	case 'l': // "?l"
 		if (input[1] == 'e') { // "?le"
-			const char *cmd = r_str_trim_head_ro (input + 3);
+			const char *cmd = r_str_trim_head_ro (input + 2);
 			if (*cmd && (st64)core->num->value < 0) {
 				r_core_cmd (core, cmd, 0);
 			}
@@ -1328,7 +1337,7 @@ static int cmd_help(void *data, const char *input) {
 		break;
 	case 'e': // "?e" echo
 		if (input[1] == 'q') { // "?eq"
-			const char *cmd = r_str_trim_head_ro (input + 3);
+			const char *cmd = r_str_trim_head_ro (input + 2);
 			if (*cmd && core->num->value == 0) {
 				r_core_cmd (core, cmd, 0);
 			} else {
@@ -1563,7 +1572,7 @@ static int cmd_help(void *data, const char *input) {
 		}
 		break;
 	case '_': // "?_" hud input
-		r_core_yank_hud_file (core, input + 1);
+		question_yank_string (core, r_cons_hud_file (core->cons, r_str_trim_head_ro (input + 1)));
 		break;
 	case 'i': // "?i" input num
 		r_cons_set_raw (core->cons, 0);
@@ -1586,7 +1595,7 @@ static int cmd_help(void *data, const char *input) {
 				{
 					const bool interactive = r_config_get_b (core->config, "scr.interactive");
 					if (interactive) {
-						r_core_return_value (core, r_core_yank_hud_path (core, input + 2, 0) == true);
+						r_core_return_value (core, question_yank_string (core, r_cons_hud_path (core->cons, r_str_trim_head_ro (input + 2), 0)));
 					} else {
 						R_LOG_WARN ("?ip requires scr.interactive=true");
 						r_core_return_code (core, R_CMD_RC_FAILURE);
@@ -1630,7 +1639,7 @@ static int cmd_help(void *data, const char *input) {
 				r_line_set_prompt (core->cons->line, foo);
 				r_cons_fgets (core->cons, foo, sizeof (foo), 0, NULL);
 				foo[sizeof (foo) - 1] = 0;
-				r_core_yank_set_str (core, R_CORE_FOREIGN_ADDR, foo, strlen (foo) + 1);
+				r_core_yank_set (core, R_CORE_FOREIGN_ADDR, (const ut8 *)foo, strlen (foo) + 1);
 				r_core_return_value (core, r_num_math (core->num, foo));
 				}
 				break;

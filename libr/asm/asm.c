@@ -653,6 +653,9 @@ static void load_asm_descriptions(RAsm *a) {
 	}
 	if (!strcmp (arch, "sbpf")) {
 		arch = "bpf";
+	} else if (r_str_eq (R_UNWRAP3 (a->dcur, plugin, meta.name), "gb")) {
+		// The Game Boy plugin shares the Z80 architecture but has its own instructions.
+		arch = "gb";
 	}
 #if HAVE_GPERF
 	SdbGperf *gp = r_asm_get_gperf (arch);
@@ -772,11 +775,6 @@ R_API int r_asm_set_pc(RAsm *a, ut64 pc) {
 	return true;
 }
 
-static bool is_invalid(RAnalOp *op) {
-	const char *text = op->mnemonic;
-	return (text && !strcmp (text, "invalid"));
-}
-
 static int r_asm_disassemble_do(RAsm *a, RAnalOp *op, const ut8 *buf, int len) {
 	r_anal_op_init (op);
 	if (len < 1 || !a->dcur) {
@@ -793,7 +791,8 @@ static int r_asm_disassemble_do(RAsm *a, RAnalOp *op, const ut8 *buf, int len) {
 		const int mod = a->pc % a->config->codealign;
 		if (mod) {
 			r_anal_op_set_mnemonic (op, op->addr, "unaligned");
-			op->size = a->config->codealign - mod;
+			// skip to the next aligned address, but not past the bytes held by the op
+			op->size = R_MIN (op->size, a->config->codealign - mod);
 			return -1;
 		}
 	}
@@ -804,32 +803,6 @@ static int r_asm_disassemble_do(RAsm *a, RAnalOp *op, const ut8 *buf, int len) {
 	}
 	if (ret < 0) {
 		ret = 0;
-	}
-#if 0
-	if (op->bitsize > 0) {
-		op->size = op->bitsize / 8;
-		a->config->bitshift += op->bitsize % 8;
-		int count = a->config->bitshift / 8;
-		if (count > 0) {
-			op->size = op->size + count;
-			a->config->bitshift %= 8;
-		}
-	}
-#endif
-	if (op->size < 1 || !op->mnemonic || is_invalid (op)) {
-		if (a->config->invhex) {
-			r_strf_buffer (32);
-			if (a->config->bits == 16) {
-				ut16 b = r_read_le16 (buf);
-				r_anal_op_set_mnemonic (op, op->addr, r_strf (".word 0x%04x", b));
-			} else {
-				ut32 b = r_read_le32 (buf);
-				r_anal_op_set_mnemonic (op, op->addr, r_strf (".dword 0x%08x", b));
-			}
-			// TODO: something for 64bits too?
-		} else {
-			r_anal_op_set_mnemonic (op, op->addr, "invalid");
-		}
 	}
 	if (a->pseudo) {
 		char *newtext = r_asm_parse_pseudo (a, op->mnemonic);
@@ -852,9 +825,19 @@ R_API int r_asm_disassemble(RAsm *a, RAnalOp *op, const ut8 *buf, int len) {
 
 typedef int(*Ase)(RAsm *a, RAnalOp *op, const char *buf);
 
-static bool is_hash_comment(const char *line, const char *hash) {
+static bool is_hash_comment(const char *line, const char *hash, bool hash_indirect) {
 	if (R_BETWEEN ('0', hash[1], '9') || hash[1] == '-') {
 		return false;
+	}
+	if (hash[1] == '+') {
+		const char *number = hash + 2;
+		number += strspn (number, " \t");
+		if (isdigit ((ut8)*number)) {
+			return r_str_trim_head_ro (line) == hash;
+		}
+	}
+	if (hash[1] == '$' || hash[1] == '%' || (hash_indirect && hash[1] == '(')) {
+		return r_str_trim_head_ro (line) == hash;
 	}
 	const char *comma = memchr (line, ',', hash - line);
 	if (!comma) {
@@ -890,6 +873,7 @@ static char *asm_prepare_source(RAsm *a, char *source) {
 	}
 	char *nl = strchr (source, '\n');
 	const bool semicolon_comments = nl && strchr (nl + 1, '\n');
+	const bool hash_indirect = !r_str_casecmp (r_str_get (R_UNWRAP3 (a, config, arch)), "lh5801");
 	char *line = source;
 	p = source;
 	while ((p = asm_find_unquoted (p, ";#\n/"))) {
@@ -897,7 +881,7 @@ static char *asm_prepare_source(RAsm *a, char *source) {
 		if (*p == '/' && p[1] == '*') {
 			end = strstr (p + 2, "*/");
 			end = end? end + 2: p + strlen (p);
-		} else if ((*p == ';' && semicolon_comments) || (*p == '#' && is_hash_comment (line, p))) {
+		} else if ((*p == ';' && semicolon_comments) || (*p == '#' && is_hash_comment (line, p, hash_indirect))) {
 			end = p + strcspn (p, "\r\n");
 		}
 		if (end) {
@@ -979,7 +963,7 @@ static char *replace_directives(const char *str) {
 				}
 				continue;
 			}
-			if (*p == ';' || (*p == '#' && is_hash_comment (line, p))) {
+			if (*p == ';' || (*p == '#' && is_hash_comment (line, p, false))) {
 				comment = p;
 				break;
 			}
@@ -1124,6 +1108,85 @@ static void *htpp_strdup(const void *v) {
 	return (void *)strdup ((char *)v);
 }
 
+static void asm_import_free(void *ptr) {
+	RAsmImport *import = ptr;
+	free (import->name);
+	free (import->library);
+	free (import);
+}
+
+R_API void r_asm_link_fini(RAsmLink *link) {
+	if (link) {
+		r_list_free (link->libraries);
+		r_list_free (link->imports);
+		*link = (RAsmLink){0};
+	}
+}
+
+static bool asm_add_library(RAsmLink *link, const char *library) {
+	RListIter *iter;
+	const char *existing;
+	r_list_foreach (link->libraries, iter, existing) {
+		if (!strcmp (existing, library)) {
+			return true;
+		}
+	}
+	char *name = strdup (library);
+	if (name && r_list_append (link->libraries, name)) {
+		return true;
+	}
+	free (name);
+	return false;
+}
+
+static bool asm_parse_library(char *input, char **name) {
+	const int size = asm_parse_string (input, name);
+	return size > 0 && (size_t)size == strlen (*name);
+}
+
+static bool asm_is_link_declaration(const char *str) {
+	return asm_directive (str, ".extern") || asm_directive (str, ".library");
+}
+
+static bool asm_link_declaration(RAsmLink *link, HtPP *externs, char *str) {
+	if (asm_directive (str, ".library")) {
+		char *library;
+		return asm_parse_library (str + 8, &library) && asm_add_library (link, library);
+	}
+	char *name = str + 7;
+	char *provider = strchr (name, ',');
+	const char *library = "";
+	if (provider) {
+		*provider = 0;
+		char *parsed;
+		if (!asm_parse_library (provider + 1, &parsed)) {
+			return false;
+		}
+		library = parsed;
+	}
+	r_str_trim (name);
+	if (!r_name_validate_first (*name) || !r_name_check (name)) {
+		return false;
+	}
+	const char *previous = ht_pp_find (externs, name, NULL);
+	if (R_STR_ISNOTEMPTY (previous)) {
+		return !*library || !strcmp (previous, library);
+	}
+	return (!*library || asm_add_library (link, library)) && ht_pp_update (externs, name, (void *)library);
+}
+
+static bool asm_add_import(RAsmLink *link, const char *name, const char *library, ut64 offset) {
+	RAsmImport *import = R_NEW (RAsmImport);
+	import->name = strdup (name);
+	import->library = *library? strdup (library): NULL;
+	import->offset = offset;
+	if (import->name && (!*library || import->library) && r_list_append (link->imports, import)) {
+		return true;
+	}
+	asm_import_free (import);
+	return false;
+}
+
 static int parse_asm_directive(RAsm *a, RAnalOp *op, RAsmCode *acode, ut8 *fill_value, AsmCharset *charset, char *ptr_start, R_INOUT ut64 *off, bool last_stage) {
 	const char *asmcpu = R_UNWRAP3 (a, config, cpu);
 	int ret = -1;
@@ -1162,7 +1225,6 @@ static int parse_asm_directive(RAsm *a, RAnalOp *op, RAsmCode *acode, ut8 *fill_
 			void *a = p? r_lib_dl_sym (p, str): NULL;
 			if (a) {
 				char *val = r_str_newf ("%p", a);
-				// Will be good to have a separate api for R2_590 to let the caller resolve those pointers
 				r_asm_code_set_equ (acode, str, val);
 				R_LOG_INFO ("Resolved symbol '%s' = %s", str, val);
 				free (val);
@@ -1414,13 +1476,19 @@ static int parse_asm_directive(RAsm *a, RAnalOp *op, RAsmCode *acode, ut8 *fill_
 }
 
 
-R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
+static bool asm_relaxes_labels(RArchSession *encoder) {
+	return encoder && r_arch_session_info (encoder, R_ARCH_INFO_ASM_RELAX) == R_ARCH_INFO_ASM_RELAX;
+}
+
+R_API RAsmCode *r_asm_assemble_link(RAsm *a, const char *assembly, RAsmLink *link) {
+	R_RETURN_VAL_IF_FAIL (!link || (!link->libraries && !link->imports), NULL);
 	int stage, ret, idx, ctr, i, linenum = 0;
 	char *ptr = NULL, *ptr_start = NULL;
 	RAnalOp op = { 0 };
 	ut64 off, pc;
 	ut8 fill_value = 0;
 	AsmCharset charset = {0};
+	HtPP *externs = NULL;
 
 	char *buf_token = NULL;
 	size_t tokens_size = 32;
@@ -1450,6 +1518,14 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 	if (!lbuf || !acode->assembly || !acode->bytes) {
 		goto fail;
 	}
+	if (link) {
+		externs = ht_pp_new (htpp_strdup, htpp_freekv, NULL);
+		link->libraries = r_list_newf (free);
+		link->imports = r_list_newf (asm_import_free);
+		if (!externs || !link->libraries || !link->imports) {
+			goto fail;
+		}
+	}
 	if (a->use_spp) {
 		SppProc preprocessor = *spp_default_proc ();
 		preprocessor.filter = replace_directives;
@@ -1457,9 +1533,7 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 		free (lbuf);
 		lbuf = expanded;
 		if (!lbuf) {
-			free (tokens);
-			r_asm_code_free (acode);
-			return NULL;
+			goto fail;
 		}
 	}
 	char *prepared = asm_prepare_source (a, lbuf);
@@ -1468,7 +1542,12 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 	if (!lbuf) {
 		goto fail;
 	}
-	bool labels = !!asm_find_unquoted (lbuf, ":");
+	const bool labels = !!asm_find_unquoted (lbuf, ":");
+	bool relax_labels = false;
+	if (labels) {
+		r_asm_update_session (a);
+		relax_labels = asm_relaxes_labels (a->ecur);
+	}
 
 	/* Tokenize */
 	for (tokens[0] = lbuf, ctr = 0; (ptr = asm_find_unquoted (tokens[ctr], ";\n\r"));) {
@@ -1491,20 +1570,34 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 		*ptr = '\0';
 		tokens[ctr] = ptr + 1;
 	}
+	if (link) {
+		for (i = 0; i <= ctr; i++) {
+			const char *str = r_str_trim_head_ro (tokens[i]);
+			if (asm_is_link_declaration (str)) {
+				char *declaration = strdup (str);
+				bool ok = declaration && asm_link_declaration (link, externs, declaration);
+				free (declaration);
+				if (!ok) {
+					R_LOG_ERROR ("Invalid link declaration '%s'", str);
+					goto fail;
+				}
+			}
+		}
+	}
 
 #define isavrseparator(x) ((x) == ' ' || (x) == '\t' || (x) == '\n' || (x) == '\r' || (x) == ' ' || \
 	(x) == ',' || (x) == ';' || (x) == '[' || (x) == ']' || \
 	(x) == '(' || (x) == ')' || (x) == '{' || (x) == '}')
 
-	/* Stage 0-2: Parse labels*/
-	/* Stage 3: Assemble */
-// XXX: stages must be dynamic. until all equs have been resolved
-#define STAGES 5
+	const int max_sizing_passes = 256;
+	int emit_stage = 4;
 	pc = a->pc;
-	for (stage = 0; stage < STAGES; stage++) {
+	for (stage = 0; stage <= emit_stage; stage++) {
 		if (stage < 2 && !labels) {
 			continue;
 		}
+		const bool last_stage = stage == emit_stage;
+		bool labels_changed = false;
 		fill_value = 0;
 		r_muta_session_free (charset.encoder);
 		charset.encoder = NULL;
@@ -1544,20 +1637,20 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 					q++;
 				}
 				if (is_a_label) {
-					// if (stage != 2) {
 					if (ptr_start[1] && ptr_start[1] != ' ') {
+						char addr[32];
+						snprintf (addr, sizeof (addr), "0x%" PFMT64x, off);
 						*ptr = 0;
-						char *p = strdup (ptr_start);
+						const char *previous = r_asm_code_equ_get (acode, ptr_start);
+						const bool changed = !previous || (relax_labels && strcmp (previous, addr));
+						const bool updated = !changed || ht_pp_update (acode->equs, ptr_start, addr);
 						*ptr = ':';
-						char *food = r_str_newf ("0x%" PFMT64x, off);
-						if (food) {
-							ht_pp_insert (a->flags, ptr_start, food);
-							r_asm_code_set_equ (acode, p, food);
-							free (food);
+						if (!updated) {
+							goto fail;
 						}
-						free (p);
+						ht_pp_insert (a->flags, ptr_start, addr);
+						labels_changed |= relax_labels && changed;
 					}
-					//}
 					ptr_start = ptr + 1;
 				}
 			}
@@ -1566,7 +1659,11 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 				continue;
 			}
 			if (*ptr_start == '.') { /* pseudo */
+				if (link && asm_is_link_declaration (ptr_start)) {
+					continue;
+				}
 				bool literal = r_str_startswith (ptr_start, ".equ ")
+					|| r_str_startswith (ptr_start, ".extern")
 					|| r_str_startswith (ptr_start, ".ascii")
 					|| r_str_startswith (ptr_start, ".asciz")
 					|| asm_directive (ptr_start, ".string")
@@ -1576,7 +1673,22 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 				if (!str) {
 					goto fail;
 				}
-				ret = parse_asm_directive (a, &op, acode, &fill_value, &charset, str, &off, stage == STAGES - 1);
+				const char *library = NULL;
+				if (link && asm_directive (str, ".uint64")) {
+					r_str_trim (str);
+					library = ht_pp_find (externs, r_str_trim_head_ro (str + 7), NULL);
+				}
+				if (link && link->data_align && (externs->count || !r_list_empty (link->libraries)) && asm_directive (str, ".data")) {
+					ut64 start = R_ROUND ((ut64)idx, link->data_align);
+					acode->data_offset = a->pc + start - idx;
+					ret = asm_op_set_padding (&op, start - idx, 0, last_stage);
+				} else if (library) {
+					const ut64 size = R_MAX (link->import_slot_size, 8);
+					ret = !last_stage || asm_add_import (link, r_str_trim_head_ro (str + 7), library, idx)
+						? asm_op_set_padding (&op, size, 0, last_stage): -1;
+				} else {
+					ret = parse_asm_directive (a, &op, acode, &fill_value, &charset, str, &off, last_stage);
+				}
 				if (ret < 0) {
 					R_LOG_ERROR ("Cannot assemble '%s' at line %d", literal? ptr_start: str, linenum);
 					free (str);
@@ -1584,6 +1696,7 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 				}
 				free (str);
 				if (ret == 0) {
+					relax_labels = relax_labels || (labels && asm_relaxes_labels (a->ecur));
 					continue;
 				}
 			} else { /* Instruction */
@@ -1596,7 +1709,7 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 				if (!str) {
 					goto fail;
 				}
-				ret = r_asm_assemble_single (a, &op, str, stage != STAGES - 1);
+				ret = r_asm_assemble_single (a, &op, str, !last_stage);
 				free (str);
 			}
 			if (ret > 0 && (ut64)ret > UT64_MAX - a->pc) {
@@ -1609,7 +1722,7 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 				R_LOG_ERROR ("Assembled code is too large at line %d", linenum);
 				goto fail;
 			}
-			if (stage == STAGES - 1) {
+			if (last_stage) {
 				if (ret < 1) {
 					R_LOG_ERROR ("Cannot assemble '%s' at line %d", ptr_start, linenum);
 					goto fail;
@@ -1632,21 +1745,38 @@ R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
 				acode->len = (int)len;
 			}
 		}
+		if (labels_changed && stage >= emit_stage - 1) {
+			if (last_stage || emit_stage >= max_sizing_passes) {
+				R_LOG_ERROR ("Assembly label layout did not converge");
+				goto fail;
+			}
+			emit_stage++;
+		}
 	}
 	r_muta_session_free (charset.encoder);
 	r_muta_free (charset.muta);
+	ht_pp_free (externs);
 	free (lbuf);
 	free (tokens);
 	r_anal_op_fini (&op);
+	if (link && acode->data_offset >= pc) {
+		link->data_offset = acode->data_offset - pc;
+	}
 	return acode;
 fail:
 	r_muta_session_free (charset.encoder);
 	r_muta_free (charset.muta);
+	ht_pp_free (externs);
+	r_asm_link_fini (link);
 	free (lbuf);
 	free (tokens);
 	r_anal_op_fini (&op);
 	r_asm_code_free (acode);
 	return NULL;
+}
+
+R_API RAsmCode *r_asm_assemble(RAsm *a, const char *assembly) {
+	return r_asm_assemble_link (a, assembly, NULL);
 }
 
 R_API char *r_asm_describe(RAsm *a, const char *str) {

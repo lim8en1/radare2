@@ -2,10 +2,11 @@
 
 #define R_LOG_ORIGIN "core.anal"
 
-#include <r_core.h>
+#include <r_core_priv.h>
 #include <r_anal_priv.h>
 #include <r_hash.h>
 #include "cbin.h"
+#include "refsearch.h"
 #include <r_vec.h>
 #include <sdb/ht_uu.h>
 
@@ -391,9 +392,170 @@ R_API void r_core_anal_autoname_all_fcns(RCore *core) {
 	free (r_anal_cmd (core->anal, "autoname all"));
 }
 
-// Delegate to gopclntab plugin for go binary function recovery
+// Go function application, MIT, Copyright 2026 - AsherDLL.
+static bool go_comment_contains_line(const char *comment, const char *line) {
+	R_RETURN_VAL_IF_FAIL (line, false);
+	if (R_STR_ISEMPTY (comment) || R_STR_ISEMPTY (line)) {
+		return false;
+	}
+	const char *p = strstr (comment, line);
+	while (p) {
+		const bool start_ok = (p == comment) || p[-1] == '\n';
+		const char after = p[strlen (line)];
+		const bool end_ok = !after || after == '\n';
+		if (start_ok && end_ok) {
+			return true;
+		}
+		p = strstr (p + 1, line);
+	}
+	return false;
+}
+
+static void go_append_unique_comment(RAnal *anal, ut64 addr, const char *line) {
+	R_RETURN_IF_FAIL (anal && R_STR_ISNOTEMPTY (line));
+	const char *comment = r_meta_get_string (anal, R_META_TYPE_COMMENT, addr);
+	if (go_comment_contains_line (comment, line)) {
+		return;
+	}
+	char *next = comment && *comment? r_str_newf ("%s\n%s", comment, line): strdup (line);
+	if (!next) {
+		return;
+	}
+	r_meta_set_string (anal, R_META_TYPE_COMMENT, addr, next);
+	free (next);
+}
+
+static char *go_unique_name_for_addr(RAnal *anal, const char *base, ut64 addr) {
+	R_RETURN_VAL_IF_FAIL (anal && R_STR_ISNOTEMPTY (base), NULL);
+	RAnalFunction *f = r_anal_get_function_at (anal, addr);
+	if (f && !strcmp (f->name, base)) {
+		return strdup (base);
+	}
+	return r_str_newf ("%s.%"PFMT64x, base, addr);
+}
+
+static char *go_function_name_for_apply(RAnal *anal, ut64 addr, const char *safe_name) {
+	R_RETURN_VAL_IF_FAIL (anal && R_STR_ISNOTEMPTY (safe_name), NULL);
+	RAnalFunction *f = r_anal_get_function_at (anal, addr);
+	if (!f) {
+		return strdup (safe_name);
+	}
+	if (!strcmp (f->name, safe_name)) {
+		return strdup (safe_name);
+	}
+	(void)r_ref (f);
+	if (r_anal_function_rename (f, safe_name)) {
+		char *name = r_anal_function_is_registered (f)? strdup (f->name): NULL;
+		r_unref (f);
+		return name;
+	}
+	char *alt = go_unique_name_for_addr (anal, safe_name, addr);
+	if (alt && r_anal_function_rename (f, alt)) {
+		char *name = r_anal_function_is_registered (f)? strdup (f->name): NULL;
+		r_unref (f);
+		free (alt);
+		return name;
+	}
+	r_unref (f);
+	free (alt);
+	return NULL;
+}
+
+static char *go_create_function_name(RAnal *anal, ut64 addr, const char *safe_name) {
+	R_RETURN_VAL_IF_FAIL (anal && R_STR_ISNOTEMPTY (safe_name), NULL);
+	RAnalFunction *f = r_anal_create_function (anal, safe_name, addr, R_ANAL_FCN_TYPE_FCN, NULL);
+	if (f) {
+		return strdup (safe_name);
+	}
+	char *alt = go_unique_name_for_addr (anal, safe_name, addr);
+	if (!alt) {
+		return NULL;
+	}
+	f = r_anal_create_function (anal, alt, addr, R_ANAL_FCN_TYPE_FCN, NULL);
+	if (f) {
+		return alt;
+	}
+	free (alt);
+	return NULL;
+}
+
+R_IPI char *r_core_anal_golang_apply(RCore *core) {
+	RAnal *anal = core->anal;
+	RBinFile *bf = r_bin_cur (core->bin);
+	RVecRBinSymbol *symbols = bf? r_bin_file_get_symbols_vec (bf): NULL;
+	if (!symbols) {
+		return strdup ("");
+	}
+	HtUU *applied_addrs = ht_uu_new0 ();
+	int applied = 0;
+	int skipped = 0;
+	RBinSymbol *sym;
+	R_VEC_FOREACH (symbols, sym) {
+		if (sym->attr.lang != R_BIN_LANG_GO || sym->is_imported
+				|| !sym->type || strcmp (sym->type, R_BIN_TYPE_FUNC_STR)) {
+			continue;
+		}
+		const ut64 addr = core->io->va? r_bin_file_get_symbol_vaddr (bf, sym): sym->paddr;
+		const char *name = r_bin_name_tostring2 (sym->name, 'd');
+		if (!addr || addr == UT64_MAX || R_STR_ISEMPTY (name)) {
+			skipped++;
+			continue;
+		}
+		if (applied_addrs && ht_uu_find (applied_addrs, addr, NULL)) {
+			continue;
+		}
+		char *safe_name = r_name_filter_dup (name);
+		if (!safe_name) {
+			safe_name = r_str_newf ("go.%"PFMT64x, addr);
+		}
+		char *applied_name = NULL;
+		if (safe_name) {
+			applied_name = r_anal_get_function_at (anal, addr)
+				? go_function_name_for_apply (anal, addr, safe_name)
+				: go_create_function_name (anal, addr, safe_name);
+			free (safe_name);
+		}
+		if (!applied_name) {
+			skipped++;
+			continue;
+		}
+		if (r_flag_space_push (core->flags, "go")) {
+			char *flag_name = r_str_newf ("go.%s", applied_name);
+			if (flag_name) {
+				r_flag_set (core->flags, flag_name, addr, 1);
+				free (flag_name);
+			}
+			r_flag_space_pop (core->flags);
+		}
+		if (strcmp (applied_name, name)) {
+			char *orig = r_str_newf ("orig: %s", name);
+			if (orig) {
+				go_append_unique_comment (anal, addr, orig);
+				free (orig);
+			}
+		}
+		const RBinAddrline *line = r_bin_addrline_get (core->bin, sym->vaddr);
+		const char *file = line? r_bin_addrline_str (core->bin, line->file): NULL;
+		if (R_STR_ISNOTEMPTY (file)) {
+			char *src = line->line? r_str_newf ("src: %s:%u", file, line->line): r_str_newf ("src: %s", file);
+			if (src) {
+				go_append_unique_comment (anal, addr, src);
+				free (src);
+			}
+		}
+		free (applied_name);
+		if (applied_addrs) {
+			ht_uu_insert (applied_addrs, addr, 1);
+		}
+		applied++;
+	}
+	ht_uu_free (applied_addrs);
+	return r_str_newf ("[+] Applied %d function names to radare2 (%d skipped)", applied, skipped);
+}
+
 R_API void r_core_anal_autoname_all_golang_fcns(RCore *core) {
-	free (r_anal_cmd (core->anal, "gopclntab apply"));
+	R_RETURN_IF_FAIL (core);
+	free (r_core_anal_golang_apply (core));
 }
 
 static bool check_string_at(RCore *core, ut64 addr) {
@@ -548,9 +710,11 @@ static void r_anal_analyze_fcn_refs(RCore *core, RAnalFunction *fcn, int depth) 
 static void function_rename(RAnalFunction *fcn) {
 	if (r_str_startswith (fcn->name, "loc.")) {
 		char *name = r_str_newf ("fcn.%s", fcn->name + 4);
-		if (r_anal_function_rename (fcn, name)) {
+		(void)r_ref (fcn);
+		if (r_anal_function_rename (fcn, name) && r_anal_function_is_registered (fcn)) {
 			fcn->type = R_ANAL_FCN_TYPE_FCN;
 		}
+		r_unref (fcn);
 		free (name);
 	}
 }
@@ -591,10 +755,74 @@ static void autoname_tail_jmp_stub(RCore *core, RAnalFunction *fcn) {
 	}
 }
 
+static const char *trampoline_target_name(RCore *core, ut64 addr) {
+	RAnalFunction *target = r_anal_get_function_at (core->anal, addr);
+	if (target && target->name && !r_str_startswith (target->name, "fcn.")) {
+		return target->name;
+	}
+	RFlagItem *f = r_core_flag_get_by_spaces (core->flags, false, addr);
+	if (f && f->name && !r_str_startswith (f->name, "sect") && !r_str_startswith (f->name, "fcn.")) {
+		return f->name;
+	}
+	return NULL;
+}
+
+#define THUNK_MAXINSTR 4
+
+static bool is_thunk_jump(RAnalFunction *fcn, RAnalOp *op) {
+	switch (op->type) {
+	case R_ANAL_OP_TYPE_JMP:
+		return op->jump != UT64_MAX && !r_anal_function_contains (fcn, op->jump);
+	case R_ANAL_OP_TYPE_UJMP:
+	case R_ANAL_OP_TYPE_RJMP:
+	case R_ANAL_OP_TYPE_IJMP:
+	case R_ANAL_OP_TYPE_IRJMP:
+	case R_ANAL_OP_TYPE_MJMP:
+		return true;
+	}
+	return false;
+}
+
+// a thunk only materializes its target before an unconditional jump out:
+// plt and macho stubs, ppc/arm glue and msvc incremental linking jumps
+static bool is_thunk(RCore *core, RAnalFunction *fcn) {
+	if (RVecAnalBlockPtr_length (&fcn->bbs) != 1) {
+		return false;
+	}
+	RAnalBlock *bb = *RVecAnalBlockPtr_at (&fcn->bbs, 0);
+	if (bb->ninstr < 1 || bb->ninstr > THUNK_MAXINSTR + 1) {
+		return false;
+	}
+	int setup = 0;
+	bool thunk = false;
+	int i;
+	for (i = 0; i < bb->ninstr; i++) {
+		RAnalOp *op = r_core_anal_op (core, r_anal_bb_opaddr_i (bb, i), R_ARCH_OP_MASK_BASIC);
+		if (!op) {
+			return false;
+		}
+		const ut32 type = op->type;
+		if (i == bb->ninstr - 1) {
+			// a direct jump with setup before it is a tail call, not a thunk
+			thunk = is_thunk_jump (fcn, op) && (type != R_ANAL_OP_TYPE_JMP || !setup);
+		} else if (type != R_ANAL_OP_TYPE_NOP && type != R_ANAL_OP_TYPE_NULL) { // endbr64 decodes as null
+			setup++;
+			if (setup >= THUNK_MAXINSTR || (type != R_ANAL_OP_TYPE_LEA && type != R_ANAL_OP_TYPE_ADD
+					&& type != R_ANAL_OP_TYPE_LOAD && type != R_ANAL_OP_TYPE_MOV)) {
+				r_anal_op_free (op);
+				return false;
+			}
+		}
+		r_anal_op_free (op);
+	}
+	return thunk;
+}
+
 static void autoname_imp_trampoline(RCore *core, RAnalFunction *fcn) {
 	if (RVecAnalBlockPtr_length (&fcn->bbs) == 1 && (*RVecAnalBlockPtr_at (&fcn->bbs, 0))->ninstr == 1) {
 		// TODO seems wasteful, maybe we should add a function to only retrieve the first?
 		RVecAnalRef *refs = r_anal_function_get_refs (fcn);
+		bool renamed = false;
 		if (refs && RVecAnalRef_length (refs) == 1) {
 			RAnalRef *ref = RVecAnalRef_at (refs, 0);
 			int rt = R_ANAL_REF_TYPE_MASK (ref->type);
@@ -604,10 +832,24 @@ static void autoname_imp_trampoline(RCore *core, RAnalFunction *fcn) {
 					char *newname = r_str_newf ("sub.%s", flg->name + 8);
 					r_anal_function_rename_unique (fcn, newname);
 					free (newname);
+					renamed = true;
 				}
 			}
 		}
 		RVecAnalRef_free (refs);
+		if (!renamed) {
+			// a lone jmp, like the incremental linking thunks of MSVC, is named after its target
+			RAnalOp *op = r_core_anal_op (core, fcn->addr, R_ARCH_OP_MASK_BASIC);
+			if (op && op->type == R_ANAL_OP_TYPE_JMP && op->jump != UT64_MAX) {
+				const char *target = trampoline_target_name (core, op->jump);
+				if (target) {
+					char *newname = r_str_newf ("j.%s", target);
+					r_anal_function_rename_unique (fcn, newname);
+					free (newname);
+				}
+			}
+			r_anal_op_free (op);
+		}
 		return;
 	}
 	autoname_tail_jmp_stub (core, fcn);
@@ -710,12 +952,11 @@ static bool trycatch_found_cb(const RBinTrycatch *tc, void *user) {
 }
 
 // Analyze exception handlers in their owning function without adding CFG edges.
-static bool anal_trycatch(const RBinTrycatch *tc, void *user) {
-	RAnalFunction *fcn = user;
+static void anal_trycatch(RAnalFunction *fcn, const RBinTrycatch *tc) {
 	RAnal *anal = fcn->anal;
 	const ut64 handler = tc->handler;
 	if (tc->kind == R_BIN_TRYCATCH_FINALLY || handler == fcn->addr || block_in (anal, NULL, handler)) {
-		return true;
+		return;
 	}
 	const int saved = fcn->stack;
 	trycatch_depth (anal, fcn, tc->to);
@@ -723,6 +964,15 @@ static bool anal_trycatch(const RBinTrycatch *tc, void *user) {
 		R_LOG_DEBUG ("Cannot analyze exception handler at 0x%08"PFMT64x, handler);
 	}
 	fcn->stack = saved;
+}
+
+static bool collect_trycatch(const RBinTrycatch *tc, void *user) {
+	RBinTrycatch *copy = RVecRBinTrycatch_emplace_back (user);
+	if (!copy) {
+		return false;
+	}
+	*copy = *tc;
+	copy->type = NULL;
 	return true;
 }
 
@@ -732,8 +982,29 @@ static void core_anal_fcn_trycatch(RCore *core, RAnalFunction *fcn) {
 	}
 	RBinFile *bf = r_bin_cur (core->bin);
 	if (bf) {
-		r_bin_trycatch_foreach (bf, fcn->addr, anal_trycatch, fcn);
+		RVecRBinTrycatch regions;
+		RVecRBinTrycatch_init (&regions);
+		if (r_bin_trycatch_foreach (bf, fcn->addr, collect_trycatch, &regions)) {
+			const RBinTrycatch *tc;
+			R_VEC_FOREACH (&regions, tc) {
+				anal_trycatch (fcn, tc);
+			}
+		}
+		RVecRBinTrycatch_fini (&regions);
 	}
+}
+
+static bool add_analyzed_function(RCore *core, RAnalFunction *fcn) {
+	// Distinct C++ constructor and destructor variants can demangle to the same method.
+	if (r_str_startswith (fcn->name, "method.")) {
+		RAnalFunction *other = r_anal_get_function_byname (core->anal, fcn->name);
+		if (other && other->addr != fcn->addr) {
+			r_anal_function_rename_unique (fcn, fcn->name);
+		}
+	}
+	core_anal_fcn_trycatch (core, fcn);
+	R_MASK_SET (fcn->attrs, R_ANAL_FCN_ATTR_THUNK, is_thunk (core, fcn));
+	return r_anal_add_function (core->anal, fcn);
 }
 
 static bool __core_anal_fcn(RCore *core, ut64 at, ut64 from, int reftype, int depth) {
@@ -750,13 +1021,9 @@ static bool __core_anal_fcn(RCore *core, ut64 at, ut64 from, int reftype, int de
 	RVecUT64_init (&next);
 	int fcnlen = 0;
 	RAnalFunction *fcn = r_anal_function_new (core->anal);
+	bool registered = false;
 	R_WARN_IF_FAIL (fcn);
 	const char *fcnpfx = r_anal_fcn_prefix_at (core->anal, at);
-#if 0
-	if (R_STR_ISEMPTY (fcnpfx)) {
-		fcnpfx = "fcn";
-	}
-#endif
 	const char *cc = r_anal_cc_default (core->anal);
 	if (!cc) {
 		const bool isvm = r_arch_info (core->anal->arch, R_ARCH_INFO_ISVM) == R_ARCH_INFO_ISVM;
@@ -835,10 +1102,10 @@ static bool __core_anal_fcn(RCore *core, ut64 at, ut64 from, int reftype, int de
 				f = r_core_flag_get_by_spaces (core->flags, false, fcn->addr);
 				if (f && f->name && !r_str_startswith (f->name, "sect")) { /* Check if it's already flagged */
 					char *new_name = strdup (f->name);
-					if (is_entry_flag (f)) {
+					RVecRBinSymbol *syms = r_bin_get_symbols_vec (core->bin);
+					if (syms && is_entry_flag (f)) {
 						ut64 baddr = r_config_get_i (core->config, "bin.baddr");
 						RBinSymbol *sym;
-						RVecRBinSymbol *syms = r_bin_get_symbols_vec (core->bin);
 						R_VEC_FOREACH (syms, sym) {
 							if (sym->type && (sym->paddr + baddr) == fcn->addr && !strcmp (sym->type, R_BIN_TYPE_FUNC_STR)) {
 								free (new_name);
@@ -856,11 +1123,7 @@ static bool __core_anal_fcn(RCore *core, ut64 at, ut64 from, int reftype, int de
 					if (R_STR_ISEMPTY (myfcnpfx) || !strcmp (myfcnpfx, "fcn")) {
 						myfcnpfx = r_anal_fcn_prefix_at (core->anal, fcn->addr);
 					}
-					if (R_STR_ISEMPTY (myfcnpfx)) {
-						fcn->name = r_str_newf ("fcn_%08"PFMT64x, fcn->addr);
-					} else {
-						fcn->name = r_str_newf ("%s.%08"PFMT64x, myfcnpfx, fcn->addr);
-					}
+					fcn->name = r_str_newf ("%s.%08"PFMT64x, myfcnpfx, fcn->addr);
 					autoname_imp_trampoline (core, fcn);
 					/* Add flag */
 					r_flag_space_push (core->flags, R_FLAGS_FS_FUNCTIONS);
@@ -874,12 +1137,13 @@ static bool __core_anal_fcn(RCore *core, ut64 at, ut64 from, int reftype, int de
 				RAnalRefType ref_type = reftype == UT64_MAX ? R_ANAL_REF_TYPE_CODE : reftype;
 				r_anal_xrefs_set (core->anal, from, fcn->addr, ref_type | R_ANAL_REF_TYPE_EXEC);
 			}
-			core_anal_fcn_trycatch (core, fcn);
-			if (!r_anal_add_function (core->anal, fcn)) {
+			if (!add_analyzed_function (core, fcn)) {
 				r_anal_function_free (fcn);
 				fcn = NULL;
 				break;
 			}
+			(void)r_ref (fcn);
+			registered = true;
 			if (has_next) {
 				ut64 addr = r_anal_function_max_addr (fcn);
 				RIOMap *map = r_io_map_get_at (core->io, addr);
@@ -919,12 +1183,13 @@ static bool __core_anal_fcn(RCore *core, ut64 at, ut64 from, int reftype, int de
 			r_core_anal_fcn (core, *iter, from, 0, depth - 1);
 		}
 	}
-	if (fcn && is_x86) {
+	if (fcn && is_x86 && (!registered || r_anal_function_is_registered (fcn))) {
 		r_anal_function_check_bp_use (fcn);
 		if (!fcn->bp_frame) {
 			r_anal_function_delete_vars_by_kind (fcn, R_ANAL_VAR_KIND_BPV);
 		}
 	}
+	r_unref (fcn);
 	RVecUT64_fini (&next);
 	r_anal_hint_free (hint);
 	return true;
@@ -950,10 +1215,11 @@ error:
 				r_flag_set (core->flags, fcn->name, at, r_anal_function_linear_size (fcn));
 				r_flag_space_pop (core->flags);
 			}
-			core_anal_fcn_trycatch (core, fcn);
-			if (!r_anal_add_function (core->anal, fcn)) {
+			if (!add_analyzed_function (core, fcn)) {
 				r_anal_function_free (fcn);
 				fcn = NULL;
+			} else {
+				(void)r_ref (fcn);
 			}
 		}
 		if (fcn && has_next) {
@@ -971,12 +1237,13 @@ error:
 			}
 		}
 	}
-	if (fcn && is_x86) {
+	if (fcn && is_x86 && r_anal_function_is_registered (fcn)) {
 		r_anal_function_check_bp_use (fcn);
 		if (!fcn->bp_frame) {
 			r_anal_function_delete_vars_by_kind (fcn, R_ANAL_VAR_KIND_BPV);
 		}
 	}
+	r_unref (fcn);
 	RVecUT64_fini (&next);
 	r_anal_hint_free (hint);
 	return false;
@@ -1108,6 +1375,8 @@ static void print_hint_h_format(RCore *core, HintNode *node) {
 			case R_ANAL_ADDR_HINT_TYPE_REGUSE:
 				r_cons_printf (core->cons, " reguse='%s'", record->reguse);
 				break;
+			default:
+				break;
 			}
 		}
 		break;
@@ -1196,6 +1465,8 @@ static void hint_node_print(RCore *core, HintNode *node, int mode, PJ *pj) {
 				case R_ANAL_ADDR_HINT_TYPE_REGUSE:
 					hint_addr_str (core, node->addr, "ahR", record->reguse);
 					break;
+				default:
+					break;
 				}
 			}
 			break;
@@ -1271,6 +1542,8 @@ static void hint_node_print(RCore *core, HintNode *node, int mode, PJ *pj) {
 					break;
 				case R_ANAL_ADDR_HINT_TYPE_REGUSE:
 					pj_ks (pj, "reguse", record->reguse);
+					break;
+				default:
 					break;
 				}
 			}
@@ -1406,7 +1679,19 @@ R_API void r_core_anal_hint_print(RCore *core, ut64 addr, int mode) {
 	r_rbtree_free (tree, hint_node_free, NULL);
 }
 
-static char *core_anal_graph_label(RCore *core, RAnalBlock *bb, int opts) {
+static char *core_graph_block_body(RCore *core, RAnalBlock *bb, HtUP *decompiled) {
+	if (!r_config_get_b (core->config, "graph.body")) {
+		return strdup ("");
+	}
+	const char *cmd = r_config_get (core->config, "cmd.bbgraph");
+	if (r_str_eq (cmd, "pdcb")) {
+		RStrBuf *body = decompiled? ht_up_find (decompiled, bb->addr, NULL): NULL;
+		return strdup (body? r_strbuf_get (body): "");
+	}
+	return r_core_cmd_str_at (core, bb->addr, R_STR_ISEMPTY (cmd)? "pdb": cmd);
+}
+
+static char *core_anal_graph_label(RCore *core, RAnalBlock *bb, int opts, HtUP *decompiled) {
 	const bool is_html = core->cons->context->is_html;
 	const bool is_json = opts & R_CORE_ANAL_JSON;
 	char *cmdstr = NULL, *filestr = NULL, *str = NULL;
@@ -1436,6 +1721,8 @@ static char *core_anal_graph_label(RCore *core, RAnalBlock *bb, int opts) {
 			}
 		}
 		cmdstr = r_strbuf_drain (sb);
+	} else if (!(opts & R_CORE_ANAL_GRAPHDIFF) && R_STR_ISNOTEMPTY (r_config_get (core->config, "cmd.bbgraph"))) {
+		cmdstr = core_graph_block_body (core, bb, decompiled);
 	} else if (opts & R_CORE_ANAL_STAR) {
 		str = r_core_cmd_strf (core, "'@0x%08"PFMT64x"'pdb %"PFMT64u, bb->addr, bb->size);
 	} else if (opts & R_CORE_ANAL_GRAPHBODY) {
@@ -1445,7 +1732,7 @@ static char *core_anal_graph_label(RCore *core, RAnalBlock *bb, int opts) {
 		if (truncated) {
 			bbsize = graph_bb_maxsize;
 		}
-		const bool scrColor = r_config_get (core->config, "scr.color");
+		const int scrColor = r_config_get_i (core->config, "scr.color");
 		const bool scrUtf8 = r_config_get_b (core->config, "scr.utf8");
 		r_config_set_i (core->config, "scr.color", COLOR_MODE_DISABLED);
 		r_config_set_b (core->config, "scr.utf8", false);
@@ -1610,7 +1897,6 @@ static int core_anal_graph_construct_edges(RCore *core, RAnalFunction *fcn, int 
 
 static int core_anal_graph_construct_nodes(RCore *core, RAnalFunction *fcn, int opts, PJ *pj, Sdb *DB) {
 	RAnalBlock *bbi;
-	RAnalBlock **iter;
 	int is_keva = opts & R_CORE_ANAL_KEYVALUE;
 	int is_star = opts & R_CORE_ANAL_STAR;
 	int is_json = opts & R_CORE_ANAL_JSON;
@@ -1623,12 +1909,24 @@ static int core_anal_graph_construct_nodes(RCore *core, RAnalFunction *fcn, int 
 	char *pal_curr = palColorFor (cons, "graph.current");
 	char *pal_traced = palColorFor (cons, "graph.traced");
 	char *pal_box4 = palColorFor (cons, "graph.box4");
-	const char *font = r_config_get (core->config, "graph.font");
+	// node labels run commands that can change graph.font
+	char *font = strdup (r_config_get (core->config, "graph.font"));
 	bool color_current = r_config_get_i (core->config, "graph.gv.current");
 	char *str;
 	int nodes = 0;
-	R_VEC_FOREACH (&fcn->bbs, iter) {
-		bbi = *iter;
+	const bool custom = !(opts & (R_CORE_ANAL_GRAPHDIFF | R_CORE_ANAL_GRAPHLINES))
+		&& !is_keva && R_STR_ISNOTEMPTY (r_config_get (core->config, "cmd.bbgraph"));
+	HtUP *decompiled = custom && r_config_get_b (core->config, "graph.body")
+		&& r_str_eq (r_config_get (core->config, "cmd.bbgraph"), "pdcb")? r_core_pdc_blocks (core, fcn): NULL;
+	// cmd.bbgraph can delete blocks or the function itself
+	const ut64 fcn_addr = fcn->addr;
+	char *fcn_name = strdup (fcn->name);
+	size_t i;
+	RFreeze *blocks = r_anal_function_freeze_blocks (fcn);
+	r_freeze_foreach (blocks, i, bbi) {
+		if (r_anal_get_function_at (core->anal, fcn_addr) != fcn) {
+			break;
+		}
 		if (is_keva) {
 			sdb_array_push_num (DB, "bbs", bbi->addr, 0);
 			sdb_num_setf (DB, bbi->size, 0, "bb.0x%08"PFMT64x".size", bbi->addr); // bb.<addr>.size=<num>
@@ -1637,6 +1935,20 @@ static int core_anal_graph_construct_nodes(RCore *core, RAnalFunction *fcn, int 
 			pj_o (pj);
 			pj_kn (pj, "addr", bbi->addr);
 			pj_kn (pj, "size", bbi->size);
+			if (opts & R_CORE_ANAL_GRAPHDIFF) {
+				const RAnalDiff *diff = bbi->diff;
+				if (diff && diff->addr != UT64_MAX) {
+					pj_ks (pj, "diff", diff->dist == 1? "equal": "changed");
+					pj_kn (pj, "diff_addr", diff->addr);
+				} else {
+					pj_ks (pj, "diff", "unmatched");
+				}
+			}
+			if (custom) {
+				char *body = core_graph_block_body (core, bbi, decompiled);
+				pj_ks (pj, "body", r_str_get (body));
+				free (body);
+			}
 			if (bbi->jump != UT64_MAX) {
 				pj_kn (pj, "jump", bbi->jump);
 			}
@@ -1707,7 +2019,7 @@ static int core_anal_graph_construct_nodes(RCore *core, RAnalFunction *fcn, int 
 			pj_end (pj);
 			continue;
 		}
-		if ((str = core_anal_graph_label (core, bbi, opts))) {
+		if ((str = core_anal_graph_label (core, bbi, opts, decompiled))) {
 			if (opts & R_CORE_ANAL_GRAPHDIFF) {
 				const bool ismatch = (bbi->diff && bbi->diff->type == R_ANAL_DIFF_TYPE_MATCH);
 				const bool isunmatch = (bbi->diff && bbi->diff->type == R_ANAL_DIFF_TYPE_UNMATCH);
@@ -1763,7 +2075,8 @@ static int core_anal_graph_construct_nodes(RCore *core, RAnalFunction *fcn, int 
 								free (body_b64);
 								free (title);
 								r_diff_free (d);
-								return false;
+								nodes = false;
+								goto beach;
 							}
 							body_b64 = r_str_prepend (body_b64, "base64:");
 							r_cons_printf (core->cons, "agn %s %s %s\n", title, body_b64, difftype);
@@ -1775,7 +2088,7 @@ static int core_anal_graph_construct_nodes(RCore *core, RAnalFunction *fcn, int 
 							r_cons_printf (core->cons, " \"0x%08"PFMT64x"\" [fillcolor=\"%s\","
 							"color=\"black\", fontname=\"%s\","
 							" label=\"%s\", URL=\"%s/0x%08"PFMT64x"\"]\n",
-							bbi->addr, difftype, font, diffstr, fcn->name,
+							bbi->addr, difftype, font, diffstr, fcn_name,
 							bbi->addr);
 						}
 						free (diffstr);
@@ -1788,7 +2101,8 @@ static int core_anal_graph_construct_nodes(RCore *core, RAnalFunction *fcn, int 
 								free (body_b64);
 								free (title);
 								r_diff_free (d);
-								return false;
+								nodes = false;
+								goto beach;
 							}
 							body_b64 = r_str_prepend (body_b64, "base64:");
 							r_cons_printf (core->cons, "agn %s %s %s\n", title, body_b64, difftype);
@@ -1798,7 +2112,7 @@ static int core_anal_graph_construct_nodes(RCore *core, RAnalFunction *fcn, int 
 							r_cons_printf (core->cons, " \"0x%08"PFMT64x"\" [fillcolor=\"%s\","
 									"color=\"black\", fontname=\"%s\","
 									" label=\"%s\", URL=\"%s/0x%08"PFMT64x"\"]\n",
-									bbi->addr, difftype, font, str, fcn->name, bbi->addr);
+									bbi->addr, difftype, font, str, fcn_name, bbi->addr);
 						}
 					}
 					r_diff_free (d);
@@ -1837,7 +2151,8 @@ static int core_anal_graph_construct_nodes(RCore *core, RAnalFunction *fcn, int 
 						if (!title || !body_b64) {
 								free (body_b64);
 								free (title);
-								return false;
+								nodes = false;
+								goto beach;
 						}
 						body_b64 = r_str_prepend (body_b64, "base64:");
 						r_cons_printf (core->cons, "agn %s %s %d\n", title, body_b64, color);
@@ -1848,14 +2163,14 @@ static int core_anal_graph_construct_nodes(RCore *core, RAnalFunction *fcn, int 
 							r_cons_printf (core->cons, "\t\"0x%08"PFMT64x"\" ["
 								"URL=\"%s/0x%08"PFMT64x"\", "
 								"%sfontname=\"%s\"]\n",
-								bbi->addr, fcn->name, bbi->addr,
+								bbi->addr, fcn_name, bbi->addr,
 								fill_color, font);
 						} else {
 							r_cons_printf (core->cons, "\t\"0x%08"PFMT64x"\" ["
 								"URL=\"%s/0x%08"PFMT64x"\", "
 								"%sfontname=\"%s\", "
 								"label=\"%s\"]\n",
-								bbi->addr, fcn->name, bbi->addr,
+								bbi->addr, fcn_name, bbi->addr,
 								fill_color, font, str);
 						}
 					}
@@ -1865,6 +2180,11 @@ static int core_anal_graph_construct_nodes(RCore *core, RAnalFunction *fcn, int 
 			free (str);
 		}
 	}
+beach:
+	r_freeze_release (blocks);
+	free (fcn_name);
+	free (font);
+	ht_up_free (decompiled);
 	return nodes;
 }
 
@@ -1924,8 +2244,11 @@ static int core_anal_graph_nodes(RCore *core, RAnalFunction *fcn, GraphOptions *
 		pj_k (pj, "blocks");
 		pj_a (pj);
 	}
+	const ut64 fcn_addr = fcn->addr;
 	nodes += core_anal_graph_construct_nodes (core, fcn, go->opts, pj, DB);
-	nodes += core_anal_graph_construct_edges (core, fcn, go->opts, pj, DB);
+	if (r_anal_get_function_at (core->anal, fcn_addr) == fcn) {
+		nodes += core_anal_graph_construct_edges (core, fcn, go->opts, pj, DB);
+	}
 	if (go->is_json) {
 		pj_end (pj);
 		pj_end (pj);
@@ -2079,34 +2402,36 @@ R_API bool r_core_anal_fcn(RCore *core, ut64 at, ut64 from, int reftype, int dep
 			return true;
 		}
 	}
-	if (__core_anal_fcn (core, at, from, reftype, depth - 1)) {
-		// split function if overlaps
-		if (fcn) {
-			r_anal_function_resize (fcn, at - fcn->addr);
-		}
-		return true;
+	if (fcn) {
+		(void)r_ref (fcn);
 	}
-	return false;
+	const bool analyzed = __core_anal_fcn (core, at, from, reftype, depth - 1);
+	if (analyzed && fcn && r_anal_function_is_registered (fcn) && at > fcn->addr) {
+		r_anal_function_resize (fcn, at - fcn->addr);
+	}
+	r_unref (fcn);
+	return analyzed;
 }
 
 /* if addr is 0, remove all functions
  * otherwise remove the function addr falls into */
 R_API int r_core_anal_fcn_clean(RCore *core, ut64 addr) {
-	RAnalFunction *fcni;
-	RListIter *iter, *iter_tmp;
-
 	if (!addr) {
 		r_list_purge (core->anal->fcns);
-		if (!(core->anal->fcns = r_list_new ())) {
-			return false;
-		}
-	} else {
-		r_list_foreach_safe (core->anal->fcns, iter, iter_tmp, fcni) {
-			if (r_anal_function_contains (fcni, addr)) {
-				r_anal_function_delete (core->anal, fcni);
-			}
+		return true;
+	}
+	RFreeze *fcns = r_anal_freeze_functions (core->anal);
+	if (!fcns) {
+		return false;
+	}
+	RAnalFunction *fcn;
+	size_t i;
+	r_freeze_foreach (fcns, i, fcn) {
+		if (r_anal_function_is_registered (fcn) && r_anal_function_contains (fcn, addr)) {
+			r_anal_function_delete (core->anal, fcn);
 		}
 	}
+	r_freeze_release (fcns);
 	return true;
 }
 
@@ -2116,6 +2441,7 @@ R_API int r_core_print_bb_custom(RCore *core, RAnalFunction *fcn) {
 	if (!fcn) {
 		return false;
 	}
+	const ut64 fcn_addr = fcn->addr;
 
 	RConfigHold *hc = r_config_hold_new (core->config);
 	r_config_hold (hc, "scr.color", "scr.utf8", "asm.marks", "asm.addr", "asm.lines",
@@ -2130,20 +2456,26 @@ R_API int r_core_print_bb_custom(RCore *core, RAnalFunction *fcn) {
 	r_config_set_i (core->config, "asm.lines.fcn", 0);
 	r_config_set_i (core->config, "asm.bytes", 0);
 
-	R_VEC_FOREACH (&fcn->bbs, iter) {
-		bb = *iter;
+	HtUP *decompiled = r_config_get_b (core->config, "graph.body")
+		&& r_str_eq (r_config_get (core->config, "cmd.bbgraph"), "pdcb")? r_core_pdc_blocks (core, fcn): NULL;
+	// cmd.bbgraph can delete blocks or the function itself
+	size_t i;
+	RFreeze *blocks = r_anal_function_freeze_blocks (fcn);
+	r_freeze_foreach (blocks, i, bb) {
 		if (bb->addr == UT64_MAX) {
 			continue;
 		}
 		char *title = get_title (bb->addr);
-		char *body = r_core_cmd_strf (core, "pdb @ 0x%08"PFMT64x, bb->addr);
-		char *body_b64 = r_base64_encode_dyn ((const ut8*)body, -1);
-		if (!title || !body || !body_b64) {
+		char *body = core_graph_block_body (core, bb, decompiled);
+		char *body_b64 = body? r_base64_encode_dyn ((const ut8 *)body, -1): NULL;
+		if (!title || !body || !body_b64 || r_anal_get_function_at (core->anal, fcn_addr) != fcn) {
 			free (body_b64);
 			free (body);
 			free (title);
+			r_freeze_release (blocks);
 			r_config_hold_restore (hc);
 			r_config_hold_free (hc);
+			ht_up_free (decompiled);
 			return false;
 		}
 		body_b64 = r_str_prepend (body_b64, "base64:");
@@ -2152,9 +2484,11 @@ R_API int r_core_print_bb_custom(RCore *core, RAnalFunction *fcn) {
 		free (body_b64);
 		free (title);
 	}
+	r_freeze_release (blocks);
 
 	r_config_hold_restore (hc);
 	r_config_hold_free (hc);
+	ht_up_free (decompiled);
 
 	R_VEC_FOREACH (&fcn->bbs, iter) {
 		bb = *iter;
@@ -2334,9 +2668,6 @@ R_API void r_core_anal_callgraph(RCore *core, ut64 addr, int fmt) {
 	switch (fmt) {
 	case R_GRAPH_FORMAT_JSON:
 		pj = pj_new ();
-		if (!pj) {
-			return;
-		}
 		pj_a (pj);
 		break;
 	case R_GRAPH_FORMAT_GML:
@@ -2594,10 +2925,17 @@ R_API char *r_core_anal_fcn_name(RCore *core, RAnalFunction *fcn) {
 	return name;
 }
 
-#define FCN_LIST_VERBOSE_ENTRY "%s0x%0*"PFMT64x" %5d %4"PFMT64d" %5d %5d %5d %4d 0x%0*"PFMT64x" %5"PFMT64d" 0x%0*"PFMT64x" %5"PFMT64u" %4d %6d %4"PFMT64u" %5d %s%s%s%s\n"
+static char *fcn_attrs_tostring(RAnalFunction *fcn) {
+	r_anal_function_islineal (fcn);
+	r_anal_function_count_refs (fcn, R_ANAL_REF_TYPE_CALL);
+	return r_anal_function_attrs_tostring (fcn->attrs, false);
+}
+
+#define FCN_LIST_VERBOSE_ENTRY "%s0x%0*"PFMT64x" %4"PFMT64d" %5d %5d %5d %4d 0x%0*"PFMT64x" %5"PFMT64d" 0x%0*"PFMT64x" %5"PFMT64u" %4d %6d %4"PFMT64u" %5d %-5s %s%s%s%s\n"
 
 static int fcn_print_verbose(RCore *core, RAnalFunction *fcn, bool use_color) {
 	char *name = r_core_anal_fcn_name (core, fcn);
+	char *attrs = fcn_attrs_tostring (fcn);
 	int ebbs = 0;
 	int addrwidth = 8;
 	const char *color = "";
@@ -2620,7 +2958,7 @@ static int fcn_print_verbose(RCore *core, RAnalFunction *fcn, bool use_color) {
 	}
 
 	r_cons_printf (core->cons, FCN_LIST_VERBOSE_ENTRY, color,
-			addrwidth, fcn->addr, fcn->is_noreturn,
+			addrwidth, fcn->addr,
 			r_anal_function_realsize (fcn),
 			(int)RVecAnalBlockPtr_length (&fcn->bbs),
 			r_anal_function_count_edges (fcn, &ebbs),
@@ -2634,10 +2972,12 @@ static int fcn_print_verbose(RCore *core, RAnalFunction *fcn, bool use_color) {
 			r_anal_var_count_args (fcn),
 			r_anal_function_count_xrefs (fcn, R_ANAL_REF_TYPE_ANY),
 			fcn->maxstack,
+			*attrs? attrs: "-",
 			fcn->pin? fcn->pin: "",
 			fcn->pin? " ": "",
 			name,
 			color_end);
+	free (attrs);
 	free (name);
 	return 0;
 }
@@ -2676,11 +3016,11 @@ static int fcn_list_verbose(RCore *core, RList *fcns, const char *sortby) {
 	}
 
 	// TODO: add ninstr and islineal?
-	r_cons_printf (core->cons, "%-*s %5s %4s %5s %5s %5s %4s %*s range %-*s %s %s %s %s %s %s\n",
-			headeraddr_width, "address", "noret", "size", "nbbs", "edges", "cc", "cost",
+	r_cons_printf (core->cons, "%-*s %4s %5s %5s %5s %4s %*s range %-*s %s %s %s %s %s %s %s\n",
+			headeraddr_width, "address", "size", "nbbs", "edges", "cc", "cost",
 			headeraddr_width, "min bound", headeraddr_width, "max bound", "calls",
-			"locals", "args", "xref", "frame", "name");
-	r_cons_printf (core->cons, "%s ===== ===== ===== ===== ===== ==== %s ===== %s ===== ====== ==== ==== ===== ====\n",
+			"locals", "args", "xref", "frame", "attrs", "name");
+	r_cons_printf (core->cons, "%s ===== ===== ===== ===== ==== %s ===== %s ===== ====== ==== ==== ===== ===== ====\n",
 			headeraddr, headeraddr, headeraddr);
 	RListIter *iter;
 	RAnalFunction *fcn;
@@ -2969,24 +3309,33 @@ static char *filename(RCore *core, ut64 addr) {
 	return NULL;
 }
 
-static bool is_recursive(RCore *core, RAnalFunction *fcn) {
-	bool res = false;
-	RVecAnalRef *refs = r_core_anal_fcn_get_calls (core, fcn);
-	if (refs && !RVecAnalRef_empty (refs)) {
-		RAnalRef *refi;
-		ut64 at = fcn->addr;
-		R_VEC_FOREACH (refs, refi) {
-			if (at == refi->addr) {
-				res = true;
-				break;
+static int fcn_json_refs(PJ *pj, const char *key, RVecAnalRef *refs, RAnalFunction *source, bool *recursive) {
+	const bool incoming = !source;
+	int degree = 0;
+	pj_ka (pj, key);
+	if (refs) {
+		RAnalRef *ref;
+		R_VEC_FOREACH (refs, ref) {
+			const int type = R_ANAL_REF_TYPE_MASK (ref->type);
+			if (type == R_ANAL_REF_TYPE_CALL || (incoming && type == R_ANAL_REF_TYPE_CODE)) {
+				degree++;
+				if (source && ref->addr == source->addr) {
+					*recursive = true;
+				}
 			}
+			pj_o (pj);
+			pj_kn (pj, "from", incoming? ref->addr: ref->at);
+			pj_kn (pj, "to", incoming? ref->at: ref->addr);
+			pj_ks (pj, "type", r_anal_ref_type_tostring (ref->type));
+			pj_end (pj);
 		}
+		RVecAnalRef_free (refs);
 	}
-	RVecAnalRef_free (refs);
-	return res;
+	pj_end (pj);
+	return degree;
 }
 
-static int fcn_print_json(RCore *core, RAnalFunction *fcn, bool dorefs, PJ *pj) {
+static int fcn_print_json(RCore *core, RAnalFunction *fcn, bool dorefs, bool detail, PJ *pj) {
 	if (!pj) {
 		return -1;
 	}
@@ -3001,11 +3350,9 @@ static int fcn_print_json(RCore *core, RAnalFunction *fcn, bool dorefs, PJ *pj) 
 		pj_ks (pj, "pin", fcn->pin);
 	}
 	pj_kn (pj, "size", r_anal_function_linear_size (fcn));
-	pj_ks (pj, "is-pure", r_str_bool (r_anal_function_purity (fcn)));
+	r_anal_function_purity (fcn);
+	r_anal_function_islineal (fcn);
 	pj_kn (pj, "realsz", r_anal_function_realsize (fcn));
-	pj_kb (pj, "noreturn", fcn->is_noreturn);
-	pj_kb (pj, "inline", r_anal_function_is_inline (fcn));
-	pj_kb (pj, "recursive", is_recursive (core, fcn));
 	pj_ki (pj, "stackframe", fcn->maxstack);
 	{
 		const char *fcncc = r_anal_function_cc (fcn);
@@ -3016,7 +3363,7 @@ static int fcn_print_json(RCore *core, RAnalFunction *fcn, bool dorefs, PJ *pj) 
 	{
 		RFlagItem *fi = r_flag_get_in (core->flags, fcn->addr);
 		if (fi) {
-			RFlagItemMeta *fim = r_flag_get_meta (core->flags, fi->id);
+			const RFlagItemMeta *fim = r_flag_get_meta (core->flags, fi->id);
 			if (fim && fim->color) {
 				pj_ks (pj, "color", fim->color);
 			}
@@ -3030,10 +3377,29 @@ static int fcn_print_json(RCore *core, RAnalFunction *fcn, bool dorefs, PJ *pj) 
 		pj_ks (pj, "file", fn);
 		free (fn);
 	}
+	Sdb *dwarf = sdb_ns (core->anal->sdb, "dwarf", 0);
+	Sdb *rust = dwarf? sdb_ns (dwarf, "rust", 0): NULL;
+	if (rust) {
+		const char *access = sdb_const_getf (rust, NULL, "0x%" PFMT64x ".access", fcn->addr);
+		const char *external = sdb_const_getf (rust, NULL, "0x%" PFMT64x ".external", fcn->addr);
+		const bool nocall = sdb_num_getf (rust, NULL, "0x%" PFMT64x ".nocall", fcn->addr);
+		if (access || external || nocall) {
+			pj_ko (pj, "rust");
+			if (access) {
+				pj_ks (pj, "access", access);
+			}
+			if (external) {
+				pj_kb (pj, "external", *external == '1');
+			}
+			if (nocall) {
+				pj_kb (pj, "nocall", true);
+			}
+			pj_end (pj);
+		}
+	}
 	pj_ks (pj, "type", r_anal_functiontype_tostring (fcn->type));
 	pj_ki (pj, "nbbs", (int)RVecAnalBlockPtr_length (&fcn->bbs));
 	pj_ki (pj, "tracecov", r_anal_function_coverage(fcn));
-	pj_kb (pj, "is-lineal", r_anal_function_islineal (fcn));
 	pj_ki (pj, "ninstrs", r_anal_function_instrcount (fcn));
 	pj_ki (pj, "edges", r_anal_function_count_edges (fcn, &ebbs));
 	pj_ki (pj, "ebbs", ebbs);
@@ -3057,7 +3423,22 @@ static int fcn_print_json(RCore *core, RAnalFunction *fcn, bool dorefs, PJ *pj) 
 	}
 	int outdegree = 0;
 	int indegree = 0;
-	if (dorefs) {
+	bool recursive = false;
+	if (detail) {
+		pj_ko (pj, "refs");
+		outdegree = fcn_json_refs (pj, "out", r_anal_function_get_refs (fcn), fcn, &recursive);
+		indegree = fcn_json_refs (pj, "in", r_anal_function_get_xrefs (fcn), NULL, NULL);
+		pj_end (pj);
+		pj_ko (pj, "vars");
+		pj_k (pj, "reg");
+		r_anal_var_list_show (core->anal, fcn, R_ANAL_VAR_KIND_REG, 'j', pj);
+		pj_k (pj, "sp");
+		r_anal_var_list_show (core->anal, fcn, R_ANAL_VAR_KIND_SPV, 'j', pj);
+		pj_k (pj, "bp");
+		r_anal_var_list_show (core->anal, fcn, R_ANAL_VAR_KIND_BPV, 'j', pj);
+		pj_end (pj);
+	} else if (dorefs) {
+		fcn->attrs &= ~R_ANAL_FCN_ATTR_RECURSIVE;
 		RVecAnalRef *refs = r_anal_function_get_refs (fcn);
 		if (refs && !RVecAnalRef_empty (refs)) {
 			RAnalRef *refi;
@@ -3067,6 +3448,9 @@ static int fcn_print_json(RCore *core, RAnalFunction *fcn, bool dorefs, PJ *pj) 
 				int rt = R_ANAL_REF_TYPE_MASK (refi->type);
 				if (rt == R_ANAL_REF_TYPE_CALL) {
 					outdegree++;
+					if (refi->addr == fcn->addr) {
+						fcn->attrs |= R_ANAL_FCN_ATTR_RECURSIVE;
+					}
 				}
 				if (rt == R_ANAL_REF_TYPE_CODE || rt == R_ANAL_REF_TYPE_CALL) {
 					pj_o (pj);
@@ -3141,17 +3525,7 @@ static int fcn_print_json(RCore *core, RAnalFunction *fcn, bool dorefs, PJ *pj) 
 		}
 		RVecAnalRef_free (xrefs);
 	} else {
-		RVecAnalRef *refs = r_anal_function_get_refs (fcn);
-		if (refs) {
-			RAnalRef *refi;
-			R_VEC_FOREACH (refs, refi) {
-				int rt = R_ANAL_REF_TYPE_MASK (refi->type);
-				if (rt == R_ANAL_REF_TYPE_CALL) {
-					outdegree++;
-				}
-			}
-		}
-		RVecAnalRef_free (refs);
+		outdegree = r_anal_function_count_refs (fcn, R_ANAL_REF_TYPE_CALL);
 
 		RVecAnalRef *xrefs = r_anal_function_get_xrefs (fcn);
 		if (xrefs) {
@@ -3166,6 +3540,23 @@ static int fcn_print_json(RCore *core, RAnalFunction *fcn, bool dorefs, PJ *pj) 
 		RVecAnalRef_free (xrefs);
 	}
 
+	if (detail) {
+		ut64 attrs = fcn->attrs;
+		R_MASK_SET (attrs, R_ANAL_FCN_ATTR_RECURSIVE, recursive);
+		pj_ka (pj, "attr");
+		const RAnalFcnAttrInfo *ai;
+		size_t i;
+		for (i = 0; (ai = r_anal_function_attr_info (i)); i++) {
+			if (attrs & ai->bit) {
+				pj_s (pj, ai->name);
+			}
+		}
+		pj_end (pj);
+	} else {
+		char *attrs = r_anal_function_attrs_tostring (fcn->attrs, false);
+		pj_ks (pj, "attrs", attrs);
+		free (attrs);
+	}
 	pj_ki (pj, "indegree", indegree);
 	pj_ki (pj, "outdegree", outdegree);
 
@@ -3209,16 +3600,12 @@ static int fcn_list_json(RCore *core, RList *fcns, bool quiet, bool dorefs) {
 	RListIter *iter;
 	RAnalFunction *fcn;
 	PJ *pj = r_core_pj_new (core);
-	if (!pj) {
-		r_cons_println (core->cons, "[]");
-		return -1;
-	}
 	pj_a (pj);
 	r_list_foreach (fcns, iter, fcn) {
 		if (quiet) {
 			pj_n (pj, fcn->addr);
 		} else {
-			fcn_print_json (core, fcn, dorefs, pj);
+			fcn_print_json (core, fcn, dorefs, false, pj);
 		}
 	}
 	pj_end (pj);
@@ -3270,9 +3657,11 @@ static int fcn_print_detail(RCore *core, RAnalFunction *fcn) {
 	if (fcn->folded) {
 		r_cons_printf (cons, "afF @ 0x%08"PFMT64x"\n", fcn->addr);
 	}
-	if (fcn->is_inline) {
-		r_cons_printf (cons, "'0x%08"PFMT64x"'afia+ inline\n", fcn->addr);
+	char *attrs = r_anal_function_attrs_tostring (fcn->attrs & ~R_ANAL_FCN_ATTR_COMPUTED, false);
+	if (*attrs) {
+		r_cons_printf (cons, "'0x%08"PFMT64x"'afia+ %s\n", fcn->addr, attrs);
 	}
+	free (attrs);
 	// afS goes first, the afv[bs] offsets that follow are relative to the frame size
 	r_cons_printf (cons, "'0x%"PFMT64x"'afS %d\n", fcn->addr, fcn->maxstack);
 	r_core_cmdf (core, "afvb* @ 0x%"PFMT64x, fcn->addr);
@@ -3330,6 +3719,7 @@ static int fcn_print_legacy(RCore *core, RAnalFunction *fcn, bool dorefs) {
 	r_cons_printf (cons, "#\naddr: 0x%08"PFMT64x"\nname: %s\nsize: %"PFMT64u,
 			fcn->addr, name, r_anal_function_linear_size (fcn));
 	free (name);
+	r_anal_function_count_refs (fcn, R_ANAL_REF_TYPE_CALL);
 	r_cons_printf (cons, "\nis-pure: %s", r_str_bool (r_anal_function_purity (fcn)));
 	r_cons_printf (cons, "\nrealsz: %" PFMT64d, r_anal_function_realsize (fcn));
 	r_cons_printf (cons, "\nstackframe: %d", fcn->maxstack);
@@ -3457,8 +3847,8 @@ static int fcn_print_legacy(RCore *core, RAnalFunction *fcn, bool dorefs) {
 	r_cons_printf (cons, "\nmidbbins: %.02f", b);
 	double ratbins = b? ((double)a / b): 0;
 	r_cons_printf (cons, "\nratbbins: %.02f", ratbins);
-	r_cons_printf (cons, "\nnoreturn: %s", r_str_bool (fcn->is_noreturn));
-	r_cons_printf (cons, "\nrecursive: %s", r_str_bool (is_recursive (core, fcn)));
+	r_cons_printf (cons, "\nnoreturn: %s", r_str_bool (fcn->attrs & R_ANAL_FCN_ATTR_NORETURN));
+	r_cons_printf (cons, "\nrecursive: %s", r_str_bool (fcn->attrs & R_ANAL_FCN_ATTR_RECURSIVE));
 	r_cons_printf (cons, "\nin-degree: %d", indegree);
 	r_cons_printf (cons, "\nout-degree: %d", outdegree);
 
@@ -3523,7 +3913,7 @@ static int fcn_list_table(RCore *core, const char *q, int fmt) {
 	r_table_add_column (t, typeNumber, "addr", 0);
 	r_table_add_column (t, typeNumber, "size", 0);
 	r_table_add_column (t, typeString, "name", 0);
-	r_table_add_column (t, typeNumber, "noret", 0);
+	r_table_add_column (t, typeString, "attrs", 0);
 	r_table_add_column (t, typeNumber, "nbbs", 0);
 	r_table_add_column (t, typeNumber, "nins", 0);
 	r_table_add_column (t, typeNumber, "refs", 0);
@@ -3542,7 +3932,7 @@ static int fcn_list_table(RCore *core, const char *q, int fmt) {
 		r_strf_var (fcnSize, 32, "%"PFMT64u, r_anal_function_linear_size (fcn)); // r_anal_function_size (fcn));
 		r_strf_var (nbbs, 32, "%d", (int)RVecAnalBlockPtr_length (&fcn->bbs));
 		r_strf_var (nins, 32, "%d", r_anal_function_instrcount (fcn));
-		r_strf_var (noret, 32, "%d", fcn->is_noreturn);
+		char *attrs = fcn_attrs_tostring (fcn);
 
 		// TODO: feels wasteful, maybe we should have functions that return just the amount?
 		RVecAnalRef *xrefs = r_anal_function_get_refs (fcn);
@@ -3574,15 +3964,16 @@ static int fcn_list_table(RCore *core, const char *q, int fmt) {
 		double _maxbbins = maxbbins (fcn);
 		double _midbbins = midbbins (fcn);
 		double _ratbbins = _maxbbins / _midbbins;
-		r_table_add_row (t, fcnAddr, fcnSize, fcn->name, noret, nbbs,
+		r_table_add_row (t, fcnAddr, fcnSize, fcn->name, attrs, nbbs,
 				nins, refs, xref, axref, castr,
 				_maxbbins, _midbbins, _ratbbins,
 				ccstr, file, NULL);
 #else
-		r_table_add_row (t, fcnAddr, fcnSize, fcn->name, noret, nbbs,
+		r_table_add_row (t, fcnAddr, fcnSize, fcn->name, attrs, nbbs,
 				nins, refs, xref, axref, castr,
 				ccstr, file, NULL);
 #endif
+		free (attrs);
 		free (file);
 	}
 	if (r_table_query (t, q)) {
@@ -3618,6 +4009,37 @@ static RCoreHelpMessage help_msg_aflm = {
 	NULL
 };
 
+static int fcn_info_json(RCore *core, const char *input) {
+	ut64 addr = core->addr;
+	RAnalFunction *fcn = NULL;
+	const char *error = NULL;
+	const char *arg = input? r_str_trim_head_ro (input): "";
+	if (*arg) {
+		fcn = r_anal_get_function_byname (core->anal, arg);
+		if (!fcn) {
+			addr = r_num_math_err (core->num, arg, &error);
+		}
+	}
+	if (!error && !fcn) {
+		fcn = r_anal_get_function_at (core->anal, addr);
+		if (!fcn) {
+			fcn = r_anal_get_fcn_in (core->anal, addr, R_ANAL_FCN_TYPE_NULL);
+		}
+	}
+	if (!fcn) {
+		r_cons_println (core->cons, "null");
+		return 0;
+	}
+	PJ *pj = r_core_pj_new (core);
+	if (!pj) {
+		return -1;
+	}
+	fcn_print_json (core, fcn, false, true, pj);
+	r_cons_println (core->cons, pj_string (pj));
+	pj_free (pj);
+	return 0;
+}
+
 R_API int r_core_anal_fcn_list(RCore *core, const char *input, const char *rad) {
 	char temp[SDB_NUM_BUFSZ];
 	bool dorefs = (*rad == 'x'); // "afix"
@@ -3629,6 +4051,9 @@ R_API int r_core_anal_fcn_list(RCore *core, const char *input, const char *rad) 
 		return 0;
 	}
 	R_RETURN_VAL_IF_FAIL (core && core->anal, 0);
+	if (*rad == 'J') {
+		return fcn_info_json (core, input);
+	}
 	if (r_list_empty (core->anal->fcns)) {
 		if (*rad == 'j') {
 			r_cons_println (core->cons, "[]");
@@ -3691,7 +4116,7 @@ R_API int r_core_anal_fcn_list(RCore *core, const char *input, const char *rad) 
 			}
 			RFlagItem *fi = r_flag_get_in (core->flags, fcn->addr);
 			if (fi) {
-				RFlagItemMeta *fim = r_flag_get_meta (core->flags, fi->id);
+				const RFlagItemMeta *fim = r_flag_get_meta (core->flags, fi->id);
 				if (fim && fim->color) {
 					info->color = r_cons_pal_parse (core->cons, fim->color, NULL);
 				}
@@ -3805,6 +4230,10 @@ typedef struct {
 	RRegItem *arg_regs[R_ANAL_CC_MAXARG * 2];
 	ut64 clobber_budget;
 	ut64 unknown_clobbers;
+	// argclob answers per callee calling convention, the caller one is fixed
+	char *argclob_cc[4];
+	ut64 argclob_mask[4];
+	int argclob_count;
 } BlockRecurseCtx;
 
 // Reuse decoded block summaries; hash bytes once per callee, never decode them here.
@@ -3871,6 +4300,30 @@ static ut64 callee_regmask(BlockRecurseCtx *ctx, ut64 addr, int depth) {
 	return mask;
 }
 
+static ut64 argclob_mask(BlockRecurseCtx *ctx, const char *fcncc, const char *cc) {
+	int i;
+	for (i = 0; i < ctx->argclob_count; i++) {
+		const char *cached = ctx->argclob_cc[i];
+		if (cached == cc || (cached && cc && !strcmp (cached, cc))) {
+			return ctx->argclob_mask[i];
+		}
+	}
+	RAnal *anal = ctx->core->anal;
+	const int max_count = r_anal_cc_max_arg (anal, fcncc);
+	ut64 mask = 0;
+	for (i = 0; i < R_ARRAY_SIZE (ctx->arg_regs); i++) {
+		if ((i < max_count || i >= R_ANAL_CC_MAXARG) && r_anal_cc_argclob (anal, fcncc, i, cc)) {
+			mask |= 1ULL << i;
+		}
+	}
+	if (ctx->argclob_count < R_ARRAY_SIZE (ctx->argclob_cc)) {
+		ctx->argclob_cc[ctx->argclob_count] = cc? strdup (cc): NULL;
+		ctx->argclob_mask[ctx->argclob_count] = mask;
+		ctx->argclob_count++;
+	}
+	return mask;
+}
+
 static void apply_call_regsets(BlockRecurseCtx *ctx, RAnalOp *op, int *reg_set) {
 	RAnal *anal = ctx->core->anal;
 	const char *fcncc = r_anal_function_cc (ctx->fcn);
@@ -3878,13 +4331,12 @@ static void apply_call_regsets(BlockRecurseCtx *ctx, RAnalOp *op, int *reg_set) 
 		return;
 	}
 	const char *cc = r_anal_call_convention (anal, op);
-	const int max_count = r_anal_cc_max_arg (anal, fcncc);
 	const int type = op->type & R_ANAL_OP_TYPE_MASK & ~R_ANAL_OP_TYPE_COND;
 	ut64 mask = type == R_ANAL_OP_TYPE_CALL? callee_regmask (ctx, op->jump, 0): UT64_MAX;
+	mask &= argclob_mask (ctx, fcncc, cc);
 	int i;
 	for (i = 0; i < R_ARRAY_SIZE (ctx->arg_regs); i++) {
-		if ((i < max_count || i >= R_ANAL_CC_MAXARG)
-				&& (mask & (1ULL << i)) && r_anal_cc_argclob (anal, fcncc, i, cc)) {
+		if (mask & (1ULL << i)) {
 			reg_set[i < R_ANAL_CC_MAXARG? i: R_ANAL_CC_FPSLOT_BASE + i - R_ANAL_CC_MAXARG] = 2;
 		}
 	}
@@ -4026,6 +4478,29 @@ static bool anal_block_cb(RAnalBlock *bb, BlockRecurseCtx *ctx) {
 	return true;
 }
 
+// the walk follows a tail jump into the blocks of its target: their arg accesses are the
+// args the function hands over, but their locals belong to the target frame
+static void drop_tail_target_locals(RCore *core, RAnalFunction *fcn) {
+	size_t i = RVecAnalVarPtr_length (&fcn->vars);
+	while (i > 0) {
+		RAnalVar *var = *RVecAnalVarPtr_at (&fcn->vars, --i);
+		if (var->isarg || RVecAnalVarAccess_empty (&var->accesses)) {
+			continue;
+		}
+		bool own = false;
+		RAnalVarAccess *acc;
+		R_VEC_FOREACH (&var->accesses, acc) {
+			if (r_anal_function_contains (fcn, fcn->addr + acc->offset)) {
+				own = true;
+				break;
+			}
+		}
+		if (!own) {
+			r_anal_var_delete (core->anal, var);
+		}
+	}
+}
+
 R_API void r_core_recover_vars(RCore *core, RAnalFunction *fcn, bool argonly) {
 	R_RETURN_IF_FAIL (core && core->anal && fcn);
 
@@ -4059,10 +4534,14 @@ R_API void r_core_recover_vars(RCore *core, RAnalFunction *fcn, bool argonly) {
 	RVecRegState_fini (&ctx.reg_set);
 	free (ctx.buf);
 	ht_uu_free (ctx.clobbers);
+	for (i = 0; i < ctx.argclob_count; i++) {
+		free (ctx.argclob_cc[i]);
+	}
 	for (i = 0; i < R_ARRAY_SIZE (ctx.arg_regs); i++) {
 		r_unref (ctx.arg_regs[i]);
 	}
 	fcn->stack = saved_stack;
+	drop_tail_target_locals (core, fcn);
 	r_anal_function_rename_default_args (fcn);
 }
 
@@ -4258,13 +4737,11 @@ R_API bool r_core_anal_graph(RCore *core, ut64 addr, int opts) {
 	}
 	if (go.is_json) {
 		pj = r_core_pj_new (core);
-		if (!pj) {
-			r_config_hold_restore (hc);
-			r_config_hold_free (hc);
-			return false;
-		}
 		pj_a (pj);
 	}
+	// collect addresses first, cmd.bbgraph can delete functions
+	RVecUT64 fcn_addrs;
+	RVecUT64_init (&fcn_addrs);
 	r_list_foreach (core->anal->fcns, iter, fcni) {
 		if (fcni->type & (R_ANAL_FCN_TYPE_SYM | R_ANAL_FCN_TYPE_FCN |
 						  R_ANAL_FCN_TYPE_LOC | R_ANAL_FCN_TYPE_INT) &&
@@ -4274,13 +4751,24 @@ R_API bool r_core_anal_graph(RCore *core, ut64 addr, int opts) {
 					continue;
 				}
 			}
-			r_anal_function_sort_blocks (fcni);
-			nodes += core_anal_graph_nodes (core, fcni, &go, pj);
+			ut64 *slot = RVecUT64_emplace_back (&fcn_addrs);
+			if (slot) {
+				*slot = fcni->addr;
+			}
 			if (addr != UT64_MAX) {
 				break;
 			}
 		}
 	}
+	ut64 *fcn_addr;
+	R_VEC_FOREACH (&fcn_addrs, fcn_addr) {
+		fcni = r_anal_get_function_at (core->anal, *fcn_addr);
+		if (fcni) {
+			r_anal_function_sort_blocks (fcni);
+			nodes += core_anal_graph_nodes (core, fcni, &go, pj);
+		}
+	}
+	RVecUT64_fini (&fcn_addrs);
 	if (!nodes) {
 		if (!go.is_html && !go.is_json && !go.is_keva) {
 			RAnalFunction *fcn = r_anal_get_fcn_in (core->anal, addr, 0);
@@ -4312,27 +4800,29 @@ R_API bool r_core_anal_graph(RCore *core, ut64 addr, int opts) {
 	return true;
 }
 
-static int core_anal_followptr(RCore *core, int type, ut64 at, ut64 ptr, ut64 ref, bool code, int depth) {
+static bool core_anal_followptr(RCore *core, RAnal *anal, RefSearch *listing, int type, ut64 at, ut64 ptr, ut64 ref, int depth) {
 	// anal.followptr
 	// SLOW Operation try to reduce as much as possible
-	if (!ptr) {
+	if (listing? ptr == UT64_MAX: !ptr) {
 		return false;
 	}
-	if (ref == UT64_MAX || ptr == ref) {
-		RAnalRefType t = code? type? type: R_ANAL_REF_TYPE_CODE: R_ANAL_REF_TYPE_DATA;
-		r_anal_xrefs_set (core->anal, at, ptr, t);
+	if (listing? refsearch_matches (listing, ptr): ref == UT64_MAX || ptr == ref) {
+		if (listing) {
+			return refsearch_emit_match (listing, at, ptr, type);
+		}
+		r_anal_xrefs_set (anal, at, ptr, type);
 		return true;
 	}
-	if (depth < 0) {
+	if (depth < 0 || (listing && refsearch_stopped (listing))) {
 		return false;
 	}
-	const ut32 wordsize = (int)(core->anal->config->bits / 8);
+	const ut32 wordsize = (int)(anal->config->bits / 8);
 	ut64 dataptr;
 	if (!r_io_read_i (core->io, ptr, &dataptr, wordsize, false)) {
-		// eprintf ("core_anal_followptr: Cannot read word at destination\n");
+		// R_LOG_ERROR ("core_anal_followptr: Cannot read word at destination");
 		return false;
 	}
-	return core_anal_followptr (core, type, at, dataptr, ref, code, depth - 1);
+	return core_anal_followptr (core, anal, listing, type, at, dataptr, ref, depth - 1);
 }
 
 static bool opiscall(RCore *core, RAnalOp *aop, ut64 addr, const ut8* buf, int len, int arch) {
@@ -4345,8 +4835,9 @@ static bool opiscall(RCore *core, RAnalOp *aop, ut64 addr, const ut8* buf, int l
 			addr = addr - diff;
 			buf = buf - diff;
 		}
-		// if is not bl do not analyze
-		if (buf[3] == 0x94 && r_anal_op (core->anal, aop, addr, buf, len, R_ARCH_OP_MASK_BASIC)) {
+		// if is not bl do not analyze. the top byte also holds the two high
+		// bits of imm26, so it is 0x94-0x97 (backward or beyond +64MB)
+		if ((buf[3] & 0xfc) == 0x94 && r_anal_op (core->anal, aop, addr, buf, len, R_ARCH_OP_MASK_BASIC)) {
 			ut32 ot = aop->type;
 			int os = aop->size;
 			r_anal_op_fini (aop);
@@ -4375,10 +4866,50 @@ static bool opiscall(RCore *core, RAnalOp *aop, ut64 addr, const ut8* buf, int l
 	return false;
 }
 
+static RAnalRefType search_op_type(const RAnalOp *op, bool listing) {
+	switch (op->type) {
+	case R_ANAL_OP_TYPE_JMP:
+	case R_ANAL_OP_TYPE_CJMP:
+		return listing? R_ANAL_REF_TYPE_CODE: R_ANAL_REF_TYPE_CALL;
+	case R_ANAL_OP_TYPE_CALL:
+	case R_ANAL_OP_TYPE_CCALL:
+	case R_ANAL_OP_TYPE_UCALL:
+	case R_ANAL_OP_TYPE_ICALL:
+	case R_ANAL_OP_TYPE_RCALL:
+	case R_ANAL_OP_TYPE_IRCALL:
+	case R_ANAL_OP_TYPE_UCCALL:
+		return R_ANAL_REF_TYPE_CALL;
+	case R_ANAL_OP_TYPE_UCJMP:
+	case R_ANAL_OP_TYPE_UJMP:
+	case R_ANAL_OP_TYPE_IJMP:
+	case R_ANAL_OP_TYPE_RJMP:
+	case R_ANAL_OP_TYPE_IRJMP:
+	case R_ANAL_OP_TYPE_MJMP:
+		return R_ANAL_REF_TYPE_JUMP;
+	default:
+		return R_ANAL_REF_TYPE_DATA;
+	}
+}
+
+static bool search_op_refs(RCore *core, RAnal *anal, RefSearch *listing, const RAnalOp *op, RAnalRefType type, ut64 at, ut64 ref, int depth) {
+	if (type == R_ANAL_REF_TYPE_DATA) {
+		return op->ptr != UT64_MAX && core_anal_followptr (core, anal, listing, type, at, op->ptr, ref, depth);
+	}
+	const bool indirect = op->type != R_ANAL_OP_TYPE_JMP && op->type != R_ANAL_OP_TYPE_CJMP
+		&& op->type != R_ANAL_OP_TYPE_CALL && op->type != R_ANAL_OP_TYPE_CCALL;
+	if (indirect && (!listing || !listing->seen) && op->ptr != UT64_MAX
+			&& core_anal_followptr (core, anal, listing, type, at, op->ptr, ref, 1)) {
+		return true;
+	}
+	if (listing) {
+		return refsearch_emit (listing, at, op->jump, type);
+	}
+	return op->jump != UT64_MAX && core_anal_followptr (core, anal, NULL, type, at, op->jump, ref, 0);
+}
+
 // TODO(maskray) RAddrInterval API
 #define OPSZ 8
-R_API int r_core_anal_search(RCore *core, ut64 from, ut64 to, ut64 ref, int mode) {
-	R_RETURN_VAL_IF_FAIL (core, -1);
+static int core_anal_search(RCore *core, ut64 from, ut64 to, ut64 ref, int mode, RVecRefSearchAddr *call_targets) {
 	if (!ref) {
 		R_LOG_ERROR ("Null reference search is not supported");
 		return -1;
@@ -4470,58 +5001,15 @@ R_API int r_core_anal_search(RCore *core, ut64 from, ut64 to, ut64 ref, int mode
 						continue;
 					}
 				}
-				switch (op.type) {
-				case R_ANAL_OP_TYPE_JMP:
-				case R_ANAL_OP_TYPE_CJMP:
-				case R_ANAL_OP_TYPE_CALL:
-				case R_ANAL_OP_TYPE_CCALL:
-					if (op.jump != UT64_MAX &&
-						core_anal_followptr (core, R_ANAL_REF_TYPE_CALL, at + i, op.jump, ref, true, 0)) {
-						count++;
+				const RAnalRefType type = search_op_type (&op, false);
+				if (call_targets) {
+					const size_t index = RVecRefSearchAddr_lower_bound (call_targets, &op.jump, refsearch_addr_cmp);
+					const ut64 *target = RVecRefSearchAddr_at (call_targets, index);
+					if (target && *target == op.jump) {
+						count += r_anal_xrefs_set (core->anal, at + i, op.jump, type);
 					}
-					break;
-				case R_ANAL_OP_TYPE_UCJMP:
-				case R_ANAL_OP_TYPE_UJMP:
-				case R_ANAL_OP_TYPE_IJMP:
-				case R_ANAL_OP_TYPE_RJMP:
-				case R_ANAL_OP_TYPE_IRJMP:
-				case R_ANAL_OP_TYPE_MJMP:
-					if (op.ptr != UT64_MAX &&
-						core_anal_followptr (core, R_ANAL_REF_TYPE_JUMP, at + i, op.ptr, ref, true ,1)) {
-						count++;
-					} else if (op.jump != UT64_MAX &&
-						core_anal_followptr (core, R_ANAL_REF_TYPE_JUMP, at + i, op.jump, ref, true, 0)) {
-						// stateful decode can resolve a register jump into op.jump
-						count++;
-					}
-					break;
-				case R_ANAL_OP_TYPE_UCALL:
-				case R_ANAL_OP_TYPE_ICALL:
-				case R_ANAL_OP_TYPE_RCALL:
-				case R_ANAL_OP_TYPE_IRCALL:
-				case R_ANAL_OP_TYPE_UCCALL:
-					if (op.ptr != UT64_MAX &&
-						core_anal_followptr (core, R_ANAL_REF_TYPE_CALL, at + i, op.ptr, ref, true ,1)) {
-						count++;
-					} else if (op.jump != UT64_MAX &&
-						core_anal_followptr (core, R_ANAL_REF_TYPE_CALL, at + i, op.jump, ref, true, 0)) {
-						// stateful decode can resolve a register call into op.jump
-						count++;
-					}
-					break;
-				default:
-					{
-						r_anal_op_fini (&op);
-						if (!r_anal_op (core->anal, &op, at + i, buf + i, core->blocksize - i, opmask)) {
-							r_anal_op_fini (&op);
-							continue;
-						}
-					}
-					if (op.ptr != UT64_MAX &&
-						core_anal_followptr (core, 'd', at + i, op.ptr, ref, false, ptrdepth)) {
-						count++;
-					}
-					break;
+				} else {
+					count += search_op_refs (core, core->anal, NULL, &op, type, at + i, ref, ptrdepth);
 				}
 				if (op.size < 1) {
 					op.size = 1;
@@ -4550,6 +5038,172 @@ R_API int r_core_anal_search(RCore *core, ut64 from, ut64 to, ut64 ref, int mode
 	free (buf);
 	r_anal_op_fini (&op);
 	return count;
+}
+
+R_API int r_core_anal_search(RCore *core, ut64 from, ut64 to, ut64 ref, int mode) {
+	R_RETURN_VAL_IF_FAIL (core, -1);
+	return core_anal_search (core, from, to, ref, mode, NULL);
+}
+
+R_IPI int r_core_anal_search_calls(RCore *core, ut64 from, ut64 to, RVecRefSearchAddr *targets) {
+	return core_anal_search (core, from, to, UT64_MAX, 'c', targets);
+}
+
+typedef struct {
+	RAnal anal;
+	RArch arch;
+	const char *arch_name;
+	int maxop;
+} RefSearchDecoder;
+
+static bool refsearch_decoder_init(RefSearchDecoder *decoder, RCore *core, bool registers) {
+	// Borrow analysis data and give the listing its own decoder session.
+	RAnal *live = core->anal;
+	decoder->anal = *live;
+	decoder->arch = *live->arch;
+	decoder->arch_name = live->config->arch;
+	decoder->anal.arch = &decoder->arch;
+	decoder->anal.config = decoder->arch.cfg = r_arch_config_clone (live->config);
+	decoder->anal.coreb.archBits = NULL;
+	decoder->anal.coreb.setArchBits = NULL;
+	decoder->anal.reg = registers? r_reg_clone (live->reg): NULL;
+	decoder->arch.session = live->arch->session
+		? r_arch_session (&decoder->arch, decoder->arch.cfg, live->arch->session->plugin): NULL;
+	decoder->maxop = r_arch_info (&decoder->arch, R_ARCH_INFO_MAXOP_SIZE);
+	return decoder->arch.session && (!registers || decoder->anal.reg);
+}
+
+static void refsearch_decoder_fini(RefSearchDecoder *decoder) {
+	r_unref (decoder->arch.session);
+	r_unref (decoder->arch.cfg);
+	r_reg_free (decoder->anal.reg);
+}
+
+static int refsearch_decoder_at(RefSearchDecoder *decoder, RCore *core, ut64 addr, REsil *esil) {
+	if (core->fixedarch && core->fixedbits) {
+		return 0;
+	}
+	int bits = core->anal->config->bits;
+	const char *arch = core->anal->config->arch;
+	r_core_arch_bits_at (core, addr, &bits, &arch);
+	RArchConfig *cfg = decoder->arch.cfg;
+	const bool new_arch = strcmp (arch, decoder->arch_name);
+	if (new_arch || bits != cfg->bits) {
+		if (esil) {
+			r_arch_esilcb (&decoder->arch, esil, R_ARCH_ESIL_ACTION_FINI);
+		}
+		r_arch_config_set_bits (cfg, bits);
+		if (new_arch) {
+			r_arch_config_use (cfg, arch);
+			const RArchSession *live = core->anal->arch->session;
+			const char *plugin = !strcmp (arch, core->anal->config->arch)? live->plugin->meta.name: arch;
+			r_arch_use (&decoder->arch, cfg, plugin);
+		}
+		if (!decoder->arch.session) {
+			return -1;
+		}
+		decoder->arch_name = arch;
+		r_arch_config_use (cfg, decoder->arch.session->plugin->arch);
+		cfg->codealign = r_arch_info (&decoder->arch, R_ARCH_INFO_CODE_ALIGN);
+		decoder->maxop = r_arch_info (&decoder->arch, R_ARCH_INFO_MAXOP_SIZE);
+		if (esil) {
+			r_anal_set_reg_profile (&decoder->anal, NULL);
+			r_arch_esilcb (&decoder->arch, esil, R_ARCH_ESIL_ACTION_INIT);
+			esil->addrmask = core_esil_addr_mask (core->config, &decoder->arch);
+		}
+		return 1;
+	}
+	return 0;
+}
+
+static bool refsearch_arm64_calls(const RefSearchDecoder *decoder) {
+	const RArchConfig *cfg = decoder->arch.cfg;
+	return cfg->bits == 64 && cfg->codealign == 4 && !R_ARCH_CONFIG_IS_BIG_ENDIAN (cfg)
+		&& !strcmp (decoder->arch.session->plugin->meta.name, "arm");
+}
+
+static inline bool refsearch_arm64_call(RefSearch *search, ut64 at, const ut8 *buf) {
+	const ut32 word = r_read_le32 (buf);
+	if ((word & 0xfc000000) == 0x94000000) {
+		refsearch_emit (search, at, refsearch_arm64_branch_target (word, at), R_ANAL_REF_TYPE_CALL);
+	}
+	// Let the decoder handle register branches, including authenticated calls.
+	return (word & 0xfe000000) != 0xd6000000;
+}
+
+R_IPI void r_core_ref_search(RCore *core, RefSearch *search, ut64 from, ut64 to, int mode) {
+	RefSearchDecoder decoder;
+	if (!refsearch_decoder_init (&decoder, core, false)) {
+		refsearch_decoder_fini (&decoder);
+		search->failed = true;
+		return;
+	}
+	const int direction = mode == 'r'? R_ANAL_OP_DIR_READ: mode == 'w'? R_ANAL_OP_DIR_WRITE
+		: mode == 'x'? R_ANAL_OP_DIR_EXEC: 0;
+	const bool backwards = core->search->bckwrds;
+	const int depth = r_config_get_i (core->config, "anal.ptrdepth");
+	const RAnalOpMask mask = R_ARCH_OP_MASK_BASIC
+		| (!backwards && decoder.anal.opt.stateful? R_ARCH_OP_MASK_STATEFUL: 0);
+	bool arm64_calls = mode == 'c' && refsearch_arm64_calls (&decoder);
+	ut64 at = backwards? to - 1: from;
+	ut64 start = at, end = at;
+	int capacity = 0;
+	ut8 *buf = NULL;
+	while (at >= from && at < to && !refsearch_stopped (search) && !r_cons_is_breaked (core->cons)) {
+		const int changed = refsearch_decoder_at (&decoder, core, at, NULL);
+		if (changed < 0) {
+			search->failed = true;
+			break;
+		}
+		if (changed && mode == 'c') {
+			arm64_calls = refsearch_arm64_calls (&decoder);
+		}
+		const int need = R_MIN ((ut64)decoder.maxop, to - at);
+		if (at < start || at >= end || end - at < need) {
+			const int size = R_MAX (core->blocksize, need);
+			if (size > capacity) {
+				ut8 *next = realloc (buf, size);
+				if (!next) {
+					search->failed = true;
+					break;
+				}
+				buf = next;
+				capacity = size;
+			}
+			start = backwards? at - R_MIN (at - from, (ut64)(size - need)): at;
+			end = start + R_MIN ((ut64)size, to - start);
+			if (!r_io_read_at (core->io, start, buf, end - start)) {
+				R_LOG_ERROR ("Failed to read bytes at 0x%08"PFMT64x, start);
+				search->failed = true;
+				break;
+			}
+		}
+		const ut8 *bytes = buf + (at - start);
+		int step = 4;
+		if (!arm64_calls || need < 4 || (at & 3) || !refsearch_arm64_call (search, at, bytes)) {
+			RAnalOp op = {0};
+			const int ret = r_anal_op (&decoder.anal, &op, at, bytes, need, mask);
+			if (ret > 0 && ret <= need && (!direction || (op.direction & direction)
+					|| (direction == R_ANAL_OP_DIR_EXEC && op.jump != UT64_MAX))) {
+				RAnalRefType type = search_op_type (&op, true);
+				if (mode != 'c' || type == R_ANAL_REF_TYPE_CALL) {
+					search_op_refs (core, &decoder.anal, search, &op, type, at, UT64_MAX, depth);
+				}
+			}
+			step = R_MAX (op.size, 1);
+			r_anal_op_fini (&op);
+		}
+		if (backwards) {
+			if (at == from) {
+				break;
+			}
+			at--;
+		} else {
+			at += R_MIN ((ut64)step, to - at);
+		}
+	}
+	free (buf);
+	refsearch_decoder_fini (&decoder);
 }
 
 // R2R db/anal/globals
@@ -4691,6 +5345,10 @@ static bool found_xref(const XrefSearchCtx *ctx, ut64 at, ut64 xref_to, RAnalRef
 			return false;
 		}
 	}
+	// A linear scan can land inside a string without visiting its first byte.
+	if ((rt == R_ANAL_REF_TYPE_CALL || rt == R_ANAL_REF_TYPE_CODE) && r_meta_get_in (core->anal, at, R_META_TYPE_STRING)) {
+		return false;
+	}
 	if (!ctx->rad) {
 		if (ctx->cfg_anal_strings && R_ANAL_REF_TYPE_MASK (type) == R_ANAL_REF_TYPE_DATA) {
 			add_string_ref (core, at, xref_to);
@@ -4803,7 +5461,7 @@ R_API int r_core_anal_search_xrefs(RCore *core, ut64 from, ut64 to, PJ *pj, int 
 		// the whole sweep is one linear decode window
 		r_arch_session_reset (core->anal->arch->session);
 	}
-	bool uninit = true;
+	bool in_fill = true;
 	while (at < to && !r_cons_is_breaked (core->cons)) {
 		int i = 0, ret = bsz;
 		if (!r_itv_contain (region.itv, at)) {
@@ -4821,33 +5479,19 @@ R_API int r_core_anal_search_xrefs(RCore *core, ut64 from, ut64 to, PJ *pj, int 
 			break;
 		}
 		if (search_badpages) {
-			memset (block, 0xff, bsz);
-			if (!memcmp (buf, block, bsz)) {
-				if (!uninit) {
-					if (bsz != left) {
-						R_LOG_WARN ("skipping -1 uninitialized %d bytes at 0x%08"PFMT64x, bsz, at);
+			const ut8 fill = buf[0];
+			if (fill == 0xff || !fill) {
+				memset (block, fill, bsz);
+				if (!memcmp (buf, block, bsz)) {
+					if (!in_fill && bsz != left) {
+						R_LOG_DEBUG ("skipping %d bytes filled with 0x%02x at 0x%08"PFMT64x, bsz, fill, at);
 					}
+					in_fill = true;
+					at += bsz;
+					continue;
 				}
-				uninit = true;
-				at += bsz;
-				if (!r_io_is_valid_offset (core->io, at, 0)) {
-					R_LOG_ERROR ("invalid memory at 0x%08"PFMT64x, at);
-					break;
-				}
-				continue;
 			}
-			memset (block, 0, bsz);
-			if (!memcmp (buf, block, bsz)) {
-				if (!uninit) {
-					if (bsz != left) {
-						R_LOG_WARN ("skipping 0 uninitialized %d bytes at 0x%08"PFMT64x, bsz, at);
-					}
-				}
-				uninit = true;
-				at += bsz;
-				continue;
-			}
-			uninit = false;
+			in_fill = false;
 		}
 		(void) r_anal_op (core->anal, &op, at, buf, bsz, opmask);
 		const int scan_end = bsz == left? bsz: bsz - maxopsz;
@@ -4894,7 +5538,7 @@ R_API int r_core_anal_search_xrefs(RCore *core, ut64 from, ut64 to, PJ *pj, int 
 				}
 			}
 			// find references
-			if (op.ptr && op.ptr != UT64_MAX && op.ptr != UT32_MAX) {
+			if ((op.ptr || (op.refptr > 0 && op.direction)) && op.ptr != UT64_MAX && op.ptr != UT32_MAX) {
 #if 1
 				const int type = core_type_by_addr (core, op.ptr);
 				/// XXX R2_600. we need op.ptrdir . because op.ptr can be op[0] or op[1]
@@ -5060,7 +5704,7 @@ static bool block_flags_stat(RFlagItem *fi, void *user) {
 	u->as->block[piece].flags++;
 	// cheap: only look up color for this piece if we don't already have one
 	if (!u->as->block[piece].color && u->f) {
-		RFlagItemMeta *fim = r_flag_get_meta (u->f, fi->id);
+		const RFlagItemMeta *fim = r_flag_get_meta (u->f, fi->id);
 		if (fim && fim->color) {
 			u->as->block[piece].color = fim->color;
 		}
@@ -5076,27 +5720,30 @@ R_API RCoreAnalStats* r_core_anal_get_stats(RCore *core, ut64 from, ut64 to, ut6
 	RBinSymbol *S;
 	RListIter *iter;
 	RAnalBlock **iter2;
-	int piece, as_size, blocks;
+	int piece, blocks;
 	ut64 at;
 
-	if (from == to || from == UT64_MAX || to == UT64_MAX) {
+	if (from >= to || from == UT64_MAX || to == UT64_MAX) {
 		return NULL;
 	}
-	RCoreAnalStats *as = R_NEW0 (RCoreAnalStats);
 	if (step < 1) {
 		step = 1;
 	}
-	blocks = (to - from) / step;
-	as_size = (1 + blocks) * sizeof (RCoreAnalStatsItem);
-	as->block = malloc (as_size);
+	const ut64 nblocks = (to - from) / step;
+	if (nblocks >= ST32_MAX / sizeof (RCoreAnalStatsItem)) {
+		R_LOG_ERROR ("Too many blocks");
+		return NULL;
+	}
+	blocks = (int)nblocks;
+	RCoreAnalStats *as = R_NEW0 (RCoreAnalStats);
+	as->block = R_NEWS0 (RCoreAnalStatsItem, 1 + blocks);
 	if (!as->block) {
 		free (as);
 		return NULL;
 	}
-	memset (as->block, 0, as_size);
-	for (at = from; at < to; at += step) {
+	// count pieces because at += step wraps when the range ends near UT64_MAX
+	for (piece = 0, at = from; piece <= blocks && at < to; piece++, at += step) {
 		RIOMap *map = r_io_map_get_at (core->io, at);
-		piece = (at - from) / step;
 		as->block[piece].perm = map
 			? map->perm
 			: (!core->io->va && core->io->desc ? core->io->desc->perm: 0);
@@ -5230,6 +5877,7 @@ R_API RList* r_core_anal_cycles(RCore *core, int ccl) {
 				r_list_push (cf->hooks, ch);
 				ch = NULL;
 				addr = op->jump;
+				ccl -= op->cycles;
 				if (verbose) {
 					loganal (op->addr, addr, depth);
 				}
@@ -5327,11 +5975,6 @@ R_API RList* r_core_anal_cycles(RCore *core, int ccl) {
 			}
 		} else {
 			ch = R_NEW0 (RAnalCycleHook);
-			if (!ch) {
-				r_anal_cycle_frame_free (cf);
-				r_list_free (hooks);
-				return NULL;
-			}
 			ch->addr = addr;
 			ch->cycles = ccl;
 			r_list_append (hooks, ch);
@@ -5413,7 +6056,6 @@ bool fcn_merge_add_cb(RAnalBlock *block, RAnalFunction *fcn) {
 /* Join function at addr2 into function at addr */
 // addr use to be core->addr
 R_API void r_core_anal_fcn_merge(RCore *core, ut64 addr, ut64 addr2) {
-	RAnalBlock **iter_fcn;
 	RListIter *iter_merge;
 	RAnalBlock *bb;
 	RAnalFunction *f1 = r_anal_get_function_at (core->anal, addr);
@@ -5428,8 +6070,9 @@ R_API void r_core_anal_fcn_merge(RCore *core, ut64 addr, ut64 addr2) {
 	}
 
 	// Join f2 BBs into f1
-	R_VEC_FOREACH (&f1->bbs, iter_fcn) {
-		bb = *iter_fcn;
+	// fcn_merge_add_cb appends to the vector being walked and may realloc it, so walk by index
+	R_VEC_FOREACH_I (&f1->bbs, i) {
+		bb = *RVecAnalBlockPtr_at (&f1->bbs, i);
 		struct r_merge_ctx_t merge = {
 			.anal = core->anal,
 			.cur = f1,
@@ -5450,8 +6093,9 @@ R_API void r_core_anal_fcn_merge(RCore *core, ut64 addr, ut64 addr2) {
 	}
 
 	// Join f1 BBs into f2
-	R_VEC_FOREACH (&f2->bbs, iter_fcn) {
-		bb = *iter_fcn;
+	// fcn_merge_add_cb appends to the vector being walked and may realloc it, so walk by index
+	R_VEC_FOREACH_I (&f2->bbs, i) {
+		bb = *RVecAnalBlockPtr_at (&f2->bbs, i);
 		struct r_merge_ctx_t merge = {
 			.anal = core->anal,
 			.cur = f2,
@@ -6009,7 +6653,7 @@ R_API void r_core_anal_propagate_noreturn(RCore *core, ut64 addr) {
 	RListIter *iter;
 	RAnalFunction *f;
 	r_list_foreach (core->anal->fcns, iter, f) {
-		if (f->is_noreturn) {
+		if (f->attrs & R_ANAL_FCN_ATTR_NORETURN) {
 			ut64 *n = ut64_new (f->addr);
 			r_list_append (todo, n);
 		}
@@ -6093,7 +6737,7 @@ R_API void r_core_anal_propagate_noreturn(RCore *core, ut64 addr) {
 				RListIter *fit;
 				r_list_foreach (block_fcns, fit, f) {
 					if (f->addr && !r_bitset_test (done, f->addr) && analyze_noreturn_function (core, f)) {
-						f->is_noreturn = true;
+						f->attrs |= R_ANAL_FCN_ATTR_NORETURN;
 						r_anal_noreturn_add (core->anal, NULL, f->addr);
 						ut64 *n = malloc (sizeof (ut64));
 						*n = f->addr;
@@ -6186,7 +6830,7 @@ static void plt_stub_scan_section(RCore *core, RBinSection *sec) {
 			switch (type) {
 			case R_ANAL_OP_TYPE_LEA:
 			case R_ANAL_OP_TYPE_MOV:
-				if (op.ptr > 0) {
+				if (op.ptr > 0 && op.direction != R_ANAL_OP_DIR_WRITE) {
 					lea_ptr = (ut64)op.ptr;
 					lea_is_load = op.direction == R_ANAL_OP_DIR_READ;
 				}

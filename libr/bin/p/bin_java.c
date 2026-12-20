@@ -6,25 +6,6 @@
 #include "../i/private.h"
 #include <r_java/class.h>
 
-static bool add_sdb_bin_obj(const char *key, RBinJavaObj *bin_obj) {
-	char value[SDB_NUM_BUFSZ] = {0};
-	char *addr = sdb_itoa ((ut64) (size_t) bin_obj, 16, value, sizeof (value));
-	if (key && bin_obj && bin_obj->kv) {
-		R_LOG_DEBUG ("Adding %s:%s to the bin_objs db", key, addr);
-		sdb_set (bin_obj->kv, key, addr, 0);
-		return true;
-	}
-	return false;
-}
-
-static void add_bin_obj_to_sdb(RBinJavaObj *bj) {
-	R_RETURN_IF_FAIL (bj);
-	char *jvcname = r_bin_java_build_obj_key (bj);
-	add_sdb_bin_obj (jvcname, bj);
-	bj->AllJavaBinObjs = bj->kv; // XXX that was a global.. so this must be inside bin->sdb namespace
-	free (jvcname);
-}
-
 static Sdb *get_sdb(RBinFile *bf) {
 	RBinJavaObj *bin = R_UNWRAP3 (bf, bo, bin_obj);
 	return bin? bin->kv: NULL;
@@ -42,7 +23,6 @@ static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
 		return false;
 	}
 	bf->bo->bin_obj = tbo;
-	add_bin_obj_to_sdb (tbo);
 	if (bf && bf->file) {
 		tbo->file = strdup (bf->file);
 	}
@@ -65,6 +45,8 @@ static RList *classes(RBinFile *bf) {
 
 static bool symbols_vec(RBinFile *bf) {
 	r_bin_file_add_language (bf, R_BIN_LANG_JAVA);
+	// set_items may run again on reload, do not append duplicates
+	RVecRBinSymbol_clear (&bf->bo->symbols_vec);
 	r_bin_java_load_symbols ((RBinJavaObj *) bf->bo->bin_obj, &bf->bo->symbols_vec);
 	return true;
 }
@@ -137,6 +119,8 @@ static R_UNOWNED RList *lines(RBinFile *bf) {
 }
 
 static bool imports_vec(RBinFile *bf) {
+	// set_items may run again on reload, do not append duplicates
+	RVecRBinImport_clear (&bf->bo->imports_vec);
 	r_bin_java_load_imports (bf->bo->bin_obj, &bf->bo->imports_vec);
 	return true;
 }

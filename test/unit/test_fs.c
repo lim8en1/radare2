@@ -44,6 +44,249 @@ static bool test_r_fs_ext2_read_bounds(void) {
 	mu_end;
 }
 
+typedef struct {
+	int count, begins, ends;
+	ut64 last_id;
+	RFSVersionRef ref;
+	bool cancelled, keep_going;
+} VersionTest;
+
+static bool version_test_begin(void *user) {
+	VersionTest *test = user;
+	test->begins++;
+	return true;
+}
+
+static bool version_test_check(void *user) {
+	VersionTest *test = user;
+	return test->cancelled;
+}
+
+static void version_test_end(void *user) {
+	VersionTest *test = user;
+	test->ends++;
+}
+
+static bool version_test_record(const RFSVersion *version, void *user) {
+	VersionTest *test = user;
+	test->count++;
+	test->last_id = version->id;
+	test->ref = version->ref;
+	return test->keep_going;
+}
+
+static int version_test_walk(RFSRoot *root, const char *path, ut64 id, RFSVersionCb cb, void *user, R_UNUSED const RBreakBind *brk) {
+	if (path? strcmp (path, "/target"): id != 42) {
+		return R_FS_WALK_ERROR;
+	}
+	const RFSVersion version = {
+		.root = root, .source = "current", .id = 42, .object_id = 42,
+		.ref = { .mount_id = root->mount_id, .id = 42 },
+	};
+	return cb (&version, user)? R_FS_WALK_COMPLETE: R_FS_WALK_STOPPED;
+}
+
+static RFSFile *version_test_open(RFSRoot *root, const RFSVersionRef *ref) {
+	return ref->id == 42? r_fs_file_new (root, "target"): NULL;
+}
+
+static bool test_r_fs_version_dispatch(void) {
+	RFS *fs = r_fs_new ();
+	RFSPlugin plugin = { .meta.name = "version-test", .versions = version_test_walk, .open_version = version_test_open };
+	mu_assert_true (r_fs_plugin_add (fs, &plugin), "register version test plugin");
+	mu_assert_notnull (r_fs_mount (fs, plugin.meta.name, "/mnt", 0), "mount version test filesystem");
+	VersionTest test = { .keep_going = true };
+	RBreakBind brk = { &test, version_test_begin, version_test_check, version_test_end };
+	mu_assert_eq (r_fs_versions (fs, "/mnt/target", UT64_MAX, version_test_record, &test, &brk), R_FS_WALK_COMPLETE, "dispatch by path");
+	mu_assert_eq (test.last_id, 42, "return the entry ID");
+	test.keep_going = false;
+	mu_assert_eq (r_fs_versions (fs, "/mnt", 42, version_test_record, &test, &brk), R_FS_WALK_STOPPED, "stop when the callback declines");
+	test.cancelled = true;
+	mu_assert_eq (r_fs_versions (fs, "/mnt/target", UT64_MAX, version_test_record, &test, &brk), R_FS_WALK_STOPPED, "cancel before dispatch");
+	mu_assert_eq (test.count, 2, "cancelled dispatch leaves the callback untouched");
+	mu_assert_eq (test.begins, 3, "begin every query");
+	mu_assert_eq (test.ends, test.begins, "balance break scopes");
+	mu_assert_eq (r_fs_versions (fs, "/mnt/target", 42, version_test_record, &test, NULL), R_FS_WALK_ERROR, "an ID requires a mountpoint");
+	mu_assert_notnull (r_fs_mount (fs, plugin.meta.name, "/other", 32), "mount a second source");
+	RFSFile *file = r_fs_open_version (fs, &test.ref);
+	mu_assert_notnull (file, "reopen the copied reference after enumeration");
+	mu_assert_streq (file->root->path, "/mnt", "reopen on the original mount");
+	r_fs_close (fs, file);
+	r_fs_file_free (file);
+	mu_assert_true (r_fs_umount (fs, "/mnt"), "unmount the original source");
+	mu_assert_notnull (r_fs_mount (fs, plugin.meta.name, "/mnt", 0), "remount at the same path");
+	mu_assert_null (r_fs_open_version (fs, &test.ref), "reject references to the old mount");
+	r_fs_free (fs);
+	mu_end;
+}
+
+#if WITH_GPL && WANT_ZIP
+static bool ext_version_test_ref(const RFSVersion *version, void *user) {
+	if (version->transaction != 201) {
+		return true;
+	}
+	RFSVersionRef *ref = user;
+	*ref = version->ref;
+	return false;
+}
+#endif
+
+static bool test_r_fs_journal_version_read(void) {
+#if WITH_GPL && WANT_ZIP
+	RIO *io = r_io_new ();
+	RFS *fs = r_fs_new ();
+	r_io_bind (io, &fs->iob);
+	mu_assert_notnull (r_io_open (io, "gzip://bins/fs/ext-journal/ext4-versions.img.gz", R_PERM_R, 0), "open journal fixture");
+	mu_assert_notnull (r_fs_mount (fs, "ext2", "/mnt", 0), "mount journal fixture");
+	RFSVersionRef ref = {0};
+	mu_assert_eq (r_fs_versions (fs, "/mnt/live", UT64_MAX, ext_version_test_ref, &ref, NULL), R_FS_WALK_STOPPED, "copy a journal reference");
+	RFSFile *file = r_fs_open_version (fs, &ref);
+	mu_assert_notnull (file, "reopen the retained journal file");
+	mu_assert_eq (r_fs_read (fs, file, 7, 8), 2, "read the historical suffix up to EOF");
+	mu_assert_memeq (file->data, (const ut8 *)"1\n", 2, "read the historical version bytes");
+	mu_assert_eq (r_fs_read (fs, file, 0, 4), 4, "read backward within the historical file");
+	mu_assert_memeq (file->data, (const ut8 *)"vers", 4, "read the historical prefix");
+	r_fs_close (fs, file);
+	r_fs_file_free (file);
+	ref.generation++;
+	mu_assert_null (r_fs_open_version (fs, &ref), "reject a reference to the wrong inode generation");
+	r_fs_free (fs);
+	r_io_free (io);
+#endif
+	mu_end;
+}
+
+#if WANT_ZIP
+typedef struct {
+	int slack;
+	int orphans;
+	int stop_after;
+} FatRangeTest;
+
+static bool fat_range_cb(const RFSRange *range, void *user) {
+	FatRangeTest *test = user;
+	if (range->flags == (R_FS_RANGE_SLACK | R_FS_RANGE_ALLOCATED)) {
+		test->slack++;
+	} else if (range->flags & R_FS_RANGE_ORPHAN) {
+		test->orphans++;
+	}
+	return !test->stop_after || test->slack < test->stop_after;
+}
+#endif
+
+static bool test_r_fs_fat_slack(void) {
+#if WANT_ZIP
+	RIO *io = r_io_new ();
+	RFS *fs = r_fs_new ();
+	r_io_bind (io, &fs->iob);
+	mu_assert_notnull (r_io_open (io, "gzip://bins/fs/fat/fat12.img.gz", R_PERM_R, 0), "open FAT fixture");
+	mu_assert_notnull (r_fs_mount (fs, "fat", "/mnt", 0), "mount FAT fixture");
+	FatRangeTest test = { .stop_after = 3 };
+	ut32 flags = R_FS_RANGE_SLACK | R_FS_RANGE_ORPHAN;
+	mu_assert_eq (r_fs_ranges (fs, "/mnt", flags, fat_range_cb, &test), R_FS_WALK_STOPPED, "stop inside a subdirectory");
+	mu_assert_eq (test.slack, 3, "stop before the next file");
+	mu_assert_eq (test.orphans, 0, "skip the allocation scan after cancellation");
+	test = (FatRangeTest){0};
+	mu_assert_eq (r_fs_ranges (fs, "/mnt", flags, fat_range_cb, &test), R_FS_WALK_COMPLETE, "enumerate both range types");
+	mu_assert_eq (test.slack, 5, "one tail per live file with slack");
+	mu_assert_eq (test.orphans, 3, "preserve orphan runs");
+	r_fs_free (fs);
+	r_io_free (io);
+#endif
+	mu_end;
+}
+
+static bool test_r_fs_amiga_versions(void) {
+	RIO *io = r_io_new ();
+	RFS *fs = r_fs_new ();
+	r_io_bind (io, &fs->iob);
+	io->va = true;
+	ut64 base = 0x123400;
+	mu_assert_notnull (r_io_open_at (io, "bins/fs/amiga/ofs.adf", R_PERM_R, 0, base), "map OFS image");
+	mu_assert_null (r_fs_mount (fs, "ffs", "/a", base), "reject OFS as FFS");
+	mu_assert_notnull (r_fs_mount (fs, NULL, "/a", base), "detect the mapped OFS image");
+	RList *entries = r_fs_dir (fs, "/a", UT64_MAX, R_FS_VIEW_FORENSIC);
+	RFSFile *note = r_list_first (entries);
+	RFSFileEvidence *ev = r_fs_file_evidence (note);
+	mu_assert_notnull (ev, "OFS header evidence");
+	mu_assert_eq (ev->record, 956, "volume-relative block number");
+	mu_assert_eq (ev->metadata, base + 956 * 512, "mapped header offset");
+	mu_assert_eq (note->off, base + 957 * 512 + 24, "mapped payload offset");
+	r_list_free (entries);
+	VersionTest test = { .keep_going = true };
+	mu_assert_eq (r_fs_versions (fs, "/a/note", UT64_MAX, version_test_record, &test, NULL), R_FS_WALK_COMPLETE, "find retained Note");
+	mu_assert_eq (test.count, 2, "one current and one deleted header");
+	mu_assert_eq (test.last_id, 956, "deleted header block");
+	RFSFile *file = r_fs_open_version (fs, &test.ref);
+	mu_assert_notnull (file, "reopen by retained header");
+	mu_assert_eq (file->off, base + 957 * 512 + 24, "account for mount delta and OFS header");
+	mu_assert_eq (r_fs_read (fs, file, 8, 12), 5, "stop at EOF");
+	mu_assert_memeq (file->data, (const ut8 *)"note\n", 5, "retained suffix");
+	mu_assert_eq (r_fs_read (fs, file, 0, 7), 7, "seek backwards");
+	mu_assert_memeq (file->data, (const ut8 *)"Earlier", 7, "retained prefix");
+	r_fs_close (fs, file);
+	r_fs_file_free (file);
+	test.ref.record++;
+	mu_assert_null (r_fs_open_version (fs, &test.ref), "reject a mismatched header checksum");
+	test.keep_going = false;
+	mu_assert_eq (r_fs_versions (fs, "/a", 956, version_test_record, &test, NULL), R_FS_WALK_STOPPED, "honor early stop by ID");
+	r_fs_free (fs);
+	r_io_free (io);
+	mu_end;
+}
+
+static bool cmd_at_test_dispatch(R_UNUSED RFS *fs, RFSRoot *root, const char *cmd) {
+	return root->delta == 32 && !strcmp (cmd, "inspect \"file name\"");
+}
+
+static RList *evidence_dir(RFSRoot *root, R_UNUSED const char *path, R_UNUSED ut64 id, R_UNUSED int view) {
+	RList *list = r_list_newf ((RListFree)r_fs_file_free);
+	RFSFile *file = r_fs_file_new (root, "orphan");
+	file->flags = R_FS_FILE_ORPHAN;
+	RFSFileEvidence *ev = r_fs_file_add_evidence (file, "inode");
+	ev->record = 0;
+	ev->comment = strdup ("retained");
+	r_list_append (list, file);
+	return list;
+}
+
+static bool test_r_fs_evidence(void) {
+	RFS *fs = r_fs_new ();
+	RFSPlugin plugin = { .meta.name = "evidence-test", .dir = evidence_dir };
+	mu_assert_true (r_fs_plugin_add (fs, &plugin), "register test filesystem");
+	mu_assert_notnull (r_fs_mount (fs, plugin.meta.name, "/mnt", 0), "mount");
+	RList *list = r_fs_dir (fs, "/mnt", UT64_MAX, R_FS_VIEW_ALL);
+	mu_assert_true (r_list_empty (list), "ordinary listings exclude orphan evidence");
+	r_list_free (list);
+	list = r_fs_dir (fs, "/mnt", 0, R_FS_VIEW_FORENSIC);
+	mu_assert_eq (r_list_length (list), 1, "forensic listing without open_id");
+	RFSFile *file = r_list_first (list);
+	RFSFileEvidence *ev = r_fs_file_evidence (file);
+	mu_assert_notnull (ev, "owned evidence");
+	mu_assert_eq (ev->record, 0, "zero is a valid record");
+	mu_assert_eq (ev->parent, UT64_MAX, "unknown parent");
+	mu_assert_eq (r_fs_read (fs, file, 0, 1), -1, "a listing is not a readable handle");
+	r_fs_close (fs, file);
+	r_list_free (list);
+	r_fs_free (fs);
+	mu_end;
+}
+
+static bool test_r_fs_cmd_at(void) {
+	RFS *fs = r_fs_new ();
+	RFSPlugin plugin = { .meta.name = "cmd-test", .cmd_at = cmd_at_test_dispatch };
+	mu_assert_true (r_fs_plugin_add (fs, &plugin), "register command test plugin");
+	mu_assert_notnull (r_fs_mount (fs, plugin.meta.name, "/mnt", 32), "mount command test filesystem");
+	mu_assert_notnull (r_fs_mount (fs, plugin.meta.name, "/mnt2", 0), "mount second instance of the plugin");
+	const char *cmd = "inspect \"file name\"";
+	mu_assert_true (r_fs_cmd_at (fs, "/mnt", cmd), "dispatch to the requested mount");
+	mu_assert_true (r_fs_cmd_at (fs, "/mnt/subdir", cmd), "dispatch from a directory inside the mount");
+	mu_assert_false (r_fs_cmd_at (fs, "/mnt2/subdir", cmd), "keep the scope when its command declines");
+	mu_assert_false (r_fs_cmd_at (fs, "/mnt3/subdir", cmd), "match whole path components");
+	r_fs_free (fs);
+	mu_end;
+}
+
 static void bfs_put_run(ut8 *p, ut16 start, ut16 len) {
 	r_write_le32 (p, 0);
 	r_write_le16 (p + 4, start);
@@ -239,6 +482,78 @@ static bool test_r_fs_ntfs_attribute_list_real_size_overflow(void) {
 	mu_end;
 }
 
+static ut8 *ntfs_alst_image(ut32 first_type, ut16 first_len, ut16 last_off) {
+	const ut32 list_off = 0x98, value_off = list_off + 0x18;
+	ut8 *img = calloc (1, 0x21000);
+	memcpy (img + 3, "NTFS    ", 8);
+	r_write_le16 (img + 0x0b, 512);
+	img[0x0d] = 1;
+	r_write_le64 (img + 0x30, 32);
+	img[0x40] = 0xf6;
+	img[0x44] = 1;
+	ut8 *rec = img + 32 * 512;
+	memcpy (rec, "FILE", 4);
+	r_write_le16 (rec + 4, 0x30);
+	r_write_le16 (rec + 6, 3);
+	r_write_le16 (rec + 0x14, 0x38);
+	r_write_le16 (rec + 0x16, 1);
+	// non-resident $DATA with two runs
+	ut8 *data = rec + 0x38;
+	r_write_le32 (data, 0x80);
+	r_write_le32 (data + 4, list_off - 0x38);
+	data[8] = 1;
+	r_write_le16 (data + 0x20, 0x40);
+	const ut8 runs[] = { 0x81, 1, 0x44, 0x33, 0x22, 0x11, 0, 0, 0, 0, 0x82, 100, 0, 0xfd, 0x0d, 0x1f, 0x30, 0, 0, 0, 0 };
+	memcpy (data + 0x40, runs, sizeof (runs));
+	// resident $ATTRIBUTE_LIST ending at the end of the record
+	ut8 *list = rec + list_off;
+	r_write_le32 (list, 0x20);
+	r_write_le32 (list + 4, 1024 - list_off);
+	r_write_le32 (list + 0x10, 1024 - value_off);
+	r_write_le16 (list + 0x14, 0x18);
+	r_write_le32 (rec + value_off, first_type);
+	r_write_le16 (rec + value_off + 4, first_len);
+	r_write_le64 (rec + value_off + 8, ST64_MAX);
+	// the $DATA entry at last_off is cut off by the end of the record
+	ut8 entry[0x20] = { 0x80, 0, 0, 0, 0x20 };
+	r_write_le64 (entry + 8, ST64_MAX);
+	memcpy (rec + last_off, entry, 1024 - last_off);
+	memcpy (rec + 0x32, rec + 510, 2);
+	memcpy (rec + 0x34, rec + 1022, 2);
+	rec[0x30] = rec[510] = rec[1022] = 1;
+	rec[0x31] = rec[511] = rec[1023] = 0;
+	return img;
+}
+
+static bool test_r_fs_ntfs_attribute_list_entry_bounds(void) {
+#if WITH_GPL
+	const struct {
+		ut32 first_type;
+		ut16 first_len;
+		ut16 last_off;
+	} cases[] = {
+		{ 0x10, 0x3f8 - 0xb0, 0x3f8 }, // first $DATA entry cut off
+		{ 0x10, 0x3e9 - 0xb0, 0x3e9 }, // first $DATA entry cut off
+		{ 0x80, 0x3f4 - 0xb0, 0x3f4 }, // second $DATA entry cut off
+		{ 0x10, 0, 0x3f8 }, // entry that does not advance the walk
+	};
+	size_t i;
+	for (i = 0; i < R_ARRAY_SIZE (cases); i++) {
+		ut8 *img = ntfs_alst_image (cases[i].first_type, cases[i].first_len, cases[i].last_off);
+		RIO *io = r_io_new ();
+		RFS *fs = r_fs_new ();
+		r_io_bind (io, &fs->iob);
+		mu_assert_notnull (r_io_open (io, "malloc://0x21000", R_PERM_RW, 0), "open ntfs image");
+		r_io_write_at (io, 0, img, 0x21000);
+		mu_assert_null (r_fs_mount (fs, "ntfs", "/mnt", 0), "reject $MFT attribute list entries past its end");
+		r_fs_free (fs);
+		r_io_free (io);
+		free (img);
+	}
+#endif
+	mu_end;
+}
+
 static bool test_r_fs_sfs_unterminated_names(void) {
 	const int bs = 512;
 	const int imgsz = 8192;
@@ -265,7 +580,7 @@ static bool test_r_fs_sfs_unterminated_names(void) {
 	mu_assert_notnull (r_io_open (io, "malloc://8192", R_PERM_RW, 0), "open sfs image");
 	r_io_write_at (io, 0, img, imgsz);
 	mu_assert_notnull (r_fs_mount (fs, "sfs", "/mnt", 0), "mount sfs image with unterminated label");
-	RList *dir = r_fs_dir (fs, "/mnt");
+	RList *dir = r_fs_dir (fs, "/mnt", UT64_MAX, R_FS_VIEW_NORMAL);
 	mu_assert_notnull (dir, "list a directory with an unterminated entry name");
 	r_list_free (dir);
 	r_fs_free (fs);
@@ -276,9 +591,16 @@ static bool test_r_fs_sfs_unterminated_names(void) {
 
 int all_tests(void) {
 	mu_run_test (test_r_fs_ext2_read_bounds);
+	mu_run_test (test_r_fs_version_dispatch);
+	mu_run_test (test_r_fs_journal_version_read);
+	mu_run_test (test_r_fs_fat_slack);
+	mu_run_test (test_r_fs_amiga_versions);
+	mu_run_test (test_r_fs_evidence);
+	mu_run_test (test_r_fs_cmd_at);
 	mu_run_test (test_r_fs_bfs_read_whole_file);
 	mu_run_test (test_r_fs_ntfs_fixup_bounds);
 	mu_run_test (test_r_fs_ntfs_attribute_list_real_size_overflow);
+	mu_run_test (test_r_fs_ntfs_attribute_list_entry_bounds);
 	mu_run_test (test_r_fs_sfs_unterminated_names);
 	return tests_passed != tests_run;
 }

@@ -12,7 +12,7 @@ EOF
 RUN
 
 NAME=md r2
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 m r2 /r2
 mc /r2/seek
@@ -24,7 +24,7 @@ EOF
 RUN
 
 NAME=md r2 seek
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 m r2 /r2
 mc /r2/seek
@@ -120,6 +120,75 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=mp md lists native superblocks with validated checksums
+FILE=malloc://0x40600
+CMDS=<<EOF
+wx fc4e2ba901000000 @ 0x1000
+wx 010000000000000000010000000000000000000002000000 @ 0x1048
+wx 200000000000000000010000000000000800000000000000 @ 0x1080
+wx 2a512da903000000 @ 0x10d8
+wx 00000100ffff @ 0x1100
+wx fc4e2ba901000000 @ 0
+wx 010000000000000080000000000000000000000002000000 @ 0x48
+wx 100000000000000080000000000000000000000000000000 @ 0x80
+wx 12502ca902000000 @ 0xd8
+wx 00000100 @ 0x100
+wx fc4e2ba901000000 @ 0x3e000
+wx 010000000000000090010000000000000000000002000000 @ 0x3e048
+wx 00000000000000009001000000000000f001000000000000 @ 0x3e080
+wx 12542ca902000000 @ 0x3e0d8
+wx 00000100 @ 0x3e100
+wx fc4e2ba9000000005a000000 @ 0x30000
+wx 01000000400000000000000002000000 @ 0x3001c
+wx 994f2ba9 @ 0x30098
+s 0x200
+mp md
+s
+?e --
+wx ffffffff @ 0x10dc
+wx 00000000 @ 0xd8
+wx f100000000000000 @ 0x3e090
+wx 13532ca9 @ 0x3e0d8
+wx a92b4efc000000000000005a @ 0x30000
+wx 00000001000000400000000000000002 @ 0x3001c
+wx a92b4f99 @ 0x30098
+mp md
+EOF
+EXPECT=<<EOF
+0 fd 0x0000001000 0x0000001106
+1 fd 0x0000000000 0x0000000104
+2 fd 0x000003e000 0x000003e104
+3 fd 0x0000030000 0x0000031000
+0x200
+--
+0 fd 0x0000030000 0x0000031000
+EOF
+RUN
+
+NAME=mp md uses MBR partition bounds for end-relative superblocks
+FILE=malloc://0x80600
+CMDS=<<EOF
+wx 00000000fd0000008000000023010000 @ 0x1be
+wx 55aa @ 0x1fe
+wx fc4e2ba901000000 @ 0x32000
+wx 0100000000000000f0000000000000000000000002000000 @ 0x32048
+wx 0000000000000000f0000000000000001001000000000000 @ 0x32080
+wx f2512ca902000000 @ 0x320d8
+wx 00000100 @ 0x32100
+mp md
+mp md 0x10000
+?e --
+wx 00040000 @ 0x1ca
+mp md
+mp md 0x10000
+EOF
+EXPECT=<<EOF
+0 fd 0x0000032000 0x0000032104
+0 fd 0x0000032000 0x0000032104
+--
+EOF
+RUN
+
 NAME=m ext2 auto
 FILE=bins/fs/ext2.img
 CMDS=m
@@ -141,11 +210,16 @@ FILE=bins/fs/hfs-oobread.img
 CMDS=<<EOF
 m
 md /
+mfuj /root orphan
 EOF
-EXPECT=
+EXPECT=<<EOF
+hfs	0x0	/root
+m /root
+{"ranges":[],"status":"error"}
+EOF
 EXPECT_ERR=<<EOF
-Cannot find the HFS root directory
-ERROR: Cannot mount /root
+WARN: Incomplete HFS ownership: retaining readable catalog evidence
+ERROR: Filesystem range enumeration: error
 EOF
 RUN
 
@@ -209,9 +283,7 @@ EOF
 EXPECT=<<EOF
 d etc
 d bin
-f åeadme~1.swp
 f README.md
-f åeadme~1.swx
 EOF
 RUN
 
@@ -880,7 +952,7 @@ EOF
 RUN
 
 NAME=cat r2fs bsize
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 m r2 /r2
 mc /r2/bsize
@@ -892,7 +964,7 @@ EOF
 RUN
 
 NAME=cat r2fs cfg
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 m r2 /r2
 mc /r2/cfg/file/info
@@ -960,10 +1032,10 @@ FILE=bins/fs/fat_deleted/fat_deleted.img
 ARGS=-n
 CMDS=<<EOF
 m /mnt fat 0
-mdx /mnt~eadme.md
+mdx /mnt~README.md$
 EOF
 EXPECT=<<EOF
-x \xe5eadme.md
+x 0x700 README.md
 EOF
 RUN
 
@@ -995,7 +1067,7 @@ m /mnt fat 0
 mix 0x2ae00~mnt
 EOF
 EXPECT=<<EOF
-/mnt/\xe5eadme.md
+/mnt/README.md
 EOF
 RUN
 
@@ -1151,6 +1223,156 @@ ERROR: Failed to walk root directory B+tree
 EOF
 RUN
 
+NAME=BFS b+tree of 32 levels is read
+FILE=bins/fs/haiku.bfs
+ARGS=-n
+CMDS=<<EOF
+e io.cache=true
+# node size 0x20, a chain of 31 distinct keyless internal nodes ending in an empty leaf
+wv4 0x20 @ 0x101804
+wv4 32 @ 0x101808
+wv8 0x40 @ 0x101810
+wv8 0x60 @ 0x101850
+wv8 0x80 @ 0x101870
+wv8 0xa0 @ 0x101890
+wv8 0xc0 @ 0x1018b0
+wv8 0xe0 @ 0x1018d0
+wv8 0x100 @ 0x1018f0
+wv8 0x120 @ 0x101910
+wv8 0x140 @ 0x101930
+wv8 0x160 @ 0x101950
+wv8 0x180 @ 0x101970
+wv8 0x1a0 @ 0x101990
+wv8 0x1c0 @ 0x1019b0
+wv8 0x1e0 @ 0x1019d0
+wv8 0x200 @ 0x1019f0
+wv8 0x220 @ 0x101a10
+wv8 0x240 @ 0x101a30
+wv8 0x260 @ 0x101a50
+wv8 0x280 @ 0x101a70
+wv8 0x2a0 @ 0x101a90
+wv8 0x2c0 @ 0x101ab0
+wv8 0x2e0 @ 0x101ad0
+wv8 0x300 @ 0x101af0
+wv8 0x320 @ 0x101b10
+wv8 0x340 @ 0x101b30
+wv8 0x360 @ 0x101b50
+wv8 0x380 @ 0x101b70
+wv8 0x3a0 @ 0x101b90
+wv8 0x3c0 @ 0x101bb0
+wv8 0x3e0 @ 0x101bd0
+wv8 0x600 @ 0x101bf0
+wv8 0x620 @ 0x101e10
+wv8 -1 @ 0x101e28
+m /mnt bfs 0
+m
+EOF
+EXPECT=<<EOF
+bfs	0x0	/mnt
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=BFS b+tree depth is capped at 32 levels
+FILE=bins/fs/haiku.bfs
+ARGS=-n
+CMDS=<<EOF
+e io.cache=true
+# node size 0x20, a chain of 32 distinct keyless internal nodes ending in an empty leaf
+wv4 0x20 @ 0x101804
+wv4 33 @ 0x101808
+wv8 0x40 @ 0x101810
+wv8 0x60 @ 0x101850
+wv8 0x80 @ 0x101870
+wv8 0xa0 @ 0x101890
+wv8 0xc0 @ 0x1018b0
+wv8 0xe0 @ 0x1018d0
+wv8 0x100 @ 0x1018f0
+wv8 0x120 @ 0x101910
+wv8 0x140 @ 0x101930
+wv8 0x160 @ 0x101950
+wv8 0x180 @ 0x101970
+wv8 0x1a0 @ 0x101990
+wv8 0x1c0 @ 0x1019b0
+wv8 0x1e0 @ 0x1019d0
+wv8 0x200 @ 0x1019f0
+wv8 0x220 @ 0x101a10
+wv8 0x240 @ 0x101a30
+wv8 0x260 @ 0x101a50
+wv8 0x280 @ 0x101a70
+wv8 0x2a0 @ 0x101a90
+wv8 0x2c0 @ 0x101ab0
+wv8 0x2e0 @ 0x101ad0
+wv8 0x300 @ 0x101af0
+wv8 0x320 @ 0x101b10
+wv8 0x340 @ 0x101b30
+wv8 0x360 @ 0x101b50
+wv8 0x380 @ 0x101b70
+wv8 0x3a0 @ 0x101b90
+wv8 0x3c0 @ 0x101bb0
+wv8 0x3e0 @ 0x101bd0
+wv8 0x600 @ 0x101bf0
+wv8 0x620 @ 0x101e10
+wv8 0x640 @ 0x101e30
+wv8 -1 @ 0x101e48
+m /mnt bfs 0
+md /mnt
+?e done
+EOF
+EXPECT=<<EOF
+done
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Failed to walk root directory B+tree
+ERROR: Invalid path
+EOF
+RUN
+
+NAME=BFS b+tree that loops back on itself is rejected
+FILE=bins/fs/haiku.bfs
+ARGS=-n
+CMDS=<<EOF
+e io.cache=true
+# a root node with no keys whose overflow child is the node itself
+wv4 0x200 @ 0x101804
+wv4 2 @ 0x101808
+wv8 0x200 @ 0x101810
+wv8 -1 @ 0x101a08
+wv8 0x200 @ 0x101a10
+m /mnt bfs 0
+md /mnt
+?e done
+EOF
+EXPECT=<<EOF
+done
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Failed to walk root directory B+tree
+ERROR: Invalid path
+EOF
+RUN
+
+NAME=BFS internal node without keys follows its overflow child
+FILE=bins/fs/haiku.bfs
+ARGS=-n
+CMDS=<<EOF
+e io.cache=true
+# a root node with no keys whose overflow child is the leaf with the entries
+wv4 0x200 @ 0x101804
+wv4 2 @ 0x101808
+wv8 0x200 @ 0x101810
+wv8 0x400 @ 0x101a10
+m /mnt bfs 0
+md /mnt
+?e done
+EOF
+EXPECT=<<EOF
+d trash
+d radare2_test
+done
+EOF
+RUN
+
 NAME=haikufs
 FILE=bins/fs/haiku.bfs
 ARGS=-n
@@ -1188,7 +1410,7 @@ EOF
 RUN
 
 NAME=mount searches traverse virtual roots and respect directory scope
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m /one tmp
 m /two tmp
@@ -1205,19 +1427,13 @@ mfo / 0
 EOF2
 EXPECT=<<EOF2
 /one/dir/a
-/one/dir/a
-/two/b
-/one/dir/a
-/two/b
-/one/dir/a
-/two/b
 /two/b
 EOF2
 EXPECT_ERR=
 RUN
 
 NAME=mount filesystem at slash is searched once
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 m / tmp
 mw /a hello
@@ -1230,14 +1446,12 @@ EXPECT=<<EOF2
 /a
 /dir
 /dir/b
-/a
-/dir/b
 EOF2
 EXPECT_ERR=
 RUN
 
 NAME=CLt source tree without a mount
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 CL 0x100 src/z.c:1
 CL 0x110 src/include/a.h:2
@@ -1315,7 +1529,7 @@ EXPECT_ERR=
 RUN
 
 NAME=CL trees with no DWARF and invalid source paths
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF2
 CLt
 CLuj
@@ -1453,6 +1667,28 @@ f file
 hello from xfs
 
 EOF2
+RUN
+
+NAME=md hfs leaf chain that returns to a node it already read
+FILE=bins/fs/hfs.img
+ARGS=-n
+CMDS=<<EOF
+e io.cache=true
+# the leaf holding bin, etc and README.md is its own next sibling
+wx 00000005 @ 0x3000
+m /root hfs
+md /root
+?e done
+EOF
+EXPECT=<<EOF
+d bin
+d etc
+f README.md
+done
+EOF
+EXPECT_ERR=<<EOF
+WARN: Incomplete HFS ownership: retaining readable catalog evidence
+EOF
 RUN
 
 NAME=m hfs record key length past the node
@@ -1614,6 +1850,7 @@ NAME=ntfs index views are special entries rather than regular files
 FILE=bins/fs/ntfs.img
 CMDS=<<EOF
 m /mnt ntfs 0
+e fs.view=special
 md /mnt/$Extend
 EOF
 EXPECT=<<EOF
@@ -1622,6 +1859,40 @@ s $Quota
 s $Reparse
 EOF
 EXPECT_ERR=
+RUN
+
+NAME=ntfs grub reader lists a root with an index allocation block
+FILE=bins/fs/ntfs.img
+ARGS=-n
+CMDS=<<EOF
+e io.cache=true
+wx 0800000000000000 @ 40
+m /mnt ntfs 0
+md /mnt/folder1
+EOF
+EXPECT=<<EOF
+f file1.txt
+f file7.txt
+f file8.txt
+d subfolder1
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=ntfs grub reader stops at an index block whose entries exceed the block
+FILE=bins/fs/ntfs.img
+ARGS=-n
+CMDS=<<EOF
+e io.cache=true
+wx 0800000000000000 @ 40
+wx ffffff7f @ 0x4501c
+m /mnt ntfs 0
+md /mnt
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+ERROR: Invalid path
+EOF
 RUN
 
 NAME=reiserfs preserves symlink types in directory listings
@@ -1651,6 +1922,48 @@ EOF
 EXPECT_ERR=
 RUN
 
+NAME=reiserfs lists a directory that spans two items
+FILE=gzip://bins/fs/reiserfs-dir-items.img.gz
+CMDS=<<EOF
+m /mnt reiserfs 0
+md /mnt
+mc /mnt/hello.txt
+EOF
+EXPECT=<<EOF
+d .
+f hello.txt
+l link
+hello from reiserfs
+
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=reiserfs refuses a directory whose items loop
+FILE=gzip://bins/fs/reiserfs-dir-loop.img.gz
+CMDS=<<EOF
+m /mnt reiserfs 0
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+ERROR: Cannot mount /root
+EOF
+RUN
+
+NAME=reiserfs read fails when the file items end before the file size
+FILE=bins/fs/reiserfs-link-root.img
+CMDS=<<EOF
+e io.cache=true
+wx 28000000 @ 0x11f48
+m /mnt reiserfs 0
+mc /mnt/hello.txt
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+ERROR: Cannot read /mnt/hello.txt
+EOF
+RUN
+
 NAME=ubifs reads file data when the volume size is unknown
 FILE=bins/fs/ubifs-oversize.img
 CMDS=<<EOF
@@ -1659,5 +1972,50 @@ EOF
 EXPECT=<<EOF
 hello world
 EOF
+EXPECT_ERR=
+RUN
+
+NAME=BFS mdxv distinguishes log copies from conflicting deleted inodes
+FILE=bins/fs/haiku.bfs
+CMDS=<<EOF2
+mdxvj /root 0~{[0].source}
+mdxv /root 0~?deleted
+e io.cache=true
+wx 11000400 @ 0x149018
+mdxv /root/radare2_test~deleted
+mdxv /root~?deleted
+wx 00000000 @ 0x149000
+mdxv /root 0~?deleted
+EOF2
+EXPECT=<<EOF2
+log-inode
+0
+deleted inode bfs image disk.md size=647 record=658 parent=655 metadata=1347584 object=658 uid=0 gid=0 protection=420 carved heuristic conflict
+0
+0
+EOF2
+EXPECT_ERR=
+RUN
+
+NAME=UBIFS mdxv checks unindexed tombstones, inodes and data across read boundaries
+FILE=bins/fs/ubifs.img
+CMDS=<<EOF2
+e io.cache=true
+mdxvj /root 0
+wx 311810064b49b365c9090000000000003c000000020000000100000001e129400000000000000000000000000000000000010300000000006f6c6400 @ 0x20fff0
+mdxv /root
+wx 00 @ 0x20fff4
+mdxvj /root
+wx 31181006bdffee2c0800000000000000a0000000000000004500000000000000000000000000000006000000000000009f000000000000009f33125e000000005b9d145e000000009f33125e00000000000000000000000000000000000000000000000000000000a481000001000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000 @ 0x211000
+wx 31181006cb3cd39c0700000000000000340000000100000045000000000000200000000000000000040000000000000074657374 @ 0x212000
+mdxv /root 0
+EOF2
+EXPECT=<<EOF2
+[]
+deleted dirent old record=2505 parent=1 metadata=2162672 carved size_unknown checksum_valid
+[]
+deleted inode inode-69 size=159 modified=1578251167 record=8 metadata=2166784 generation=6 object=69 uid=0 gid=0 protection=420 carved name_lost checksum_valid
+retained data data-69 size=4 physical=2170928 record=7 metadata=2170880 logical=0 available=4 object=69 carved partial name_lost checksum_valid
+EOF2
 EXPECT_ERR=
 RUN

@@ -1,5 +1,5 @@
 NAME=Relative global substitution preserves a following immediate
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 o malloc://128 0x2000 rw
@@ -86,6 +86,75 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=pd relative offsets in every address base with colors
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+e asm.bytes=false
+e asm.lines=false
+e asm.flags=false
+e asm.comments=false
+e asm.functions=false
+wx b82a000000909090909090909090909090c3 @ 0x100
+wx 90 @ 0x120
+af @ 0x100
+afn testfunc @ 0x100
+e asm.addr.relto=func
+e scr.color=0
+e asm.addr.base=8
+pd 1 @ 0x100; pd 2 @ 0x109; pd 1 @ 0x120
+e asm.addr.base=10
+pd 1 @ 0x100; pd 2 @ 0x109; pd 1 @ 0x120
+e asm.addr.base=16
+pd 1 @ 0x100; pd 2 @ 0x109; pd 1 @ 0x120
+e asm.addr.base=36
+pd 1 @ 0x100; pd 2 @ 0x109; pd 1 @ 0x120
+e scr.color=1
+e asm.addr.base=8
+pd 1 @ 0x100; pd 2 @ 0x109; pd 1 @ 0x120
+e asm.addr.base=10
+pd 1 @ 0x100; pd 2 @ 0x109; pd 1 @ 0x120
+e asm.addr.base=16
+pd 1 @ 0x100; pd 2 @ 0x109; pd 1 @ 0x120
+e asm.addr.base=36
+pd 1 @ 0x100; pd 2 @ 0x109; pd 1 @ 0x120
+EOF
+EXPECT=<<EOF
+testfunc                         mov eax, 0x2a
+testfunc+011                     nop
+testfunc+012                     nop
+0440      nop
+testfunc                         mov eax, 0x2a
+testfunc+9                       nop
+testfunc+10                      nop
+       288     nop
+testfunc                         mov eax, 0x2a
+testfunc+0x9                     nop
+testfunc+0xa                     nop
+0x00000120      nop
+testfunc                         mov eax, 0x2a
+testfunc+0_9                     nop
+testfunc+0_a                     nop
+0_80      nop
+[32mtestfunc[0m                          [36mmov[37m eax[0m,[33m[33m [32m0x2a[0m
+[32mtestfunc[0m+011                      [34mnop[0m
+[32mtestfunc[0m+012                      [34mnop[0m
+[32m0440[0m      [34mnop[0m
+[32mtestfunc[0m                          [36mmov[37m eax[0m,[33m[33m [32m0x2a[0m
+[32mtestfunc[0m+9                        [34mnop[0m
+[32mtestfunc[0m+10                       [34mnop[0m
+[32m       288[0m      [34mnop[0m
+[32mtestfunc[0m                          [36mmov[37m eax[0m,[33m[33m [32m0x2a[0m
+[32mtestfunc[0m+0x9                      [34mnop[0m
+[32mtestfunc[0m+0xa                      [34mnop[0m
+[32m0x00000120[0m      [34mnop[0m
+[32mtestfunc[0m                          [36mmov[37m eax[0m,[33m[33m [32m0x2a[0m
+[32mtestfunc[0m+0_9                      [34mnop[0m
+[32mtestfunc[0m+0_a                      [34mnop[0m
+[32m0_80[0m      [34mnop[0m
+EOF
+RUN
+
 NAME=pd flag without realname
 FILE=malloc://512
 ARGS=-a x86 -b 32
@@ -106,7 +175,7 @@ EOF
 RUN
 
 NAME=pd arm cortex 0
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 16
 CMDS=wx 80f30988; pi 1
 EXPECT=<<EOF
@@ -115,7 +184,7 @@ EOF
 RUN
 
 NAME=pd arm cortex 1
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 16 -e asm.cpu=cortex
 CMDS=wx 80f30988;pi 1
 EXPECT=<<EOF
@@ -124,7 +193,7 @@ EOF
 RUN
 
 NAME=pd arm cortex 2
-FILE=-
+FILE=malloc://512
 ARGS=-a arm -b 16
 CMDS=e asm.cpu=cortex;wx 80f30988;pi 1
 EXPECT=<<EOF
@@ -264,7 +333,7 @@ EOF
 RUN
 
 NAME=indent asm.lines.fcn=0, asm.lines.jmp=1 for issue 9316
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -281,7 +350,7 @@ EOF
 RUN
 
 NAME=indent asm.lines.fcn=1, asm.lines.jmp=0 for issue 9316
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
@@ -540,6 +609,7 @@ RUN
 
 NAME=pd without a loaded arch plugin does not crash
 FILE=malloc://8
+ARGS=-a x86
 CMDS=<<EOF
 e asm.arch=nonexistent
 e asm.ucase=true
@@ -557,5 +627,108 @@ EXPECT=<<EOF
 EOF
 EXPECT_ERR=<<EOF
 ERROR: asm.arch: cannot find 'nonexistent'
+EOF
+RUN
+
+NAME=pd asm.bytes.asbits with pb1 growing the block
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx b800000000b800000000b800000000b800000000
+e asm.bytes.asbits=true
+b 32
+pd 4~mov eax, 0?
+EOF
+EXPECT=<<EOF
+4
+EOF
+RUN
+
+NAME=pd asm.var.summary=-1 with a folded function
+FILE=malloc://512
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+af+ 0x10 fn
+afb+ 0x10 0x10 2
+afvb -4 var_4h int @ 0x10
+af+ 0x12 f2
+afb+ 0x12 0x12 2
+afF @ 0x12
+wx 90909090 @ 0x14
+e asm.var.summary=-1
+b 64
+pd 4 @ 0x10~!var
+EOF
+EXPECT=<<EOF
+/ 2: fn ();
+\           0x00000010      0000           add byte [rax], al
+/ (fcn) f2
+            0x00000012 (2 byte folded function)
+            0x00000014      90             nop
+            0x00000015      90             nop
+EOF
+RUN
+
+NAME=pd asm.anal with a cmd.fcn.new hook that changes asm.cmt.token
+FILE=malloc://8192
+ARGS=-a x86 -b 64
+CMDS=<<EOF
+wx e8fb0f0000e8f60f0000c3 @ 0x100
+wx c3 @ 0x1100
+CC second call @ 0x105
+e asm.anal=true
+e asm.cmt.wrap=false
+e asm.cmt.token=TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT
+e cmd.fcn.new=e asm.cmt.token=//
+pd 3 @ 0x100
+EOF
+EXPECT=<<EOF
+            0x00000100      e8fb0f0000     call fcn.00001100
+            0x00000105      e8f60f0000     call fcn.00001100           // second call
+            0x0000010a      c3             ret
+EOF
+RUN
+
+NAME=pd asm.lines.split
+FILE=malloc://64
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+wx 4885c0740548ffc875fbc3
+e asm.lines.split=true
+pd 5
+EOF
+EXPECT=<<EOF
+            0x00000000                4885c0         test rax, rax
+        ,=< 0x00000003                7405           je 0xa
+        |   0x00000005  >-.           48ffc8         dec rax
+        |   0x00000008  <-`           75fb           jne 5
+        `-> 0x0000000a                c3             ret
+EOF
+RUN
+
+NAME=pd asm.lines.split without jump lines
+FILE=malloc://64
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+wx 4885c0740548ffc875fbc3
+e asm.lines.split=true
+e asm.lines.jmp=false
+pd 5
+e asm.lines=false
+pd 5
+EOF
+EXPECT=<<EOF
+  0x00000000      4885c0         test rax, rax
+  0x00000003      7405           je 0xa
+  0x00000005      48ffc8         dec rax
+  0x00000008      75fb           jne 5
+  0x0000000a      c3             ret
+0x00000000      4885c0         test rax, rax
+0x00000003      7405           je 0xa
+0x00000005      48ffc8         dec rax
+0x00000008      75fb           jne 5
+0x0000000a      c3             ret
 EOF
 RUN

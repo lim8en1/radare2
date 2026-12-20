@@ -35,6 +35,39 @@ compiler and does not load a kernel module or access kernel memory.
 
  * To run *all* tests, use `make -k all`.
  * To execute only the unit tests use `make -k unit-tests`.
+ * Use `r2r -C test -o /tmp/r2r.json db` from the repository root to record
+   each test's database path, result and elapsed time in microseconds.
+ * To verify FAT prefix reads, extent/lookup costs, damaged chains and 64-bit
+   sparse-file reads against compressed testbins images, run `python3 test/scripts/test-fat-io.py` after building.
+   It loads this checkout's shared filesystem library; set `R2_FS_LIB` to use
+   another matching build.
+ * To check Btrfs read-only mounts, extent mappings, sparse reads and metadata
+   mirror fallback, run `python3 test/scripts/test-btrfs-io.py` after building.
+   It generates images with `mkfs.btrfs`, `mke2fs`, and `btrfs-convert`.
+ * To check Btrfs snapshot and backup-root history, shared ranges, and checked
+   extraction of compressed data, run `python3 test/scripts/test-btrfs-history.py`.
+   It generates an image with `mkfs.btrfs` and adds controlled metadata versions.
+   The test requires a build with zlib enabled and also exercises Zstd when available.
+ * To check ext2 deleted-inode recovery and damaged block maps, run
+   `python3 test/scripts/test-ext2-io.py` after building.
+ * To check ext4 extent recovery, checksums, lazy allocation bitmaps and 64-bit
+   block addresses, run `python3 test/scripts/test-ext4-io.py` after building.
+ * To check ext3/ext4 journal checksums, retained inode versions and guarded free-space recovery,
+   run `python3 test/scripts/test-ext-journal.py` after building.
+ * To check historical directory names, renamed paths, hard links and ambiguous
+   journal ancestry, run `python3 test/scripts/test-ext-names.py` after building.
+ * To check NTFS MFT recovery, alternate streams, attribute lists, resident fixups,
+   mapping pairs, sparse files and allocation ownership, run
+   `python3 test/scripts/test-ntfs-io.py` after building.
+ * To check HFS+/HFSX allocation, catalog remnants, overflow mappings, Unicode
+   names, hard links, resource forks, attributes and checked recovery, run
+   `python3 test/scripts/test-hfsplus-io.py` after building. This also checks
+   alternate-header selection, wrapped volumes, conflicting metadata and
+   journal transaction history, checksums, wraparound and version isolation.
+ * To check classic HFS deleted names, retained threads, fork recovery, file and
+   catalog slack, allocation maps and damaged metadata, run
+   `python3 test/scripts/test-hfs-io.py` after building. This includes alternate
+   MDB fallback, bounded reads and stale or conflicting header copies.
  * To check HTTP sandbox enforcement on a local server, use `make http-sandbox`
    after building and installing this checkout. This requires Python 3 and
    permission to open localhost sockets.
@@ -77,14 +110,28 @@ There are different types of tests, `asm`, `json` and `cmd`. Those files are loc
 
 The `asm` are used to verify that the assembler and disassembler for an instruction + arch works properly.
 
+Use `!a "instruction" [offset]` to expect an assembly error.
+Use `!d hexbytes [offset]` to expect the disassembler to reject the bytes
+as an instruction at that offset. A decode reported as `invalid` also counts
+as a rejection.
+
+Both modes run inside r2r with its built-in architecture plugins and accept
+`E` (big endian) or `B` (known broken). r2r skips cases whose encoder or decoder
+is unavailable. The older `a "instruction" -` syntax checks rejection through
+rasm2.
+
 Example tests for `db/asm/*`:
 
 	General format:
-	type "assembly" opcode [offset]
+	a|d|ad "assembly" hexbytes [offset]
+	!a "assembly" [offset]
+	!d hexbytes [offset]
 
 		type:
 			* a stands for assemble
+			* !a stands for expect an assembly error
 			* d stands for disassemble
+			* !d stands for expect disassembly rejection
 			* B stands for broken
 			* E stands for cfg.bigendian=true
 
@@ -96,6 +143,8 @@ Example tests for `db/asm/*`:
 	a "ret" c3
 	d "ret" c3
 	a "nop" 90 # Assembly is correct
+	!a "push 0x100000000" # Assembly must fail
+	!d 0f # Truncated x86 instruction
 	dB "nopppp" 90 # Disassembly test is broken
 
 	You can merge lines:
@@ -144,8 +193,11 @@ Example commands tests for the other `db/` folders:
 	EOF
 	RUN
 
+Multiline values use `<<TOKEN` and a closing line beginning with `TOKEN`.
+Choose a marker such as `EOF2` when the value has a line beginning with `EOF`.
+
 * **NAME** is the name of the test, it must be unique
-* **FILE** is the path of the file used for the test
+* **FILE** is the path or I/O URI of the file used for the test. It defaults to `malloc://512`.
 * **ARGS** (optional) are the command line argument passed to r2 (e.g -b 16)
 * **CMDS** are the commands to be executed by the test
 * **EXPECT** is the expected output of the test
@@ -160,6 +212,8 @@ You must end the test by adding RUN keyword
 * For portability reasons Do not use shell pipes, use `~`
 * dont use `pd` if not necessary, use `pi`
 * All tests use the UTC timezone for consistency.
+* User startup scripts are disabled in tests and their child processes. Tests
+  for startup scripts can select a fixture with `ENV=R2_RCFILE=...`.
 
 # License
 

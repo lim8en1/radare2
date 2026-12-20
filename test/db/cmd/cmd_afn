@@ -1,5 +1,5 @@
 NAME=afn normal function
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch = avr
 wa ret
@@ -42,7 +42,7 @@ EOF
 RUN
 
 NAME=afn interrupt handler
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch = avr
 wa reti
@@ -146,5 +146,34 @@ func.mein.arg.1=char **,argv
 func.mein.arg.2=char **,envp
 func.mein.args=3
 func.mein.ret=int
+EOF
+RUN
+
+NAME=a:autoname all survives a cmd.fcn.rename hook deleting functions
+FILE=bins/elf/ls
+CMDS=<<EOF
+aaa
+afl~?
+e cmd.fcn.rename=af-*
+a:autoname all
+afl~?
+EOF
+EXPECT=<<EOF
+145
+0
+EOF
+RUN
+
+NAME=afn with an unknown subcommand
+FILE=malloc://64
+CMDS=<<EOF
+afn=
+?e done
+EOF
+EXPECT=<<EOF
+done
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Invalid `=` subcommand, try `afn?`
 EOF
 RUN

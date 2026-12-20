@@ -51,7 +51,7 @@ EOF
 RUN
 
 NAME=psj ascii (#9064)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 "wz ...\"..����..."
 psj 13
@@ -62,7 +62,7 @@ EOF
 RUN
 
 NAME=psx escapes newlines (#10037)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wz abc\n123\n
 psx 9
@@ -73,7 +73,7 @@ EOF
 RUN
 
 NAME=ps N and initial nulls (#10037)
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 ps 1
 ps 2
@@ -91,7 +91,7 @@ EOF
 RUN
 
 NAME=ps+ libc++ 16bit error
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=16
@@ -104,7 +104,7 @@ EOF
 RUN
 
 NAME=pswj
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 wx 680065006c006c006f000000
 psw
@@ -113,5 +113,54 @@ EOF
 EXPECT=<<EOF
 hello
 {"string":"hello","offset":0,"section":"unknown","length":5,"type":"wide"}
+EOF
+RUN
+
+NAME=psn and psnl respect positive and negative lengths
+FILE=malloc://16
+CMDS=<<EOF
+wx 414243440a454647
+b 8
+psnl
+psn 4
+psnl 4
+s 5
+psn -5
+psnl -5
+s
+s 0
+b 4
+psnl
+EOF
+EXPECT=<<EOF
+4
+ABCD
+0
+ABCD
+4
+0x5
+0
+EOF
+RUN
+
+NAME=pswj and pspwj short input
+FILE=-
+CMDS=<<EOF
+pspwj
+wx 0141
+pspwj
+wx 41
+pswj 1
+wx 4100
+pswj 2
+wx 0441004200
+pspwj
+EOF
+EXPECT=<<EOF
+{"string":"","offset":0,"section":"unknown","length":0,"type":"wide"}
+{"string":"","offset":0,"section":"unknown","length":0,"type":"wide"}
+{"string":"","offset":0,"section":"unknown","length":0,"type":"wide"}
+{"string":"A","offset":0,"section":"unknown","length":1,"type":"wide"}
+{"string":"AB","offset":0,"section":"unknown","length":2,"type":"wide"}
 EOF
 RUN

@@ -99,7 +99,49 @@ oon
 o
 EOF
 EXPECT=<<EOF
- 5 * r-- 0x00009730 bins/mach0/mac-ls2
+ 5 * r-x 0x00009730 bins/mach0/mac-ls2
+EOF
+RUN
+
+NAME=ooi keeps the maps
+FILE=bins/mach0/mac-ls2
+CMDS=<<EOF
+ooi
+ooi
+om
+EOF
+EXPECT=<<EOF
+* 4 fd: 3 +0x00000000 0x100000000 - 0x100004fff r-x r-x fmap.__TEXT
+- 3 fd: 3 +0x00005000 0x100005000 - 0x100005fff r-- rw- fmap.__DATA
+- 2 fd: 3 +0x00006000 0x100006000 - 0x10000972f r-- r-- fmap.__LINKEDIT
+- 1 fd: 4 +0x00000000 0x100009730 - 0x100009fff r-- r-- mmap.__LINKEDIT
+EOF
+RUN
+
+NAME=oob keeps the zero-filled tail and the x bit
+FILE=bins/mach0/mac-ls2
+CMDS=<<EOF
+oob
+om
+EOF
+EXPECT=<<EOF
+* 4 fd: 5 +0x00000000 0x100000000 - 0x100004fff r-x r-x fmap.__TEXT
+- 3 fd: 5 +0x00005000 0x100005000 - 0x100005fff r-- rw- fmap.__DATA
+- 2 fd: 5 +0x00006000 0x100006000 - 0x10000972f r-- r-- fmap.__LINKEDIT
+- 1 fd: 3 +0x00000000 0x100009730 - 0x100009fff r-- r-- mmap.__LINKEDIT
+EOF
+RUN
+
+NAME=ooi reuses the .got.r2 slots
+FILE=bins/elf/aarch64-common-got.o
+ARGS=-e bin.relocs.apply=true
+CMDS=<<EOF
+ooi
+ooi
+om~got.r2
+EOF
+EXPECT=<<EOF
+- 6 fd: 4 +0x00000000 0x08000158 - 0x0800016f rw- rw- .got.r2
 EOF
 RUN
 
@@ -210,6 +252,21 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=oom zeroes unreadable descriptors
+FILE=-
+ENV=MallocScribble=1;MALLOC_PERTURB_=170
+CMDS=<<EOF
+onn bins/other/hello.txt --x
+oom
+e io.va=false
+o=4
+p8 24 @ 0
+EOF
+EXPECT=<<EOF
+000000000000000000000000000000000000000000000000
+EOF
+RUN
+
 NAME=oom preserves URI descriptors
 FILE=hex://01020304
 ARGS=-nw
@@ -286,13 +343,31 @@ EOF
 RUN
 
 NAME=omn - crash
-FILE=-
+FILE=malloc://512
 CMDS=omn
 EXPECT=<<EOF
 EOF
 RUN
 
 # merged: oo+ 10
+NAME=ooi keeps the file offset of a fat slice
+ARGS=-a arm -b 64
+FILE=bins/mach0/ls-m1
+CMDS=<<EOF
+iS~__text[1]
+ooi
+iS~__text[1]
+oom
+ooi
+iS~__text[1]
+EOF
+EXPECT=<<EOF
+0x0001b830
+0x0001b830
+0x0001b830
+EOF
+RUN
+
 NAME=oob 10
 FILE=bins/elf/analysis/hello-linux-x86_64
 CMDS=<<EOF
@@ -380,6 +455,34 @@ b32ae931000000000200
 EOF
 RUN
 
+NAME=oba keeps the current bin when the offset is outside the file
+FILE=bins/elf/ls
+CMDS=<<EOF
+oba 0x77c26cd000
+ob~?
+iS~.text[1,3]
+EOF
+EXPECT=<<EOF
+1
+0x00004020 0x00004020
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Offset 0x77c26cd000 is outside the file. Use 'oob [baddr]' to rebase
+EOF
+RUN
+
+NAME=oba reads ELF section headers beyond the first MiB
+FILE=bins/elf/r2pay-arm64.so
+ARGS=-n
+CMDS=<<EOF
+oba 0 0x77c26cd000
+iS~.text[1,3]
+EOF
+EXPECT=<<EOF
+0x00005a30 0x77c26d2a30
+EOF
+RUN
+
 NAME=oba loads default slice from fat macho header
 FILE=bins/mach0/libexpat.1.dylib
 ARGS=-n
@@ -391,6 +494,23 @@ EOF
 EXPECT=<<EOF
 x86
 mach0
+EOF
+RUN
+
+NAME=oba keeps the slice base unless a base is supplied
+FILE=bins/mach0/ls-m1
+ARGS=-a x86 -b64 -e bin.relocs=false -e log.level=0
+CMDS=<<EOF
+ob-0
+oba 0
+obj~{[0].addr}
+ob-0
+oba 0 0
+obj~{[0].addr}
+EOF
+EXPECT=<<EOF
+4294967296
+0
 EOF
 RUN
 
@@ -450,6 +570,30 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=oba with cmd.load closing the opened file
+FILE=-
+CMDS=<<EOF
+e cmd.load=o-.
+oba 0 bins/other/hello.txt
+o
+EOF
+EXPECT=<<EOF
+ 3 * rwx 0x00000200 malloc://512
+EOF
+RUN
+
+NAME=oob with cmd.load closing the reopened file
+FILE=bins/other/hello.txt
+CMDS=<<EOF
+e cmd.load=o-.
+oob
+o~?
+EOF
+EXPECT=<<EOF
+0
+EOF
+RUN
+
 NAME=ob select files
 FILE=malloc://1024
 CMDS=<<EOF
@@ -506,6 +650,34 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=o bin.aslr avoids existing maps and honors explicit bases
+FILE=bins/mach0/mac-ls2
+ARGS=-a x86 -b 64 -e bin.relocs.apply=true
+CMDS=<<EOF
+e bin.aslr
+e bin.aslr=true
+o bins/mach0/mac-ls r-x
+?v `e bin.baddr` & 0xffff00000000
+p8 4 @ `e bin.baddr`
+op `o~mac-ls2[0]`
+p8 4 @ 0x100000000
+o bins/mach0/mac-ls3 0
+obj~{[2].addr}
+p8 4 @ 0
+o bins/elf/analysis/pie 0x20000000
+obj~{[3].addr}
+EOF
+EXPECT=<<EOF
+false
+0x100000000
+cffaedfe
+cffaedfe
+0
+cffaedfe
+536870912
+EOF
+RUN
+
 NAME=ob 0 fix
 FILE=<<EOF
 bins/elf/_Exit (42)
@@ -530,39 +702,31 @@ fd       3
 EOF
 RUN
 
-NAME=o:
-FILE=-
+NAME=o: forwards I/O plugin commands like :
+FILE=ihex://bins/other/test.ihex
 CMDS=<<EOF
-wx 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
-s 0x10
-px 16~:1
-?e
+oq
+:r
+o:r
 o:
-px 16~:1
-?e
-om
-?e
-omr 1
-px 16~:1
+oq
 EOF
 EXPECT=<<EOF
-0x00000010  1011 1213 1415 1617 1819 1a1b 1c1d 1e1f  ................
-
-0x00000010  2021 2223 2425 2627 2829 2a2b 2c2d 2e2f   !"#$%&'()*+,-./
-
-* 2 fd: 4 +0x00000000 0x00000000 - 0x000000ff rwx rwx
-- 1 fd: 3 +0x00000000 0x00000000 - 0x000001ff rwx rwx
-
-0x00000010  1011 1213 1415 1617 1819 1a1b 1c1d 1e1f  ................
+3
+0x00008080..0x0000808b
+0x00008000..0x0000803f
+0x00008080..0x0000808b
+0x00008000..0x0000803f
+3
 EOF
 RUN
 
-NAME=o: ob fix
+NAME=ob lists a malloc file opened at zero
 FILE=--
 CMDS=<<EOF
 e asm.arch=x86
 e asm.bits=64
-o: 1024
+o malloc://1024 0 rwx
 ob
 EOF
 EXPECT=<<EOF
@@ -571,7 +735,7 @@ EOF
 RUN
 
 NAME=o: obj
-FILE=-
+FILE=malloc://512
 ARGS=-a x86 -b 64
 CMDS=<<EOF
 obj~{}
@@ -619,7 +783,7 @@ EOF
 RUN
 
 NAME=o-*
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 o -
 o-*
@@ -647,7 +811,7 @@ EOF
 RUN
 
 NAME=o-3
-FILE=-
+FILE=malloc://512
 CMDS=<<EOF
 o -
 o-3
@@ -871,7 +1035,7 @@ ob-?~?delete all binfiles
 ob--?~?delete the last binfile
 ob.?~?show bfid at current address
 ob=?~?ascii art table
-oba?~?open bin info from the given address
+oba?~?read bin info at a file offset
 obf?~?load bininfo for current file
 obi?~?alias for 'i'
 obio?~?bin.io
@@ -938,6 +1102,59 @@ EXPECT=<<EOF2
 EOF2
 RUN
 
+NAME=obf with a cmd.load that keeps the bin object
+FILE=bins/elf/analysis/hello-linux-x86_64
+CMDS=<<EOF2
+e cmd.load=?e loaded
+obf
+ob~?
+iI~^arch
+EOF2
+EXPECT=<<EOF2
+loaded
+1
+arch     x86
+EOF2
+RUN
+
+NAME=obf with a cmd.load that deletes the bin object
+FILE=bins/elf/analysis/hello-linux-x86_64
+CMDS=<<EOF2
+e cmd.load=ob-*
+obf
+ob~?
+EOF2
+EXPECT=<<EOF2
+0
+EOF2
+RUN
+
+NAME=obf with a cmd.esil.step that deletes the bin object (mips gp)
+FILE=bins/elf/mips-mozi
+CMDS=<<EOF2
+e cmd.esil.step=ob-*
+obf
+ob~?
+EOF2
+EXPECT=<<EOF2
+0
+EOF2
+RUN
+
+NAME=obf with bin.libs and a cmd.open that deletes the bin object
+FILE=bins/elf/tls/ext_tls
+CMDS=<<EOF2
+e dir.libs=null://8
+e bin.libs=true
+e cmd.open=ob-*
+obf
+?e alive
+EOF2
+EXPECT=<<EOF2
+alive
+EOF2
+RUN
+
 NAME=obr after aa drops the cached class methods
 FILE=bins/mach0/objc-employee
 CMDS=<<EOF2
@@ -963,6 +1180,24 @@ afl~?
 EOF2
 EXPECT=<<EOF2
 11
+EOF2
+RUN
+
+NAME=obr drops the relocs pointing to the reloaded symbols
+FILE=malloc://184
+CMDS=<<EOF2
+wx 4d5a00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000400000004e45050a3f0001000000000000000000000000000000010000000000010000000000400000004800480048009d000000000000000000020000000000000000009e0010000001100004414141418813044242424288130443434343881300ffffc3c3c3c3c3c3c3c3c3c3c3c3c3c3010003000000c8000000
+oba 0
+ir~AAAA?
+obr 0x10000
+ir~AAAA?
+obr 0
+ir~AAAA?
+EOF2
+EXPECT=<<EOF2
+1
+0
+1
 EOF2
 RUN
 
@@ -996,5 +1231,35 @@ EOF
 EXPECT=<<EOF
 onnu "base64:bWFsbG9jOi8vMTYiOz9lIFBXTkVEOyM=" rw-
  3 * rw- 0x00000010 malloc://16";?e PWNED;#
+EOF
+RUN
+
+NAME=obm leaves a usable addrline store in the merged binfile
+FILE=bins/elf/dwarf_lief_extrasec.elf
+ARGS=-e bin.relocs=false
+CMDS=<<EOF
+oba 0
+CL 0x1000 a.c:1
+obm
+CL 0x2000 x.c:3
+CL 0x2000
+obm 1
+CL 0x2000
+ob 0
+CL 0x1000
+EOF
+EXPECT=<<EOF
+file: x.c
+line: 3
+colu: 0
+addr: 0x00002000
+file: x.c
+line: 3
+colu: 0
+addr: 0x00002000
+file: a.c
+line: 1
+colu: 0
+addr: 0x00001000
 EOF
 RUN

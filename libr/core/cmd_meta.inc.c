@@ -28,7 +28,7 @@ static RCoreHelpMessage help_msg_C = {
 	"CCa", "[+-] [addr] [base64:..|text]", "add/remove comment at given address",
 	"CCu", " [comment-text] [@addr]", "add unique comment",
 	"CF", "[sz] [fcn-sign..] [@addr]", "function signature",
-	"CL", "[-][*] [file:line] [addr]", "show or add 'code line' information (bininfo)",
+	"CL", "[-][*] [addr] [file:line[:column]]", "show or add 'code line' information (bininfo)",
 	"CS", "[-][space]", "manage meta-spaces to filter comments, etc..",
 	"C[Cthsdmf]", "", "list comments/types/hidden/strings/data/magic/formatted in human friendly form",
 	"C[Cthsdmf]*", "", "list comments/types/hidden/strings/data/magic/formatted in r2 commands",
@@ -37,6 +37,7 @@ static RCoreHelpMessage help_msg_C = {
 	"Cf", "[?][-] [sz] [0|cnt][fmt] [a0 a1...] [@addr]", "format memory (see pf?)",
 	"Cb", "[?][-] [addr] [@addr]", "bind both addresses for reflines purposes",
 	"Cr", "[?][-] [sz] [r2cmd] [@addr]", "run the given command to replace SZ bytes in the disasm",
+	"Cr", " [sz] base64:[r2cmd] [@addr]", "set a base64-encoded disassembly command",
 	"Ch", "[-] [size] [@addr]", "hide data",
 	"Cm", "[-] [sz] [fmt..] [@addr]", "magic parse (see pm?)",
 	"Cs", "[?] [-] [size] [@addr]", "add string",
@@ -72,7 +73,7 @@ static RCoreHelpMessage help_msg_CL = {
 	"CL", "", "list all code line information (virtual address <-> source file:line)",
 	"CLd", "[aoj*]", "decompile current function from dwarf line info (usable via cmd.pdc)",
 	"CLf", " [addr]", "show filename for current or given offset",
-	"CLj", "", "same as above, in JSON (see dir.source for paths)",
+	"CLj", "[. | addr]", "list source lines in JSON, optionally at the current or given address",
 	"CLt", " [path]", "show a source-file tree (scr.utf8; r2 filesystem /cl)",
 	"CLu", "[jt]", "list DWARF compilation-unit source paths (JSON/tree; r2 filesystem /cu)",
 	"CL*", "", "same as above but in r2 commands format",
@@ -81,8 +82,8 @@ static RCoreHelpMessage help_msg_CL = {
 	"CLL", "[bf]", "show source code line associated to current offset",
 	"CLLb", "", "show source lines covered by the current basic block",
 	"CLLf", "", "show source lines covered by the current function (see CLL@@i or list)",
-	"CL+", "file:line @ addr", "register new file:line source details, r2 will slurp the line",
-	"CL", " addr file:line", "register new file:line source details, r2 will slurp the line",
+	"CL+", " file:line[:column] @ addr", "register new source details, r2 will slurp the line",
+	"CL", " addr file:line[:column]", "register new source details, r2 will slurp the line",
 	"CL", " addr base64:text", "register new source details for given address using base64",
 	NULL
 };
@@ -170,7 +171,7 @@ static RCoreHelpMessage help_msg_Cvs = {
 	NULL
 };
 
-static bool print_meta_offset(RCore *core, ut64 addr, PJ *pj) {
+static bool print_meta_offset(RCore *core, ut64 addr) {
 	const RBinAddrline *al = r_bin_addrline_get (core->bin, addr);
 	if (!al) {
 		return false;
@@ -178,22 +179,6 @@ static bool print_meta_offset(RCore *core, ut64 addr, PJ *pj) {
 	const char *al_file = r_bin_addrline_str (core->bin, al->file);
 	if (!al_file) {
 		return false;
-	}
-	if (pj) {
-		pj_o (pj);
-		pj_ks (pj, "file", al_file);
-		pj_kn (pj, "line", al->line);
-		pj_kn (pj, "colu", al->column);
-		pj_kn (pj, "addr", addr);
-		if (r_file_exists (al_file)) {
-			char *row = r_file_slurp_line (al_file, al->line, 0);
-			pj_ks (pj, "text", row);
-			free (row);
-		} else {
-			// R_LOG_ERROR ("Cannot open '%s'", file);
-		}
-		pj_end (pj);
-		return true;
 	}
 	int line = al->line;
 
@@ -217,54 +202,36 @@ static bool print_meta_offset(RCore *core, ut64 addr, PJ *pj) {
 	return true;
 }
 
-
 static bool print_addrinfo2_json(void *user, const RBinAddrline *item) {
 	FilterStruct *fs = (FilterStruct *)user;
-	ut64 offset = item->addr;
-	if (offset == UT64_MAX) {
+	if (item->addr == UT64_MAX || (fs->filter_offset != UT64_MAX && item->addr != fs->filter_offset)) {
 		return true;
 	}
-#if 0
-	if (colonpos && (fs->filter_offset == UT64_MAX || fs->filter_offset == offset)) {
-		if (fs->filter_format) {
-			*colonpos = ':';
-	//		r_cons_printf (core->cons, "CL %s %s\n", k, subst);
-		} else {
-			*colonpos = 0;
-	//		r_cons_printf (core->cons, "file: %s\nline: %s\naddr: 0x%08"PFMT64x"\n", subst, colonpos + 1, offset);
-		}
-		fs->filter_count++;
-	}
-#endif
 	const char *file = r_bin_addrline_str (fs->core->bin, item->file);
-	int line = item->line;
+	if (!file) {
+		return true;
+	}
 	PJ *pj = fs->pj;
-	if (pj) {
-		pj_o (pj);
-		pj_ks (pj, "file", file);
-		pj_kn (pj, "line", item->line);
-		if (item->column > 0) {
-			pj_kn (pj, "column", item->column);
-		}
-		pj_kn (pj, "addr", item->addr);
-		const char *cached_existence = sdb_const_get (fs->fscache, file, NULL);
-		bool file_exists = false;
-		if (cached_existence) {
-			file_exists = !strcmp (cached_existence, "1");
-		} else {
-			if (r_file_exists (file)) {
-				sdb_set (fs->fscache, file, "1", 0);
-			} else {
-				sdb_set (fs->fscache, file, "0", 0);
-			}
-		}
-		if (file_exists) {
-			char *row = r_file_slurp_line (file, line, 0);
-			pj_ks (pj, "text", file);
+	pj_o (pj);
+	pj_ks (pj, "file", file);
+	pj_kn (pj, "line", item->line);
+	if (item->column > 0) {
+		pj_kn (pj, "column", item->column);
+	}
+	pj_kn (pj, "addr", item->addr);
+	const char *cached = sdb_const_get (fs->fscache, file, NULL);
+	bool exists = cached? *cached == '1': r_file_exists (file);
+	if (!cached) {
+		sdb_set (fs->fscache, file, exists? "1": "0", 0);
+	}
+	if (exists && item->line > 0 && item->line <= INT_MAX) {
+		char *row = r_file_slurp_line (file, item->line, 0);
+		if (row) {
+			pj_ks (pj, "text", row);
 			free (row);
 		}
-		pj_end (pj);
 	}
+	pj_end (pj);
 	return true;
 }
 
@@ -295,11 +262,17 @@ static bool print_addrinfo2(void *user, const RBinAddrline *item) {
 static int cmd_meta_add_fileline(RBinFile *bf, const char *fileline, ut64 offset) {
 	char *file = strdup (fileline);
 	char *line = strchr (file, ':');
+	ut32 linenum = 0;
+	ut32 column = 0;
 	if (line) {
 		*line++ = 0;
+		char *end;
+		linenum = strtoul (line, &end, 10);
+		if (end != line && *end == ':') {
+			column = strtoul (end + 1, NULL, 10);
+		}
 	}
-	ut32 linenum = line ? atoi (line) : 0;
-	bf->addrline.al_add (&bf->addrline, offset, file, NULL, linenum, 0);
+	bf->addrline.al_add (&bf->addrline, offset, file, NULL, linenum, column);
 	free (file);
 	return 0;
 }
@@ -523,6 +496,7 @@ retry:
 			ut8 *o = sdb_decode (sp + 7, &len);
 			if (!o) {
 				R_LOG_ERROR ("Invalid base64");
+				free (myp);
 				return 0;
 			}
 			sp = pheap = (char *)o;
@@ -557,8 +531,8 @@ retry:
 		} else {
 			r_bin_addrline_foreach (core->bin, print_addrinfo2, &fs);
 		}
-		if (fs.filter_count == 0) {
-			print_meta_offset (core, offset, pj);
+		if (!use_json && fs.filter_count == 0) {
+			print_meta_offset (core, offset);
 		}
 		if (use_json) {
 			pj_end (pj);
@@ -1426,6 +1400,20 @@ static int cmd_meta_others(RCore *core, const char *input) {
 				subtype = R_STRING_ENC_GUESS;
 			}
 			r_meta_set_with_subtype (core->anal, type, subtype, addr, n, name);
+		} else if (type == 'r' && p) {
+			char *command = NULL;
+			if (r_str_startswith (p, "base64:")) {
+				int command_len;
+				command = (char *)r_base64_decode_dyn (p + 7, -1, &command_len, true);
+				if (!command || !command_len || memchr (command, 0, command_len)) {
+					R_LOG_ERROR ("Invalid base64 command");
+					free (command);
+					free (t);
+					return false;
+				}
+			}
+			r_meta_set (core->anal, type, addr, n, command? command: p);
+			free (command);
 		} else {
 			int repcnt;
 			for (repcnt = 0; repcnt < repeat; repcnt++, addr += n) {

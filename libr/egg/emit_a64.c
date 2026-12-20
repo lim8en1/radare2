@@ -109,22 +109,24 @@ static void emit_init(REgg *egg) {
 }
 
 static char *emit_syscall(REgg *egg, int num) {
+	const char *syscall_reg = R_AX;
 	int svc = 0;
 	switch (egg->os) {
 	case R_EGG_OS_DARWIN:
 	case R_EGG_OS_OSX:
 	case R_EGG_OS_IOS:
 	case R_EGG_OS_MACOS:
+		syscall_reg = "x16";
 		svc = 0x80;
 		break;
 	case R_EGG_OS_WATCHOS:
 		svc = 0x8000;
 		break;
 	case R_EGG_OS_LINUX:
-		svc = 0;
+		syscall_reg = "x8";
 		break;
 	}
-	return r_str_newf (": mov " R_AX ", `.arg`\n: svc 0x%x\n", svc);
+	return r_str_newf (": mov %s, `.arg`\n: svc 0x%x\n", syscall_reg, svc);
 }
 
 static void emit_frame(REgg *egg, int sz) {
@@ -161,24 +163,25 @@ static void emit_syscall_args(REgg *egg, int nargs) {
 	load_arg_regs (egg, nargs);
 }
 
-static void emit_set_string(REgg *egg, const char *dstvar, const char *str, int j) {
-	int slen = strlen (str) + 1;
+static void emit_set_string(REgg *egg, const char *dstvar, RStrs str) {
+	int slen = r_strs_len (str) + 1;
 	int rest = (slen % 4);
 	if (rest) {
 		rest = 4 - rest;
 	}
-	int total_data = slen + rest;
-	// use adr to get string address, then branch over the data
-	r_egg_printf (egg, "  adr x0, 8\n");
-	r_egg_printf (egg, "  b %d\n", 4 + total_data); // skip over data
-	char *s = r_str_escape (str);
+	ut64 label_id = r_buf_size (egg->buf);
+	r_egg_printf (egg, "  adr x0, .Lstring_%" PFMT64u "\n", label_id);
+	r_egg_printf (egg, "  b .Lafter_string_%" PFMT64u "\n", label_id);
+	r_egg_printf (egg, ".Lstring_%" PFMT64u ":\n", label_id);
+	char *s = r_str_escape_raw ((const ut8 *)str.a, slen - 1);
 	r_egg_printf (egg, ".string \"%s\"\n", s);
 	free (s);
 	if (rest) {
 		r_egg_printf (egg, ".fill %d, 1, 0\n", rest);
 	}
+	r_egg_printf (egg, ".Lafter_string_%" PFMT64u ":\n", label_id);
 	{
-		char *p = r_egg_mkvar (egg, NULL, dstvar, 0);
+		char *p = r_egg_mkvar (egg, r_strs_from (dstvar), 0);
 		r_egg_printf (egg, "  str x0, [%s]\n", p);
 		free (p);
 	}
@@ -275,32 +278,15 @@ static void emit_load_ptr(REgg *egg, const char *dst) {
 	load_ptr (egg, "x0", dst);
 }
 
-static void emit_branch(REgg *egg, char *b, char *g, char *e, char *n, int sz, const char *dst) {
-	char *arg = NULL;
-	const char *op = "beq";
-	if (b) {
-		*b = '\0';
-		op = e? "bgt": "bge";
-		arg = b + 1;
-	} else if (g) {
-		*g = '\0';
-		op = e? "blt": "ble";
-		arg = g + 1;
+static void emit_branch(REgg *egg, const REggCond *cond, int sz, const char *dst) {
+	const char *op;
+	switch (cond->cmp) {
+	case '<': op = cond->inclusive? "bgt": "bge"; break;
+	case '>': op = cond->inclusive? "blt": "ble"; break;
+	case '=': op = cond->negate? "beq": "bne"; break;
+	default: op = cond->negate? "bne": "beq"; break;
 	}
-	if (!arg) {
-		if (e) {
-			arg = e + 1;
-			op = n? "beq": "bne";
-		} else {
-			arg = "0";
-			op = n? "bne": "beq";
-		}
-	}
-
-	if (*arg == '=') {
-		arg++; /* for <=, >=, ... */
-	}
-	char *p = r_egg_mkvar (egg, NULL, arg, 0);
+	char *p = r_egg_mkvar (egg, cond->rhs, 0);
 	const char *arg0 = R_STRBUF_SAFEGET (&lastargs[0]);
 	if (R_STR_ISNOTEMPTY (arg0)) {
 		load_value (egg, R_AX, arg0);
@@ -320,7 +306,7 @@ static void emit_load(REgg *egg, const char *dst, int sz) {
 }
 
 static void emit_mathop(REgg *egg, int ch, int vs, int type, const char *eq, const char *p) {
-	char *op;
+	const char *op;
 	switch (ch) {
 	case '^': op = "eor"; break;
 	case '&': op = "and"; break;
@@ -328,8 +314,8 @@ static void emit_mathop(REgg *egg, int ch, int vs, int type, const char *eq, con
 	case '-': op = "sub"; break;
 	case '+': op = "add"; break;
 	case '*': op = "mul"; break;
-	case '/': op = "div"; break;
-	default: op = "mov"; break;
+	case '/': op = "sdiv"; break;
+	default: op = NULL; break;
 	}
 	if (!eq) {
 		eq = R_AX;
@@ -337,15 +323,30 @@ static void emit_mathop(REgg *egg, int ch, int vs, int type, const char *eq, con
 	if (!p) {
 		p = R_AX;
 	}
-	if (ch == '=' && is_memref (p)) {
-		load_value (egg, R_TMP, eq);
-		store_slot (egg, R_TMP, p, vs);
-		return;
-	}
-	if (type == '*') {
-		r_egg_printf (egg, "  %s %s, [%s]\n", op, p, eq);
+	bool store_result = is_memref (p);
+	const char *destination = store_result? R_TMP: p;
+	if (!op) {
+		if (type == '*') {
+			load_deref (egg, destination, eq, vs);
+		} else {
+			load_value (egg, destination, eq);
+		}
 	} else {
-		r_egg_printf (egg, "  %s %s, %s\n", op, p, eq);
+		if (store_result) {
+			load_value (egg, destination, p);
+		}
+		const char *scratch = !strcmp (destination, R_TMP)? R_AX: R_TMP;
+		if (type == '*') {
+			load_deref (egg, scratch, eq, vs);
+			eq = scratch;
+		} else if (!is_reg (eq)) {
+			load_value (egg, scratch, eq);
+			eq = scratch;
+		}
+		r_egg_printf (egg, "  %s %s, %s, %s\n", op, destination, destination, eq);
+	}
+	if (store_result) {
+		store_slot (egg, destination, p, vs);
 	}
 }
 

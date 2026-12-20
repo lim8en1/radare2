@@ -34,9 +34,9 @@ static Rabin2Env env[] = {
 	{ "RABIN2_PREFIX", "e bin.prefix          # prefix symbols/sections/relocs with a specific string" },
 	{ "RABIN2_RESRAW", "e bin.resraw          # extract resources without decoding their contents" },
 	{ "RABIN2_STRFILTER", "e bin.str.filter      # r2 -qc 'e bin.str.filter=?"
-			"?' -" },
+			"?' malloc://512" },
 	{ "RABIN2_STRPURGE", "e bin.str.purge       # try to purge false positives" },
-	//	{ "RABIN2_STR_FILTER",			"e bin.str.filter      # r2 -qc 'e bin.str.filter=?" "?' -" },
+	//	{ "RABIN2_STR_FILTER",			"e bin.str.filter      # r2 -qc 'e bin.str.filter=?" "?' malloc://512" },
 	//	{ "RABIN2_STR_PURGE",			"e bin.str.purge       # try to purge false positives" },"
 	{ "RABIN2_SYMSTORE", "e pdb.symstore        # path to downstream symbol store" },
 	{ "RABIN2_VERBOSE", "e bin.verbose         # show debugging messages from the parser" },
@@ -64,7 +64,7 @@ static int rabin_show_help(RCons *cons, int line) {
 			" -e              program entrypoint\n"
 			" -ee             constructor/destructor entrypoints\n"
 			" -E              globally exportable symbols\n"
-			" -f [str]        select sub-bin named str\n"
+			" -f [str]        select sub-bin by name or @file_offset\n"
 			" -F [binfmt]     force to use that bin plugin (ignore header check)\n"
 			" -g              same as -SMZIHVResizcld -SS -SSS -ee (show all info)\n"
 			" -G [addr]       load address . address to header\n"
@@ -157,15 +157,13 @@ static bool isBinopHelp(const char *op) {
 	return false;
 }
 
-static bool extract_binobj(RCons *cons, const RBinFile *bf, RBinXtrData *data, int idx) {
-	ut64 bin_size = data? data->size: 0;
-	ut8 *bytes;
+static bool extract_binobj(RCons *cons, const RBinFile *bf, RBinXtrData *data, int idx, const char *output) {
+	const ut64 bin_size = data? data->size: 0;
 	const char *xtr_type = "";
-	char *arch = "unknown";
-	int bits = 0, nb;
-	char *libname = NULL;
+	const char *arch = "unknown";
+	int bits = 0;
+	const char *libname = NULL;
 	const char *filename = bf? bf->file: NULL;
-	char *path = NULL, *ptr = NULL;
 	bool res = false;
 
 	if (!bf || !data || !filename) {
@@ -177,39 +175,35 @@ static bool extract_binobj(RCons *cons, const RBinFile *bf, RBinXtrData *data, i
 		libname = data->metadata->libname;
 		xtr_type = data->metadata->xtr_type;
 	}
-	if (!strcmp (xtr_type, "fat") && bin_size == bf->size && bin_size) {
+	if (xtr_type && !strcmp (xtr_type, "fat") && bin_size == bf->size && bin_size) {
 		R_LOG_ERROR ("This is not a fat bin");
 		return false;
 	}
-	bytes = malloc (bin_size);
+	ut8 *bytes = bin_size && bin_size <= INT_MAX? malloc (bin_size): NULL;
 	if (!bytes) {
-		R_LOG_ERROR ("BinFile buffer is empty");
+		R_LOG_ERROR ("Cannot allocate extraction buffer");
 		return false;
 	}
-	nb = r_buf_read_at (data->buf, 0, bytes, bin_size);
-	if (nb <= 0) {
+	if (r_buf_read_at (data->buf, 0, bytes, bin_size) != (st64)bin_size) {
 		R_LOG_ERROR ("Couldn't read xtrdata");
+		free (bytes);
 		return false;
 	}
 	if (!arch) {
 		arch = "unknown";
 	}
-	path = strdup (filename);
-	if (!path) {
-		return false;
-	}
-	ptr = (char *)r_file_basename (path);
-	char *outpath = r_str_newf ("%s.fat", ptr);
+	const char *basename = r_file_basename (filename);
+	char *outpath = data->file && output? strdup (output): r_str_newf ("%s.fat", basename);
 	if (!outpath || !r_sys_mkdirp (outpath)) {
-		free (path);
 		free (outpath);
+		free (bytes);
 		R_LOG_ERROR ("creating dir structure");
 		return false;
 	}
 
-	char *outfile = libname
-		? r_str_newf ("%s/%s.%s.%s_%i.%d", outpath, ptr, arch, libname, bits, idx)
-		: r_str_newf ("%s/%s.%s_%i.%d", outpath, ptr, arch, bits, idx);
+	char *outfile = data->file? r_str_newf ("%s/%s", outpath, data->file)
+		: libname? r_str_newf ("%s/%s.%s.%s_%i.%d", outpath, basename, arch, libname, bits, idx)
+		: r_str_newf ("%s/%s.%s_%i.%d", outpath, basename, arch, bits, idx);
 
 	if (!outfile || !r_file_dump (outfile, bytes, bin_size, 0)) {
 		R_LOG_ERROR ("extract failed %s", outfile);
@@ -221,12 +215,11 @@ static bool extract_binobj(RCons *cons, const RBinFile *bf, RBinXtrData *data, i
 
 	free (outfile);
 	free (outpath);
-	free (path);
 	free (bytes);
 	return res;
 }
 
-static int rabin_extract(RCons *cons, RBin *bin, int all) {
+static int rabin_extract(RCons *cons, RBin *bin, int all, const char *output) {
 	RBinXtrData *data = NULL;
 	int res = false;
 	RBinFile *bf = r_bin_cur (bin);
@@ -234,23 +227,42 @@ static int rabin_extract(RCons *cons, RBin *bin, int all) {
 	if (!bf) {
 		return res;
 	}
-	if (all) {
-		int idx = 0;
-		RListIter *iter;
-		r_list_foreach (bf->xtr_data, iter, data) {
-			res = extract_binobj (cons, bf, data, idx++);
-			if (!res) {
+	int idx = 0;
+	RListIter *iter;
+	r_list_foreach (bf->xtr_data, iter, data) {
+		if (all || (bf->bo && data->offset == bf->bo->boffset)) {
+			res = extract_binobj (cons, bf, data, idx, output);
+			if (!all || !res) {
 				break;
 			}
 		}
-	} else {
-		data = r_list_get_n (bf->xtr_data, 0);
-		if (!data) {
-			return res;
-		}
-		res = extract_binobj (cons, bf, data, 0);
+		idx++;
 	}
 	return res;
+}
+
+// Architecture and bit width can be identical for several Mach-O subtypes.
+static RBinXtrData *subbin_at(RBinFile *bf, const char *at) {
+	if (!bf || *at < '0' || *at > '9') {
+		return NULL;
+	}
+	char *end;
+	errno = 0;
+	ut64 offset = strtoull (at, &end, 0);
+	if (errno || *end) {
+		return NULL;
+	}
+	RListIter *iter;
+	RBinXtrData *data, *match = NULL;
+	r_list_foreach (bf->xtr_data, iter, data) {
+		if (data->offset == offset) {
+			if (match) {
+				return NULL;
+			}
+			match = data;
+		}
+	}
+	return match;
 }
 
 static bool rabin_extract_resources(RBin *bin, const char *output) {
@@ -267,6 +279,9 @@ static int rabin_dump_symbols(RCons *cons, RBin *bin, int len) {
 	RBinSymbol *symbol;
 	int olen = len;
 	R_VEC_FOREACH (symbols, symbol) {
+		if (symbol->paddr == UT64_MAX) {
+			continue;
+		}
 		if (symbol->attr.size && (olen > symbol->attr.size || !olen)) {
 			len = symbol->attr.size;
 		} else if (!symbol->attr.size && !olen) {
@@ -351,7 +366,77 @@ static bool __dumpSections(RCons *cons, RBin *bin, const char *scnname, const ch
 	return true;
 }
 
-static int rabin_do_operation(RCons *cons, RBin *bin, const char *op, int rad, const char *output, const char *file) {
+// check the checksums of the binary found at offset inside data, returns the mismatches or -1
+static int rabin_checksum_slice(RBin *bin, RStrBuf *report, ut8 *data, ut64 offset, ut64 size, bool fix) {
+	RBuffer *slice = r_buf_new_with_bytes (data + offset, size);
+	if (!slice) {
+		return -1;
+	}
+	RBinFile *cur = r_bin_cur (bin);
+	int mismatches = -1;
+	RBinFileOptions opt;
+	r_bin_file_options_init (&opt, -1, 0, 0, false);
+	if (r_bin_open_buf (bin, slice, &opt)) {
+		mismatches = r_bin_wr_checksum (bin, report, fix);
+		if (mismatches > 0 && fix) {
+			r_buf_read_at (slice, 0, data + offset, size);
+		}
+		r_bin_file_delete (bin, r_bin_cur (bin)->id);
+		r_bin_file_set_cur_binfile (bin, cur);
+	}
+	r_unref (slice);
+	return mismatches;
+}
+
+static bool rabin_checksums(RCons *cons, RBin *bin, bool fix, bool all_archs, const char *output, const char *file) {
+	RBinFile *bf = r_bin_cur (bin);
+	size_t file_size = 0;
+	ut8 *data = (ut8 *)r_file_slurp (file, &file_size);
+	if (!bf || !data) {
+		R_LOG_ERROR ("Cannot read '%s'", file);
+		free (data);
+		return false;
+	}
+	const ut64 selected = bf->bo? bf->bo->boffset: 0;
+	RStrBuf *report = r_strbuf_new ("");
+	int mismatches = -1;
+	if (r_list_empty (bf->xtr_data)) {
+		mismatches = rabin_checksum_slice (bin, report, data, 0, file_size, fix);
+	} else {
+		RListIter *iter;
+		RBinXtrData *xtr;
+		r_list_foreach (bf->xtr_data, iter, xtr) {
+			RBinXtrMetadata *meta = xtr->metadata;
+			const bool is_fat = meta && meta->xtr_type && !strcmp (meta->xtr_type, "fatmacho");
+			if (!is_fat || xtr->offset > file_size || xtr->size > file_size - xtr->offset) {
+				R_LOG_ERROR ("Only fat Mach-O containers are supported");
+				mismatches = -1;
+				break;
+			}
+			if (!all_archs && xtr->offset != selected) {
+				continue;
+			}
+			r_strbuf_appendf (report, "slice 0x%08" PFMT64x " %s_%d\n", xtr->offset, r_str_get (meta->arch), meta->bits);
+			const int bad = rabin_checksum_slice (bin, report, data, xtr->offset, xtr->size, fix);
+			if (bad >= 0) {
+				mismatches = R_MAX (mismatches, 0) + bad;
+			}
+		}
+	}
+	r_cons_print (cons, r_strbuf_get (report));
+	r_cons_flush (cons);
+	r_strbuf_free (report);
+	bool rc = !mismatches;
+	if (mismatches < 0) {
+		R_LOG_ERROR ("No checksums to verify in this file");
+	} else if (mismatches > 0 && fix) {
+		rc = r_file_dump (output, data, file_size, 0);
+	}
+	free (data);
+	return rc;
+}
+
+static int rabin_do_operation(RCons *cons, RBin *bin, const char *op, int rad, const char *output, const char *file, bool all_archs) {
 	char *arg = NULL, *ptr = NULL, *ptr2 = NULL;
 	bool rc = true;
 
@@ -452,6 +537,15 @@ static int rabin_do_operation(RCons *cons, RBin *bin, const char *op, int rad, c
 	case 'R':
 		r_bin_wr_rpath_del (bin);
 		rc = r_bin_wr_output (bin, output);
+		break;
+	case 'c':
+		if (ptr && strcmp (ptr, "fix")) {
+			goto _rabin_do_operation_error;
+		}
+		rc = rabin_checksums (cons, bin, ptr != NULL, all_archs, output, file);
+		if (!rc) {
+			goto error;
+		}
 		break;
 	case 'C':
 		{
@@ -665,7 +759,8 @@ static int rabin2_main(RCons *cons, int argc, const char **argv) {
 	char *create = NULL;
 	bool va = true;
 	ut64 action = R_BIN_REQ_UNK;
-	char *tmp, *arch_name = NULL;
+	char *tmp;
+	const char *arch_name = NULL;
 	const char *arch = NULL;
 	const char *forcebin = NULL;
 	const char *chksum = NULL;
@@ -713,18 +808,6 @@ static int rabin2_main(RCons *cons, int argc, const char **argv) {
 	} else {
 		r_libstore_load (bin->libstore);
 	}
-#if 0
-	if ((tmp = r_sys_getenv ("R2_CONFIG"))) {
-		Sdb *config_sdb = sdb_new (NULL, tmp, 0);
-		if (config_sdb) {
-			r_config_unserialize (core.config, config_sdb, NULL);
-			sdb_free (config_sdb);
-		} else {
-			eprintf ("Cannot open file specified in R2_CONFIG\n");
-		}
-		free (tmp);
-	}
-#endif
 	if ((tmp = r_sys_getenv ("RABIN2_DEMANGLE_CMD"))) {
 		// r_config_set (core.config, "cmd.demangle", tmp);
 		r_config_set (core.config, "bin.demangle.usecmd", tmp);
@@ -832,7 +915,7 @@ static int rabin2_main(RCons *cons, int argc, const char **argv) {
 				set_action (R_BIN_REQ_CLASSES);
 			}
 			break;
-		case 'f': arch_name = strdup (opt.arg); break;
+		case 'f': arch_name = opt.arg; break;
 		case 'F': forcebin = opt.arg; break;
 		case 'b': bits = r_num_math (NULL, opt.arg); break;
 		case 'm':
@@ -920,9 +1003,6 @@ static int rabin2_main(RCons *cons, int argc, const char **argv) {
 		case 'O':
 			op = opt.arg;
 			set_action (R_BIN_REQ_OPERATION);
-			if (*op == 'c') {
-				bin->options.show_codesign = true;
-			}
 			if (isBinopHelp (op)) {
 				r_cons_printf (cons, "Usage: iO [expression]:\n"
 				" e/0x8048000       change entrypoint\n"
@@ -937,7 +1017,8 @@ static int rabin2_main(RCons *cons, int argc, const char **argv) {
 				" w/symstrong/NAME  restore a required ELF or Mach-O import\n"
 				" p/.data/rwx       change section permissions\n"
 				" P/LOAD0/rwx       change segment permissions (elf: LOAD0, GNU_STACK, PHDR, ...; mach-o: __TEXT, __DATA, ...)\n"
-				" c                 show Codesign data\n"
+				" c                 verify checksums and code signature hashes (dex, elf, pe, mach-o, snes, smd, sms)\n"
+				" c/fix             rewrite the checksums that do not match\n"
 				" C                 show LDID entitlements\n");
 				rabin_core_fini (&core, core_cons);
 				free (state.stdin_buf);
@@ -1014,11 +1095,6 @@ static int rabin2_main(RCons *cons, int argc, const char **argv) {
 	PJ *pj = NULL;
 	if (rad == R_MODE_JSON) {
 		pj = r_core_pj_new (&core);
-		if (!pj) {
-			rabin_core_fini (&core, core_cons);
-			free (state.stdin_buf);
-			return 1;
-		}
 	}
 
 	if (is_active (R_BIN_REQ_LISTPLUGINS)) {
@@ -1127,6 +1203,7 @@ static int rabin2_main(RCons *cons, int argc, const char **argv) {
 		char *p2, *p = strchr (create, ':');
 		if (!p) {
 			R_LOG_ERROR ("Invalid format for -C flag. Use 'format:code:data (in hexpairs)");
+			free (create);
 			rabin_core_fini (&core, core_cons);
 			free (state.stdin_buf);
 			return 1;
@@ -1147,6 +1224,8 @@ static int rabin2_main(RCons *cons, int argc, const char **argv) {
 		}
 		code = malloc (strlen (p) + 1);
 		if (!code) {
+			free (create);
+			free (data);
 			rabin_core_fini (&core, core_cons);
 			free (state.stdin_buf);
 			return 1;
@@ -1168,6 +1247,9 @@ static int rabin2_main(RCons *cons, int argc, const char **argv) {
 		} else {
 			R_LOG_ERROR ("Cannot create binary for this format '%s'", create);
 		}
+		free (create);
+		free (code);
+		free (data);
 		rabin_core_fini (&core, core_cons);
 		free (state.stdin_buf);
 		return 0;
@@ -1288,8 +1370,18 @@ static int rabin2_main(RCons *cons, int argc, const char **argv) {
 			return 1;
 		}
 	}
-	/* required to automatically select a sub-bin when not specified */
-	(void)r_core_bin_update_arch_bits (&core);
+	RBinXtrData *selected = NULL;
+	if (arch_name && *arch_name == '@') {
+		selected = subbin_at (bin->cur, arch_name + 1);
+		if (!selected || arch || bits || !r_bin_file_object_new_from_xtr_data (bin, bin->cur, baddr, laddr, selected)) {
+			R_LOG_ERROR ("Cannot select sub-bin %s", arch_name);
+			rabin_core_fini (&core, core_cons);
+			free (state.stdin_buf);
+			return 1;
+		}
+	} else {
+		(void)r_core_bin_update_arch_bits (&core);
+	}
 
 	if (baddr != UT64_MAX) {
 		r_bin_set_baddr (bin, baddr);
@@ -1341,15 +1433,20 @@ static int rabin2_main(RCons *cons, int argc, const char **argv) {
 
 	if (pj) {
 		pj_o (pj);
+		if (selected) {
+			pj_ko (pj, "subbin");
+			pj_kn (pj, "offset", selected->offset);
+			pj_kn (pj, "size", selected->size);
+			pj_end (pj);
+		}
 	}
 	// List fatmach0 sub-binaries, etc
-	if (action & R_BIN_REQ_LISTARCHS || ((arch || bits || arch_name) && !r_bin_select (bin, arch, bits, arch_name))) {
+	if (action & R_BIN_REQ_LISTARCHS || (!selected && (arch || bits || arch_name) && !r_bin_select (bin, arch, bits, arch_name))) {
 		int arch_mode = (rad == R_MODE_SIMPLEST || rad == R_MODE_SIMPLE)? 'q'
 			: (rad == R_MODE_JSON)? 'j': 1;
 		char *output = r_bin_list_archs (bin, pj, NULL, arch_mode);
 		r_cons_print (cons, output);
 		free (output);
-		free (arch_name);
 	}
 	if (action & R_BIN_REQ_PDB_DWNLD) {
 		SPDBOptions pdbopts;
@@ -1366,9 +1463,6 @@ static int rabin2_main(RCons *cons, int argc, const char **argv) {
 			pj_k (pj, "pdb");
 		}
 		r_bin_pdb_download (&core, pj, &pdbopts);
-		if (pj) {
-			pj_end (pj);
-		}
 	}
 
 	if ((tmp = r_sys_getenv ("RABIN2_PREFIX"))) {
@@ -1428,7 +1522,7 @@ static int rabin2_main(RCons *cons, int argc, const char **argv) {
 		}
 		if (!extract_sections && !extract_segments && !extract_resources) {
 			if (bf && bf->xtr_data) {
-				if (!rabin_extract (cons, bin, (!arch && !arch_name && !bits))) {
+				if (!rabin_extract (cons, bin, (!arch && !arch_name && !bits), output)) {
 					retval = 1;
 				}
 			} else {
@@ -1438,7 +1532,7 @@ static int rabin2_main(RCons *cons, int argc, const char **argv) {
 		}
 	}
 	if (op && action & R_BIN_REQ_OPERATION) {
-		if (!rabin_do_operation (cons, bin, op, rad, output, file)) {
+		if (!rabin_do_operation (cons, bin, op, rad, output, file, !arch && !arch_name && !bits)) {
 			retval = 1;
 		}
 	}
