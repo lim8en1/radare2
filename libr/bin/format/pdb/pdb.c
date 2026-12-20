@@ -1392,6 +1392,23 @@ static bool pdb_symbol_address(const SIMAGE_SECTION_HEADER *section, SOmapStream
 	return !r_add_overflow_ut64 (base, rva, address);
 }
 
+// MSVC string literals demangle truncated, so different strings share a name.
+// Append the content hash of the mangled ??_C@_<len>@<crc>@ to keep them apart.
+static char *string_literal_name(const char *mangled, char *demangled) {
+	if (!r_str_startswith (mangled, "??_C@_")) {
+		return demangled;
+	}
+	const char *crc = strchr (mangled + 6, '@');
+	const char *crc_end = crc? strchr (crc + 1, '@'): NULL;
+	if (!crc_end || crc_end == crc + 1) {
+		return demangled;
+	}
+	crc++;
+	char *name = r_str_newf ("%s_%.*s", demangled, (int)(crc_end - crc), crc);
+	free (demangled);
+	return name;
+}
+
 static char *print_gvars(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
 	SStreamParseFunc *omap = NULL, *sctns = NULL, *sctns_orig = NULL, *gsym = NULL, *tmp;
 	SIMAGE_SECTION_HEADER *sctn_header = NULL;
@@ -1464,7 +1481,7 @@ static char *print_gvars(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
 			r_str_ncpy (sname, sctn_header->name, sizeof (sname));
 			r_str_sanitize (sname);
 			name = r_bin_demangle_msvc (gdata->name.name);
-			name = (name)? name: strdup (gdata->name.name);
+			name = (name)? string_literal_name (gdata->name.name, name): strdup (gdata->name.name);
 			print_gvar (&out, addr, gdata->symtype, 0, sname, name, false);
 			free (name);
 		}
