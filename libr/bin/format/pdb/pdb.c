@@ -1392,6 +1392,32 @@ static bool pdb_symbol_address(const SIMAGE_SECTION_HEADER *section, SOmapStream
 	return !r_add_overflow_ut64 (base, rva, address);
 }
 
+typedef struct {
+	ut64 addr;
+	SGlobal *gdata;
+	SIMAGE_SECTION_HEADER *section;
+} GVarEntry;
+
+static int gvar_entry_cmp(const void *a, const void *b) {
+	const GVarEntry *ea = a;
+	const GVarEntry *eb = b;
+	if (ea->addr != eb->addr) {
+		return ea->addr < eb->addr? -1: 1;
+	}
+	const bool fcn_a = ea->gdata->symtype & PDB_PUBSYM_FUNCTION;
+	const bool fcn_b = eb->gdata->symtype & PDB_PUBSYM_FUNCTION;
+	if (fcn_a != fcn_b) {
+		return fcn_a? -1: 1;
+	}
+	const bool vdtor_a = r_str_startswith (ea->gdata->name.name, "??_E");
+	const bool vdtor_b = r_str_startswith (eb->gdata->name.name, "??_E");
+	if (vdtor_a != vdtor_b) {
+		return vdtor_a? 1: -1;
+	}
+	// identical code folding gives one address several names
+	return strcmp (ea->gdata->name.name, eb->gdata->name.name);
+}
+
 // MSVC string literals demangle truncated, so different strings share a name.
 // Append the content hash of the mangled ??_C@_<len>@<crc>@ to keep them apart.
 static char *string_literal_name(const char *mangled, char *demangled) {
@@ -1466,9 +1492,12 @@ static char *print_gvars(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
 	}
 	char sname[PDB_SIZEOF_SECTION_NAME + 1];
 	SOmapStream *omap_stream = omap? omap->stream: NULL;
+	const int nglobals = gsym_data_stream? r_list_length (gsym_data_stream->globals_list): 0;
+	GVarEntry *entries = nglobals > 0? R_NEWS (GVarEntry, nglobals): NULL;
+	int nentries = 0;
 	// Prefer the scalar deleting destructor when ??_G and ??_E share an address.
 	int pass;
-	for (pass = 0; gsym_data_stream && pass < 2; pass++) {
+	for (pass = 0; entries && pass < 2; pass++) {
 		r_list_foreach (gsym_data_stream->globals_list, it, gdata) {
 			if (R_STR_ISEMPTY (gdata->name.name) || r_str_startswith (gdata->name.name, "??_E") != (pass == 1)) {
 				continue;
@@ -1478,14 +1507,24 @@ static char *print_gvars(RBinPdb *pdb, ut64 img_base, PJ *pj, int format) {
 			if (!pdb_symbol_address (sctn_header, omap_stream, gdata->offset, img_base, &addr)) {
 				continue;
 			}
-			r_str_ncpy (sname, sctn_header->name, sizeof (sname));
-			r_str_sanitize (sname);
-			name = r_bin_demangle_msvc (gdata->name.name);
-			name = (name)? string_literal_name (gdata->name.name, name): strdup (gdata->name.name);
-			print_gvar (&out, addr, gdata->symtype, 0, sname, name, false);
-			free (name);
+			entries[nentries++] = (GVarEntry){ addr, gdata, sctn_header };
 		}
 	}
+	// The first flag names the function: pick the same one in every build of the binary.
+	if (entries && (format == 'r' || format == '*' || format == 1)) {
+		qsort (entries, nentries, sizeof (GVarEntry), gvar_entry_cmp);
+	}
+	int i;
+	for (i = 0; i < nentries; i++) {
+		gdata = entries[i].gdata;
+		r_str_ncpy (sname, entries[i].section->name, sizeof (sname));
+		r_str_sanitize (sname);
+		name = r_bin_demangle_msvc (gdata->name.name);
+		name = (name)? string_literal_name (gdata->name.name, name): strdup (gdata->name.name);
+		print_gvar (&out, entries[i].addr, gdata->symtype, 0, sname, name, false);
+		free (name);
+	}
+	free (entries);
 	// the procedures of the modules add the static functions, which have no public symbol
 	r_list_foreach (pdb->pdb_streams2, it, tmp) {
 		if (tmp->type != ePDB_STREAM_MODULE || !tmp->stream) {
